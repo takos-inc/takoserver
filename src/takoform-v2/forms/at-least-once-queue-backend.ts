@@ -7,13 +7,18 @@ import {
   validateAtLeastOnceQueueUpdate,
 } from "./at-least-once-queue.ts";
 import {
+  ownsV1QueueClaim,
   ownsV2QueueClaim,
   snapshotV2QueueClaim,
+  V1_QUEUE_CLAIM_SQL,
+  V1_QUEUE_FORM_URL,
   V2_QUEUE_CLAIM_SQL,
+  v1QueueClaimParams,
   v2QueueClaimParams,
 } from "./queue-operation-claim.ts";
 
 export const V2_QUEUE_BACKEND_ID = "selfhost-v2-at-least-once-queue-sql-v1";
+export const V1_QUEUE_BACKEND_ID = "takoform-v1-at-least-once-queue-sql-v1";
 const PAGE = 64;
 const DB_NOW_MS =
   "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
@@ -52,32 +57,44 @@ function emptyPrivateInputs(inputs: Readonly<Record<string, string>> | undefined
 }
 
 /**
- * Self-host Queue namespace is the exact v2 Resource UID. No second namespace
- * table or blind provider create is needed; messages live under a UID-derived
- * internal id, and every destructive step is fenced by the accepted Operation.
- * This internal Form is not registered in the normal Host until producer and
- * native delivery authorization are connected.
+ * The Queue namespace is the Resource UID on the selected ledger. Messages
+ * live under a UID-derived internal ID and every destructive step is fenced
+ * by the accepted Operation.
  */
 export function createAtLeastOnceQueueForm(options: {
   readonly sql: Sql;
   readonly targetKey: string;
+  readonly ledgerMode?: "v1" | "v2";
+  readonly backendId?: string;
 }): V2Form {
-  const { sql, targetKey } = options;
+  const {
+    sql,
+    targetKey,
+    ledgerMode = "v2",
+    backendId = ledgerMode === "v1" ? V1_QUEUE_BACKEND_ID : V2_QUEUE_BACKEND_ID,
+  } = options;
   if (!sql || typeof targetKey !== "string" || targetKey.length === 0) {
     throw new TypeError("Queue SQL and targetKey are required");
   }
+  if (typeof backendId !== "string" || backendId.length === 0) {
+    throw new TypeError("AtLeastOnceQueue backendId is required");
+  }
+  const formUrl = ledgerMode === "v1" ? V1_QUEUE_FORM_URL : AT_LEAST_ONCE_QUEUE_FORM_URL;
+  const claimSql = ledgerMode === "v1" ? V1_QUEUE_CLAIM_SQL : V2_QUEUE_CLAIM_SQL;
+  const claimParams = ledgerMode === "v1" ? v1QueueClaimParams : v2QueueClaimParams;
+  const ownsClaim = ledgerMode === "v1" ? ownsV1QueueClaim : ownsV2QueueClaim;
 
   async function run(execution: V2Execution): Promise<V2BackendResult> {
     if (
-      execution.form !== AT_LEAST_ONCE_QUEUE_FORM_URL ||
-      execution.backendId !== V2_QUEUE_BACKEND_ID ||
+      execution.form !== formUrl ||
+      execution.backendId !== backendId ||
       execution.targetKey !== targetKey
     )
       return UNKNOWN;
     const claim = snapshotV2QueueClaim(execution);
     const queueId = v2QueueId(execution.resourceUid);
     const spec = parseAtLeastOnceQueueSpec(execution.spec);
-    if (!(await ownsV2QueueClaim(sql, claim))) return UNKNOWN;
+    if (!(await ownsClaim(sql, claim))) return UNKNOWN;
     if (execution.action === "update") {
       // Current retention applies to already admitted messages, measured from
       // each original acceptance time. Work is bounded and resumable without
@@ -91,13 +108,13 @@ export function createAtLeastOnceQueueForm(options: {
              AND message.expires_at_ms <> message.enqueued_at_ms + ? * 1000
              AND ${UNDELIVERED_RETENTION_SQL}
            ORDER BY message_id LIMIT ?
-         ) AND ${V2_QUEUE_CLAIM_SQL}`,
+         ) AND ${claimSql}`,
         [
           spec.messageRetentionSeconds,
           queueId,
           spec.messageRetentionSeconds,
           PAGE,
-          ...v2QueueClaimParams(claim),
+          ...claimParams(claim),
         ],
       );
       if (write.changes > 0) return { kind: "continue" };
@@ -107,12 +124,12 @@ export function createAtLeastOnceQueueForm(options: {
          WHERE rowid IN (
            SELECT rowid FROM selfhost_queue_messages WHERE queue_id = ?
            ORDER BY message_id LIMIT ?
-         ) AND ${V2_QUEUE_CLAIM_SQL}`,
-        [queueId, PAGE, ...v2QueueClaimParams(claim)],
+         ) AND ${claimSql}`,
+        [queueId, PAGE, ...claimParams(claim)],
       );
       if (write.changes > 0) return { kind: "continue" };
     }
-    if (!(await ownsV2QueueClaim(sql, claim))) return UNKNOWN;
+    if (!(await ownsClaim(sql, claim))) return UNKNOWN;
     const remaining = await sql.query(
       execution.action === "delete"
         ? "SELECT 1 FROM selfhost_queue_messages WHERE queue_id = ? LIMIT 1"
@@ -122,7 +139,7 @@ export function createAtLeastOnceQueueForm(options: {
            AND ${UNDELIVERED_RETENTION_SQL} LIMIT 1`,
       execution.action === "delete" ? [queueId] : [queueId, spec.messageRetentionSeconds],
     );
-    if (!(await ownsV2QueueClaim(sql, claim))) return UNKNOWN;
+    if (!(await ownsClaim(sql, claim))) return UNKNOWN;
     if (remaining.length > 0) return { kind: "continue" };
     return {
       kind: "complete",
@@ -146,6 +163,41 @@ export function createAtLeastOnceQueueForm(options: {
         emptyPrivateInputs(inputs);
       },
     },
-    backend: { id: V2_QUEUE_BACKEND_ID, targetKey, execute: run, reconcile: run },
+    backend: { id: backendId, targetKey, execute: run, reconcile: run },
+  };
+}
+
+export async function observeV1AtLeastOnceQueue(
+  sql: Sql,
+  identity: {
+    readonly principal: string;
+    readonly space: string;
+    readonly resourceUid: string;
+    readonly targetKey: string;
+    readonly backendId: string;
+  },
+): Promise<{ readonly queueExists: boolean; readonly messageCount?: number }> {
+  const { principal, space, resourceUid, targetKey, backendId } = identity;
+  if (space !== principal.replace(/^org:/u, "")) {
+    return { queueExists: false };
+  }
+  const backendResourceId = JSON.stringify(["v2", backendId, targetKey]);
+  const live = await sql.query(
+    `SELECT uid FROM tf_v1_resources
+     WHERE uid = ? AND principal = ? AND form_url = ? AND backend_id = ?
+       AND target_key = uid AND deleted_at IS NULL
+       AND confirmed_generation IS NOT NULL
+     LIMIT 1`,
+    [resourceUid, principal, V1_QUEUE_FORM_URL, backendResourceId],
+  );
+  if (live.length === 0) return { queueExists: false };
+  const rows = await sql.query(
+    "SELECT count(*) AS message_count FROM selfhost_queue_messages WHERE queue_id = ?",
+    [v2QueueId(resourceUid)],
+  );
+  const count = Number(rows[0]?.message_count);
+  return {
+    queueExists: true,
+    ...(Number.isSafeInteger(count) && count >= 0 ? { messageCount: count } : {}),
   };
 }

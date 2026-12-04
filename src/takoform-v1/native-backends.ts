@@ -1,5 +1,9 @@
 import type { Clock, JsonObject, Sql } from "../ports.ts";
 import type { V2ArtifactSource } from "../takoform-v2/forms/artifact-source.ts";
+import {
+  createAtLeastOnceQueueForm,
+  observeV1AtLeastOnceQueue,
+} from "../takoform-v2/forms/at-least-once-queue-backend.ts";
 import type { createContainerDockerForm } from "../takoform-v2/forms/container-backend.ts";
 import {
   EDGE_KV_NAMESPACE_FORM_URL,
@@ -12,6 +16,7 @@ import {
 import { OBJECT_BUCKET_LIMITS } from "../takoform-v2/forms/object-bucket.ts";
 import {
   createObjectBucketForm,
+  type ObjectBucketIdentity,
   type ObjectBucketStore,
 } from "../takoform-v2/forms/object-bucket-backend.ts";
 import { SQLITE_DATABASE_FORM_URL } from "../takoform-v2/forms/sqlite-database.ts";
@@ -33,6 +38,11 @@ import {
 import { temporarilyUnavailable } from "./problem.ts";
 import type { TakoformV1FormBackend, TakoformV1ObservationContext } from "./types.ts";
 
+export {
+  applyTakoformV1EdgeKvCustodySchema,
+  createV2EdgeKvNativeCustody,
+  TAKOFORM_V1_EDGE_KV_CUSTODY_SCHEMA,
+} from "../takoform-v2/edge-kv-native-custody.ts";
 export { applyTakoformV1ArtifactCustodySchema } from "../takoform-v2/forms/artifact-custody.ts";
 
 export type TakoformV1NativeIdentity = Pick<
@@ -114,9 +124,18 @@ export interface TakoformV1NativeBackendOptions {
   readonly artifactSource?: V2ArtifactSource;
   readonly clock?: Clock;
   readonly kvStore?: EdgeKVNamespaceStore;
+  readonly kvBackend?: {
+    readonly backend: V2Backend;
+    readonly observe: (
+      identity: TakoformV1NativeIdentity,
+    ) => Promise<"ready" | "present" | "absent" | "unknown">;
+  };
   readonly bucketStore?: ObjectBucketStore;
+  readonly bucketBackendId?: string;
   readonly sqliteStore?: TakoformV1SQLiteStore;
+  readonly sqliteBackendId?: string;
   readonly queue?: TakoformV1QueueStore;
+  readonly queueSql?: true | { readonly backendId?: string };
   readonly container?: TakoformV1ContainerOptions;
 }
 
@@ -280,14 +299,31 @@ function containerBackend(options: TakoformV1ContainerOptions, targetKey: string
   return { backend, observe };
 }
 
-/** Spread this selection into createTakoformV1Host. Apply Host migration 0101
- * first. When supplying an artifact source, also await applyTakoformV1ArtifactCustodySchema(sql)
- * during initialization. Only configured Forms are advertised. */
+/** Spread this selection into createTakoformV1Host. Apply the v1 Host schema first.
+ * When supplying an artifact source, also await applyTakoformV1ArtifactCustodySchema(sql)
+ * during initialization. Native KV custody requires applyTakoformV1EdgeKvCustodySchema(sql).
+ * Only configured Forms are advertised. */
 export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendOptions) {
-  const { sql, targetKey, artifactSource, kvStore, bucketStore, sqliteStore, queue, container } =
-    options;
+  const {
+    sql,
+    targetKey,
+    artifactSource,
+    kvStore,
+    kvBackend,
+    bucketStore,
+    bucketBackendId = "selfhost-v1-object-bucket",
+    sqliteStore,
+    sqliteBackendId = "selfhost-v1-sqlite-database",
+    queue,
+    queueSql,
+    container,
+  } = options;
   if (typeof targetKey !== "string" || !targetKey.trim())
     throw new TypeError("targetKey is required");
+  if (kvStore && kvBackend) throw new TypeError("Specify either kvStore or kvBackend");
+  if (kvBackend && kvBackend.backend.targetKey !== targetKey)
+    throw new TypeError("EdgeKVNamespace backend targetKey differs");
+  if (queue && queueSql) throw new TypeError("Specify either queue or queueSql");
   const v2Backends: Record<string, V2Backend> = Object.create(null);
   const v2Observers: Record<string, Observer> = Object.create(null);
   function register(kind: EdgeFormKind, backend: V2Backend, observe: Observer) {
@@ -337,6 +373,14 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
         }),
     );
   }
+  if (kvBackend) {
+    register("EdgeKVNamespace", kvBackend.backend, async (context) =>
+      snapshot({
+        namespaceExists: exists(await kvBackend.observe(identity(context, targetKey))),
+        ...EDGE_KV_NAMESPACE_LIMITS,
+      }),
+    );
+  }
   if (bucketStore) {
     if (
       typeof bucketStore.observe !== "function" ||
@@ -345,14 +389,26 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
       typeof bucketStore.delete !== "function"
     )
       throw new TypeError("ObjectBucket requires a lifecycle store with live observation");
+    const bucketIdentity = (input: ObjectBucketIdentity): ObjectBucketIdentity =>
+      options.bucketBackendId === undefined ? input : { ...input, backendId: bucketBackendId };
     const backend = createObjectBucketForm({
-      store: bucketStore,
+      store: {
+        create: (input) =>
+          bucketStore.create({ ...input, identity: bucketIdentity(input.identity) }),
+        reconcileCreate: (input) =>
+          bucketStore.reconcileCreate({ ...input, identity: bucketIdentity(input.identity) }),
+        observe: (input) => bucketStore.observe(bucketIdentity(input)),
+        delete: (input) =>
+          bucketStore.delete({ ...input, identity: bucketIdentity(input.identity) }),
+      },
       targetKey,
-      backendId: "selfhost-v1-object-bucket",
+      backendId: bucketBackendId,
     }).backend;
     register("ObjectBucket", versionedBackend("ObjectBucket", backend), async (context) =>
       snapshot({
-        bucketExists: exists(await bucketStore.observe(identity(context, targetKey))),
+        bucketExists: exists(
+          await bucketStore.observe(bucketIdentity(identity(context, targetKey))),
+        ),
         ...OBJECT_BUCKET_LIMITS,
       }),
     );
@@ -371,7 +427,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
       form: EDGE_FORM_URLS.SQLiteDatabase,
     });
     const backend = createSQLiteDatabaseForm({
-      backendId: "selfhost-v1-sqlite-database",
+      backendId: sqliteBackendId,
       store: {
         targetKey,
         ensureCreated: (input) => sqliteStore.ensureCreated(current(input)),
@@ -431,6 +487,23 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
         const live = await queue.observe(identity(context, targetKey));
         return snapshot(live ?? { queueExists: false });
       },
+    );
+  }
+  if (queueSql) {
+    const backendId = queueSql === true ? undefined : queueSql.backendId;
+    const { backend } = createAtLeastOnceQueueForm({
+      sql,
+      targetKey,
+      ledgerMode: "v1",
+      ...(backendId === undefined ? {} : { backendId }),
+    });
+    register("AtLeastOnceQueue", backend, async (context) =>
+      snapshot(
+        await observeV1AtLeastOnceQueue(sql, {
+          ...identity(context, targetKey),
+          backendId: backend.id,
+        }),
+      ),
     );
   }
   if (container) {

@@ -248,6 +248,16 @@ test("confirmed exact ID survives same-spec UPDATE and DELETE one-send/absence p
       confirmedReceipt: "get-id",
     };
     expect(await f.custody.readSettledTarget(settledCreate)).toEqual(expectedTarget);
+    expect(await f.custody.readCurrentNativeIdentity(settledCreate)).toEqual({
+      nativeId: ID,
+      plannedTitle: TITLE,
+      closureDigest: DIGEST,
+      sourceOperationId: f.create.operationId,
+      sourceGeneration: 1,
+    });
+    expect(
+      await f.custody.readCurrentNativeIdentity({ ...settledCreate, space: "foreign-space" }),
+    ).toBeNull();
     expect(
       await f.custody.readSettledTarget({ ...settledCreate, principal: "foreign-org" }),
     ).toBeNull();

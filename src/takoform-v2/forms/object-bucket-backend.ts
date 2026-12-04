@@ -20,6 +20,8 @@ export function resolveObjectBucketBackendId(backendId: unknown, supplied: boole
 }
 
 export interface ObjectBucketIdentity {
+  /** Exact implementation identity when supplied by v1 native composition. */
+  readonly backendId?: string;
   readonly targetKey: string;
   readonly principal: string;
   readonly space: string;
