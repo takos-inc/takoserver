@@ -106,17 +106,21 @@ export function createV2PublicHttpsArtifactSource(
         open: async () => {
           // Keep anonymous Fetch semantics for runtimes which support credentials;
           // Workers' RequestInit is narrower and has no cookie-jar option.
+          const headers = new Headers();
+          headers.set("accept-encoding", "identity");
           const anonymousRequest = {
             method: "GET",
-            headers: new Headers(),
+            headers,
             credentials: "omit" as const,
             redirect: "manual" as const,
             signal: abort.signal,
           };
           const request = new Request(url, anonymousRequest);
           const response = await fetchPublic(request);
+          const encoding = response.headers.get("content-encoding");
           if (
             response.status !== 200 ||
+            (encoding !== null && encoding.trim().toLowerCase() !== "identity") ||
             response.redirected ||
             (response.url !== "" && response.url !== url) ||
             !response.body

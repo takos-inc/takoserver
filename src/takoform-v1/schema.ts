@@ -356,6 +356,11 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     FOREIGN KEY (principal, allowance_id) REFERENCES tf_v1_allowances (principal, id)
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS tf_v1_receipts_recent ON tf_v1_receipts (principal, issued_at DESC, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS tf_v1_payment_rail_journal (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT`,
   ...invoiceSummaryTables,
 ];
 

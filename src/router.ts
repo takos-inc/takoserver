@@ -5,13 +5,8 @@ import { createOpenApiDocument } from "./openapi.ts";
 import type { RequestLifetime } from "./request-lifetime.ts";
 
 /**
- * The single HTTP entry: discovery, the direct control plane, and the v2
- * Takoform Host behind one dispatch.
- *
- * Order matters. The v2 Host is offered the request first because it owns
- * a whole path prefix and answers `null` for anything outside it; the control
- * plane then claims `/v1`; everything else is either a documented public page
- * or a 404.
+ * The public entry serves discovery, the direct control plane, and the configured
+ * Takoform Hosts. The v1 Host owns its origin checks and preflight responses.
  *
  * A self-hosted deployment's KV and SQL data planes are deliberately not here.
  * They authenticate a bearer token minted per Worker Version and are meant to
@@ -28,7 +23,10 @@ export interface CreateRouterOptions {
   readonly sharedAuth?: { fetch(request: Request): Promise<Response | null> };
   readonly dataAi?: DataAiRoutes;
   readonly aiAvailable?: boolean;
-  /** This is the only public Takoform Host handler; legacy repair has no route. */
+  readonly takoformV1Host?: {
+    readonly basePath: string;
+    fetchOrNull(request: Request, wake?: () => void): Promise<Response | null>;
+  };
   readonly takoformV2Host: {
     fetch(request: Request, wake?: () => void): Promise<Response | null>;
   };
@@ -58,6 +56,10 @@ export function createRouter(options: CreateRouterOptions): Router {
     // must neither bypass that admission nor rewrite its credentialed reply.
     const sharedAuth = await options.sharedAuth?.fetch(request);
     if (sharedAuth) return sharedAuth;
+    if (options.takoformV1Host) {
+      const response = await options.takoformV1Host.fetchOrNull(request, lifetime?.wakeTakoformV1);
+      if (response) return response;
+    }
     // A browser asking whether it may make the real call. Answering it is the
     // whole of preflight; nothing is routed and nothing is authenticated.
     if (request.method === "OPTIONS" && request.headers.get("origin")) {
@@ -140,6 +142,10 @@ function dispatch(options: CreateRouterOptions, origin: string): Router {
           ...(console ? { console } : {}),
           openapi: `${origin}/openapi.json`,
           takoform: `${origin}/apis/forms.takoform.com/v2`,
+          ...(options.takoformV1Host && {
+            takoformV1: `${origin}${options.takoformV1Host.basePath}`,
+            takoformDiscovery: `${origin}/.well-known/takoform`,
+          }),
           ...(options.aiAvailable ? { ai: `${origin}/v1/ai` } : {}),
         },
       });

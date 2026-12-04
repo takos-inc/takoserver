@@ -128,11 +128,17 @@ export function createSelfhostPublicHttpsArtifactFetch(
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new TypeError("invalid TLS port");
   return async (request) => {
     const url = new URL(request.url);
+    const requestHeaders = Array.from(request.headers.entries());
+    const allowedHeaders =
+      requestHeaders.length === 0 ||
+      (requestHeaders.length === 1 &&
+        requestHeaders[0]?.[0] === "accept-encoding" &&
+        requestHeaders[0][1].trim().toLowerCase() === "identity");
     if (
       url.protocol !== "https:" ||
       url.port !== "" ||
       request.method !== "GET" ||
-      !request.headers.entries().next().done ||
+      !allowedHeaders ||
       request.signal.aborted
     )
       throw new Error("public artifact request refused");
@@ -166,7 +172,7 @@ export async function fetchPinnedArtifact(
         port,
         path: `${url.pathname}${url.search}`,
         method: "GET",
-        headers: { Host: url.hostname, Connection: "close" },
+        headers: { Host: url.hostname, Connection: "close", "Accept-Encoding": "identity" },
         servername: url.hostname,
         rejectUnauthorized: true,
         ...(options.ca === undefined ? {} : { ca: options.ca }),
@@ -188,7 +194,10 @@ export async function fetchPinnedArtifact(
           return;
         }
         const body = Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>;
-        const response = new Response(body, { status });
+        const responseHeaders = new Headers();
+        const encoding = incoming.headers["content-encoding"];
+        if (typeof encoding === "string") responseHeaders.set("content-encoding", encoding);
+        const response = new Response(body, { status, headers: responseHeaders });
         // The bounded reader cancels this body on failure. Keep abort live until
         // the socket closes so a stalled body cannot survive its deadline.
         incoming.once("close", () => request.signal.removeEventListener("abort", abort));

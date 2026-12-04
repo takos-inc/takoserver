@@ -230,7 +230,7 @@ function sensitiveNames(s: JsonObject): string[] {
   return names.sort();
 }
 
-function containerSpec(s: JsonObject): JsonObject {
+export function normalizeEdgeContainerSpec(s: JsonObject) {
   fields(s, [
     "image",
     "httpPort",
@@ -435,7 +435,7 @@ function normalize(kind: EdgeFormKind, s: JsonObject): JsonObject {
     case "SQLiteMigrationSet":
       return artifactSpec(s);
     case "Container":
-      return containerSpec(s);
+      return normalizeEdgeContainerSpec(s);
     case "WorkerVersion":
       return versionSpec(s);
     case "WorkerDeployment":
@@ -707,13 +707,17 @@ export interface EdgeBackendBridgeOptions {
   leaseToken?(context: TakoformV1ReconcileContext): string;
   backendKey?(context: TakoformV1ReconcileContext): string;
 }
+/** Organization-backed native stores use the same space for dispatch and refresh. */
+export function edgeBackendSpace(principal: string): string {
+  return principal.replace(/^org:/, "");
+}
+
 export function adaptV2BackendToV1(
   backend: V2Backend,
   options: EdgeBackendBridgeOptions,
 ): TakoformV1FormBackend {
-  // Both implementations hard-code the released pre-1.0 Form and validate
-  // authority against the v2 operation/resource tables. A v1 lease cannot
-  // authenticate these sends, even when the same targetKey is configured.
+  // These exact implementation IDs use the v2 ledger. The corresponding
+  // v1-ledger implementation has a distinct ID and accepts the real v1 claim.
   if (backend.id === MODULE_WORKER_LIFECYCLE_BACKEND_ID || backend.id === WORKER_BUNDLE_BACKEND_ID)
     throw new TypeError(`Backend ${backend.id} requires the Takoform v2 ledger and Form`);
   if (typeof options?.observe !== "function")
@@ -729,7 +733,7 @@ export function adaptV2BackendToV1(
     } = ctx;
     const space = options.principalToSpace
       ? options.principalToSpace(principal)
-      : principal.replace(/^org:/, "");
+      : edgeBackendSpace(principal);
     const claimedKey = ownGet(ctx, "backendKey");
     const claimedLease = ownGet(ctx, "leaseToken");
     // Runtimes without native fencing use backendKey for idempotent dispatch.

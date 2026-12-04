@@ -63,6 +63,7 @@ test("batch and migration SQL create the same additive schema and preserve rows 
     "tf_v1_meter_quantities",
     "tf_v1_meter_readings",
     "tf_v1_operations",
+    "tf_v1_payment_rail_journal",
     "tf_v1_private_inputs",
     "tf_v1_receipts",
     "tf_v1_resource_billing",

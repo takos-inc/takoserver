@@ -1,4 +1,6 @@
 import { type Accounts, type Actor, AuthError, grants } from "../auth.ts";
+import type { Ledger } from "../ledger.ts";
+import type { OrgBilling } from "../org-billing.ts";
 import type { Clock, ObjectStore, Sql } from "../ports.ts";
 import { requestAuthorization } from "../request-authorization.ts";
 import type { V2Backend } from "../takoform-v2/types.ts";
@@ -12,6 +14,8 @@ import {
   type SimulatedEdgeBackendOptions,
   type TakoformV1EdgeFormSpec,
 } from "./edge-forms.ts";
+import { createTakoformV1LoginApproval } from "./login-approval.ts";
+import { createTakoserverOrgWalletRailDeps } from "./org-wallet-bridge.ts";
 import {
   createOrgWalletPaymentRailAdapter,
   createStripeCheckoutPaymentRailAdapter,
@@ -38,7 +42,14 @@ import { parseBaseUrl } from "./validation.ts";
 
 const OPERATION_IDLE_SWEEP_MS = 60_000;
 
-type AccountAccess = Pick<Accounts, "authenticate" | "requireOwner">;
+type AccountAccess = Pick<Accounts, "authenticate" | "requireOwner"> &
+  Partial<Pick<Accounts, "organizations">>;
+type OrgBillingBridge = {
+  readonly billing: Pick<OrgBilling, "hold" | "readHold" | "capture" | "release">;
+  readonly ledger: Pick<Ledger, "fund">;
+  readonly pricingRevision: string;
+  readonly settlementBufferSeconds?: number;
+};
 type PricingConfig = Parameters<typeof buildTakoserverEdgeOfferings>[0];
 type BackendRegistry =
   | ReadonlyMap<string, V2Backend>
@@ -79,7 +90,7 @@ export interface TakoformV1HostOptions {
   readonly historicalOfferings?: readonly Offering[];
   readonly paymentRails?: readonly TakoformV1PaymentRailAdapter[];
   readonly retiredPaymentRails?: readonly TakoformV1PaymentRailAdapter[];
-  readonly orgBilling?: OrgWalletRailDependencies;
+  readonly orgBilling?: OrgWalletRailDependencies | OrgBillingBridge;
   readonly stripeCheckout?: StripeCheckoutRailDependencies;
   readonly enableSettlement?: boolean;
   readonly publicOfferings?: boolean;
@@ -87,6 +98,7 @@ export interface TakoformV1HostOptions {
   readonly taxMode?: Offering["taxMode"];
   readonly taxRate?: string;
   readonly taxPrecision?: number;
+  readonly exitGraceSeconds?: number;
   readonly reconcileLimitSeconds?: number;
   readonly usageDelayLimitSeconds?: number;
   readonly isIncludedEligible?: TakoformV1SettlementEngineOptions["isIncludedEligible"];
@@ -98,7 +110,11 @@ export interface TakoformV1HostOptions {
   readonly publicForms?: boolean;
   readonly privateInputs?: boolean;
   readonly login?: boolean;
+  /** Serve the built-in approval page when the Host owns the verification URL. */
+  readonly loginApproval?: boolean;
   readonly verificationUrl?: string;
+  /** Verified interactive human authority for the built-in approval screen. */
+  readonly authenticateBrowser?: (request: Request) => Promise<PrincipalInfo | null>;
   readonly loginTtlSeconds?: number;
   readonly pollIntervalSeconds?: number;
   readonly limits?: Partial<Discovery["limits"]>;
@@ -375,15 +391,28 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
   };
   const usageDelayLimitSeconds = options.usageDelayLimitSeconds ?? 3600;
   const reconcileLimitSeconds = options.reconcileLimitSeconds ?? 300;
-  const walletBuffer = options.orgBilling?.settlementBufferSeconds ?? 0;
+  const orgBilling =
+    options.orgBilling && "ledger" in options.orgBilling
+      ? createTakoserverOrgWalletRailDeps({
+          sql: options.sql,
+          ...(clock && { clock }),
+          orgBilling: options.orgBilling.billing,
+          ledger: options.orgBilling.ledger,
+          pricingRevision: options.orgBilling.pricingRevision,
+          ...(options.orgBilling.settlementBufferSeconds !== undefined && {
+            settlementBufferSeconds: options.orgBilling.settlementBufferSeconds,
+          }),
+        })
+      : options.orgBilling;
+  const walletBuffer = orgBilling?.settlementBufferSeconds ?? 0;
   if (!Number.isSafeInteger(walletBuffer) || walletBuffer < 0)
     throw new RangeError("Wallet settlementBufferSeconds must be a nonnegative integer.");
   const rails = [
     ...(options.paymentRails ?? []),
-    ...(options.orgBilling
+    ...(orgBilling
       ? [
           createOrgWalletPaymentRailAdapter({
-            ...options.orgBilling,
+            ...orgBilling,
             settlementBufferSeconds: Math.max(
               walletBuffer,
               usageDelayLimitSeconds,
@@ -412,7 +441,12 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       ? buildTakoserverEdgeOfferings(options.pricingConfig, {
           termsUrl: termsUrl ?? "",
           acceptedMethods: rails.map((rail) => rail.support.method),
+          ...(options.exitGraceSeconds !== undefined && {
+            exitGraceSeconds: options.exitGraceSeconds,
+          }),
         })
+          .filter((offering) => forms.some((form) => form.form === offering.form))
+          .map((offering) => ({ ...offering, taxMode: options.taxMode ?? offering.taxMode }))
       : []);
   const settlement = settlementEnabled
     ? createTakoformV1SettlementEngine({
@@ -508,7 +542,11 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     ...(options.allowLoopbackHttp !== undefined && {
       allowLoopbackHttp: options.allowLoopbackHttp,
     }),
-    ...(options.verificationUrl !== undefined && { verificationUrl: options.verificationUrl }),
+    ...(options.login === true
+      ? { verificationUrl: options.verificationUrl ?? `${baseUrl}/login/approve` }
+      : options.verificationUrl !== undefined
+        ? { verificationUrl: options.verificationUrl }
+        : {}),
     ...(options.loginTtlSeconds !== undefined && { loginTtlSeconds: options.loginTtlSeconds }),
     ...(options.pollIntervalSeconds !== undefined && {
       pollIntervalSeconds: options.pollIntervalSeconds,
@@ -535,6 +573,23 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     ...(options.allowedOrigins && { allowedOrigins: options.allowedOrigins }),
   });
   const discovery = core.getDiscovery();
+  const approvalUrl = options.verificationUrl ?? `${baseUrl}/login/approve`;
+  const approval =
+    discovery.login &&
+    options.loginApproval !== false &&
+    (options.accounts || options.authenticateBrowser) &&
+    approvalUrl === `${baseUrl}/login/approve`
+      ? createTakoformV1LoginApproval({
+          baseUrl,
+          cursorKey: options.cursorKey,
+          sql: options.sql,
+          store,
+          core,
+          ...(clock && { clock }),
+          ...(options.accounts && { accounts: options.accounts }),
+          ...(options.authenticateBrowser && { authenticateBrowser: options.authenticateBrowser }),
+        })
+      : undefined;
   let inFlight: Promise<number> | null = null;
   const drain = (limit = 100): Promise<number> => {
     if (inFlight) return inFlight;
@@ -599,8 +654,39 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     const work = schedule();
     (waitUntil ?? options.waitUntil)?.(work);
   };
+  const pathname = new URL(baseUrl).pathname;
+  const basePath = pathname === "/" ? "" : pathname;
+  const fetchOrNull = async (
+    request: Request,
+    externalWake?: () => void,
+  ): Promise<Response | null> => {
+    const path = new URL(request.url).pathname;
+    if (path !== "/.well-known/takoform" && path !== basePath && !path.startsWith(`${basePath}/`))
+      return null;
+    const approvalResponse = await approval?.fetchOrNull(request);
+    if (approvalResponse) return approvalResponse;
+    // The routes await recovery scheduling before acknowledging a Resource
+    // mutation. A request-local wake can then drive the committed work.
+    const response = await routes.fetch(request, externalWake ? armNext : () => wake());
+    if (
+      externalWake &&
+      response.status === 202 &&
+      !["GET", "HEAD", "OPTIONS"].includes(request.method)
+    ) {
+      try {
+        externalWake();
+      } catch (error) {
+        options.onBackgroundError?.(error);
+      }
+    }
+    return response;
+  };
   return {
-    fetch: (request: Request, context?: unknown) => {
+    basePath,
+    fetchOrNull,
+    async fetch(request: Request, context?: unknown) {
+      const approvalResponse = await approval?.fetchOrNull(request);
+      if (approvalResponse) return approvalResponse;
       const workerContext =
         context &&
         typeof context === "object" &&
@@ -622,5 +708,11 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
 
 /** Concrete application composition for an embedder that supplies durable ports. */
 export function createTakoformV1Application(options: TakoformV1HostOptions) {
+  if (
+    options.login === true &&
+    (options.loginApproval === false || (!options.accounts && !options.authenticateBrowser)) &&
+    !options.verificationUrl
+  )
+    throw new TypeError("Direct login requires a browser approval authority or verification URL");
   return createTakoformV1Host(options);
 }

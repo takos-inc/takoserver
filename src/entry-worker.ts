@@ -46,7 +46,7 @@ import {
 import { assertOrgBillingSchema } from "./org-billing.ts";
 import { paymentSettingsFromEnvironment } from "./payment-settings.ts";
 import { resolvePayment } from "./payment-setup.ts";
-import type { Clock, ObjectStoreAccess, Sql } from "./ports.ts";
+import type { Clock, ObjectStore, ObjectStoreAccess, Sql } from "./ports.ts";
 import type { CloudflareProviderExecutorRpc } from "./providers/cloudflare-provider-executor-port.ts";
 import type { CloudflareWorkersAiBinding } from "./providers/cloudflare-workers-ai.ts";
 import { embeddedPublicFormImplementationIdentity } from "./public-form-implementation-build.ts";
@@ -77,6 +77,7 @@ import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
 import { createTakoformStore } from "./takoform/store.ts";
+import { parseTakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
 import { parseTakoformV2ApplicationConfig } from "./takoform-v2/config.ts";
 import type { V2HostAcceptance } from "./takoform-v2/host-acceptance.ts";
 import { drainV2Operations } from "./takoform-v2/worker-wake.ts";
@@ -118,6 +119,9 @@ export interface WorkerEnv {
   readonly OBJECTS: Parameters<typeof createR2ObjectStore>[0];
   readonly WORKER_VERSION: { readonly id: string };
   readonly PUBLIC_ORIGIN?: string;
+  readonly TAKOSERVER_TAKOFORM_V1_CONFIG?: string;
+  readonly TAKOSERVER_TAKOFORM_V1_CURSOR_KEY?: string;
+  readonly TAKOSERVER_TAKOFORM_V1_PRIVATE_INPUTS_KEY?: string;
   /** Non-secret exact v2 documentation and optional complete Form composition. */
   readonly TAKOSERVER_TAKOFORM_V2_CONFIG?: string;
   /** Stable operator-managed canonical base64url cursor HMAC key. */
@@ -440,7 +444,23 @@ function hasSelectedV2PrivateInputHooks(
   return false;
 }
 
+type WorkerEntryV1Composer<T> = (context: {
+  readonly env: WorkerEnv;
+  readonly sql: Sql;
+  readonly objects: ObjectStore;
+  readonly clock: Clock;
+}) => T | Promise<T>;
+
 export interface WorkerEntryOptions {
+  /** Accepts the native v1 factory's selected Forms, adapters, and live observers. */
+  readonly composeV1Backends?: WorkerEntryV1Composer<{
+    readonly forms?: NonNullable<AppPorts["v1Forms"]>;
+    readonly v2Backends: NonNullable<AppPorts["v1Backends"]>;
+    readonly v2Observers: NonNullable<AppPorts["v1Observers"]>;
+    readonly ensureOperationAlarm?: NonNullable<AppPorts["v1EnsureOperationAlarm"]>;
+  }>;
+  readonly composeV1PaymentRails?: WorkerEntryV1Composer<NonNullable<AppPorts["v1PaymentRails"]>>;
+  readonly composeV1PricingConfig?: WorkerEntryV1Composer<NonNullable<AppPorts["v1PricingConfig"]>>;
   /** Code-only isolated shared-login composition; every invocation gets one fresh primary. */
   readonly sharedAuthStaging?: WorkerSharedAuthStaging;
   /** Code-only post-graph data observer; HTTP gets its actual Request and source factory. */
@@ -1003,6 +1023,10 @@ export function hostedBrowserBillingPorts(
 async function composeApp(
   env: WorkerEnv,
   origin: string,
+  v1Composers: Pick<
+    WorkerEntryOptions,
+    "composeV1Backends" | "composeV1PaymentRails" | "composeV1PricingConfig"
+  >,
   composeV2Forms: WorkerEntryV2FormComposer | undefined,
   composeV2ArtifactSource: WorkerEntryV2ArtifactSourceComposer | undefined,
   composeV2FreshAdmission: WorkerEntryOptions["composeV2FreshAdmission"],
@@ -1071,6 +1095,9 @@ async function composeApp(
         });
   const v2Config = startupStage("runtime-configuration", () =>
     parseTakoformV2ApplicationConfig(env),
+  );
+  const v1 = startupStage("runtime-configuration", () =>
+    parseTakoformV1ApplicationConfig(env.TAKOSERVER_TAKOFORM_V1_CONFIG, env),
   );
   const billingConfig = startupStage("runtime-configuration", () =>
     parseBillingConfig(env.TAKOSERVER_BILLING_CONFIG),
@@ -1430,6 +1457,46 @@ async function composeApp(
       : {}),
   });
   originReservationBinding.connect(originReservations);
+  let v1Ports: Pick<
+    AppPorts,
+    | "v1"
+    | "v1Forms"
+    | "v1Backends"
+    | "v1Observers"
+    | "v1EnsureOperationAlarm"
+    | "v1PaymentRails"
+    | "v1PricingConfig"
+    | "clock"
+  > = {};
+  if (v1) {
+    const inputs = { env, sql, objects, clock };
+    try {
+      const backends = await v1Composers.composeV1Backends?.(inputs);
+      const rails = v1.enableSettlement
+        ? await v1Composers.composeV1PaymentRails?.(inputs)
+        : undefined;
+      const pricing = v1.enableSettlement
+        ? await v1Composers.composeV1PricingConfig?.(inputs)
+        : undefined;
+      v1Ports = {
+        v1,
+        clock,
+        ...(backends && {
+          v1Forms: backends.forms,
+          v1Backends: backends.v2Backends,
+          v1Observers: backends.v2Observers,
+          v1EnsureOperationAlarm: backends.ensureOperationAlarm,
+        }),
+        ...(rails && { v1PaymentRails: rails }),
+        ...(pricing && { v1PricingConfig: pricing }),
+      };
+    } catch (cause) {
+      throw new WorkerStartupError(
+        "runtime-configuration",
+        new Error("Operator v1 composition failed", { cause }),
+      );
+    }
+  }
   let app: App;
   try {
     app = buildApp({
@@ -1463,6 +1530,7 @@ async function composeApp(
       ...dataServices,
       publicOrigin: origin,
       v2: v2Config,
+      ...v1Ports,
       ...(selectedV2ContainerHostAcceptance !== undefined && hostedBilling === undefined
         ? { clock }
         : {}),
@@ -1503,6 +1571,11 @@ async function composeApp(
       offerings: deployment.offerings,
     });
   } catch (error) {
+    if (v1)
+      throw new WorkerStartupError(
+        "runtime-configuration",
+        new Error("Takoform v1 application construction failed", { cause: error }),
+      );
     if (selectedV2WorkerEndpointOrigin !== undefined) {
       throw new WorkerStartupError(
         "runtime-configuration",
@@ -1540,6 +1613,17 @@ export { auth103NativeSourceCodeSelected };
 
 /** Cache only entries without a request-owned Sql/issuer composition. */
 export function createWorkerEntry(options: WorkerEntryOptions = {}) {
+  const v1Composers = {
+    ...(options.composeV1Backends !== undefined && {
+      composeV1Backends: options.composeV1Backends,
+    }),
+    ...(options.composeV1PaymentRails !== undefined && {
+      composeV1PaymentRails: options.composeV1PaymentRails,
+    }),
+    ...(options.composeV1PricingConfig !== undefined && {
+      composeV1PricingConfig: options.composeV1PricingConfig,
+    }),
+  };
   const composeV2Forms = options.composeV2Forms;
   const composeV2ArtifactSource = options.composeV2ArtifactSource;
   const composeV2FreshAdmission = options.composeV2FreshAdmission;
@@ -1602,6 +1686,7 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       return composeApp(
         env,
         origin,
+        v1Composers,
         composeV2Forms,
         composeV2ArtifactSource,
         composeV2FreshAdmission,
@@ -1614,11 +1699,15 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
         },
       );
     }
-    const existing = starts.get(env);
+    // A v1 Host coalesces drains inside an invocation. Its in-flight I/O belongs
+    // to that Worker event, including any work registered with waitUntil.
+    const freshV1 = Boolean(env.TAKOSERVER_TAKOFORM_V1_CONFIG?.trim());
+    const existing = freshV1 ? undefined : starts.get(env);
     if (existing) return existing;
     const started = composeApp(
       env,
       origin,
+      v1Composers,
       composeV2Forms,
       composeV2ArtifactSource,
       composeV2FreshAdmission,
@@ -1628,7 +1717,7 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       if (starts.get(env) === started) starts.delete(env);
       throw error;
     });
-    starts.set(env, started);
+    if (!freshV1) starts.set(env, started);
     return started;
   };
   const observeRequest = async (
@@ -1762,6 +1851,14 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
         context
           ? {
               waitUntil: (work) => context.waitUntil(work),
+              wakeTakoformV1: () => {
+                let registered = false;
+                const work = Promise.resolve().then(() =>
+                  registered ? app.drainTakoformV1() : undefined,
+                );
+                context.waitUntil(work);
+                registered = true;
+              },
               wakeTakoformV2: () => {
                 let registered = false;
                 const work = Promise.resolve()
@@ -1837,6 +1934,12 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       assertSelectedNativeRequest(connection);
       const results = await Promise.allSettled([
         Promise.resolve().then(() => app.tick()),
+        ...(app.takoformV1Host
+          ? [
+              Promise.resolve().then(() => app.drainTakoformV1()),
+              Promise.resolve().then(() => app.takoformV1Host?.alarm()),
+            ]
+          : []),
         Promise.resolve().then(() => drainV2Operations(() => app.tickTakoformV2())),
         // Every cron tick: payments nobody presented and no webhook delivered.
         Promise.resolve().then(() => app.reconcilePayments()),

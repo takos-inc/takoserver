@@ -16,8 +16,29 @@ const VERIFY_SQL_STATEMENTS_PER_PASS = 38;
 
 class WorkBudgetExhausted extends Error {}
 
+// Released artifact Forms supported by this dual-ledger custody implementation.
+export const V1_ARTIFACT_FORMS = {
+  WorkerBundle: {
+    url: "https://edge.forms.takoform.com/forms/WorkerBundle/1.0.0/",
+    id: "takoform-v1-worker-bundle-sql-v1",
+  },
+  StaticAssetBundle: {
+    url: "https://edge.forms.takoform.com/forms/StaticAssetBundle/1.0.0/",
+    id: "takoform-v1-static-asset-bundle-sql-v1",
+  },
+  SQLiteMigrationSet: {
+    url: "https://edge.forms.takoform.com/forms/SQLiteMigrationSet/1.0.0/",
+    id: "takoform-v1-sqlite-migration-set-sql-v1",
+  },
+} as const;
+
 /** Closed internal layouts. The 0071 layout remains authoritative for MigrationSet. */
 type CustodyLayout = "migration-set-0071" | "artifact-0072";
+const V1_TABLES = {
+  owners: "tf_v1_artifact_owners",
+  chunks: "tf_v1_artifact_chunks",
+  hasFormUrl: true,
+} as const;
 const TABLES = {
   "migration-set-0071": {
     owners: "tf_v2_migration_set_owners",
@@ -30,6 +51,139 @@ const TABLES = {
     hasFormUrl: true,
   },
 } as const;
+
+// A guarded write rechecks the lease using the database clock at the mutation,
+// even if fetching or hashing finished after the caller's last clock read.
+function v1ArtifactWriter(operationId: string, token: string, formUrl: string) {
+  const backendCases = Object.values(V1_ARTIFACT_FORMS)
+    .map((form) => `WHEN '${form.url}' THEN '${form.id}'`)
+    .join(" ");
+  return `EXISTS (
+    SELECT 1 FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+    WHERE op.id = ${operationId} AND op.lease_token = ${token}
+      AND op.status = 'pending' AND op.dispatch_possible = 1 AND op.action IN ('create', 'update')
+      AND op.lease_until_ms > CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER)
+      AND r.uid = NEW.resource_uid AND r.principal = op.principal AND r.form_url = ${formUrl}
+      AND r.phase = 'pending' AND r.deleted_at IS NULL AND r.busy_operation = op.id
+      AND r.last_operation = op.id AND r.generation = op.generation AND r.spec_json = op.accepted_spec_json
+      AND r.target_key = r.uid AND json_valid(r.backend_id)
+      AND json_array_length(r.backend_id) = 3 AND json_extract(r.backend_id,'$[0]') = 'v2'
+      AND json_extract(r.backend_id,'$[1]') = CASE r.form_url ${backendCases} END
+      AND json_type(r.backend_id,'$[2]') = 'text' AND length(json_extract(r.backend_id,'$[2]')) > 0
+  )`;
+}
+
+export const TAKOFORM_V1_ARTIFACT_CUSTODY_SCHEMA: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS tf_v1_artifact_owners (
+  resource_uid TEXT PRIMARY KEY REFERENCES tf_v1_resources(uid),
+  form_url TEXT NOT NULL,
+  manifest_sha256 TEXT NOT NULL CHECK (length(manifest_sha256) = 64),
+  manifest_bytes BLOB NOT NULL CHECK (length(manifest_bytes) <= 1048576),
+  staged_operation_id TEXT NOT NULL,
+  staged_lease_token TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('staging', 'verified')),
+  observation_json TEXT,
+  verified_operation_id TEXT,
+  verified_lease_token TEXT,
+  CHECK ((state = 'staging' AND observation_json IS NULL AND verified_operation_id IS NULL
+    AND verified_lease_token IS NULL) OR
+    (state = 'verified' AND observation_json IS NOT NULL AND verified_operation_id IS NOT NULL
+    AND verified_lease_token IS NOT NULL))
+) STRICT`,
+  `CREATE TABLE IF NOT EXISTS tf_v1_artifact_chunks (
+  resource_uid TEXT NOT NULL REFERENCES tf_v1_artifact_owners(resource_uid) ON DELETE CASCADE,
+  file_index INTEGER NOT NULL CHECK (file_index BETWEEN 0 AND 511),
+  chunk_index INTEGER NOT NULL CHECK (chunk_index BETWEEN 0 AND 255),
+  -- One zero-byte sentinel represents an authorized and verified empty file.
+  bytes BLOB NOT NULL CHECK (length(bytes) BETWEEN 0 AND 65536),
+  operation_id TEXT NOT NULL,
+  lease_token TEXT NOT NULL,
+  PRIMARY KEY (resource_uid, file_index, chunk_index)
+) STRICT`,
+  `CREATE TABLE IF NOT EXISTS tf_v1_artifact_progress (
+  operation_id TEXT PRIMARY KEY REFERENCES tf_v1_operations(id),
+  resource_uid TEXT NOT NULL REFERENCES tf_v1_resources(uid),
+  form_url TEXT NOT NULL,
+  next_file_index INTEGER NOT NULL DEFAULT 0 CHECK (next_file_index BETWEEN 0 AND 512),
+  current_file_bytes INTEGER CHECK (current_file_bytes BETWEEN 0 AND 16777216),
+  current_file_sha256 TEXT CHECK (
+    current_file_sha256 IS NULL OR
+    (length(current_file_sha256) = 64 AND
+      current_file_sha256 NOT GLOB '*[^0-9a-f]*')
+  ),
+  file_sizes_json TEXT NOT NULL DEFAULT '[]' CHECK (
+    json_valid(file_sizes_json) AND json_type(file_sizes_json) = 'array' AND
+    json_array_length(file_sizes_json) = next_file_index AND length(file_sizes_json) <= 8192
+  ),
+  total_bytes INTEGER NOT NULL DEFAULT 0 CHECK (total_bytes BETWEEN 0 AND 134217728),
+  lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+  CHECK ((current_file_bytes IS NULL) = (current_file_sha256 IS NULL))
+) STRICT`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_owner_insert_guard BEFORE INSERT ON tf_v1_artifact_owners
+   WHEN NEW.state <> 'staging' OR NOT ${v1ArtifactWriter("NEW.staged_operation_id", "NEW.staged_lease_token", "NEW.form_url")}
+   BEGIN SELECT RAISE(ABORT, 'artifact owner writer fenced'); END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_owner_update_guard BEFORE UPDATE ON tf_v1_artifact_owners
+   WHEN OLD.state <> 'staging' OR NEW.state <> 'verified'
+     OR NEW.resource_uid IS NOT OLD.resource_uid OR NEW.form_url IS NOT OLD.form_url
+     OR NEW.manifest_sha256 IS NOT OLD.manifest_sha256 OR NEW.manifest_bytes IS NOT OLD.manifest_bytes
+     OR NEW.staged_operation_id IS NOT OLD.staged_operation_id OR NEW.staged_lease_token IS NOT OLD.staged_lease_token
+     OR NOT ${v1ArtifactWriter("NEW.verified_operation_id", "NEW.verified_lease_token", "NEW.form_url")}
+   BEGIN SELECT RAISE(ABORT, 'artifact owner verification fenced'); END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_chunk_insert_guard BEFORE INSERT ON tf_v1_artifact_chunks
+   WHEN NOT ${v1ArtifactWriter("NEW.operation_id", "NEW.lease_token", "(SELECT form_url FROM tf_v1_artifact_owners WHERE resource_uid = NEW.resource_uid AND state = 'staging')")}
+   BEGIN SELECT RAISE(ABORT, 'artifact chunk writer fenced'); END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_chunk_immutable BEFORE UPDATE ON tf_v1_artifact_chunks
+   BEGIN SELECT RAISE(ABORT, 'artifact chunk immutable'); END`,
+  ...(["INSERT", "UPDATE"] as const).map(
+    (action) =>
+      `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_progress_${action.toLowerCase()}_guard BEFORE ${action} ON tf_v1_artifact_progress
+     WHEN NOT ${v1ArtifactWriter("NEW.operation_id", "NEW.lease_token", "NEW.form_url")}
+     BEGIN SELECT RAISE(ABORT, 'artifact progress writer fenced'); END`,
+  ),
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_progress_monotonic
+BEFORE UPDATE ON tf_v1_artifact_progress
+WHEN NEW.operation_id IS NOT OLD.operation_id OR
+  NEW.resource_uid IS NOT OLD.resource_uid OR NEW.form_url IS NOT OLD.form_url OR
+  NOT (
+    (NEW.next_file_index = OLD.next_file_index AND
+      NEW.file_sizes_json IS OLD.file_sizes_json AND
+      NEW.total_bytes = OLD.total_bytes AND
+      ((OLD.current_file_bytes IS NULL AND
+          (NEW.current_file_bytes IS NULL OR NEW.current_file_bytes BETWEEN 0 AND 16777216)) OR
+       (NEW.current_file_bytes IS OLD.current_file_bytes AND
+        NEW.current_file_sha256 IS OLD.current_file_sha256))) OR
+    (NEW.next_file_index = OLD.next_file_index + 1 AND
+      OLD.current_file_bytes IS NOT NULL AND
+      NEW.current_file_bytes IS NULL AND NEW.current_file_sha256 IS NULL AND
+      NEW.total_bytes = OLD.total_bytes + OLD.current_file_bytes AND
+      json_remove(NEW.file_sizes_json, '$[#-1]') = OLD.file_sizes_json AND
+      json_extract(NEW.file_sizes_json, '$[#-1]') = OLD.current_file_bytes)
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'tf_v1_artifact_progress_not_monotonic');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_progress_no_early_delete
+BEFORE DELETE ON tf_v1_artifact_progress
+WHEN EXISTS (
+  SELECT 1 FROM tf_v1_operations op
+  WHERE op.id = OLD.operation_id AND op.status NOT IN ('succeeded', 'failed')
+)
+BEGIN
+  SELECT RAISE(ABORT, 'tf_v1_artifact_progress_immutable');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_artifact_progress_terminal_gc AFTER UPDATE OF status ON tf_v1_operations
+   WHEN OLD.status = 'pending' AND NEW.status IN ('succeeded','failed')
+   BEGIN
+     DELETE FROM tf_v1_artifact_progress WHERE operation_id = NEW.id;
+     DELETE FROM tf_v1_artifact_owners WHERE NEW.status = 'failed' AND state = 'staging'
+       AND resource_uid = NEW.resource_uid AND staged_operation_id = NEW.id;
+   END`,
+];
+
+/** Install explicitly on the operator's v1 Host SQL ledger before enabling artifact Forms. */
+export async function applyTakoformV1ArtifactCustodySchema(sql: Sql): Promise<void> {
+  await sql.batch(TAKOFORM_V1_ARTIFACT_CUSTODY_SCHEMA.map((statement) => ({ sql: statement })));
+}
 
 interface OwnerRow extends Row {
   resource_uid: string;
@@ -95,9 +249,18 @@ export interface SqlArtifactCustodyHeldInput {
   readonly stillAuthorized: () => Promise<boolean>;
 }
 
+export interface SqlArtifactCustodyOptions {
+  readonly sql: Sql;
+  readonly source: V2ArtifactSource;
+  readonly ledgerMode?: "v1" | "v2";
+  /** Host-owned clock for SQL lease checks. */
+  readonly now?: Clock;
+}
+
 export interface SqlArtifactCustody<M extends { readonly files: readonly ArtifactFile[] }> {
   execute(input: V2Execution): Promise<V2BackendResult>;
-  /** Read verified bytes only while this exact accepted v2 reference is leased. */
+  observe(resourceUid: string): Promise<{ observed: JsonObject; output: JsonObject }>;
+  /** Read verified bytes only while this exact accepted reference is leased. */
   readVerified(input: {
     readonly execution: V2Execution;
     readonly targetResourceUid: string;
@@ -114,42 +277,40 @@ export interface SqlArtifactCustody<M extends { readonly files: readonly Artifac
 }
 
 /** Byte custody only: Form-specific parsing and observation remain with callers. */
-export function createSqlArtifactCustody<
-  M extends { readonly files: readonly ArtifactFile[] },
->(options: {
-  readonly sql: Sql;
-  /** Host-owned clock for SQL lease checks; never supplied by a read caller. */
-  readonly now?: Clock;
-  readonly source: V2ArtifactSource;
-  readonly layout: CustodyLayout;
-  readonly formUrl: string;
-  readonly limits: {
-    readonly manifestBytes: number;
-    readonly fileBytes: number;
-    readonly aggregateBytes: number;
-  };
-  readonly parseSpec: (spec: JsonObject) => ArtifactSpec;
-  readonly parseManifest: (bytes: Uint8Array) => M;
-  readonly validatePayload: (input: {
-    readonly spec: JsonObject;
-    readonly manifestBytes: Uint8Array;
-    readonly fileBytes: readonly Uint8Array[];
-  }) => Promise<{ readonly observed: object; readonly output: object }>;
-  /** Projection from already verified immutable files; no aggregate byte array. */
-  readonly projectVerified: (input: {
-    readonly spec: JsonObject;
-    readonly manifestBytes: Uint8Array;
-    readonly fileSizes: readonly number[];
-  }) => Promise<{ readonly observed: object; readonly output: object }>;
-  /** Additional Form-specific byte rule, after raw digest verification. */
-  readonly validateFile?: (bytes: Uint8Array, sha256: string) => Promise<boolean>;
-  readonly invalidArtifact: () => Error;
-  readonly invalidManifest: () => Error;
-  readonly failureNoun: string;
-}): SqlArtifactCustody<M> {
+export function createSqlArtifactCustody<M extends { readonly files: readonly ArtifactFile[] }>(
+  options: SqlArtifactCustodyOptions & {
+    readonly layout: CustodyLayout;
+    readonly formUrl: string;
+    readonly limits: {
+      readonly manifestBytes: number;
+      readonly fileBytes: number;
+      readonly aggregateBytes: number;
+    };
+    readonly parseSpec: (spec: JsonObject) => ArtifactSpec;
+    readonly parseManifest: (bytes: Uint8Array) => M;
+    readonly validatePayload: (input: {
+      readonly spec: JsonObject;
+      readonly manifestBytes: Uint8Array;
+      readonly fileBytes: readonly Uint8Array[];
+    }) => Promise<{ readonly observed: object; readonly output: object }>;
+    /** Projection from already verified immutable files; no aggregate byte array. */
+    readonly projectVerified: (input: {
+      readonly spec: JsonObject;
+      readonly manifestBytes: Uint8Array;
+      readonly fileSizes: readonly number[];
+    }) => Promise<{ readonly observed: object; readonly output: object }>;
+    /** Additional Form-specific byte rule, after raw digest verification. */
+    readonly validateFile?: (bytes: Uint8Array, sha256: string) => Promise<boolean>;
+    readonly invalidArtifact: () => Error;
+    readonly invalidManifest: () => Error;
+    readonly failureNoun: string;
+  },
+): SqlArtifactCustody<M> {
   const { sql, source } = options;
   const now = options.now ?? (() => new Date());
-  const tables = TABLES[options.layout];
+  const v1 = options.ledgerMode === "v1";
+  const tables = v1 ? V1_TABLES : TABLES[options.layout];
+  const progressTable = v1 ? "tf_v1_artifact_progress" : "tf_v2_artifact_progress";
 
   async function owner(uid: string, db: Sql = sql): Promise<OwnerRow | null> {
     return ((await db.query(`SELECT * FROM ${tables.owners} WHERE resource_uid = ?`, [uid]))[0] ??
@@ -370,21 +531,19 @@ export function createSqlArtifactCustody<
 
   async function progress(input: V2Execution, fileCount: number, db: Sql): Promise<ProgressRow> {
     await db.run(
-      `INSERT OR IGNORE INTO tf_v2_artifact_progress
+      `INSERT OR IGNORE INTO ${progressTable}
          (operation_id, resource_uid, form_url, lease_token) VALUES (?, ?, ?, ?)`,
       [input.operationId, input.resourceUid, options.formUrl, input.leaseToken],
     );
     let row = (
-      await db.query("SELECT * FROM tf_v2_artifact_progress WHERE operation_id = ?", [
-        input.operationId,
-      ])
+      await db.query(`SELECT * FROM ${progressTable} WHERE operation_id = ?`, [input.operationId])
     )[0] as ProgressRow | undefined;
     if (!row || row.resource_uid !== input.resourceUid || row.form_url !== options.formUrl) {
       throw new SqlError("unavailable", "artifact progress is unavailable");
     }
     if (row.lease_token !== input.leaseToken) {
       const rotated = await db.run(
-        `UPDATE tf_v2_artifact_progress SET lease_token = ?
+        `UPDATE ${progressTable} SET lease_token = ?
          WHERE operation_id = ? AND lease_token = ?`,
         [input.leaseToken, input.operationId, row.lease_token],
       );
@@ -418,7 +577,7 @@ export function createSqlArtifactCustody<
       throw options.invalidArtifact();
     }
     const written = await db.run(
-      `UPDATE tf_v2_artifact_progress
+      `UPDATE ${progressTable}
        SET current_file_bytes = ?, current_file_sha256 = ?
        WHERE operation_id = ? AND lease_token = ? AND next_file_index = ?
          AND current_file_bytes IS NULL`,
@@ -441,7 +600,7 @@ export function createSqlArtifactCustody<
       total_bytes: row.total_bytes + size,
     };
     const written = await db.run(
-      `UPDATE tf_v2_artifact_progress SET next_file_index = ?,
+      `UPDATE ${progressTable} SET next_file_index = ?,
          current_file_bytes = NULL, current_file_sha256 = NULL,
          file_sizes_json = ?, total_bytes = ?
        WHERE operation_id = ? AND lease_token = ? AND next_file_index = ?
@@ -587,23 +746,68 @@ export function createSqlArtifactCustody<
     };
   }
 
+  // v1 has no caller-selected Space. Its native bridge uses the organization
+  // identifier (or the unchanged principal for other principal kinds).
+  const v1Space = (principal: string) => principal.replace(/^org:/, "");
+
+  // The v1 Host pins the bridged backend and physical target together in
+  // backend_id. Its target_key is the immutable Resource UID.
+  function v1Claim(input: V2Execution) {
+    if (input.space !== v1Space(input.principal)) throw denied();
+    const where = `op.id = ? AND op.lease_token = ? AND op.status = 'pending'
+        AND op.dispatch_possible = 1 AND op.lease_until_ms > ?
+        AND op.action = ? AND op.generation = ? AND op.backend_key = ?
+        AND op.resource_uid = ? AND op.principal = ?
+        AND r.principal = op.principal AND r.name = ? AND r.form_url = ?
+        AND r.backend_id = ? AND r.target_key = r.uid
+        AND r.busy_operation = op.id AND r.last_operation = op.id
+        AND r.generation = op.generation AND r.deleted_at IS NULL
+        AND r.spec_json = op.accepted_spec_json`;
+    const params = [
+      input.operationId,
+      input.leaseToken,
+      now().getTime(),
+      input.action,
+      input.generation,
+      input.backendKey,
+      input.resourceUid,
+      input.principal,
+      input.name,
+      input.form,
+      JSON.stringify(["v2", input.backendId, input.targetKey]),
+    ];
+    return { where, params };
+  }
+
   async function release(input: V2Execution): Promise<V2BackendResult> {
-    await sql.run(
-      `DELETE FROM ${tables.owners}
+    if (v1) {
+      const claim = v1Claim(input);
+      await sql.run(
+        `DELETE FROM ${tables.owners} WHERE resource_uid = ? AND form_url = ? AND EXISTS (
+           SELECT 1 FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+           WHERE ${claim.where} AND r.form_url = ? AND r.phase = 'deleting'
+             AND op.action = 'delete' AND op.lease_until_ms >
+               CAST(strftime('%s','now') AS INTEGER)*1000 + CAST(substr(strftime('%f','now'),4,3) AS INTEGER))`,
+        [input.resourceUid, options.formUrl, ...claim.params, options.formUrl],
+      );
+    } else {
+      await sql.run(
+        `DELETE FROM ${tables.owners}
        WHERE resource_uid = ? ${tables.hasFormUrl ? "AND form_url = ?" : ""} AND EXISTS (
          SELECT 1 FROM tf_v2_operations op JOIN tf_v2_resources r ON r.uid = op.resource_uid
          WHERE op.id = ? AND op.lease_token = ? AND op.status = 'reconciling'
            AND op.action = 'delete' AND r.uid = ? AND r.busy_operation = op.id
            AND r.generation = op.generation AND r.backend_id = op.backend_id
            AND r.target_key = op.target_key)`,
-      [
-        input.resourceUid,
-        ...(tables.hasFormUrl ? [options.formUrl] : []),
-        input.operationId,
-        input.leaseToken,
-        input.resourceUid,
-      ],
-    );
+        [
+          input.resourceUid,
+          ...(tables.hasFormUrl ? [options.formUrl] : []),
+          input.operationId,
+          input.leaseToken,
+          input.resourceUid,
+        ],
+      );
+    }
     if (await owner(input.resourceUid)) {
       throw new SqlError("unavailable", "custody release unconfirmed");
     }
@@ -653,9 +857,32 @@ export function createSqlArtifactCustody<
       try {
         const nowMs = now().getTime();
         if (!Number.isFinite(nowMs)) throw denied();
-        candidate = (
-          await sql.query(
-            `SELECT op.accepted_spec_json, op.lease_until_ms,
+        if (v1) {
+          const claim = v1Claim(execution);
+          candidate = (
+            await sql.query(
+              `SELECT op.accepted_spec_json, op.lease_until_ms,
+                      target.spec_json AS target_spec_json, target.observed_json AS target_observed_json,
+                      owner.state AS owner_state, owner.observation_json AS owner_observation_json
+               FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+               JOIN tf_v1_resource_references ref ON ref.source_uid = r.uid
+                 AND ref.principal = r.principal AND ref.ref_set IN ('confirmed','pending')
+                 AND (ref.ref_set = 'pending' OR r.confirmed_spec_json = op.accepted_spec_json)
+               JOIN tf_v1_resources target ON target.uid = ref.target_uid AND target.principal = r.principal
+               JOIN ${tables.owners} owner ON owner.resource_uid = target.uid
+               WHERE ${claim.where} AND op.action IN ('create','update') AND r.phase = 'pending'
+                 AND target.uid = ? AND target.form_url = ? AND target.deleted_at IS NULL
+                 AND target.phase = 'idle' AND target.busy_operation IS NULL
+                 AND target.confirmed_generation = target.generation
+                 AND target.confirmed_spec_json = target.spec_json
+                 AND owner.form_url = target.form_url AND owner.state = 'verified'`,
+              [...claim.params, targetResourceUid, options.formUrl],
+            )
+          )[0];
+        } else {
+          candidate = (
+            await sql.query(
+              `SELECT op.accepted_spec_json, op.lease_until_ms,
                 target.spec_json AS target_spec_json,
                 target.observed_json AS target_observed_json,
                 owner.state AS owner_state, owner.observation_json AS owner_observation_json
@@ -691,26 +918,27 @@ export function createSqlArtifactCustody<
            AND target.generation = target.observed_generation
            AND owner.state = 'verified'
            ${tables.hasFormUrl ? "AND owner.form_url = target.form_url" : ""}`,
-            [
-              targetResourceUid,
-              execution.operationId,
-              execution.leaseToken,
-              nowMs,
-              execution.action,
-              execution.resourceUid,
-              execution.principal,
-              execution.generation,
-              execution.backendKey,
-              execution.backendId,
-              execution.targetKey,
-              execution.form,
-              execution.space,
-              execution.name,
-              options.formUrl,
-              options.formUrl,
-            ],
-          )
-        )[0];
+              [
+                targetResourceUid,
+                execution.operationId,
+                execution.leaseToken,
+                nowMs,
+                execution.action,
+                execution.resourceUid,
+                execution.principal,
+                execution.generation,
+                execution.backendKey,
+                execution.backendId,
+                execution.targetKey,
+                execution.form,
+                execution.space,
+                execution.name,
+                options.formUrl,
+                options.formUrl,
+              ],
+            )
+          )[0];
+        }
       } catch {
         throw denied();
       }
@@ -792,17 +1020,26 @@ export function createSqlArtifactCustody<
   }
 
   function heldAuthorization(input: SqlArtifactCustodyHeldInput) {
+    if (v1 && input.space !== v1Space(input.principal)) throw denied();
     const expectedSpecJson = canonicalJson(input.expectedSpec);
     const expectedObservedJson = canonicalJson(input.expectedObserved);
-    const params = [
-      input.targetResourceUid,
-      input.principal,
-      input.space,
-      options.formUrl,
-      expectedSpecJson,
-      expectedObservedJson,
-    ];
-    const fromWhere = `FROM tf_v2_resources target
+    const params = v1
+      ? [input.targetResourceUid, input.principal, options.formUrl]
+      : [
+          input.targetResourceUid,
+          input.principal,
+          input.space,
+          options.formUrl,
+          expectedSpecJson,
+          expectedObservedJson,
+        ];
+    const fromWhere = v1
+      ? `FROM tf_v1_resources target JOIN ${tables.owners} owner ON owner.resource_uid = target.uid
+         WHERE target.uid = ? AND target.principal = ? AND target.form_url = ?
+           AND target.deleted_at IS NULL AND target.busy_operation IS NULL AND target.phase = 'idle'
+           AND target.confirmed_generation = target.generation AND target.spec_json = target.confirmed_spec_json
+           AND owner.form_url = target.form_url AND owner.state = 'verified'`
+      : `FROM tf_v2_resources target
            JOIN tf_v2_operations settled ON settled.id = target.last_operation
            JOIN ${tables.owners} owner ON owner.resource_uid = target.uid
            WHERE target.uid = ? AND target.principal = ? AND target.space = ?
@@ -828,6 +1065,15 @@ export function createSqlArtifactCustody<
         )
       )[0];
       if (!found) throw denied();
+      // The v1 store retains accepted JSON order. Compare JSON values with
+      // the caller's exact snapshot, including the independently held owner.
+      if (
+        v1 &&
+        (canonicalJson(JSON.parse(String(found.spec_json))) !== expectedSpecJson ||
+          canonicalJson(JSON.parse(String(found.observed_json))) !== expectedObservedJson ||
+          found.observation_json !== expectedObservedJson)
+      )
+        throw denied();
       return found;
     };
     return { params, fromWhere, row };
@@ -876,6 +1122,19 @@ export function createSqlArtifactCustody<
         typeof initial.manifest_sha256 !== "string"
       )
         throw denied();
+      // v1 stores JSON in receipt order. Pin the actual stored strings for
+      // each chunk query after the initial semantic comparison.
+      const fromWhere = v1
+        ? `${authorization.fromWhere} AND target.spec_json = ? AND target.observed_json = ? AND owner.observation_json = ?`
+        : authorization.fromWhere;
+      const params = v1
+        ? [
+            ...authorization.params,
+            String(initial.spec_json),
+            String(initial.observed_json),
+            String(initial.observation_json),
+          ]
+        : authorization.params;
       const pinned = [
         initial.generation as number,
         initial.last_operation,
@@ -954,13 +1213,13 @@ export function createSqlArtifactCustody<
             `SELECT chunk.chunk_index, chunk.bytes FROM ${tables.chunks} chunk
            JOIN (SELECT target.uid, target.generation, target.last_operation,
                         owner.verified_operation_id, owner.manifest_sha256
-                 ${authorization.fromWhere}) authorized
+                 ${fromWhere}) authorized
              ON authorized.uid = chunk.resource_uid
            WHERE chunk.file_index = ? AND chunk.chunk_index >= ?
              AND authorized.generation = ? AND authorized.last_operation = ?
              AND authorized.verified_operation_id = ? AND authorized.manifest_sha256 = ?
            ORDER BY chunk.chunk_index LIMIT ?`,
-            [...authorization.params, fileIndex, nextChunk, ...pinned, count],
+            [...params, fileIndex, nextChunk, ...pinned, count],
           );
           if (rows.length !== count) throw denied();
           const chunks: Uint8Array[] = [];
@@ -979,13 +1238,13 @@ export function createSqlArtifactCustody<
               `SELECT 1 FROM ${tables.chunks} chunk
              JOIN (SELECT target.uid, target.generation, target.last_operation,
                           owner.verified_operation_id, owner.manifest_sha256
-                   ${authorization.fromWhere}) authorized
+                   ${fromWhere}) authorized
                ON authorized.uid = chunk.resource_uid
              WHERE chunk.file_index = ? AND chunk.chunk_index >= ?
                AND authorized.generation = ? AND authorized.last_operation = ?
                AND authorized.verified_operation_id = ? AND authorized.manifest_sha256 = ?
              LIMIT 1`,
-              [...authorization.params, fileIndex, required, ...pinned],
+              [...params, fileIndex, required, ...pinned],
             );
             if (extra.length !== 0) throw denied();
           }
@@ -1041,7 +1300,88 @@ export function createSqlArtifactCustody<
     }
   }
 
-  async function execute(input: V2Execution): Promise<V2BackendResult> {
+  async function observe(
+    resourceUid: string,
+  ): Promise<{ observed: JsonObject; output: JsonObject }> {
+    const absent = { observed: {}, output: {} };
+    const row = (
+      await sql.query(
+        `SELECT owner.manifest_bytes, owner.manifest_sha256, owner.observation_json,
+              owner.verified_operation_id, r.spec_json
+       FROM ${tables.owners} owner JOIN ${v1 ? "tf_v1_resources" : "tf_v2_resources"} r ON r.uid = owner.resource_uid
+       WHERE owner.resource_uid = ? AND owner.state = 'verified' AND r.form_url = ?
+         AND r.deleted_at IS NULL ${tables.hasFormUrl ? "AND owner.form_url = r.form_url" : ""}`,
+        [resourceUid, options.formUrl],
+      )
+    )[0];
+    if (!row) return absent;
+    const manifestBytes = asBytes(row.manifest_bytes);
+    if ((await bytesDigest(manifestBytes)) !== `sha256:${String(row.manifest_sha256)}`)
+      return absent;
+    let spec: JsonObject;
+    let manifest: M;
+    try {
+      spec = JSON.parse(String(row.spec_json)) as JsonObject;
+      if (options.parseSpec(spec).artifact.sha256 !== row.manifest_sha256) return absent;
+      manifest = options.parseManifest(manifestBytes);
+    } catch {
+      return absent;
+    }
+    // Read held bytes only, one file at a time. The source and the previous
+    // public Resource snapshot cannot establish that the bytes still exist.
+    const fileSizes: number[] = [];
+    let chunks = 0;
+    let total = 0;
+    for (const [index, file] of manifest.files.entries()) {
+      const bytes = await heldFile(resourceUid, index, file.sha256);
+      if (!bytes) return absent;
+      fileSizes.push(bytes.byteLength);
+      total += bytes.byteLength;
+      if (total > options.limits.aggregateBytes) return absent;
+      chunks += Math.max(1, Math.ceil(bytes.byteLength / CHUNK_BYTES));
+    }
+    const verified = await options.projectVerified({ spec, manifestBytes, fileSizes });
+    const observed = canonicalJson(verified.observed);
+    if (row.observation_json !== observed) return absent;
+    // Immutable chunks can be removed between pages, including cascading
+    // removal of their owner. Recheck the owner and the entire held extent.
+    const remaining = (
+      await sql.query(
+        `SELECT COUNT(chunk.chunk_index) AS chunks, COALESCE(SUM(length(chunk.bytes)), 0) AS total
+       FROM ${tables.owners} owner LEFT JOIN ${tables.chunks} chunk ON chunk.resource_uid = owner.resource_uid
+       WHERE owner.resource_uid = ? AND owner.state = 'verified' AND owner.verified_operation_id = ?
+         AND owner.manifest_sha256 = ? AND owner.observation_json = ? GROUP BY owner.resource_uid`,
+        [resourceUid, String(row.verified_operation_id), String(row.manifest_sha256), observed],
+      )
+    )[0];
+    if (remaining?.chunks !== chunks || remaining.total !== total) return absent;
+    return {
+      observed: JSON.parse(observed) as JsonObject,
+      output: JSON.parse(canonicalJson(verified.output)) as JsonObject,
+    };
+  }
+
+  async function v1AcceptedExecution(execution: V2Execution): Promise<V2Execution> {
+    // Capture scalar claim fields before awaiting SQL. Source access uses the
+    // accepted principal, its derived Space, and the ledger's own spec.
+    const input = { ...execution };
+    const expectedSpec = canonicalJson(input.spec);
+    const claim = v1Claim(input);
+    const row = (
+      await sql.query(
+        `SELECT op.principal, op.accepted_spec_json FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+       WHERE ${claim.where} AND r.form_url = ?`,
+        [...claim.params, options.formUrl],
+      )
+    )[0];
+    if (!row || typeof row.principal !== "string") throw denied();
+    const spec = JSON.parse(String(row.accepted_spec_json)) as JsonObject;
+    if (canonicalJson(spec) !== expectedSpec) throw denied();
+    return { ...input, principal: row.principal, space: v1Space(row.principal), spec };
+  }
+
+  async function execute(execution: V2Execution): Promise<V2BackendResult> {
+    const input = v1 ? await v1AcceptedExecution(execution) : execution;
     if (input.action === "delete") return await release(input);
     try {
       return await verify(input);
@@ -1064,7 +1404,14 @@ export function createSqlArtifactCustody<
     }
   }
 
-  return { execute, readVerified, openAcceptedUnverified, readHeldVerified, openHeldUnverified };
+  return {
+    execute,
+    observe,
+    readVerified,
+    openAcceptedUnverified,
+    readHeldVerified,
+    openHeldUnverified,
+  };
 }
 
 function asBytes(value: unknown): Uint8Array {

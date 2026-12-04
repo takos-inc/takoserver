@@ -50,8 +50,8 @@ test("public HTTPS source obtains exact bytes through only an injected public tr
   expect(requests[0]?.method).toBe("GET");
   expect(requests[0]?.redirect).toBe("manual");
   // Bun 1.4 reports `include` even for a Request initialized with `omit`.
-  // The source creates the Request from a URL, never from caller headers.
-  expect(Array.from(requests[0]?.headers ?? [])).toEqual([]);
+  // The source creates the Request from a URL with only `Accept-Encoding: identity`.
+  expect(Array.from(requests[0]?.headers ?? [])).toEqual([["accept-encoding", "identity"]]);
 });
 
 test("public HTTPS source refuses non-public or noncanonical URL before transport", async () => {

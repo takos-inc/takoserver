@@ -61,7 +61,7 @@ const LAYERS: readonly Layer[] = [
   {
     name: "takoform-v1-primitives",
     match:
-      /^src\/takoform-v1\/(?:types|validation|money|problem|edge-catalog|edge-cron|resource-size|summary-bounds|login-guard|schema)\.ts$/u,
+      /^src\/takoform-v1\/(?:config|types|validation|money|problem|edge-catalog|edge-cron|resource-size|summary-bounds|login-guard|schema)\.ts$/u,
     may: ["core", "takoform-v1-primitives"],
   },
   {
@@ -82,9 +82,22 @@ const LAYERS: readonly Layer[] = [
     ],
   },
   {
+    name: "takoform-v1-native",
+    match: /^src\/takoform-v1\/native-backends\.ts$/u,
+    may: [
+      "core",
+      "takoform-v1-primitives",
+      "takoform-v1-edge",
+      "v2-contract",
+      "v2-form",
+      "v2-queue-manager",
+      "v2-runtime",
+    ],
+  },
+  {
     name: "takoform-v1-rails",
-    match: /^src\/takoform-v1\/payment-rails\.ts$/u,
-    may: ["core", "domain", "takoform-v1-primitives"],
+    match: /^src\/takoform-v1\/(?:payment-rails|org-wallet-bridge)\.ts$/u,
+    may: ["core", "domain", "takoform-v1-primitives", "takoform-v1-rails"],
   },
   {
     name: "takoform-v1-engine",
@@ -104,6 +117,11 @@ const LAYERS: readonly Layer[] = [
     may: ["core", "takoform-v1-primitives", "takoform-v1-store", "takoform-v1-engine"],
   },
   {
+    name: "takoform-v1-approval",
+    match: /^src\/takoform-v1\/login-approval\.ts$/u,
+    may: ["core", "domain", "takoform-v1-primitives", "takoform-v1-store", "takoform-v1-engine"],
+  },
+  {
     name: "takoform-v1-host",
     match: /^src\/takoform-v1\/(?:host|index)\.ts$/u,
     may: [
@@ -116,6 +134,8 @@ const LAYERS: readonly Layer[] = [
       "takoform-v1-rails",
       "takoform-v1-engine",
       "takoform-v1-routes",
+      "takoform-v1-approval",
+      "takoform-v1-native",
       "takoform-v1-host",
     ],
   },
@@ -677,7 +697,7 @@ const LAYERS: readonly Layer[] = [
     name: "routes",
     match:
       /^src\/(?:router|control|data-storage|data-ai|openapi|landing|provisioner-endpoint)\.ts$|^src\/takoform\/(?:routes|host)\.ts$|^src\/financial-hosted-browser-(?:continuation|request|rpc|selection)\.ts$|^src\/financial-hosted-(?:captured-method|owner-read)\.ts$/u,
-    may: ["core", "adapter", "domain", "routes", "v2-documentation"],
+    may: ["core", "adapter", "domain", "routes", "v2-documentation", "takoform-v1-host"],
   },
   {
     name: "app",
@@ -703,6 +723,9 @@ const LAYERS: readonly Layer[] = [
       "routes",
       "app",
       "release-data",
+      "takoform-v1-rails",
+      "takoform-v1-primitives",
+      "takoform-v1-host",
       "v2-application",
       "v2-config",
       "v2-contract",
@@ -736,6 +759,7 @@ const LAYERS: readonly Layer[] = [
       "routes",
       "app",
       "entry",
+      "takoform-v1-primitives",
       "v2-config",
       "v2-selfhost-composition",
       "v2-selfhost-queue-composition",

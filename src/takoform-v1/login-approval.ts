@@ -1,0 +1,268 @@
+import { type Accounts, type Actor, AuthError } from "../auth.ts";
+import type { Clock, Sql } from "../ports.ts";
+import { readBoundedRequestBody } from "../request-body.ts";
+import { parseStrictJson } from "../strict-json.ts";
+import type { TakoformV1CoreEngine } from "./core-engine.ts";
+import type { TakoformV1Store } from "./store.ts";
+import type { PrincipalInfo } from "./types.ts";
+import { hmacSha256Hex, timingSafeEqualStr } from "./validation.ts";
+
+type BrowserAccounts = Pick<Accounts, "authenticate" | "requireOwner"> &
+  Partial<Pick<Accounts, "organizations">>;
+
+export interface TakoformV1LoginApprovalOptions {
+  readonly baseUrl: string;
+  readonly cursorKey: Uint8Array;
+  readonly sql: Sql;
+  readonly store: TakoformV1Store;
+  readonly core: TakoformV1CoreEngine;
+  readonly clock?: Clock;
+  /** Operator browser authority. It must return a verified human actor and recoverable Principal. */
+  readonly authenticateBrowser?: (request: Request) => Promise<PrincipalInfo | null>;
+  readonly accounts?: BrowserAccounts;
+}
+
+const headers = {
+  "Cache-Control": "no-store",
+  "Content-Type": "text/html; charset=utf-8",
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy":
+    "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+} as const;
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, (character) => {
+    switch (character) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      default:
+        return "&#39;";
+    }
+  });
+}
+
+function page(title: string, body: string, status = 200): Response {
+  return new Response(
+    `<!doctype html><html lang="en"><meta charset="utf-8"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
+    { status, headers },
+  );
+}
+
+function cookieSession(request: Request): string | null {
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [name, ...value] = part.trim().split("=");
+    if (name === "takoserver_session") return value.join("=") || null;
+  }
+  return null;
+}
+
+function field(params: URLSearchParams, name: string): string | null {
+  const values = params.getAll(name);
+  return values.length === 1 ? (values[0] ?? null) : null;
+}
+
+const formMedia = /^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/iu;
+const jsonMedia = /^application\/json(?:\s*;\s*charset=utf-8)?$/iu;
+const fields = new Set(["userCode", "organizationId", "csrf", "decision"]);
+const maxBodyBytes = 4096;
+
+/** A same-origin browser screen for explicit device-code confirmation. */
+export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOptions) {
+  const approvalUrl = new URL(`${options.baseUrl}/login/approve`);
+  const now = () => options.clock?.().getTime() ?? Date.now();
+  const accountAuth = async (request: Request): Promise<Actor | null> => {
+    const cookie = cookieSession(request);
+    const authorization =
+      request.headers.get("authorization") ?? (cookie ? `Bearer ${cookie}` : null);
+    if (!authorization || !options.accounts) return null;
+    const actor = await options.accounts.authenticate(authorization);
+    return actor?.kind === "session" ? actor : null;
+  };
+  const csrfFor = (userCode: string, loginId: string, expiresAtMs: number) =>
+    hmacSha256Hex(
+      options.cursorKey,
+      JSON.stringify(["takoform-v1:login-approval:v1", userCode, loginId, expiresAtMs]),
+    );
+  const admitCode = async () => {
+    const time = now();
+    const windowStart = Math.floor(time / 60_000) * 60_000;
+    const result = await options.sql.run(
+      `INSERT INTO tf_v1_payment_rail_journal (key,value_json,updated_at)
+       VALUES ('login-approval-code-rate-limit',json_object('windowStart',?,'attempts',1),?)
+       ON CONFLICT(key) DO UPDATE SET
+       value_json=json_object(
+         'windowStart',excluded.value_json->>'$.windowStart',
+         'attempts',CASE WHEN CAST(tf_v1_payment_rail_journal.value_json->>'$.windowStart' AS INTEGER)<CAST(excluded.value_json->>'$.windowStart' AS INTEGER)
+           THEN 1 ELSE CAST(tf_v1_payment_rail_journal.value_json->>'$.attempts' AS INTEGER)+1 END),
+       updated_at=excluded.updated_at
+       WHERE CAST(tf_v1_payment_rail_journal.value_json->>'$.windowStart' AS INTEGER)<CAST(excluded.value_json->>'$.windowStart' AS INTEGER)
+          OR (tf_v1_payment_rail_journal.value_json->>'$.windowStart'=excluded.value_json->>'$.windowStart'
+              AND CAST(tf_v1_payment_rail_journal.value_json->>'$.attempts' AS INTEGER)<10)`,
+      [windowStart, new Date(time).toISOString()],
+    );
+    return result.changes === 1;
+  };
+  const pendingFor = async (code: string) => {
+    if (!/^[0-9A-F]{12}$/u.test(code)) return null;
+    const pending = await options.store.getPendingLoginByUserCode(code);
+    return pending?.state === "pending" && pending.expiresAtMs > now() ? pending : null;
+  };
+  const organizationFor = async (actor: Actor, organizationId: string | null) => {
+    if (!options.accounts) return null;
+    const owned =
+      !organizationId && options.accounts.organizations
+        ? (await options.accounts.organizations(actor.principalId)).filter(
+            (organization) => organization.ownerPrincipalId === actor.principalId,
+          )
+        : [];
+    const selected = organizationId || (owned.length === 1 ? owned[0]?.id : null);
+    if (!selected) return null;
+    try {
+      const organization = await options.accounts.requireOwner(actor, selected);
+      return {
+        principal: `org:${organization.id}`,
+        actor: actor.principalId,
+        label: organization.name,
+      };
+    } catch (error) {
+      if (error instanceof AuthError && error.code === "not_found") return null;
+      throw error;
+    }
+  };
+  const handle = async (request: Request, url: URL): Promise<Response> => {
+    const origin = request.headers.get("origin");
+    const fetchSite = request.headers.get("sec-fetch-site");
+    if (
+      (request.headers.get("host") ?? url.host) !== approvalUrl.host ||
+      (origin !== null && origin !== approvalUrl.origin) ||
+      (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none")
+    )
+      return page("Forbidden", "", 403);
+    if (request.method !== "GET" && request.method !== "POST")
+      return new Response(null, { status: 405, headers: { ...headers, Allow: "GET, POST" } });
+    if (
+      request.method === "POST" &&
+      origin !== approvalUrl.origin &&
+      !(
+        origin === null &&
+        fetchSite === "same-origin" &&
+        formMedia.test(request.headers.get("content-type") ?? "")
+      )
+    )
+      return page("Forbidden", "", 403);
+    const browserPrincipal =
+      request.method === "POST" ? await options.authenticateBrowser?.(request) : null;
+    const actor = !options.authenticateBrowser ? await accountAuth(request) : null;
+    if (
+      request.method === "POST" &&
+      !actor &&
+      !(browserPrincipal?.principal && browserPrincipal.actor)
+    )
+      return page("Sign in required", "<p>Sign in to the Host and return to this page.</p>", 401);
+    if (request.method === "GET") {
+      const code = url.searchParams.get("userCode")?.trim().toUpperCase() ?? "";
+      const selectedOrg = url.searchParams.get("organizationId") ?? "";
+      const organizations =
+        actor && options.accounts?.organizations
+          ? (await options.accounts.organizations(actor.principalId)).filter(
+              (organization) => organization.ownerPrincipalId === actor.principalId,
+            )
+          : [];
+      const organizationInput = options.authenticateBrowser
+        ? ""
+        : organizations.length
+          ? `<label>Organization <select name="organizationId">${organizations
+              .map(
+                (organization) =>
+                  `<option value="${escapeHtml(organization.id)}"${organization.id === selectedOrg ? " selected" : ""}>${escapeHtml(organization.name)}</option>`,
+              )
+              .join("")}</select></label>`
+          : `<label>Organization ID <input name="organizationId" value="${escapeHtml(selectedOrg)}"></label>`;
+      if (!code) {
+        return page(
+          "Approve device login",
+          `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><label>Code from your device <input name="userCode" value="${escapeHtml(code)}" required></label>${organizationInput}<button type="submit">Continue</button></form>`,
+        );
+      }
+      if (!(await admitCode())) return page("Too many attempts", "", 429);
+      const pending = await pendingFor(code);
+      if (!pending) return page("Code unavailable", "<p>Check the code and try again.</p>", 404);
+      const csrf = await csrfFor(code, pending.id, pending.expiresAtMs);
+      return page(
+        "Confirm device login",
+        `<p>Code: <strong>${escapeHtml(code)}</strong></p><p>Client: ${escapeHtml(pending.clientName || "Unnamed client")}</p><p>Confirm that this code is shown on a device you control.</p><form method="post" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}">${organizationInput}<button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
+      );
+    }
+    const contentType = request.headers.get("content-type") ?? "";
+    const declared = request.headers.get("content-length");
+    if (
+      !(formMedia.test(contentType) || jsonMedia.test(contentType)) ||
+      (declared !== null && (!/^[0-9]+$/u.test(declared) || Number(declared) > maxBodyBytes))
+    )
+      return page("Invalid request", "", 400);
+    const body = await readBoundedRequestBody(request, maxBodyBytes);
+    if (body === null) return page("Invalid request", "", 400);
+    let params: URLSearchParams;
+    try {
+      if (jsonMedia.test(contentType)) {
+        const parsed = parseStrictJson(body, maxBodyBytes);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new TypeError();
+        params = new URLSearchParams();
+        for (const [key, value] of Object.entries(parsed)) {
+          if (typeof value !== "string") throw new TypeError();
+          params.append(key, value);
+        }
+      } else {
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);
+        params = new URLSearchParams(text);
+      }
+    } catch {
+      return page("Invalid request", "", 400);
+    }
+    if ([...params.keys()].some((key) => !fields.has(key) || params.getAll(key).length !== 1))
+      return page("Invalid request", "", 400);
+    const code = field(params, "userCode");
+    const organizationId = field(params, "organizationId");
+    const csrf = field(params, "csrf");
+    const decision = field(params, "decision");
+    if (!code || !csrf || (decision !== "approve" && decision !== "deny"))
+      return page("Invalid request", "", 400);
+    if (!(await admitCode())) return page("Too many attempts", "", 429);
+    const principal = actor ? await organizationFor(actor, organizationId) : browserPrincipal;
+    if (!principal) return page("Forbidden", "", 403);
+    const pending = await pendingFor(code);
+    if (!pending) return page("Code unavailable", "", 404);
+    const expected = await csrfFor(code, pending.id, pending.expiresAtMs);
+    if (!(await timingSafeEqualStr(csrf, expected))) return page("Forbidden", "", 403);
+    const changed =
+      decision === "approve"
+        ? await options.core.approveLogin(pending.id, principal)
+        : await options.core.denyLogin(pending.id);
+    return changed
+      ? page(
+          decision === "approve" ? "Login approved" : "Login denied",
+          "<p>You may close this page.</p>",
+        )
+      : page("Code unavailable", "", 409);
+  };
+  return {
+    async fetchOrNull(request: Request): Promise<Response | null> {
+      const url = new URL(request.url);
+      if (url.pathname !== approvalUrl.pathname) return null;
+      if (url.origin !== approvalUrl.origin) return page("Forbidden", "", 403);
+      try {
+        return await handle(request, url);
+      } catch {
+        return page("Login approval temporarily unavailable", "<p>Try again shortly.</p>", 503);
+      }
+    },
+  };
+}

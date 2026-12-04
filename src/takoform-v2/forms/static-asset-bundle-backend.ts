@@ -1,7 +1,10 @@
-import type { Sql } from "../../ports.ts";
 import { TakoformV2Error, type V2Form } from "../types.ts";
-import { createSqlArtifactCustody, type SqlArtifactCustody } from "./artifact-custody.ts";
-import type { V2ArtifactSource } from "./artifact-source.ts";
+import {
+  createSqlArtifactCustody,
+  type SqlArtifactCustody,
+  type SqlArtifactCustodyOptions,
+  V1_ARTIFACT_FORMS,
+} from "./artifact-custody.ts";
 import {
   parseStaticAssetBundleManifest,
   parseStaticAssetBundleSpec,
@@ -14,19 +17,21 @@ import {
   validateStaticAssetBundleUpdate,
 } from "./static-asset-bundle.ts";
 
+export const STATIC_ASSET_BUNDLE_V1_BACKEND_ID = V1_ARTIFACT_FORMS.StaticAssetBundle.id;
 export const STATIC_ASSET_BUNDLE_BACKEND_ID = "selfhost-v2-static-asset-bundle-sql-v1";
 
 export type StaticAssetBundleCustody = SqlArtifactCustody<StaticAssetBundleManifest>;
 
-export function createStaticAssetBundleCustody(options: {
-  readonly sql: Sql;
-  readonly source: V2ArtifactSource;
-}): StaticAssetBundleCustody {
+export function createStaticAssetBundleCustody(
+  options: SqlArtifactCustodyOptions,
+): StaticAssetBundleCustody {
   return createSqlArtifactCustody({
-    sql: options.sql,
-    source: options.source,
+    ...options,
     layout: "artifact-0072",
-    formUrl: STATIC_ASSET_BUNDLE_FORM_URL,
+    formUrl:
+      options.ledgerMode === "v1"
+        ? V1_ARTIFACT_FORMS.StaticAssetBundle.url
+        : STATIC_ASSET_BUNDLE_FORM_URL,
     limits: STATIC_ASSET_BUNDLE_LIMITS,
     parseSpec: parseStaticAssetBundleSpec,
     parseManifest: parseStaticAssetBundleManifest,
@@ -39,36 +44,32 @@ export function createStaticAssetBundleCustody(options: {
 }
 
 /** Create the public Form and its reusable verified-byte custody adapter. */
-export function createStaticAssetBundleHost(options: {
-  readonly sql: Sql;
-  readonly source: V2ArtifactSource;
-  /** Stable opaque identity of this durable local SQL target, never a path or secret. */
-  readonly targetKey: string;
-}): { readonly custody: StaticAssetBundleCustody; readonly form: V2Form } {
+export function createStaticAssetBundleHost(
+  options: SqlArtifactCustodyOptions & {
+    /** Stable opaque identity of this durable local SQL target, never a path or secret. */
+    readonly targetKey: string;
+  },
+): { readonly custody: StaticAssetBundleCustody; readonly form: V2Form } {
   if (!options.targetKey) throw new TypeError("targetKey is required");
   const custody = createStaticAssetBundleCustody(options);
   return {
     custody,
-    form: createStaticAssetBundleFormWithCustody(options.targetKey, custody),
+    form: createStaticAssetBundleFormWithCustody(options, custody),
   };
 }
 
 /** Verified immutable bytes only; this backend does not serve or interpret assets. */
-export function createStaticAssetBundleForm(options: {
-  sql: Sql;
-  source: V2ArtifactSource;
-  /** Stable opaque identity of this durable local SQL target, never a path or secret. */
-  targetKey: string;
-}): V2Form {
-  if (!options.targetKey) throw new TypeError("targetKey is required");
-  return createStaticAssetBundleFormWithCustody(
-    options.targetKey,
-    createStaticAssetBundleCustody(options),
-  );
+export function createStaticAssetBundleForm(
+  options: SqlArtifactCustodyOptions & {
+    /** Stable opaque identity of this durable local SQL target, never a path or secret. */
+    targetKey: string;
+  },
+): V2Form {
+  return createStaticAssetBundleHost(options).form;
 }
 
 function createStaticAssetBundleFormWithCustody(
-  targetKey: string,
+  options: SqlArtifactCustodyOptions & { readonly targetKey: string },
   custody: StaticAssetBundleCustody,
 ): V2Form {
   return {
@@ -92,8 +93,11 @@ function createStaticAssetBundleFormWithCustody(
     },
     rejectDeleteWhileReferenced: true,
     backend: {
-      id: STATIC_ASSET_BUNDLE_BACKEND_ID,
-      targetKey,
+      id:
+        options.ledgerMode === "v1"
+          ? STATIC_ASSET_BUNDLE_V1_BACKEND_ID
+          : STATIC_ASSET_BUNDLE_BACKEND_ID,
+      targetKey: options.targetKey,
       execute: custody.execute,
       reconcile: custody.execute,
     },

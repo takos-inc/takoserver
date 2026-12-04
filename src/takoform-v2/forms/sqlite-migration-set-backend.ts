@@ -1,7 +1,10 @@
-import type { Clock, Sql } from "../../ports.ts";
 import { TakoformV2Error, type V2Form } from "../types.ts";
-import { createSqlArtifactCustody, type SqlArtifactCustody } from "./artifact-custody.ts";
-import type { V2ArtifactSource } from "./artifact-source.ts";
+import {
+  createSqlArtifactCustody,
+  type SqlArtifactCustody,
+  type SqlArtifactCustodyOptions,
+  V1_ARTIFACT_FORMS,
+} from "./artifact-custody.ts";
 import {
   parseSQLiteMigrationManifest,
   parseSQLiteMigrationSetSpec,
@@ -18,25 +21,30 @@ import {
   validateSQLiteMigrationSetUpdate,
 } from "./sqlite-migration-set.ts";
 
+export const SQLITE_MIGRATION_SET_V1_BACKEND_ID = V1_ARTIFACT_FORMS.SQLiteMigrationSet.id;
 export const SQLITE_MIGRATION_SET_BACKEND_ID = "selfhost-v2-sqlite-migration-set-sql-v1";
 
-export function createSQLiteMigrationSetCustody(options: {
-  sql: Sql;
-  source: V2ArtifactSource;
-  now?: Clock;
-  formUrl?: SQLiteMigrationSetFormUrl;
-}): SqlArtifactCustody<SQLiteMigrationManifest> {
-  const formUrl = options.formUrl ?? SQLITE_MIGRATION_SET_FORM_URL;
+type MigrationSetOptions = SqlArtifactCustodyOptions & {
+  readonly formUrl?: SQLiteMigrationSetFormUrl | typeof V1_ARTIFACT_FORMS.SQLiteMigrationSet.url;
+};
+
+export function createSQLiteMigrationSetCustody(
+  options: MigrationSetOptions,
+): SqlArtifactCustody<SQLiteMigrationManifest> {
+  const v1 = options.ledgerMode === "v1";
+  const formUrl =
+    options.formUrl ??
+    (v1 ? V1_ARTIFACT_FORMS.SQLiteMigrationSet.url : SQLITE_MIGRATION_SET_FORM_URL);
   if (
-    formUrl !== SQLITE_MIGRATION_SET_FORM_URL_0_2_0 &&
-    formUrl !== SQLITE_MIGRATION_SET_FORM_URL_0_3_0 &&
-    formUrl !== SQLITE_MIGRATION_SET_FORM_URL_0_4_0
+    v1
+      ? formUrl !== V1_ARTIFACT_FORMS.SQLiteMigrationSet.url
+      : formUrl !== SQLITE_MIGRATION_SET_FORM_URL_0_2_0 &&
+        formUrl !== SQLITE_MIGRATION_SET_FORM_URL_0_3_0 &&
+        formUrl !== SQLITE_MIGRATION_SET_FORM_URL_0_4_0
   )
     throw new TypeError("SQLiteMigrationSet Form identity is unsupported");
   return createSqlArtifactCustody({
-    sql: options.sql,
-    source: options.source,
-    ...(options.now ? { now: options.now } : {}),
+    ...options,
     layout: "migration-set-0071",
     formUrl,
     limits: SQLITE_MIGRATION_SET_LIMITS,
@@ -51,17 +59,27 @@ export function createSQLiteMigrationSetCustody(options: {
   });
 }
 
-/** Historical 0071 rows remain authoritative; only the mechanism is shared. */
-export function createSQLiteMigrationSetForm(options: {
-  sql: Sql;
-  source: V2ArtifactSource;
-  /** Stable opaque identity of this durable local SQL target, never a path or secret. */
-  targetKey: string;
-  now?: Clock;
-  formUrl?: SQLiteMigrationSetFormUrl;
-}): V2Form {
+export function createSQLiteMigrationSetForm(
+  options: MigrationSetOptions & { readonly targetKey: string },
+): V2Form {
+  return createSQLiteMigrationSetHost(options).form;
+}
+
+export function createSQLiteMigrationSetHost(
+  options: MigrationSetOptions & { readonly targetKey: string },
+): {
+  readonly custody: SqlArtifactCustody<SQLiteMigrationManifest>;
+  readonly form: V2Form;
+} {
   if (!options.targetKey) throw new TypeError("targetKey is required");
-  const apply = createSQLiteMigrationSetCustody(options);
+  const custody = createSQLiteMigrationSetCustody(options);
+  return { custody, form: createSQLiteMigrationSetFormWithCustody(options, custody) };
+}
+
+function createSQLiteMigrationSetFormWithCustody(
+  options: MigrationSetOptions & { readonly targetKey: string },
+  custody: SqlArtifactCustody<SQLiteMigrationManifest>,
+): V2Form {
   return {
     validateCreate(spec) {
       try {
@@ -83,10 +101,13 @@ export function createSQLiteMigrationSetForm(options: {
     },
     rejectDeleteWhileReferenced: true,
     backend: {
-      id: SQLITE_MIGRATION_SET_BACKEND_ID,
+      id:
+        options.ledgerMode === "v1"
+          ? SQLITE_MIGRATION_SET_V1_BACKEND_ID
+          : SQLITE_MIGRATION_SET_BACKEND_ID,
       targetKey: options.targetKey,
-      execute: apply.execute,
-      reconcile: apply.execute,
+      execute: custody.execute,
+      reconcile: custody.execute,
     },
   };
 }

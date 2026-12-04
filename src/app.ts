@@ -52,7 +52,7 @@ import {
   type PaymentEventContext,
   type PaymentEvents,
 } from "./payment-events.ts";
-import type { Clock, Sql } from "./ports.ts";
+import type { Clock, ObjectStore, ObjectStoreAccess, Sql } from "./ports.ts";
 import { createProviderDriver, createProviderFormAvailability } from "./provider-driver.ts";
 import { createProviderMetering } from "./provider-metering.ts";
 import type { ProviderPack } from "./provider-pack.ts";
@@ -91,6 +91,9 @@ import type {
   TakoformResourceDriver,
 } from "./takoform/types.ts";
 import { TakoformHostError } from "./takoform/types.ts";
+import type { TakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
+import { createTakoformV1Application, type TakoformV1HostOptions } from "./takoform-v1/host.ts";
+import { createTakoserverStripeCheckoutRailDeps } from "./takoform-v1/org-wallet-bridge.ts";
 import {
   createTakoformV2Application,
   type V2OperatorArtifactSourceFactory,
@@ -192,6 +195,24 @@ export interface AppPorts extends RetainedHostPorts {
   readonly meteringRates?: MeteringRates | undefined;
   /** OpenAI-compatible inference backend. Absent keeps the AI route unavailable. */
   readonly ai?: AiGateway;
+  /** Enabling v1 requires durable keys and an explicitly composed backend. */
+  readonly v1?: TakoformV1ApplicationConfig;
+  readonly v1Forms?: TakoformV1HostOptions["forms"];
+  readonly v1Backends?: TakoformV1HostOptions["v2Backends"];
+  readonly v1Observers?: TakoformV1HostOptions["v2Observers"];
+  /** The app owns the durable journal and wallet credit for operator-selected Checkout. */
+  readonly v1PaymentRails?:
+    | NonNullable<TakoformV1HostOptions["paymentRails"]>
+    | {
+        readonly stripeCheckout: Pick<
+          NonNullable<TakoformV1HostOptions["stripeCheckout"]>,
+          "stripe" | "successUrl" | "cancelUrl"
+        >;
+        readonly paymentRails?: NonNullable<TakoformV1HostOptions["paymentRails"]>;
+      };
+  readonly v1PricingConfig?: TakoformV1HostOptions["pricingConfig"];
+  readonly v1SimulateMissingBackends?: true;
+  readonly v1EnsureOperationAlarm?: TakoformV1HostOptions["ensureOperationAlarm"];
   /** Required, explicit v2 wire identity and supported Form composition. */
   readonly v2: V2ApplicationConfig;
   /** Code-selected complete and retained-only v2 backends on one Host authority. */
@@ -274,8 +295,17 @@ export function createAppResourceStoreBundle(sql: Sql, clock: Clock): AppResourc
 
 export type { TickReport } from "./app-maintenance.ts";
 
+type TakoformV1Application = ReturnType<typeof createTakoformV1Application>;
+
+function hasAtomicCreate(objects: ObjectStoreAccess): objects is ObjectStore {
+  return "create" in objects && typeof objects.create === "function";
+}
+
 export interface App {
   readonly fetch: Router;
+  readonly takoformV1Host?: TakoformV1Application;
+  tickTakoformV1(): ReturnType<TakoformV1Application["runNext"]>;
+  drainTakoformV1(): Promise<number>;
   /** Optional lifecycle service for the Organization wallet and usage receipts. */
   readonly orgBilling?: OrgBilling;
   /** Startup callers must surface this declared degradation before offering payments. */
@@ -710,6 +740,53 @@ export function buildApp(ports: AppPorts): App {
           : {}),
       })
     : undefined;
+  const v1 = ports.v1;
+  let takoformV1Host: TakoformV1Application | undefined;
+  if (v1) {
+    if (!hasAtomicCreate(ports.objects))
+      throw new TypeError("Takoform v1 requires an object store with atomic create");
+    const rails = ports.v1PaymentRails;
+    const payment =
+      rails && "stripeCheckout" in rails
+        ? {
+            ...(rails.paymentRails && { paymentRails: rails.paymentRails }),
+            stripeCheckout: createTakoserverStripeCheckoutRailDeps({
+              ...rails.stripeCheckout,
+              sql: ports.sql,
+              ledger,
+              clock,
+            }),
+          }
+        : { ...(rails && { paymentRails: rails }) };
+    takoformV1Host = createTakoformV1Application({
+      ...v1,
+      sql: ports.sql,
+      objects: ports.objects,
+      accounts,
+      clock,
+      publicOrigin: ports.publicOrigin,
+      allowLoopbackHttp: new URL(ports.publicOrigin).protocol === "http:",
+      ...(ports.consoleOrigin !== undefined && { consoleOrigin: ports.consoleOrigin }),
+      ...(ports.v1Forms && { forms: ports.v1Forms }),
+      ...(ports.v1Backends && { v2Backends: ports.v1Backends }),
+      ...(ports.v1Observers && { v2Observers: ports.v1Observers }),
+      ...(ports.v1SimulateMissingBackends && { simulateMissingBackends: true }),
+      ...(ports.v1PricingConfig && { pricingConfig: ports.v1PricingConfig }),
+      ...payment,
+      ...(v1.enableSettlement &&
+        orgBilling &&
+        ports.billingConfig && {
+          orgBilling: {
+            billing: orgBilling,
+            ledger,
+            pricingRevision: ports.billingConfig.revision,
+          },
+        }),
+      // Without an alarm, the embedding runtime owns progress via request wakes and ticks.
+      autoExecute: ports.v1EnsureOperationAlarm !== undefined,
+      ...(ports.v1EnsureOperationAlarm && { ensureOperationAlarm: ports.v1EnsureOperationAlarm }),
+    });
+  }
   const paymentContext: PaymentEventContext = {
     sql: ports.sql,
     clock,
@@ -1137,12 +1214,14 @@ export function buildApp(ports: AppPorts): App {
     dataAi,
     ...(workerRequest === undefined ? {} : { sharedAuth: workerRequest.sharedAuth }),
     aiAvailable: ports.ai !== undefined,
+    ...(takoformV1Host && { takoformV1Host }),
     takoformV2Host,
     publicOrigin: ports.publicOrigin,
     ...(ports.consoleOrigin === undefined ? {} : { consoleOrigin: ports.consoleOrigin }),
   });
   return {
     ...(orgBilling ? { orgBilling } : {}),
+    ...(takoformV1Host && { takoformV1Host }),
     ...(ports.hostedBilling ? { hostedBilling: ports.hostedBilling.status } : {}),
     fetch:
       integrationOrganizationBootstrapRoute || integrationE2eCredentialRoute
@@ -1155,6 +1234,8 @@ export function buildApp(ports: AppPorts): App {
       artifacts: artifactReconciler,
       ...(ports.hostedBilling ? { billingWarnings: ports.hostedBilling } : {}),
     },
+    tickTakoformV1: () => takoformV1Host?.runNext() ?? Promise.resolve(null),
+    drainTakoformV1: () => takoformV1Host?.drain() ?? Promise.resolve(0),
     tickTakoformV2: () => takoformV2Host.runNext(),
     reconcilePayments,
     tick: createAppMaintenanceTick({
