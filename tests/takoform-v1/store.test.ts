@@ -543,6 +543,52 @@ test("leases fence stale workers, dispatch marks unknown effects, and expired op
   ).toBeNull();
 });
 
+test("the database clock blocks dispatch, renewal and settlement from a worker behind SQL time", async () => {
+  const { database, sql } = await setup();
+  const store = createTakoformV1Store({ sql, cursorKey, useDbClock: true });
+  const workerTime = 1000;
+  const opId = "create-db-expired";
+  const leaseToken = "stale-worker";
+  await store.createResourceAtomic(createInput("db-expired"));
+  const claim = await store.claimNextPendingOperation(workerTime, 30_000, leaseToken);
+  expect(claim?.operation.id).toBe(opId);
+  const beforeExpiry = database
+    .prepare("SELECT lease_until_ms FROM tf_v1_operations WHERE id=?")
+    .get(opId);
+  expect(beforeExpiry).toEqual({ lease_until_ms: claim?.leaseUntilMs });
+  expect(claim?.leaseUntilMs).toBeGreaterThan(Date.now());
+  expect(await store.claimNextPendingOperation(workerTime, 30_000, "early-recovery")).toBeNull();
+  const expired = database
+    .prepare(`UPDATE tf_v1_operations
+    SET lease_until_ms=CAST(strftime('%s','now') AS INTEGER)*1000-1 WHERE id=?
+    RETURNING lease_until_ms`)
+    .get(opId) as { lease_until_ms: number };
+  expect(expired.lease_until_ms).toBeGreaterThan(workerTime);
+  const timestamp = { nowMs: workerTime, nowIso: new Date(workerTime).toISOString() };
+  expect(await store.markOperationDispatchPossible(opId, leaseToken, workerTime)).toBe(false);
+  expect(await store.renewOperationLease(opId, leaseToken, workerTime + 30_000, timestamp)).toBe(
+    false,
+  );
+  const finish = { opId, leaseToken, replayWindowMs: 60_000, ...timestamp };
+  expect(await store.settleOperationSucceeded({ ...finish, observed: {}, output: {} })).toBe(false);
+  expect(
+    await store.settleOperationFailed({
+      ...finish,
+      effect: "none",
+      nextPhase: "error",
+      errorCode: "execution_failed",
+      errorMessage: "The execution target reported failure.",
+    }),
+  ).toBe(false);
+  expect(await store.getOperation(principal, opId, workerTime)).toMatchObject({
+    status: "pending",
+  });
+  expect(await store.claimNextPendingOperation(workerTime, 30_000, "recovered")).toMatchObject({
+    operation: { id: opId },
+    leaseToken: "recovered",
+  });
+});
+
 test("idempotency compares the complete request tuple and preserves bodyless 204 replay records", async () => {
   const { store } = await setup();
   const record = idempotency("same-request-key", "create-replay");

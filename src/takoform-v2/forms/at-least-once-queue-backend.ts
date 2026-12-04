@@ -19,6 +19,9 @@ import {
 
 export const V2_QUEUE_BACKEND_ID = "selfhost-v2-at-least-once-queue-sql-v1";
 export const V1_QUEUE_BACKEND_ID = "takoform-v1-at-least-once-queue-sql-v1";
+export function v1QueueId(resourceUid: string): string {
+  return `tfv1q:${resourceUid}`;
+}
 const PAGE = 64;
 const DB_NOW_MS =
   "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
@@ -83,6 +86,7 @@ export function createAtLeastOnceQueueForm(options: {
   const claimSql = ledgerMode === "v1" ? V1_QUEUE_CLAIM_SQL : V2_QUEUE_CLAIM_SQL;
   const claimParams = ledgerMode === "v1" ? v1QueueClaimParams : v2QueueClaimParams;
   const ownsClaim = ledgerMode === "v1" ? ownsV1QueueClaim : ownsV2QueueClaim;
+  const queueIdFor = ledgerMode === "v1" ? v1QueueId : v2QueueId;
 
   async function run(execution: V2Execution): Promise<V2BackendResult> {
     if (
@@ -92,7 +96,7 @@ export function createAtLeastOnceQueueForm(options: {
     )
       return UNKNOWN;
     const claim = snapshotV2QueueClaim(execution);
-    const queueId = v2QueueId(execution.resourceUid);
+    const queueId = queueIdFor(execution.resourceUid);
     const spec = parseAtLeastOnceQueueSpec(execution.spec);
     if (!(await ownsClaim(sql, claim))) return UNKNOWN;
     if (execution.action === "update") {
@@ -193,7 +197,7 @@ export async function observeV1AtLeastOnceQueue(
   if (live.length === 0) return { queueExists: false };
   const rows = await sql.query(
     "SELECT count(*) AS message_count FROM selfhost_queue_messages WHERE queue_id = ?",
-    [v2QueueId(resourceUid)],
+    [v1QueueId(resourceUid)],
   );
   const count = Number(rows[0]?.message_count);
   return {

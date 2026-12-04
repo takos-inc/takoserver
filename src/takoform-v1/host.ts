@@ -384,6 +384,7 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
   const store = createTakoformV1Store({
     sql: options.sql,
     cursorKey: options.cursorKey,
+    useDbClock: clock === undefined,
     ...(options.privateInputsSealKey && { privateInputsSealKey: options.privateInputsSealKey }),
     ...(clock && { nowMs: () => clock().getTime() }),
   });

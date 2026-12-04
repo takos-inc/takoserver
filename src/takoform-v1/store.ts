@@ -162,6 +162,8 @@ export type OperationSuccess = Completion &
 export interface OperationFailure extends Completion {
   /** Timeout is terminal without target evidence only before the dispatch fence. */
   requiresUndispatched?: boolean;
+  /** Keep an unconfirmed Resource's accepted inputs available for repair. */
+  preserveUnconfirmedInputs?: boolean;
   effect: Effect;
   nextPhase: "idle" | "error";
   errorCode: string;
@@ -267,7 +269,12 @@ export interface StoreOptions {
   privateInputsSealKey?: Uint8Array;
   /** Used for a lease renewal that does not supply a progress timestamp. */
   nowMs?: () => number;
+  /** Real-clock Hosts also fence leases against SQLite/D1 time. */
+  useDbClock?: boolean;
 }
+
+const DB_NOW_MS =
+  "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
 
 function stmt(sql: string, ...params: SqlParam[]): SqlStatement {
   if (params.length > 90) throw new RangeError("Store statement exceeds the bind limit");
@@ -649,11 +656,15 @@ const inbound = `FROM tf_v1_resource_references e JOIN tf_v1_resources r ON r.ui
 export class TakoformV1Store {
   private readonly sql: Sql;
   private readonly cursorKey: Uint8Array;
-  private readonly sealKey: Promise<CryptoKey> | undefined;
+  private sealKey: Promise<CryptoKey> | undefined;
   private readonly nowMs: () => number;
+  private readonly useDbClock: boolean | undefined;
+  private readonly leaseNowSql: string;
   constructor(options: StoreOptions) {
     this.sql = options.sql;
     this.nowMs = options.nowMs ?? Date.now;
+    this.useDbClock = options.useDbClock;
+    this.leaseNowSql = options.useDbClock ? `max(?, ${DB_NOW_MS})` : "?";
     this.cursorKey = new Uint8Array(options.cursorKey);
     if (!this.cursorKey.length) throw new TypeError("Empty cursor key");
     if (options.privateInputsSealKey) {
@@ -667,6 +678,17 @@ export class TakoformV1Store {
         ["encrypt", "decrypt"],
       );
     }
+  }
+  withDefaultDbClock(useDbClock: boolean): TakoformV1Store {
+    if (!useDbClock || this.useDbClock !== undefined) return this;
+    const store = new TakoformV1Store({
+      sql: this.sql,
+      cursorKey: this.cursorKey,
+      nowMs: this.nowMs,
+      useDbClock,
+    });
+    store.sealKey = this.sealKey;
+    return store;
   }
   private async atomic<T>(plan: (tx: Mutation) => Promise<T>): Promise<T> {
     for (let attempt = 0; attempt < 12; attempt++) {
@@ -1358,9 +1380,9 @@ export class TakoformV1Store {
     )
       throw invalidRequest();
     // The candidate selection, claim and all recovery inputs share a single snapshot.
-    const candidate =
-      "SELECT id FROM tf_v1_operations WHERE status='pending' AND (lease_until_ms IS NULL OR lease_until_ms<=?) ORDER BY created_at COLLATE BINARY,id COLLATE BINARY LIMIT 1";
-    return this.atomic(async (tx) => {
+    const available = `(lease_token IS NULL OR lease_until_ms IS NULL OR lease_until_ms<=${this.leaseNowSql})`;
+    const candidate = `SELECT id FROM tf_v1_operations WHERE status='pending' AND ${available} ORDER BY created_at COLLATE BINARY,id COLLATE BINARY LIMIT 1`;
+    const claim = await this.atomic(async (tx) => {
       const op = await tx.one(`SELECT * FROM tf_v1_operations WHERE id=(${candidate})`, nowMs);
       if (!op) return null;
       const principal = str(op, "principal"),
@@ -1390,11 +1412,16 @@ export class TakoformV1Store {
       const stagedPrivateInputs = await readInputs("staged"),
         confirmedPrivateInputs = await readInputs("confirmed");
       const now = new Date(nowMs).toISOString();
+      // An expired owner may have stopped mid-pass. An explicit cooperative
+      // release already recorded the result of its last pass.
+      const uncertain = "dispatch_possible=1 AND (lease_token IS NOT NULL OR effect<>'partial')";
       tx.add(
-        `UPDATE tf_v1_operations SET lease_token=?,lease_until_ms=?,updated_at=?,reconciling=CASE WHEN dispatch_possible=1 THEN 1 ELSE reconciling END,
-        effect=CASE WHEN dispatch_possible=1 THEN 'unknown' ELSE effect END WHERE id=? AND status='pending' AND (lease_until_ms IS NULL OR lease_until_ms<=?)`,
+        `UPDATE tf_v1_operations SET lease_token=?,lease_until_ms=${this.leaseNowSql}+?,updated_at=?,
+        reconciling=CASE WHEN ${uncertain} THEN 1 ELSE reconciling END,
+        effect=CASE WHEN ${uncertain} THEN 'unknown' ELSE effect END WHERE id=? AND status='pending' AND ${available}`,
         workerLeaseToken,
-        nowMs + leaseMs,
+        nowMs,
+        leaseMs,
         now,
         id,
         nowMs,
@@ -1402,7 +1429,11 @@ export class TakoformV1Store {
       const operation = projectOperation({
         ...op,
         updated_at: now,
-        ...(op.dispatch_possible === 1 && { reconciling: 1, effect: "unknown" }),
+        ...(op.dispatch_possible === 1 &&
+          (op.lease_token !== null || op.effect !== "partial") && {
+            reconciling: 1,
+            effect: "unknown",
+          }),
       });
       return {
         principal,
@@ -1418,6 +1449,14 @@ export class TakoformV1Store {
         leaseUntilMs: nowMs + leaseMs,
       };
     });
+    if (!claim || !this.useDbClock) return claim;
+    const lease = await this.first(
+      `SELECT lease_until_ms FROM tf_v1_operations WHERE id=? AND lease_token=? AND lease_until_ms>${this.leaseNowSql}`,
+      claim.operation.id,
+      workerLeaseToken,
+      nowMs,
+    );
+    return lease && { ...claim, leaseUntilMs: num(lease, "lease_until_ms") };
   }
   /** Persist this fence before the backend receives any side-effecting request. */
   async markOperationDispatchPossible(
@@ -1429,7 +1468,7 @@ export class TakoformV1Store {
     return (
       (
         await this.sql.run(
-          `UPDATE tf_v1_operations SET dispatch_possible=1,updated_at=? WHERE id=? AND status='pending' AND lease_token=? AND lease_until_ms>?
+          `UPDATE tf_v1_operations SET dispatch_possible=1,updated_at=? WHERE id=? AND status='pending' AND lease_token=? AND lease_until_ms>${this.leaseNowSql}
            AND (?=0 OR EXISTS(SELECT 1 FROM tf_v1_private_inputs s WHERE s.operation_id=tf_v1_operations.id AND s.slot='staged'))`,
           [new Date(nowMs).toISOString(), opId, leaseToken, nowMs, Number(requireStage)],
         )
@@ -1446,10 +1485,17 @@ export class TakoformV1Store {
       errorCode?: string | null;
       errorMessage?: string | null;
       nowIso: string;
+      release?: boolean;
     },
   ) {
     const now = progress ? Date.parse(iso(progress.nowIso)) : this.nowMs();
-    if (!Number.isSafeInteger(newLeaseUntilMs) || newLeaseUntilMs <= now) return false;
+    const release = progress?.release === true;
+    if (
+      !Number.isSafeInteger(newLeaseUntilMs) ||
+      (release ? newLeaseUntilMs !== now : newLeaseUntilMs <= now)
+    )
+      return false;
+    const extendFromDbClock = this.useDbClock && !release;
     if (
       (progress?.errorCode === undefined) !== (progress?.errorMessage === undefined) ||
       (progress?.errorCode === null) !== (progress?.errorMessage === null)
@@ -1461,18 +1507,21 @@ export class TakoformV1Store {
     const effect = progress?.effect ?? (reconciling ? "unknown" : null);
     if (
       (effect === "unknown" && reconciling === false) ||
-      (effect !== "unknown" && reconciling === true)
+      (effect !== "unknown" && reconciling === true) ||
+      (release && effect !== "partial")
     )
       throw invalidRequest();
     const write = await this.sql.run(
-      `UPDATE tf_v1_operations SET lease_until_ms=?, updated_at=?,
+      `UPDATE tf_v1_operations SET lease_until_ms=${extendFromDbClock ? `${this.leaseNowSql}+?` : "?"},
+        lease_token=CASE WHEN ? THEN NULL ELSE lease_token END, updated_at=?,
         reconciling=coalesce(?,reconciling), effect=coalesce(?,effect),
         error_code=CASE WHEN ? THEN ? ELSE error_code END,
         error_message=CASE WHEN ? THEN ? ELSE error_message END
-       WHERE id=? AND lease_token=? AND status='pending' AND lease_until_ms>?
+       WHERE id=? AND lease_token=? AND status='pending' AND lease_until_ms>${this.leaseNowSql}
          AND (? OR effect<>'unknown')`,
       [
-        newLeaseUntilMs,
+        ...(extendFromDbClock ? [now, newLeaseUntilMs - now] : [newLeaseUntilMs]),
+        Number(release),
         new Date(now).toISOString(),
         reconciling === undefined ? null : Number(reconciling),
         effect,
@@ -1502,7 +1551,7 @@ export class TakoformV1Store {
       until = p.nowMs + p.replayWindowMs;
     return this.atomic(async (tx) => {
       const op = await tx.one(
-        "SELECT * FROM tf_v1_operations WHERE id=? AND status='pending' AND lease_token=? AND lease_until_ms>?",
+        `SELECT * FROM tf_v1_operations WHERE id=? AND status='pending' AND lease_token=? AND lease_until_ms>${this.leaseNowSql}`,
         p.opId,
         p.leaseToken,
         p.nowMs,
@@ -1513,7 +1562,7 @@ export class TakoformV1Store {
         uid = str(op, "resource_uid"),
         action = str(op, "action");
       const ownerRow = await tx.one(
-        `SELECT 1 AS owned FROM tf_v1_resources WHERE principal=? AND uid=? AND busy_operation=? AND generation=? AND deleted_at IS NULL`,
+        `SELECT confirmed_generation FROM tf_v1_resources WHERE principal=? AND uid=? AND busy_operation=? AND generation=? AND deleted_at IS NULL`,
         principal,
         uid,
         p.opId,
@@ -1651,17 +1700,21 @@ export class TakoformV1Store {
             principal,
             uid,
           );
-          tx.add(
-            `INSERT INTO tf_v1_private_inputs (resource_uid,principal,slot,operation_id,sealed_json,updated_at)
-            SELECT resource_uid,principal,'confirmed',NULL,sealed_json,? FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND operation_id=? AND slot='staged'
-            ON CONFLICT(resource_uid,slot) DO UPDATE SET sealed_json=excluded.sealed_json,updated_at=excluded.updated_at`,
-            now,
-            principal,
-            uid,
-            p.opId,
-          );
         }
       }
+      if (
+        (success && action !== "delete") ||
+        (failure?.preserveUnconfirmedInputs && ownerRow.confirmed_generation === null)
+      )
+        tx.add(
+          `INSERT INTO tf_v1_private_inputs (resource_uid,principal,slot,operation_id,sealed_json,updated_at)
+          SELECT resource_uid,principal,'confirmed',NULL,sealed_json,? FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND operation_id=? AND slot='staged'
+          ON CONFLICT(resource_uid,slot) DO UPDATE SET sealed_json=excluded.sealed_json,updated_at=excluded.updated_at`,
+          now,
+          principal,
+          uid,
+          p.opId,
+        );
       tx.add(
         "DELETE FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot='staged'",
         principal,

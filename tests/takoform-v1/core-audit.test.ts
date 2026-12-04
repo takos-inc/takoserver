@@ -181,6 +181,84 @@ test("an active backend keeps its SQL claim while a bounded read crosses the fir
   expect(await core.runNext()).toMatchObject({ status: "succeeded" });
 });
 
+test("a drain pumps cooperative passes with one token and releases the claim at its budget", async () => {
+  using db = new Database(":memory:");
+  const { make, sql } = await fixture(db);
+  const tokens: unknown[] = [];
+  const claim = async (id: string) =>
+    (
+      await sql.query(
+        "SELECT lease_token,lease_until_ms,dispatch_possible,reconciling,effect FROM tf_v1_operations WHERE id=?",
+        [id],
+      )
+    )[0];
+  const backend = createSimulatedEdgeBackend({
+    async onCreate(ctx, apply) {
+      tokens.push((await claim(ctx.operation.id))?.lease_token);
+      await apply();
+      return { status: "pending", effect: "partial" };
+    },
+    async onReconcile(ctx, read) {
+      tokens.push((await claim(ctx.operation.id))?.lease_token);
+      return tokens.length === 17 ? read() : { status: "pending", effect: "partial" };
+    },
+  });
+  const core = make({ backend });
+  const { operation } = await core.createResource(
+    owner,
+    { form: forms.EdgeKVNamespace, name: "cooperative", spec: {} },
+    key(),
+  );
+  expect(await core.drainPendingOperations()).toBe(1);
+  expect(tokens).toHaveLength(16);
+  expect(tokens[0]).toEqual(expect.any(String));
+  expect(new Set(tokens).size).toBe(1);
+  expect(await claim(operation.id)).toEqual({
+    lease_token: null,
+    lease_until_ms: Date.parse(operation.createdAt),
+    dispatch_possible: 1,
+    reconciling: 0,
+    effect: "partial",
+  });
+  expect(await core.drainPendingOperations()).toBe(1);
+  expect(tokens).toHaveLength(17);
+  expect(tokens[16]).toEqual(expect.any(String));
+  expect(tokens[16]).not.toBe(tokens[0]);
+  expect(await core.getOperation(owner, operation.id)).toMatchObject({ status: "succeeded" });
+});
+
+test("unknown after cooperative progress keeps the full lease backoff", async () => {
+  using db = new Database(":memory:");
+  const { make, sql, advance } = await fixture(db);
+  const core = make({
+    backend: createSimulatedEdgeBackend({
+      onCreate: () => ({ status: "pending", effect: "partial" }),
+      onReconcile: () => {
+        advance(25);
+        return { status: "pending", effect: "unknown" };
+      },
+    }),
+  });
+  const { operation } = await core.createResource(
+    owner,
+    { form: forms.EdgeKVNamespace, name: "cooperative-unknown", spec: {} },
+    key(),
+  );
+  expect(await core.runNext()).toMatchObject({
+    status: "pending",
+    effect: "unknown",
+    reconciling: true,
+  });
+  expect(
+    await sql.query("SELECT lease_token,lease_until_ms FROM tf_v1_operations WHERE id=?", [
+      operation.id,
+    ]),
+  ).toEqual([
+    { lease_token: expect.any(String), lease_until_ms: Date.parse(operation.createdAt) + 125 },
+  ]);
+  expect(await core.runNext()).toBeNull();
+});
+
 test("Container subset inheritance stages only declared values and keeps omitted fingerprints distinct", async () => {
   using db = new Database(":memory:");
   const { make, store, sql } = await fixture(db);

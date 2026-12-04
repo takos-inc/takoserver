@@ -28,21 +28,25 @@ export interface ObjectBucketIdentity {
   readonly resourceUid: string;
 }
 
+export type ObjectBucketPresence = "ready" | "absent" | "conflict" | "unknown";
+
+interface ObjectBucketOperationInput {
+  readonly identity: ObjectBucketIdentity;
+  readonly operationId: string;
+  readonly generation?: number;
+  readonly leaseToken?: string;
+  readonly backendId?: string;
+}
+
 /** Narrow Form-to-store port; the provider implementation is injected by composition. */
 export interface ObjectBucketStore {
-  create(input: {
-    readonly identity: ObjectBucketIdentity;
-    readonly operationId: string;
-  }): Promise<"ready" | "absent" | "conflict" | "unknown">;
-  reconcileCreate(input: {
-    readonly identity: ObjectBucketIdentity;
-    readonly operationId: string;
-  }): Promise<"ready" | "absent" | "conflict" | "unknown">;
-  observe(identity: ObjectBucketIdentity): Promise<"ready" | "absent" | "conflict" | "unknown">;
-  delete(input: {
-    readonly identity: ObjectBucketIdentity;
-    readonly operationId: string;
-  }): Promise<"deleted" | "conflict" | "unknown">;
+  create(input: ObjectBucketOperationInput): Promise<ObjectBucketPresence>;
+  reconcileCreate(input: ObjectBucketOperationInput): Promise<ObjectBucketPresence>;
+  observe(identity: ObjectBucketIdentity): Promise<ObjectBucketPresence>;
+  delete(input: ObjectBucketOperationInput): Promise<"deleted" | "conflict" | "unknown">;
+  readonly inspectUpdate?: (
+    input: Required<ObjectBucketOperationInput>,
+  ) => Promise<ObjectBucketPresence>;
 }
 
 const COMPLETE_OBSERVATION = Object.freeze({
@@ -98,59 +102,34 @@ export function createObjectBucketForm(options: {
     Object.hasOwn(options, "backendId"),
   );
 
-  const execute = async (input: V2Execution): Promise<V2BackendResult> => {
+  const run = async (input: V2Execution, reconciling: boolean): Promise<V2BackendResult> => {
+    const operation = {
+      identity: identity(input, targetKey),
+      operationId: input.operationId,
+      generation: input.generation,
+      leaseToken: input.leaseToken,
+      backendId: input.backendId,
+    };
     try {
       if (input.action === "create") {
-        const state = await store.create({
-          identity: identity(input, targetKey),
-          operationId: input.operationId,
-        });
+        const state = reconciling
+          ? await store.reconcileCreate(operation)
+          : await store.create(operation);
         if (state === "ready") return completed(true);
+        if (reconciling && state === "absent") return noEffect("object_bucket_create_not_recorded");
         if (state === "conflict") return noEffect("object_bucket_ownership_conflict");
         return unknown("object_bucket_ownership_unavailable");
       }
       if (input.action === "update") {
-        const state = await store.observe(identity(input, targetKey));
+        const state = store.inspectUpdate
+          ? await store.inspectUpdate(operation)
+          : await store.observe(operation.identity);
         if (state === "ready") return completed(true);
         if (state === "conflict") return noEffect("object_bucket_ownership_conflict");
         if (state === "absent") return noEffect("object_bucket_unavailable");
         return unknown("object_bucket_ownership_unavailable");
       }
-      const result = await store.delete({
-        identity: identity(input, targetKey),
-        operationId: input.operationId,
-      });
-      if (result === "deleted") return completed(false);
-      if (result === "conflict") return noEffect("object_bucket_ownership_conflict");
-      return unknown("object_bucket_delete_unavailable");
-    } catch {
-      return unknown("object_bucket_backend_unavailable");
-    }
-  };
-
-  const reconcile = async (input: V2Execution): Promise<V2BackendResult> => {
-    try {
-      if (input.action === "create") {
-        const state = await store.reconcileCreate({
-          identity: identity(input, targetKey),
-          operationId: input.operationId,
-        });
-        if (state === "ready") return completed(true);
-        if (state === "absent") return noEffect("object_bucket_create_not_recorded");
-        if (state === "conflict") return noEffect("object_bucket_ownership_conflict");
-        return unknown("object_bucket_ownership_unavailable");
-      }
-      if (input.action === "update") {
-        const state = await store.observe(identity(input, targetKey));
-        if (state === "ready") return completed(true);
-        if (state === "absent") return noEffect("object_bucket_unavailable");
-        if (state === "conflict") return noEffect("object_bucket_ownership_conflict");
-        return unknown("object_bucket_ownership_unavailable");
-      }
-      const result = await store.delete({
-        identity: identity(input, targetKey),
-        operationId: input.operationId,
-      });
+      const result = await store.delete(operation);
       if (result === "deleted") return completed(false);
       if (result === "conflict") return noEffect("object_bucket_ownership_conflict");
       return unknown("object_bucket_delete_unavailable");
@@ -178,8 +157,8 @@ export function createObjectBucketForm(options: {
     backend: {
       id: backendId,
       targetKey,
-      execute,
-      reconcile,
+      execute: (input) => run(input, false),
+      reconcile: (input) => run(input, true),
     },
   };
 }

@@ -18,8 +18,10 @@ import { createSqliteSql } from "../../src/sql-sqlite.ts";
 import {
   observeV1AtLeastOnceQueue,
   V1_QUEUE_BACKEND_ID,
+  v1QueueId,
 } from "../../src/takoform-v2/forms/at-least-once-queue-backend.ts";
 import { EDGE_KV_NAMESPACE_LIMITS } from "../../src/takoform-v2/forms/edge-kv-namespace.ts";
+import type { ObjectBucketStore } from "../../src/takoform-v2/forms/object-bucket-backend.ts";
 import type { V2Backend, V2BackendResult, V2Execution } from "../../src/takoform-v2/types.ts";
 import { migratedDatabase } from "../helpers/migrated-database.ts";
 
@@ -284,7 +286,7 @@ test("v1 SQL queue refreshes live messages and resumes paged retention and delet
   const { host } = fixture;
   const created = await fixture.create("AtLeastOnceQueue", { messageRetentionSeconds: 3600 });
   const uid = created.resourceUid;
-  const queueId = v2QueueId(uid);
+  const queueId = v1QueueId(uid);
   expect(
     await sql.query("SELECT backend_id, target_key FROM tf_v1_resources WHERE uid = ?", [uid]),
   ).toEqual([{ backend_id: ledgerId(V1_QUEUE_BACKEND_ID), target_key: uid }]);
@@ -297,6 +299,7 @@ test("v1 SQL queue refreshes live messages and resumes paged retention and delet
   for (let n = 0; n < 130; n++)
     insert.run(queueId, `m-${n}`, new Uint8Array([n]), enqueued, enqueued, oldExpiry);
   insert.run("other-queue", "unrelated", new Uint8Array(), enqueued, enqueued, oldExpiry);
+  insert.run(v2QueueId(uid), "same-uid-v2", new Uint8Array(), enqueued, enqueued, oldExpiry);
 
   const update = await fixture.update(uid, { messageRetentionSeconds: 7200 }, 1);
   const count = db.prepare(
@@ -306,16 +309,9 @@ test("v1 SQL queue refreshes live messages and resumes paged retention and delet
   expect(await host.runNext()).toMatchObject({ id: update.id, status: "pending" });
   expect(count.get(queueId, oldExpiry)).toEqual({ count: 130 });
   fixture.advanceLease();
-  for (const changed of [64, 128, 130]) {
-    expect(await host.runNext()).toMatchObject({
-      id: update.id,
-      status: "pending",
-      effect: "partial",
-    });
-    expect(count.get(queueId, newExpiry)).toEqual({ count: changed });
-    fixture.advanceLease();
-  }
   expect(await host.runNext()).toMatchObject({ id: update.id, status: "succeeded" });
+  expect(count.get(queueId, newExpiry)).toEqual({ count: 130 });
+  expect(count.get(v2QueueId(uid), oldExpiry)).toEqual({ count: 1 });
   const response = await fixture.refresh(uid);
   expect(response.status).toBe(200);
   expect(((await response.json()) as Resource).observed).toEqual({
@@ -330,19 +326,15 @@ test("v1 SQL queue refreshes live messages and resumes paged retention and delet
   expect(await host.runNext()).toMatchObject({ id: deletion.id, status: "pending" });
   expect(count.get(queueId, newExpiry)).toEqual({ count: 130 });
   fixture.advanceLease();
-  for (const remaining of [66, 2, 0]) {
-    expect(await host.runNext()).toMatchObject({
-      id: deletion.id,
-      status: "pending",
-      effect: "partial",
-    });
-    expect(count.get(queueId, newExpiry)).toEqual({ count: remaining });
-    fixture.advanceLease();
-  }
   expect(await host.runNext()).toMatchObject({ id: deletion.id, status: "succeeded" });
   expect((await fixture.refresh(uid)).status).toBe(404);
-  expect(await sql.query("SELECT queue_id, expires_at_ms FROM selfhost_queue_messages")).toEqual([
+  expect(
+    await sql.query(
+      "SELECT queue_id, expires_at_ms FROM selfhost_queue_messages ORDER BY queue_id",
+    ),
+  ).toEqual([
     { queue_id: "other-queue", expires_at_ms: oldExpiry },
+    { queue_id: v2QueueId(uid), expires_at_ms: oldExpiry },
   ]);
   expect(await sql.query("SELECT 1 FROM tf_v2_operations")).toEqual([]);
 });
@@ -380,7 +372,11 @@ test("custom bucket and SQLite backend IDs reach the v1 ledger and native stores
   const sql = await initialize(db);
   const bucketBackendId = "cloudflare-data-owner";
   const sqliteBackendId = "cloudflare-sqlite-node";
-  const bucketCreates: unknown[] = [];
+  const bucketCreates: Parameters<ObjectBucketStore["create"]>[0][] = [];
+  const bucketReconciles: Parameters<ObjectBucketStore["reconcileCreate"]>[0][] = [];
+  const bucketUpdates: Parameters<NonNullable<ObjectBucketStore["inspectUpdate"]>>[0][] = [];
+  const bucketDeletes: Parameters<ObjectBucketStore["delete"]>[0][] = [];
+  let bucketObserved = 0;
   const sqliteCreates: V2Execution[] = [];
   const fixture = nativeHost({
     sql,
@@ -389,11 +385,24 @@ test("custom bucket and SQLite backend IDs reach the v1 ledger and native stores
     bucketStore: {
       async create(input) {
         bucketCreates.push(input);
+        return "unknown";
+      },
+      async reconcileCreate(input) {
+        bucketReconciles.push(input);
         return "ready";
       },
-      reconcileCreate: async () => "ready",
-      observe: async () => "ready",
-      delete: async () => "deleted",
+      async observe() {
+        bucketObserved++;
+        return "absent";
+      },
+      async inspectUpdate(input) {
+        bucketUpdates.push(input);
+        return bucketUpdates.length === 1 ? "unknown" : "absent";
+      },
+      async delete(input) {
+        bucketDeletes.push(input);
+        return "deleted";
+      },
     },
     sqliteStore: {
       targetKey,
@@ -406,7 +415,15 @@ test("custom bucket and SQLite backend IDs reach the v1 ledger and native stores
       observe: async () => "present",
     },
   });
-  const bucket = await fixture.create("ObjectBucket");
+  const { host } = fixture;
+  const { operation: bucket } = await host.core.createResource(
+    owner,
+    { form: forms.ObjectBucket, name: "bucket", spec: {} },
+    key(),
+  );
+  expect(await host.runNext()).toMatchObject({ id: bucket.id, status: "pending" });
+  fixture.advanceLease();
+  expect(await host.runNext()).toMatchObject({ id: bucket.id, status: "succeeded" });
   const sqlite = await fixture.create("SQLiteDatabase");
   for (const [operation, backendId] of [
     [bucket, bucketBackendId],
@@ -418,18 +435,65 @@ test("custom bucket and SQLite backend IDs reach the v1 ledger and native stores
       ]),
     ).toEqual([{ backend_id: ledgerId(backendId) }]);
   }
-  expect(bucketCreates).toEqual([
-    {
-      operationId: bucket.id,
-      identity: {
-        resourceUid: bucket.resourceUid,
-        principal: owner.principal,
-        space,
-        targetKey,
-        backendId: bucketBackendId,
-      },
+  const update = await fixture.update(bucket.resourceUid, {}, 1);
+  expect(await host.runNext()).toMatchObject({
+    id: update.id,
+    status: "pending",
+    effect: "unknown",
+  });
+  fixture.advanceLease();
+  expect(await host.runNext()).toMatchObject({
+    id: update.id,
+    status: "failed",
+    effect: "none",
+    error: { code: "backend_unavailable" },
+  });
+  expect(bucketObserved).toBe(0);
+  expect(await host.core.getResource(owner, bucket.resourceUid)).toMatchObject({
+    phase: "error",
+    confirmed: { generation: 1 },
+    lastError: { code: "backend_unavailable" },
+    observed: {
+      bucketExists: false,
+      maxKeyBytes: 979,
+      maxObjectBytes: 5_368_709_120,
+      maxSinglePutBytes: 314_572_800,
+      maxMultipartParts: 10_000,
+      consistency: "strong-read-after-write",
     },
-  ]);
+  });
+  expect((await fixture.refresh(bucket.resourceUid)).status).toBe(200);
+  expect(bucketObserved).toBe(1);
+  const { operation: deletion } = await host.core.deleteResource(owner, bucket.resourceUid, key(2));
+  expect(await host.runNext()).toMatchObject({ id: deletion.id, status: "succeeded" });
+  const identity = {
+    resourceUid: bucket.resourceUid,
+    principal: owner.principal,
+    space,
+    targetKey,
+    backendId: bucketBackendId,
+  };
+  for (const [operations, operation, passes] of [
+    [bucketCreates, bucket, 1],
+    [bucketReconciles, bucket, 1],
+    [bucketUpdates, update, 2],
+    [bucketDeletes, deletion, 1],
+  ] as const) {
+    expect(operations).toHaveLength(passes);
+    for (const input of operations)
+      expect(input).toEqual({
+        identity,
+        operationId: operation.id,
+        generation: operation.generation,
+        backendId: bucketBackendId,
+        leaseToken: expect.any(String),
+      });
+  }
+  const tokens = [...bucketCreates, ...bucketReconciles, ...bucketUpdates, ...bucketDeletes].map(
+    (input) => input.leaseToken,
+  );
+  expect(tokens.every(Boolean)).toBe(true);
+  expect(new Set(tokens).size).toBe(tokens.length);
   expect(sqliteCreates).toMatchObject([
     {
       operationId: sqlite.id,

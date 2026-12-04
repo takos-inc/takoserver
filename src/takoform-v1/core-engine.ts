@@ -67,6 +67,11 @@ type Authorize = (
 type Secrets = Readonly<Record<string, string>>;
 type OperationResponse = { status: 200 | 202; operation: Operation };
 type MutationResponse = OperationResponse | { status: 204 };
+const MAX_OPERATION_PASSES = 16;
+const PENDING_EXECUTION_ERROR = {
+  code: "execution_failed",
+  message: "The execution result is pending.",
+};
 export interface CoreMutationOptions {
   idempotencyKey: string;
   requestFingerprint?: RequestFingerprint;
@@ -258,7 +263,7 @@ export class TakoformV1CoreEngine {
   constructor(private readonly options: TakoformV1CoreEngineOptions) {
     const o = options;
     this.clock = o.clock ?? (() => new Date());
-    this.store = o.store;
+    this.store = o.store.withDefaultDbClock(o.clock === undefined);
     this.authorize = o.authorize;
     this.activeForms = o.forms ?? listEdgeFormDefinitions();
     this.forms = new Map([...(o.retiredForms ?? []), ...this.activeForms].map((f) => [f.form, f]));
@@ -644,7 +649,9 @@ export class TakoformV1CoreEngine {
     ) {
       const result = await this.runNextOperation();
       if (!result || (result.id === id && result.status === "pending"))
-        await new Promise<void>((resolve) => setTimeout(resolve, this.leaseMs));
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, result?.effect === "partial" ? 0 : this.leaseMs),
+        );
     }
   }
   async createResource(
@@ -1119,6 +1126,7 @@ export class TakoformV1CoreEngine {
     const claim = await this.store.claimNextPendingOperation(now, this.leaseMs, leaseToken);
     if (!claim) return null;
     const { operation, resource: stored, stagedPrivateInputs, confirmedPrivateInputs } = claim;
+    const { error: _previousError, ...operationWithoutError } = operation;
     const { resource } = stored;
     const principal = { principal: claim.principal, label: null };
     if (operation.settlement)
@@ -1168,10 +1176,11 @@ export class TakoformV1CoreEngine {
       }
     }
     let result: TakoformV1BackendResult;
+    let releaseCooperativeClaim = false;
     const dispatchTime = this.now();
     const renewalDeadline =
       timeout === undefined ? Number.POSITIVE_INFINITY : started + 1000 * timeout;
-    const expired = dispatchTime >= renewalDeadline;
+    let expired = dispatchTime >= renewalDeadline;
     if (!claim.dispatchPossible && expired) {
       result = {
         status: "failed",
@@ -1222,6 +1231,7 @@ export class TakoformV1CoreEngine {
                 operation.id,
                 leaseToken,
                 at + this.leaseMs,
+                { nowIso: new Date(at).toISOString() },
               ));
             } catch {
               renewalFailed = true;
@@ -1244,6 +1254,48 @@ export class TakoformV1CoreEngine {
                     ? {}
                     : (stagedPrivateInputs ?? confirmedPrivateInputs ?? {}),
               });
+          for (
+            let passes = 1;
+            result.status === "pending" && result.effect === "partial";
+            passes++
+          ) {
+            if (renewal) await renewal;
+            if (renewalFailed) return operation;
+            const at = this.now();
+            if (at >= renewalDeadline) break;
+            if (passes === MAX_OPERATION_PASSES) {
+              releaseCooperativeClaim = true;
+              break;
+            }
+            const nowIso = new Date(at).toISOString();
+            const error = result.error && PENDING_EXECUTION_ERROR;
+            if (
+              !(await this.store.renewOperationLease(operation.id, leaseToken, at + this.leaseMs, {
+                reconciling: false,
+                effect: "partial",
+                errorCode: error?.code ?? null,
+                errorMessage: error?.message ?? null,
+                nowIso,
+              }))
+            )
+              return operation;
+            if (renewal) await renewal;
+            if (renewalFailed) return operation;
+            expired = this.now() >= renewalDeadline;
+            if (expired) break;
+            result = await backend.reconcile({
+              ...ctx,
+              operation: {
+                ...operationWithoutError,
+                status: "pending",
+                reconciling: false,
+                effect: "partial",
+                ...(error && { error }),
+                updatedAt: nowIso,
+              },
+              timedOut: false,
+            });
+          }
         } finally {
           active = false;
           clearInterval(heartbeat);
@@ -1299,7 +1351,7 @@ export class TakoformV1CoreEngine {
           result = {
             status: "pending",
             effect: result.effect,
-            error: { code: "execution_failed", message: "The execution result is pending." },
+            error: PENDING_EXECUTION_ERROR,
           };
       } catch {
         result = {
@@ -1339,27 +1391,10 @@ export class TakoformV1CoreEngine {
         output: result.output,
       });
     } else if (result.status === "failed") {
-      if (
-        !resource.confirmed &&
-        staged &&
-        result.error.code !== "private_inputs_expired" &&
-        finishMs < expiresAt
-      ) {
-        // The store discards the staged slot on failure. An unconfirmed Resource
-        // still needs its last accepted secret set on a repair PUT without replacements.
-        // Copy only ciphertext from the lease owner; never change confirmed Resource state.
-        await this.options.sql.run(
-          `INSERT INTO tf_v1_private_inputs(resource_uid,principal,slot,operation_id,sealed_json,updated_at)
-          SELECT i.resource_uid,i.principal,'confirmed',NULL,i.sealed_json,? FROM tf_v1_private_inputs i
-          JOIN tf_v1_operations o ON o.id=i.operation_id AND o.principal=i.principal
-          JOIN tf_v1_resources r ON r.uid=i.resource_uid AND r.busy_operation=o.id AND r.confirmed_generation IS NULL
-          WHERE i.slot='staged' AND o.id=? AND o.status='pending' AND o.lease_token=? AND o.lease_until_ms>?
-          ON CONFLICT(resource_uid,slot) DO UPDATE SET sealed_json=excluded.sealed_json,updated_at=excluded.updated_at`,
-          [nowIso, operation.id, leaseToken, finishMs],
-        );
-      }
       terminal = await this.store.settleOperationFailed({
         ...common,
+        preserveUnconfirmedInputs:
+          Boolean(staged) && result.error.code !== "private_inputs_expired" && finishMs < expiresAt,
         requiresUndispatched:
           !claim.dispatchPossible &&
           (result.error.code === "operation_timeout" ||
@@ -1372,13 +1407,21 @@ export class TakoformV1CoreEngine {
         ...(result.output !== undefined && { output: result.output }),
       });
     } else {
-      await this.store.renewOperationLease(operation.id, leaseToken, finishMs + this.leaseMs, {
-        reconciling: result.effect === "unknown",
-        effect: result.effect,
-        errorCode: result.error?.code ?? null,
-        errorMessage: result.error?.message ?? null,
-        nowIso,
-      });
+      const release =
+        releaseCooperativeClaim && result.effect === "partial" && finishMs < renewalDeadline;
+      await this.store.renewOperationLease(
+        operation.id,
+        leaseToken,
+        finishMs + (release ? 0 : this.leaseMs),
+        {
+          reconciling: result.effect === "unknown",
+          effect: result.effect,
+          errorCode: result.error?.code ?? null,
+          errorMessage: result.error?.message ?? null,
+          nowIso,
+          release,
+        },
+      );
     }
     if (terminal)
       await this.options.settlement?.afterOperationSettled(principal, claim.billing?.allowanceId);
@@ -1392,7 +1435,14 @@ export class TakoformV1CoreEngine {
   async drainPendingOperations(limit = 100): Promise<number> {
     if (!positive(limit)) throw invalidRequest();
     let count = 0;
-    while (count < limit && (await this.runNextOperation())) count++;
+    while (count < limit) {
+      const operation = await this.runNextOperation();
+      if (!operation) break;
+      count++;
+      // A cooperative release is eligible for the next wake. Claiming it
+      // again here would spend another pass budget in this same drain.
+      if (operation.status === "pending" && operation.effect === "partial") break;
+    }
     return count;
   }
   private requireLogin() {

@@ -391,6 +391,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
       throw new TypeError("ObjectBucket requires a lifecycle store with live observation");
     const bucketIdentity = (input: ObjectBucketIdentity): ObjectBucketIdentity =>
       options.bucketBackendId === undefined ? input : { ...input, backendId: bucketBackendId };
+    const inspectUpdate = bucketStore.inspectUpdate?.bind(bucketStore);
     const backend = createObjectBucketForm({
       store: {
         create: (input) =>
@@ -398,19 +399,48 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
         reconcileCreate: (input) =>
           bucketStore.reconcileCreate({ ...input, identity: bucketIdentity(input.identity) }),
         observe: (input) => bucketStore.observe(bucketIdentity(input)),
+        ...(inspectUpdate && {
+          inspectUpdate: (input) =>
+            inspectUpdate({ ...input, identity: bucketIdentity(input.identity) }),
+        }),
         delete: (input) =>
           bucketStore.delete({ ...input, identity: bucketIdentity(input.identity) }),
       },
       targetKey,
       backendId: bucketBackendId,
     }).backend;
-    register("ObjectBucket", versionedBackend("ObjectBucket", backend), async (context) =>
-      snapshot({
-        bucketExists: exists(
-          await bucketStore.observe(bucketIdentity(identity(context, targetKey))),
-        ),
-        ...OBJECT_BUCKET_LIMITS,
+    const invoke = async (
+      method: "execute" | "reconcile",
+      input: V2Execution,
+    ): Promise<V2BackendResult> => {
+      const result = await backend[method](input);
+      if (
+        input.action === "update" &&
+        result.kind === "no_effect" &&
+        result.code === "object_bucket_unavailable"
+      )
+        return {
+          kind: "no_effect",
+          code: "backend_unavailable",
+          message: "Previously confirmed storage is absent.",
+          observed: { bucketExists: false, ...OBJECT_BUCKET_LIMITS },
+        };
+      return result;
+    };
+    register(
+      "ObjectBucket",
+      versionedBackend("ObjectBucket", {
+        ...backend,
+        execute: (input) => invoke("execute", input),
+        reconcile: (input) => invoke("reconcile", input),
       }),
+      async (context) =>
+        snapshot({
+          bucketExists: exists(
+            await bucketStore.observe(bucketIdentity(identity(context, targetKey))),
+          ),
+          ...OBJECT_BUCKET_LIMITS,
+        }),
     );
   }
   if (sqliteStore) {

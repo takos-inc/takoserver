@@ -1,7 +1,13 @@
 /** Worker-compatible Takoform v1 HTTP ingress. All business decisions remain in the engines. */
-import type { JsonObject, JsonValue } from "../ports.ts";
+import { type JsonObject, type JsonValue, SqlError } from "../ports.ts";
 import type { TakoformV1CoreEngine } from "./core-engine.ts";
-import { invalidRequest, notFound, problemResponse, TakoformV1Error } from "./problem.ts";
+import {
+  invalidRequest,
+  notFound,
+  problemResponse,
+  TakoformV1Error,
+  temporarilyUnavailable,
+} from "./problem.ts";
 import type { TakoformV1SettlementEngine } from "./settlement-engine.ts";
 import type { RequestFingerprint } from "./store.ts";
 import type { PrincipalInfo, TakoformV1PrincipalAuth } from "./types.ts";
@@ -691,7 +697,11 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
         return cors(headOnly ? head(response) : response, origin, allowed);
       } catch (error) {
         const known =
-          error instanceof TakoformV1Error ? error : about(500, "Internal Server Error");
+          error instanceof TakoformV1Error
+            ? error
+            : error instanceof SqlError && error.code === "unavailable"
+              ? temporarilyUnavailable()
+              : about(500, "Internal Server Error");
         const response = problemResponse(known, { headOnly });
         if (known.status === 503 && !response.headers.has("Retry-After"))
           response.headers.set("Retry-After", "1");
