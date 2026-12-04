@@ -1,0 +1,1235 @@
+/** Host-owned Payment Method adapters for the Settlement Profile. */
+import type { HoldReceipt, OrgBilling } from "../org-billing.ts";
+import type { JsonObject } from "../ports.ts";
+import { formatDecimalAmount, parseAllowanceAmount } from "./money.ts";
+import type {
+  Allowance,
+  CreateAllowanceRequest,
+  FundAllowanceRequest,
+  NextAction,
+  PaymentMethodSupport,
+  PrincipalInfo,
+  TakoformV1PaymentAttemptContext,
+  TakoformV1PaymentRailAdapter,
+  TakoformV1PaymentRailResult,
+} from "./types.ts";
+import { isSafeBrowserUrl } from "./validation.ts";
+
+const USD_MICRO_SCALE = 100n;
+const USD_CENT_SCALE = 1_000_000n;
+const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
+const MAX_SAFE_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
+const WALLET_MAX_AMOUNT = formatDecimalAmount(MAX_SAFE_MICROS * USD_MICRO_SCALE);
+const STRIPE_MAX_AMOUNT = formatDecimalAmount(MAX_SAFE_CENTS * USD_CENT_SCALE);
+const ALLOWANCE_MAX_AMOUNT = "999999999999999999.99999999";
+
+export const TAKOFORM_V1_PAYMENT_METHODS = Object.freeze({
+  orgWallet: "https://takoserver.com/payment-methods/org-wallet/1.0.0",
+  stripeCheckout: "https://takoserver.com/payment-methods/stripe-checkout/1.0.0",
+} as const);
+
+/** Operator condition: finite org-wallet holds must outlive the window plus drain margin; standing windows need escrow or a non-expiring hold. */
+export const ORG_WALLET_HOLD_TTL_PRECONDITION =
+  "A finite organization-wallet hold must outlive the funding window and settlement drain margin; standing funding requires prepaid escrow or a genuinely non-expiring hold. Expired holds never confirm funding.";
+
+export interface PaymentRailJournal {
+  /** A strong read after write from durable storage. */
+  read(key: string): Promise<JsonObject | null>;
+  /** Durable per-key replacement; callers must preserve their own idempotency keys. */
+  write(key: string, value: JsonObject): Promise<void>;
+  /** Enumerates a bounded namespace prefix so close can settle all top-ups. */
+  list(prefix: string): Promise<readonly { readonly key: string; readonly value: JsonObject }[]>;
+}
+
+export interface OrgWalletRailDependencies {
+  readonly billing: Pick<OrgBilling, "hold" | "readHold" | "capture" | "release">;
+  /** Maps an authenticated Host Principal to its existing billing organization. */
+  readonly organizationId: (principal: PrincipalInfo) => string | Promise<string>;
+  readonly journal: PaymentRailJournal;
+  /** Current org-wallet tariff revision required by the existing hold contract. */
+  readonly pricingRevision: string;
+  /** Required drain/reconciliation margin beyond a finite funding window. */
+  readonly settlementBufferSeconds?: number;
+  /** Durable prepaid escrow for allowances that outlive the org-wallet hold TTL. */
+  readonly credit?: (input: {
+    readonly organizationId: string;
+    readonly amountMicros: number;
+    readonly idempotencyKey: string;
+  }) => Promise<void>;
+}
+
+export interface StripeCheckoutSession {
+  readonly id: string;
+  readonly url: string;
+}
+
+export type StripeCheckoutSessionStatus =
+  | { readonly status: "pending"; readonly url?: string }
+  | {
+      readonly status: "paid";
+      readonly receiptUrl?: string | null;
+      readonly amountCents?: number;
+      readonly currency?: string;
+      readonly organizationId?: string;
+      readonly allowanceId?: string;
+      readonly attemptId?: string;
+    }
+  | { readonly status: "failed"; readonly detail?: string }
+  | { readonly status: "expired" | "cancelled"; readonly detail?: string };
+
+export interface StripeCheckoutClient {
+  createCheckoutSession(input: {
+    readonly organizationId: string;
+    readonly amountCents: number;
+    readonly currency: string;
+    readonly idempotencyKey: string;
+    readonly successUrl: string;
+    readonly cancelUrl: string;
+    readonly metadata: Readonly<Record<string, string>>;
+  }): Promise<StripeCheckoutSession>;
+  /** `paid` is an authoritative status for the created session's amount, currency, and owner. */
+  getCheckoutSessionStatus(sessionRef: string): Promise<StripeCheckoutSessionStatus>;
+}
+
+export interface StripeCreditInput {
+  readonly organizationId: string;
+  /** Exact USD amount with no more than six fractional digits. */
+  readonly amount: string;
+  readonly idempotencyKey: string;
+}
+
+export interface StripeCheckoutRailDependencies {
+  readonly stripe: StripeCheckoutClient;
+  readonly journal: PaymentRailJournal;
+  readonly organizationId: (principal: PrincipalInfo) => string | Promise<string>;
+  readonly credit: (input: StripeCreditInput) => Promise<void>;
+  readonly successUrl: string;
+  readonly cancelUrl: string;
+}
+
+const ORG_WALLET_SUPPORT: PaymentMethodSupport = Object.freeze({
+  method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+  label: "Organization wallet",
+  asset: "USD",
+  billingModel: "prepaid",
+  minAmount: "0.000001",
+  maxAmount: WALLET_MAX_AMOUNT,
+  supportsStanding: true,
+  maxWindowSeconds: null,
+  supportsTopUp: true,
+  refundPolicy: "credit_only",
+  autonomous: true,
+  challengeRequired: false,
+});
+
+const STRIPE_CHECKOUT_SUPPORT: PaymentMethodSupport = Object.freeze({
+  method: TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout,
+  label: "Card checkout",
+  asset: "USD",
+  billingModel: "prepaid",
+  minAmount: "0.01",
+  maxAmount: STRIPE_MAX_AMOUNT,
+  supportsStanding: true,
+  maxWindowSeconds: null,
+  supportsTopUp: true,
+  refundPolicy: "credit_only",
+  autonomous: false,
+  challengeRequired: false,
+});
+
+const INVOICE_SUPPORT: PaymentMethodSupport = Object.freeze({
+  method: "https://takoserver.com/payment-methods/invoice/1.0.0",
+  label: "Invoice",
+  asset: "USD",
+  billingModel: "postpaid",
+  minAmount: "0",
+  maxAmount: ALLOWANCE_MAX_AMOUNT,
+  supportsStanding: true,
+  maxWindowSeconds: null,
+  supportsTopUp: false,
+  refundPolicy: "none",
+  autonomous: true,
+});
+
+class PaymentInputError extends RangeError {}
+
+function assertUsdAmount(
+  value: string,
+  fractionalUnits: bigint,
+  max: bigint,
+  label: string,
+): bigint {
+  let scaled: bigint;
+  try {
+    scaled = parseAllowanceAmount(value);
+  } catch {
+    throw new PaymentInputError(`${label} must be a valid Allowance DecimalAmount`);
+  }
+  if (scaled % fractionalUnits !== 0n)
+    throw new PaymentInputError(
+      fractionalUnits === USD_MICRO_SCALE
+        ? "USD wallet amounts must be exact whole micros."
+        : "USD checkout amounts must be exact whole cents.",
+    );
+  if (scaled > max) {
+    throw new PaymentInputError(`${label} is outside the Payment Method amount range`);
+  }
+  return scaled;
+}
+
+function toMicros(amount: string): number {
+  const scaled = assertUsdAmount(
+    amount,
+    USD_MICRO_SCALE,
+    MAX_SAFE_MICROS * USD_MICRO_SCALE,
+    "USD amount",
+  );
+  return Number(scaled / USD_MICRO_SCALE);
+}
+
+function toCents(amount: string): number {
+  const scaled = assertUsdAmount(
+    amount,
+    USD_CENT_SCALE,
+    MAX_SAFE_CENTS * USD_CENT_SCALE,
+    "USD amount",
+  );
+  if (scaled === 0n) throw new PaymentInputError("Stripe checkout amount must be positive");
+  return Number(scaled / USD_CENT_SCALE);
+}
+
+function safeKey(value: string): string {
+  return encodeURIComponent(value);
+}
+
+function journalKey(kind: string, org: string, allowanceId: string, attemptId: string): string {
+  return `takoform-v1/payment/${kind}/${safeKey(org)}/${safeKey(allowanceId)}/${safeKey(attemptId)}`;
+}
+
+function paymentFailure(detail: unknown): TakoformV1PaymentRailResult {
+  return {
+    status: "failed",
+    detail:
+      detail instanceof PaymentInputError
+        ? detail.message
+        : typeof detail === "string"
+          ? detail
+          : "Payment rail operation failed",
+  };
+}
+
+// A transport or journal failure can occur after an external debit succeeded.
+function attemptError(error: unknown): TakoformV1PaymentRailResult {
+  return error instanceof PaymentInputError
+    ? paymentFailure(error)
+    : { status: "pending", nextAction: null };
+}
+
+function nextAction(url: string): NextAction {
+  if (!isSafeBrowserUrl(url)) throw new UnsafePaymentUrlError();
+  return { kind: "redirect", url, instructions: "Complete checkout to fund this Allowance." };
+}
+
+class UnsafePaymentUrlError extends Error {
+  constructor() {
+    super("Payment rail returned an unsafe browser URL");
+    this.name = "UnsafePaymentUrlError";
+  }
+}
+
+function amountForOpen(request: CreateAllowanceRequest): string {
+  if (request.asset !== "USD") throw new PaymentInputError("Payment Method supports USD only");
+  return request.maxAmount;
+}
+
+function amountForFund(request: FundAllowanceRequest): string {
+  if (request.addAmount === undefined || request.addAmount === "0") {
+    throw new PaymentInputError("This Payment Method requires a positive addAmount");
+  }
+  return request.addAmount;
+}
+
+function attemptRecordKey(
+  kind: string,
+  org: string,
+  allowanceId: string,
+  attemptId: string,
+): string {
+  return journalKey(kind, org, allowanceId, attemptId);
+}
+
+function asRecord(value: JsonObject | null): Record<string, unknown> | null {
+  return value ? { ...value } : null;
+}
+
+function jsonRecord(value: Record<string, unknown>): JsonObject {
+  return JSON.parse(JSON.stringify(value)) as JsonObject;
+}
+
+async function digestHex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function holdReference(
+  kind: string,
+  org: string,
+  allowanceId: string,
+  attemptId: string,
+): Promise<string> {
+  return `tf1-${(await digestHex(`${kind}\u0000${org}\u0000${allowanceId}\u0000${attemptId}`)).slice(0, 64)}`;
+}
+
+function assertJournalRecord(record: Record<string, unknown>, kind: string, amount: string): void {
+  if (record.kind !== kind || record.amount !== amount)
+    throw new PaymentInputError("Payment attempt identity conflict");
+}
+
+/** Synchronous prepaid organization-wallet rail backed by durable org-wallet holds. */
+export function createOrgWalletPaymentRailAdapter(
+  deps: OrgWalletRailDependencies,
+): TakoformV1PaymentRailAdapter {
+  if (
+    deps.settlementBufferSeconds !== undefined &&
+    (!Number.isSafeInteger(deps.settlementBufferSeconds) || deps.settlementBufferSeconds < 0)
+  )
+    throw new RangeError("Wallet settlementBufferSeconds must be a nonnegative integer.");
+  const orgFor = async (context: TakoformV1PaymentAttemptContext) => {
+    const org = await deps.organizationId(context.principal);
+    if (!org) throw new PaymentInputError("Organization billing identity is required");
+    return org;
+  };
+
+  async function completeFunding(
+    record: Record<string, unknown>,
+    receipt: HoldReceipt,
+    requiredWindowSeconds: number | null,
+    key: string,
+  ): Promise<TakoformV1PaymentRailResult> {
+    const org = String(record.org);
+    const allowanceId = String(record.allowanceId);
+    const amount = String(record.amount);
+    const attemptId = String(record.attemptId);
+    const micros = toMicros(amount);
+    const mode = record.mode === "escrow" ? "escrow" : "hold";
+    if (receipt.status === "expired" || receipt.status === "released")
+      return paymentFailure(`Organization wallet hold is ${receipt.status}`);
+    if (mode === "hold" && receipt.expiresAt !== null) {
+      const expires = Date.parse(receipt.expiresAt);
+      const requiredUntil = typeof record.requiredUntil === "number" ? record.requiredUntil : null;
+      if (
+        !Number.isFinite(expires) ||
+        expires <= Date.now() ||
+        requiredWindowSeconds === null ||
+        requiredUntil === null ||
+        expires < requiredUntil
+      ) {
+        try {
+          await deps.billing.release(org, String(record.reference));
+        } catch {
+          return { status: "pending", nextAction: null };
+        }
+        await deps.journal.write(
+          key,
+          jsonRecord({
+            ...record,
+            mode,
+            receiptStatus: "released",
+            terminalDetail: ORG_WALLET_HOLD_TTL_PRECONDITION,
+          }),
+        );
+        return paymentFailure(ORG_WALLET_HOLD_TTL_PRECONDITION);
+      }
+    }
+    if (mode === "escrow" && receipt.status === "live") {
+      try {
+        receipt = await deps.billing.capture({
+          organizationId: org,
+          reference: String(record.reference),
+          amountMicros: micros,
+          actualMicros: String(micros),
+          measurementFingerprint: await digestHex(
+            `prepaid\u0000${allowanceId}\u0000${attemptId}\u0000${micros}`,
+          ),
+        });
+      } catch {
+        try {
+          receipt = await deps.billing.readHold(org, String(record.reference));
+          if (receipt.status === "live") return { status: "pending", nextAction: null };
+        } catch {
+          return { status: "pending", nextAction: null };
+        }
+      }
+    }
+    const funded =
+      mode === "escrow"
+        ? receipt.status === "captured" && receipt.capturedMicros === micros
+        : receipt.status === "live";
+    await deps.journal.write(key, jsonRecord({ ...record, mode, receiptStatus: receipt.status }));
+    return funded
+      ? { status: "confirmed", receiptUrl: null }
+      : paymentFailure(`Organization wallet hold is ${receipt.status}`);
+  }
+
+  async function reserve(
+    context: TakoformV1PaymentAttemptContext,
+    allowanceId: string,
+    amount: string,
+    kind: "open" | "fund",
+    requiredWindowSeconds: number | null,
+  ): Promise<TakoformV1PaymentRailResult> {
+    const org = await orgFor(context);
+    const micros = toMicros(amount);
+    const key = attemptRecordKey("org-wallet", org, allowanceId, context.attemptId);
+    const existing = asRecord(await deps.journal.read(key));
+    if (existing) assertJournalRecord(existing, kind, amount);
+    if (typeof existing?.terminalDetail === "string")
+      return paymentFailure(existing.terminalDetail);
+    if (micros === 0) return paymentFailure("Wallet funding must be at least one USD micro.");
+    if (existing && existing.requiredWindowSeconds !== requiredWindowSeconds)
+      return paymentFailure("Payment attempt window does not match its durable intent");
+    const reference =
+      existing && typeof existing.reference === "string"
+        ? existing.reference
+        : await holdReference(kind, org, allowanceId, context.attemptId);
+    // Retain the original deadline across retries; re-reading a live hold does
+    // not start a new Allowance window or extend its drain margin.
+    const requiredUntil = existing
+      ? existing.requiredUntil
+      : requiredWindowSeconds === null || deps.settlementBufferSeconds === undefined
+        ? null
+        : Date.now() + (requiredWindowSeconds + deps.settlementBufferSeconds) * 1000;
+    const record: Record<string, unknown> = {
+      ...existing,
+      kind,
+      amount,
+      org,
+      allowanceId,
+      attemptId: context.attemptId,
+      idempotencyKey: context.idempotencyKey,
+      reference,
+      mode: existing?.mode ?? (deps.credit ? "escrow" : "hold"),
+      requiredWindowSeconds,
+      requiredUntil,
+      pricingRevision: existing?.pricingRevision ?? deps.pricingRevision,
+    };
+    await deps.journal.write(key, jsonRecord(record));
+    try {
+      const receipt = await deps.billing.hold({
+        organizationId: org,
+        reference,
+        amountMicros: micros,
+        pricingRevision: String(record.pricingRevision),
+        measurementFingerprint: reference,
+      });
+      return completeFunding(record, receipt, requiredWindowSeconds, key);
+    } catch (error) {
+      const status =
+        error !== null && typeof error === "object" && "status" in error
+          ? Number(error.status)
+          : null;
+      if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        const terminalDetail =
+          status === 402
+            ? "Organization wallet has insufficient funds"
+            : "Organization wallet funding was declined";
+        await deps.journal.write(key, jsonRecord({ ...record, terminalDetail }));
+        return paymentFailure(terminalDetail);
+      }
+      try {
+        const receipt = await deps.billing.readHold(org, reference);
+        return await completeFunding(record, receipt, requiredWindowSeconds, key);
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+    }
+  }
+
+  async function settleClose(
+    context: TakoformV1PaymentAttemptContext,
+    allowance: Allowance,
+  ): Promise<TakoformV1PaymentRailResult> {
+    const org = await orgFor(context);
+    const prefix = `takoform-v1/payment/org-wallet/${safeKey(org)}/${safeKey(allowance.id)}/`;
+    const rows = await deps.journal.list(prefix);
+    const closeKey = attemptRecordKey("org-wallet-close", org, allowance.id, context.attemptId);
+    const priorClose = asRecord(await deps.journal.read(closeKey));
+    // The caller closes only after metering drains and freezes final chargedAmount.
+    const targetMicros = toMicros(allowance.chargedAmount);
+    if (priorClose && priorClose.targetMicros !== targetMicros)
+      return paymentFailure("Close attempt does not match its durable settlement amount");
+    if (priorClose?.status === "confirmed") return { status: "confirmed", receiptUrl: null };
+    if (!priorClose) {
+      await deps.journal.write(
+        closeKey,
+        jsonRecord({
+          kind: "close",
+          org,
+          allowanceId: allowance.id,
+          attemptId: context.attemptId,
+          idempotencyKey: context.idempotencyKey,
+          targetMicros,
+          status: "settling",
+        }),
+      );
+    }
+    // First account for previously debited deposits. Determine the rest of
+    // the charge from live holds in stable order, even after a lost capture ACK.
+    const holds: HoldReceipt[] = [];
+    let deposits = 0n;
+    for (const { value } of [...rows].sort((a, b) =>
+      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+    )) {
+      const record = asRecord(value);
+      if (!record || record.terminalDetail || (record.kind !== "open" && record.kind !== "fund"))
+        continue;
+      if (typeof record.reference !== "string") return { status: "pending", nextAction: null };
+      let receipt: HoldReceipt;
+      try {
+        receipt = await deps.billing.readHold(org, record.reference);
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+      if (record.mode === "escrow") {
+        if (receipt.status === "live") return { status: "pending", nextAction: null };
+        if (receipt.status === "captured") deposits += BigInt(receipt.capturedMicros);
+      } else holds.push(receipt);
+    }
+    const target = BigInt(targetMicros);
+    let remaining = target > deposits ? target - deposits : 0n;
+    for (let receipt of holds) {
+      const reference = receipt.reference;
+      if (receipt.status === "live") {
+        const captureMicros = Number(
+          remaining < BigInt(receipt.amountMicros) ? remaining : BigInt(receipt.amountMicros),
+        );
+        try {
+          receipt =
+            captureMicros === 0
+              ? await deps.billing.release(org, reference)
+              : await deps.billing.capture({
+                  organizationId: org,
+                  reference: reference,
+                  amountMicros: captureMicros,
+                  actualMicros: String(captureMicros),
+                  measurementFingerprint: await digestHex(
+                    `close\u0000${allowance.id}\u0000${context.attemptId}\u0000${captureMicros}`,
+                  ),
+                });
+        } catch {
+          try {
+            receipt = await deps.billing.readHold(org, reference);
+            if (receipt.status === "live") return { status: "pending", nextAction: null };
+          } catch {
+            return { status: "pending", nextAction: null };
+          }
+        }
+      }
+
+      const captured = BigInt(receipt.capturedMicros);
+      if (captured > remaining)
+        return paymentFailure("Captured wallet usage exceeds the frozen close amount.");
+      remaining -= captured;
+    }
+    if (remaining > 0n)
+      return paymentFailure("Organization wallet holds do not cover the billed amount");
+    if (deposits > target) {
+      const credit = Number(deposits - target);
+      if (!Number.isSafeInteger(credit))
+        return paymentFailure("Wallet credit exceeds exact USD micros range.");
+      if (!deps.credit) return { status: "pending", nextAction: null };
+      try {
+        await deps.credit({
+          organizationId: org,
+          amountMicros: credit,
+          idempotencyKey: await holdReference("escrow-close", org, allowance.id, "credit"),
+        });
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+    }
+    await deps.journal.write(
+      closeKey,
+      jsonRecord({
+        kind: "close",
+        org,
+        allowanceId: allowance.id,
+        attemptId: context.attemptId,
+        idempotencyKey: context.idempotencyKey,
+        targetMicros,
+        status: "confirmed",
+      }),
+    );
+    return { status: "confirmed", receiptUrl: null };
+  }
+
+  return {
+    support: ORG_WALLET_SUPPORT,
+    async open(context, request) {
+      try {
+        return await reserve(
+          context,
+          context.allowanceId,
+          amountForOpen(request),
+          "open",
+          request.windowSeconds ?? null,
+        );
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+    async fund(context, allowance, request) {
+      try {
+        const extendedWindow =
+          allowance.windowSeconds === null
+            ? null
+            : allowance.windowSeconds + (request.extendSeconds ?? 0);
+        return await reserve(context, allowance.id, amountForFund(request), "fund", extendedWindow);
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+    async close(context, allowance) {
+      try {
+        return await settleClose(context, allowance);
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+    async reconcile(context, allowance) {
+      const org = await orgFor(context);
+      const closeKey = attemptRecordKey("org-wallet-close", org, allowance.id, context.attemptId);
+      if (await deps.journal.read(closeKey)) return settleClose(context, allowance);
+      const key = attemptRecordKey("org-wallet", org, allowance.id, context.attemptId);
+      const record = asRecord(await deps.journal.read(key));
+      if (!record || typeof record.reference !== "string")
+        return paymentFailure("Payment attempt is not recorded");
+      if (typeof record.terminalDetail === "string") return paymentFailure(record.terminalDetail);
+      const requiredWindowSeconds =
+        typeof record.requiredWindowSeconds === "number" ? record.requiredWindowSeconds : null;
+      let receipt: HoldReceipt;
+      try {
+        receipt = await deps.billing.readHold(org, record.reference);
+      } catch (error) {
+        // A crash between the durable intent and hold admission leaves no receipt.
+        // Replay only an unacknowledged intent, using its original tariff and reference.
+        if (
+          error instanceof Object &&
+          "status" in error &&
+          error.status === 404 &&
+          record.receiptStatus === undefined &&
+          typeof record.amount === "string" &&
+          (record.kind === "open" || record.kind === "fund")
+        ) {
+          try {
+            return await reserve(
+              context,
+              allowance.id,
+              record.amount,
+              record.kind,
+              requiredWindowSeconds,
+            );
+          } catch (cause) {
+            return attemptError(cause);
+          }
+        }
+        return { status: "pending", nextAction: null };
+      }
+      try {
+        return await completeFunding(record, receipt, requiredWindowSeconds, key);
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+  };
+}
+
+function checkoutJournalKey(org: string, allowanceId: string, attemptId: string): string {
+  return attemptRecordKey("stripe-checkout", org, allowanceId, attemptId);
+}
+
+/** Asynchronous USD card checkout. Every processor call is replayed with its persisted key. */
+export function createStripeCheckoutPaymentRailAdapter(
+  deps: StripeCheckoutRailDependencies,
+): TakoformV1PaymentRailAdapter {
+  if (!isSafeBrowserUrl(deps.successUrl) || !isSafeBrowserUrl(deps.cancelUrl))
+    throw new TypeError("Stripe return URLs must be safe HTTPS browser URLs");
+
+  async function start(
+    context: TakoformV1PaymentAttemptContext,
+    allowanceId: string,
+    amount: string,
+    kind: "open" | "fund",
+  ): Promise<TakoformV1PaymentRailResult> {
+    const cents = toCents(amount);
+    const org = await deps.organizationId(context.principal);
+    if (!org) throw new PaymentInputError("Organization billing identity is required");
+    const key = checkoutJournalKey(org, allowanceId, context.attemptId);
+    let record = asRecord(await deps.journal.read(key));
+    if (record) assertJournalRecord(record, kind, amount);
+    else {
+      record = {
+        kind,
+        amount,
+        organizationId: org,
+        principalId: context.principal.principal,
+        allowanceId,
+        attemptId: context.attemptId,
+        idempotencyKey: `takoform-v1:${await digestHex(key)}`,
+        amountCents: cents,
+        status: "intent",
+      };
+      await deps.journal.write(key, jsonRecord(record));
+    }
+    return reconcileAttempt(record, key);
+  }
+
+  async function resultFromStatus(
+    status: StripeCheckoutSessionStatus,
+    record: Record<string, unknown>,
+    key: string,
+    journal: PaymentRailJournal,
+  ): Promise<TakoformV1PaymentRailResult> {
+    if (status.status === "paid") {
+      const receiptUrl = status.receiptUrl ?? null;
+      if (
+        (status.amountCents !== undefined && status.amountCents !== Number(record.amountCents)) ||
+        (status.currency !== undefined && status.currency.toLowerCase() !== "usd") ||
+        (status.organizationId !== undefined && status.organizationId !== record.organizationId) ||
+        (status.allowanceId !== undefined && status.allowanceId !== record.allowanceId) ||
+        (status.attemptId !== undefined && status.attemptId !== record.attemptId)
+      )
+        return paymentFailure(
+          "Stripe session confirmation does not match the durable funding attempt",
+        );
+      const safeReceiptUrl =
+        receiptUrl !== null && isSafeBrowserUrl(receiptUrl) ? receiptUrl : null;
+      await journal.write(
+        key,
+        jsonRecord({ ...record, status: "paid", receiptUrl: safeReceiptUrl }),
+      );
+      return {
+        status: "confirmed",
+        receiptUrl: safeReceiptUrl,
+      };
+    }
+    if (
+      status.status === "failed" ||
+      status.status === "expired" ||
+      status.status === "cancelled"
+    ) {
+      const detail = status.detail ?? `Stripe checkout ${status.status}`;
+      await journal.write(key, jsonRecord({ ...record, status: status.status, detail }));
+      return { status: "failed", detail };
+    }
+    const statusUrl = "url" in status ? status.url : undefined;
+    const url =
+      statusUrl ?? (typeof record.checkoutUrl === "string" ? record.checkoutUrl : undefined);
+    return { status: "pending", nextAction: url ? nextAction(url) : null };
+  }
+
+  async function close(
+    context: TakoformV1PaymentAttemptContext,
+    allowance: Allowance,
+  ): Promise<TakoformV1PaymentRailResult> {
+    const org = await deps.organizationId(context.principal);
+    if (!org) throw new PaymentInputError("Organization billing identity is required");
+    const prefix = `takoform-v1/payment/stripe-checkout/${safeKey(org)}/${safeKey(allowance.id)}/`;
+    const rows = await deps.journal.list(prefix);
+    const closeKey = attemptRecordKey(
+      "stripe-checkout-close",
+      org,
+      allowance.id,
+      context.attemptId,
+    );
+    const existing = asRecord(await deps.journal.read(closeKey));
+    const spent = parseAllowanceAmount(allowance.chargedAmount);
+    if (existing && String(existing.targetScaled) !== spent.toString())
+      return paymentFailure("Close attempt does not match its durable settlement amount");
+    if (existing?.status === "confirmed") return { status: "confirmed", receiptUrl: null };
+    if (!existing) {
+      await deps.journal.write(
+        closeKey,
+        jsonRecord({
+          kind: "close",
+          organizationId: org,
+          allowanceId: allowance.id,
+          attemptId: context.attemptId,
+          idempotencyKey: context.idempotencyKey,
+          targetScaled: spent.toString(),
+          status: "requested",
+        }),
+      );
+    }
+    let paidScaled = 0n;
+    for (const row of rows) {
+      const record = asRecord(row.value);
+      if (!record || (record.kind !== "open" && record.kind !== "fund")) continue;
+      if (record.status === "paid") paidScaled += parseAllowanceAmount(String(record.amount));
+      else if (record.status === "intent" || record.status === "pending") {
+        const result = await reconcileAttempt(record, row.key);
+        if (result.status === "pending") return { status: "pending", nextAction: null };
+        if (result.status === "confirmed")
+          paidScaled += parseAllowanceAmount(String(record.amount));
+      }
+    }
+    if (paidScaled < spent)
+      return paymentFailure("Confirmed Stripe funding does not cover the Allowance charged amount");
+    const creditScaled = paidScaled - spent;
+    if (creditScaled % USD_MICRO_SCALE !== 0n || creditScaled / USD_MICRO_SCALE > MAX_SAFE_MICROS)
+      return paymentFailure("Stripe credit amount is outside the supported USD-micros range");
+    const amount = formatDecimalAmount(creditScaled);
+    const creditKey = await holdReference("stripe-close", org, allowance.id, "credit");
+    const amountBefore = typeof existing?.amount === "string" ? existing.amount : null;
+    if (amountBefore !== null && amountBefore !== amount)
+      return paymentFailure("Close attempt does not match its durable credit amount");
+    await deps.journal.write(
+      closeKey,
+      jsonRecord({
+        kind: "close",
+        organizationId: org,
+        allowanceId: allowance.id,
+        attemptId: context.attemptId,
+        idempotencyKey: creditKey,
+        targetScaled: spent.toString(),
+        amount,
+        status: "credit-intent",
+      }),
+    );
+    if (creditScaled > 0n) {
+      try {
+        await deps.credit({
+          organizationId: org,
+          amount,
+          idempotencyKey: creditKey,
+        });
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+    }
+    await deps.journal.write(
+      closeKey,
+      jsonRecord({
+        kind: "close",
+        organizationId: org,
+        allowanceId: allowance.id,
+        attemptId: context.attemptId,
+        idempotencyKey: creditKey,
+        targetScaled: spent.toString(),
+        amount,
+        status: "confirmed",
+      }),
+    );
+    return { status: "confirmed", receiptUrl: null };
+  }
+
+  async function reconcileAttempt(
+    record: Record<string, unknown>,
+    key: string,
+  ): Promise<TakoformV1PaymentRailResult> {
+    if (record.status === "paid") {
+      const receiptUrl = typeof record.receiptUrl === "string" ? record.receiptUrl : null;
+      return {
+        status: "confirmed",
+        receiptUrl: receiptUrl !== null && isSafeBrowserUrl(receiptUrl) ? receiptUrl : null,
+      };
+    }
+    if (record.status === "failed" || record.status === "expired" || record.status === "cancelled")
+      return { status: "failed", detail: String(record.detail ?? "Stripe checkout failed") };
+    if (typeof record.sessionRef !== "string") {
+      try {
+        const session = await deps.stripe.createCheckoutSession({
+          organizationId: String(record.organizationId),
+          amountCents: Number(record.amountCents),
+          currency: "usd",
+          idempotencyKey: String(record.idempotencyKey),
+          successUrl: deps.successUrl,
+          cancelUrl: deps.cancelUrl,
+          metadata: {
+            organizationId: String(record.organizationId),
+            allowanceId: String(record.allowanceId),
+            attemptId: String(record.attemptId),
+            paymentMethod: TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout,
+          },
+        });
+        if (!session.id || !isSafeBrowserUrl(session.url)) {
+          const detail = "Stripe returned an unsafe checkout URL";
+          await deps.journal.write(key, jsonRecord({ ...record, status: "failed", detail }));
+          return paymentFailure(detail);
+        }
+        record = { ...record, sessionRef: session.id, checkoutUrl: session.url, status: "pending" };
+        await deps.journal.write(key, jsonRecord(record));
+        return { status: "pending", nextAction: nextAction(session.url) };
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+    }
+    try {
+      return await resultFromStatus(
+        await deps.stripe.getCheckoutSessionStatus(String(record.sessionRef)),
+        record,
+        key,
+        deps.journal,
+      );
+    } catch (error) {
+      if (error instanceof UnsafePaymentUrlError)
+        return paymentFailure("Stripe returned an unsafe checkout URL");
+      return { status: "pending", nextAction: null };
+    }
+  }
+
+  return {
+    support: STRIPE_CHECKOUT_SUPPORT,
+    async open(context, request) {
+      try {
+        return await start(context, context.allowanceId, amountForOpen(request), "open");
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+    async fund(context, allowance, request) {
+      try {
+        return await start(context, allowance.id, amountForFund(request), "fund");
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+    async close(context, allowance) {
+      try {
+        return await close(context, allowance);
+      } catch (error) {
+        return attemptError(error);
+      }
+    },
+    async reconcile(context, allowance) {
+      const org = await deps.organizationId(context.principal);
+      if (!org) return paymentFailure("Organization billing identity is required");
+      const closeKey = attemptRecordKey(
+        "stripe-checkout-close",
+        org,
+        allowance.id,
+        context.attemptId,
+      );
+      const closeRecord = asRecord(await deps.journal.read(closeKey));
+      if (closeRecord) return close(context, allowance);
+      const key = checkoutJournalKey(org, allowance.id, context.attemptId);
+      const record = asRecord(await deps.journal.read(key));
+      if (!record) return paymentFailure("Payment attempt is not recorded");
+      try {
+        return await reconcileAttempt(record, key);
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+    },
+  };
+}
+
+export interface InMemoryPaymentRailFaults {
+  walletHold?: string;
+  walletCapture?: string;
+  walletRelease?: string;
+  stripeCreate?: string;
+  stripeStatus?: string;
+  credit?: string;
+}
+
+export interface InMemoryPaymentRailOptions {
+  readonly balances?: Readonly<Record<string, string>>;
+  readonly faults?: InMemoryPaymentRailFaults;
+  readonly checkoutBaseUrl?: string;
+}
+
+export interface InMemoryPaymentRailAdapters {
+  readonly wallet: TakoformV1PaymentRailAdapter;
+  readonly checkout: TakoformV1PaymentRailAdapter;
+  readonly orgWallet: TakoformV1PaymentRailAdapter;
+  readonly stripeCheckout: TakoformV1PaymentRailAdapter;
+  readonly invoice: TakoformV1PaymentRailAdapter;
+  readonly faults: InMemoryPaymentRailFaults;
+  readonly attempts: ReadonlyMap<
+    string,
+    {
+      readonly status: "pending" | "paid" | "failed";
+      readonly allowanceId: string;
+      readonly attemptId: string;
+      readonly amount: string;
+    }
+  >;
+  completeAttempt(attemptId: string): void;
+  failAttempt(attemptId: string, detail?: string): void;
+  setWalletBalance(organizationId: string, amount: string): void;
+  getWalletBalance(organizationId: string): string;
+}
+
+/** Local deterministic rails for tests and examples. */
+export function createInMemoryPaymentRailAdapters(
+  options: InMemoryPaymentRailOptions = {},
+): InMemoryPaymentRailAdapters {
+  const faults: InMemoryPaymentRailFaults = { ...(options.faults ?? {}) };
+  const balances = new Map<string, bigint>(
+    Object.entries(options.balances ?? {}).map(([key, value]) => [
+      key,
+      parseAllowanceAmount(value),
+    ]),
+  );
+  const reservations = new Map<
+    string,
+    {
+      org: string;
+      amount: number;
+      captured: number;
+      status: "live" | "captured" | "released";
+      signature: string;
+    }
+  >();
+  const journalRecords = new Map<string, JsonObject>();
+  const journal: PaymentRailJournal = {
+    async read(key) {
+      return journalRecords.get(key) ?? null;
+    },
+    async write(key, value) {
+      journalRecords.set(key, value);
+    },
+    async list(prefix) {
+      return [...journalRecords.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, value]) => ({ key, value }));
+    },
+  };
+  const attempts = new Map<
+    string,
+    {
+      status: "pending" | "paid" | "failed";
+      allowanceId: string;
+      attemptId: string;
+      amount: string;
+      url: string;
+      detail?: string;
+      receiptUrl?: string;
+    }
+  >();
+  const sessions = new Map<string, string>();
+  const creditCalls = new Set<string>();
+  const billing = {
+    async hold(input: {
+      organizationId: string;
+      reference: string;
+      amountMicros: number;
+      pricingRevision: string;
+      measurementFingerprint: string;
+    }): Promise<HoldReceipt> {
+      if (faults.walletHold) throw new Error(faults.walletHold);
+      const prior = reservations.get(input.reference);
+      const signature = `${input.amountMicros}:${input.pricingRevision}:${input.measurementFingerprint}`;
+      if (prior && prior.signature !== signature) throw new Error("reference conflict");
+      if (!prior) {
+        const cost = BigInt(input.amountMicros) * USD_MICRO_SCALE;
+        const balance = balances.get(input.organizationId) ?? 0n;
+        if (cost > balance)
+          throw Object.assign(new Error("Insufficient wallet funds"), { status: 402 });
+        balances.set(input.organizationId, balance - cost);
+        reservations.set(input.reference, {
+          org: input.organizationId,
+          amount: input.amountMicros,
+          captured: 0,
+          status: "live",
+          signature,
+        });
+      }
+      const reservation = reservations.get(input.reference);
+      if (!reservation) throw new Error("wallet hold was not recorded");
+      return receipt(input.organizationId, input.reference, reservation);
+    },
+    async readHold(org: string, reference: string): Promise<HoldReceipt> {
+      const item = reservations.get(reference);
+      if (!item || item.org !== org)
+        throw Object.assign(new Error("hold not found"), { status: 404, code: "hold_not_found" });
+      return receipt(org, reference, item);
+    },
+    async capture(input: {
+      organizationId: string;
+      reference: string;
+      amountMicros: number;
+      actualMicros: string;
+      measurementFingerprint: string;
+    }): Promise<HoldReceipt> {
+      if (faults.walletCapture) throw new Error(faults.walletCapture);
+      const item = reservations.get(input.reference);
+      if (!item || item.org !== input.organizationId || item.status !== "live")
+        throw new Error("hold not live");
+      if (
+        input.amountMicros > item.amount ||
+        BigInt(input.actualMicros) !== BigInt(input.amountMicros)
+      )
+        throw new Error("capture exceeds hold");
+      item.captured = input.amountMicros;
+      item.status = input.amountMicros === 0 ? "released" : "captured";
+      balances.set(
+        item.org,
+        (balances.get(item.org) ?? 0n) +
+          (BigInt(item.amount) - BigInt(item.captured)) * USD_MICRO_SCALE,
+      );
+      return receipt(item.org, input.reference, item);
+    },
+    async release(org: string, reference: string): Promise<HoldReceipt> {
+      if (faults.walletRelease) throw new Error(faults.walletRelease);
+      const item = reservations.get(reference);
+      if (!item || item.org !== org)
+        throw Object.assign(new Error("hold not found"), { status: 404, code: "hold_not_found" });
+      if (item.status === "live") {
+        item.status = "released";
+        balances.set(org, (balances.get(org) ?? 0n) + BigInt(item.amount) * USD_MICRO_SCALE);
+      }
+      return receipt(org, reference, item);
+    },
+  };
+  function receipt(
+    org: string,
+    reference: string,
+    item: { amount: number; captured: number; status: "live" | "captured" | "released" },
+  ): HoldReceipt {
+    return {
+      organizationId: org,
+      reference,
+      workspaceRef: null,
+      attributionPeriodStart: null,
+      attributionPeriodEnd: null,
+      moneyPolicy: "usd-micros-v2",
+      amountMicros: item.amount,
+      pricingRevision: null,
+      status: item.status,
+      capturedMicros: item.captured,
+      releasedMicros:
+        item.status === "live" ? 0 : Number(BigInt(item.amount) - BigInt(item.captured)),
+      actualMicros: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      expiresAt: null,
+      closedAt: null,
+    };
+  }
+  const orgWallet = createOrgWalletPaymentRailAdapter({
+    billing,
+    organizationId: (principal) => principal.principal,
+    journal,
+    pricingRevision: "in-memory",
+  });
+  const wallet: TakoformV1PaymentRailAdapter = {
+    ...orgWallet,
+    support: Object.freeze({ ...ORG_WALLET_SUPPORT, refundPolicy: "full" }),
+  };
+  const base = options.checkoutBaseUrl ?? "https://checkout.example.invalid";
+  const stripe: StripeCheckoutClient = {
+    async createCheckoutSession(input) {
+      if (faults.stripeCreate) throw new Error(faults.stripeCreate);
+      const existing = sessions.get(input.idempotencyKey);
+      if (existing) {
+        const prior = attempts.get(existing);
+        if (!prior) throw new Error("checkout session was not recorded");
+        return { id: existing, url: prior.url };
+      }
+      const id = `cs_${input.idempotencyKey}`;
+      const url = `${base}/${encodeURIComponent(id)}`;
+      attempts.set(id, {
+        status: "pending",
+        allowanceId: input.metadata.allowanceId ?? "",
+        attemptId: input.metadata.attemptId ?? "",
+        amount: formatDecimalAmount(BigInt(input.amountCents) * USD_CENT_SCALE),
+        url,
+      });
+      sessions.set(input.idempotencyKey, id);
+      return { id, url };
+    },
+    async getCheckoutSessionStatus(sessionRef) {
+      if (faults.stripeStatus) throw new Error(faults.stripeStatus);
+      const item = attempts.get(sessionRef);
+      if (!item) return { status: "failed", detail: "Checkout session not found" };
+      return item.status === "paid"
+        ? { status: "paid", receiptUrl: item.receiptUrl ?? null }
+        : item.status === "failed"
+          ? { status: "failed", detail: item.detail ?? "Checkout was declined" }
+          : { status: "pending", url: item.url };
+    },
+  };
+  const stripeCheckout = createStripeCheckoutPaymentRailAdapter({
+    stripe,
+    journal,
+    organizationId: (principal) => principal.principal,
+    successUrl: `${base}/success`,
+    cancelUrl: `${base}/cancel`,
+    async credit(input) {
+      if (faults.credit) throw new Error(faults.credit);
+      if (!creditCalls.has(input.idempotencyKey)) {
+        balances.set(
+          input.organizationId,
+          (balances.get(input.organizationId) ?? 0n) + parseAllowanceAmount(input.amount),
+        );
+        creditCalls.add(input.idempotencyKey);
+      }
+    },
+  });
+  const checkout: TakoformV1PaymentRailAdapter = {
+    ...stripeCheckout,
+    support: Object.freeze({ ...STRIPE_CHECKOUT_SUPPORT, refundPolicy: "full" }),
+  };
+  const invoiceAttempts = new Map<
+    string,
+    { readonly status: "confirmed" | "failed"; readonly detail?: string }
+  >();
+  const invoiceKey = (allowanceId: string, attemptId: string) =>
+    `${safeKey(allowanceId)}/${safeKey(attemptId)}`;
+  const invoice: TakoformV1PaymentRailAdapter = {
+    support: INVOICE_SUPPORT,
+    async open(context) {
+      invoiceAttempts.set(invoiceKey(context.allowanceId, context.attemptId), {
+        status: "confirmed",
+      });
+      return { status: "confirmed", receiptUrl: null };
+    },
+    async fund(context) {
+      invoiceAttempts.set(invoiceKey(context.allowanceId, context.attemptId), {
+        status: "failed",
+        detail: "Invoice does not support prepaid top-ups",
+      });
+      return paymentFailure("Invoice does not support prepaid top-ups");
+    },
+    async close(context, allowance) {
+      invoiceAttempts.set(invoiceKey(allowance.id, context.attemptId), { status: "confirmed" });
+      return { status: "confirmed", receiptUrl: null };
+    },
+    async reconcile(context, allowance) {
+      const attempt = invoiceAttempts.get(invoiceKey(allowance.id, context.attemptId));
+      return attempt?.status === "confirmed"
+        ? { status: "confirmed", receiptUrl: null }
+        : paymentFailure(attempt?.detail ?? "Invoice attempt is not recorded");
+    },
+  };
+  return {
+    wallet,
+    checkout,
+    orgWallet,
+    stripeCheckout,
+    invoice,
+    faults,
+    attempts,
+    completeAttempt(attemptId) {
+      for (const [id, item] of attempts)
+        if (item.attemptId === attemptId && item.status === "pending") {
+          item.status = "paid";
+          item.receiptUrl = `${base}/receipts/${encodeURIComponent(id)}`;
+        }
+    },
+    failAttempt(attemptId, detail = "Checkout was declined") {
+      for (const [, item] of attempts)
+        if (item.attemptId === attemptId && item.status === "pending") {
+          item.status = "failed";
+          item.detail = detail;
+        }
+    },
+    setWalletBalance(organizationId, amount) {
+      balances.set(organizationId, parseAllowanceAmount(amount));
+    },
+    getWalletBalance(organizationId) {
+      return formatDecimalAmount(balances.get(organizationId) ?? 0n);
+    },
+  };
+}
