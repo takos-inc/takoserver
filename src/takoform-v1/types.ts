@@ -506,7 +506,8 @@ export type TakoformV1AuthAction =
       readonly kind: "allowance.read" | "allowance.fund" | "allowance.charge" | "allowance.close";
       readonly allowance: Allowance;
     }
-  | { readonly kind: "allowance.create" | "billing.read" | "session.list" }
+  | { readonly kind: "allowance.create"; readonly method?: ExactUrl }
+  | { readonly kind: "billing.read" | "session.list" }
   | { readonly kind: "session.revoke"; readonly session: LoginSession };
 
 /** Authentication and action authorization are separate Host-owned decisions. */

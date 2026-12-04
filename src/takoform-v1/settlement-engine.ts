@@ -478,7 +478,6 @@ export class TakoformV1SettlementEngine {
   ): Promise<AllowanceOutcome> {
     const replay = await this.replay(p, m);
     if (replay) return this.outcome(p, m, replay.targetId);
-    await this.allow(p, { kind: "allowance.create" });
     fields(input, [
       "method",
       "asset",
@@ -499,6 +498,7 @@ export class TakoformV1SettlementEngine {
       throw invalidRequest();
     const rail = this.rail(method, asset);
     if (!rail) throw invalidSpec();
+    await this.allow(p, { kind: "allowance.create", method });
     const amount = decimal(ownGet(input, "maxAmount"));
     rangeCheck(amount, rail.support);
     const now = this.clock();

@@ -1,0 +1,554 @@
+import { type Accounts, type Actor, AuthError, grants } from "../auth.ts";
+import type { Clock, ObjectStore, Sql } from "../ports.ts";
+import { requestAuthorization } from "../request-authorization.ts";
+import type { V2Backend } from "../takoform-v2/types.ts";
+import { createTakoformV1CoreEngine, type TakoformV1CoreEngineOptions } from "./core-engine.ts";
+import { EDGE_FORM_URLS, type EdgeFormKind } from "./edge-catalog.ts";
+import {
+  adaptV2BackendToV1,
+  buildTakoserverEdgeOfferings,
+  createSimulatedEdgeBackend,
+  listEdgeFormDefinitions,
+  type SimulatedEdgeBackendOptions,
+  type TakoformV1EdgeFormSpec,
+} from "./edge-forms.ts";
+import {
+  createOrgWalletPaymentRailAdapter,
+  createStripeCheckoutPaymentRailAdapter,
+  type OrgWalletRailDependencies,
+  type StripeCheckoutRailDependencies,
+  TAKOFORM_V1_PAYMENT_METHODS,
+} from "./payment-rails.ts";
+import { temporarilyUnavailable } from "./problem.ts";
+import { createTakoformV1Routes } from "./routes.ts";
+import {
+  createTakoformV1SettlementEngine,
+  type TakoformV1SettlementEngineOptions,
+} from "./settlement-engine.ts";
+import { createTakoformV1Store } from "./store.ts";
+import type {
+  Discovery,
+  Offering,
+  PrincipalInfo,
+  TakoformV1FormBackend,
+  TakoformV1PaymentRailAdapter,
+  TakoformV1PrincipalAuth,
+} from "./types.ts";
+import { parseBaseUrl } from "./validation.ts";
+
+type AccountAccess = Pick<Accounts, "authenticate" | "requireOwner">;
+type PricingConfig = Parameters<typeof buildTakoserverEdgeOfferings>[0];
+type BackendRegistry =
+  | ReadonlyMap<string, V2Backend>
+  | Readonly<Record<string, V2Backend | undefined>>;
+
+/** Host-owned choices. Schema creation, provider custody, and account recovery stay with the embedder. */
+export interface TakoformV1HostOptions {
+  readonly sql: Sql;
+  readonly objects: ObjectStore;
+  readonly cursorKey: Uint8Array;
+  readonly privateInputsSealKey?: Uint8Array;
+  readonly clock?: Clock;
+  /** Exact canonical root. Alternatively supply publicOrigin and basePath. */
+  readonly baseUrl?: string;
+  readonly publicOrigin?: string;
+  readonly basePath?: string;
+  readonly allowLoopbackHttp?: boolean;
+  /** A caller credential authority and durable action policy. */
+  readonly auth?: TakoformV1PrincipalAuth;
+  /** Takoserver's organization account authority, when no custom auth is supplied. */
+  readonly accounts?: AccountAccess;
+  /** Stable identity for an explicitly credential-free loopback Host; defaults to `local`. */
+  readonly unauthenticatedPrincipal?: PrincipalInfo;
+  readonly consoleOrigin?: string;
+  readonly backend?: TakoformV1FormBackend;
+  /** Keyed by Edge Form URL or its catalog kind; all advertised Forms need a real backend. */
+  readonly v2Backends?: BackendRegistry;
+  /** Live native observations, keyed like v2Backends. Required for refresh on real adapters. */
+  readonly v2Observers?: Readonly<Record<string, TakoformV1FormBackend["observe"] | undefined>>;
+  /** Rehearsal only. Never an implicit substitute for a missing provider adapter. */
+  readonly simulateMissingBackends?: true;
+  readonly simulation?: SimulatedEdgeBackendOptions;
+  readonly forms?: readonly TakoformV1EdgeFormSpec[];
+  readonly retiredForms?: readonly TakoformV1EdgeFormSpec[];
+  readonly backendId?: string;
+  readonly pricingConfig?: PricingConfig;
+  readonly offerings?: readonly Offering[];
+  readonly historicalOfferings?: readonly Offering[];
+  readonly paymentRails?: readonly TakoformV1PaymentRailAdapter[];
+  readonly retiredPaymentRails?: readonly TakoformV1PaymentRailAdapter[];
+  readonly orgBilling?: OrgWalletRailDependencies;
+  readonly stripeCheckout?: StripeCheckoutRailDependencies;
+  readonly enableSettlement?: boolean;
+  readonly publicOfferings?: boolean;
+  readonly termsUrl?: string;
+  readonly taxMode?: Offering["taxMode"];
+  readonly taxRate?: string;
+  readonly taxPrecision?: number;
+  readonly reconcileLimitSeconds?: number;
+  readonly usageDelayLimitSeconds?: number;
+  readonly isIncludedEligible?: TakoformV1SettlementEngineOptions["isIncludedEligible"];
+  readonly meteringDrained?: TakoformV1SettlementEngineOptions["meteringDrained"];
+  readonly refundAfterRailFees?: TakoformV1SettlementEngineOptions["refundAfterRailFees"];
+  readonly name?: string;
+  readonly documentation?: string;
+  readonly authentication?: Discovery["authentication"];
+  readonly publicForms?: boolean;
+  readonly privateInputs?: boolean;
+  readonly login?: boolean;
+  readonly verificationUrl?: string;
+  readonly loginTtlSeconds?: number;
+  readonly pollIntervalSeconds?: number;
+  readonly limits?: Partial<Discovery["limits"]>;
+  readonly maxPageSize?: number;
+  readonly maxRequestBytes?: number;
+  readonly replayWindowSeconds?: number;
+  readonly operationTimeoutSeconds?: number;
+  readonly privateInputsTtlSeconds?: number;
+  readonly leaseMs?: number;
+  readonly allowedOrigins?: readonly string[];
+  /** Default true. Worker embedders may pass ctx.waitUntil here. */
+  readonly autoExecute?: boolean;
+  readonly waitUntil?: (work: Promise<void>) => void;
+  readonly onBackgroundError?: (error: unknown) => void;
+}
+
+function baseUrlFrom(options: TakoformV1HostOptions): string {
+  if (options.baseUrl !== undefined) {
+    if (options.publicOrigin !== undefined || options.basePath !== undefined)
+      throw new TypeError("baseUrl cannot be combined with publicOrigin or basePath");
+    return options.baseUrl;
+  }
+  if (!options.publicOrigin) throw new TypeError("baseUrl or publicOrigin is required");
+  const origin = new URL(options.publicOrigin);
+  if (origin.origin !== options.publicOrigin || origin.pathname !== "/")
+    throw new TypeError("publicOrigin must be an exact origin");
+  const path = options.basePath ?? "/apis/takoform.com/v1";
+  if (path !== "" && (!path.startsWith("/") || path.endsWith("/") || path.includes("//")))
+    throw new TypeError("Invalid Takoform v1 basePath");
+  return `${options.publicOrigin}${path}`;
+}
+
+function registryGet(registry: BackendRegistry, key: string): V2Backend | undefined {
+  return registry instanceof Map
+    ? registry.get(key)
+    : Object.hasOwn(registry, key)
+      ? (registry as Readonly<Record<string, V2Backend | undefined>>)[key]
+      : undefined;
+}
+
+function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1EdgeFormSpec[]) {
+  if (options.backend && (options.v2Backends || options.simulateMissingBackends))
+    throw new TypeError("Select one backend strategy");
+  if (options.backend) return options.backend;
+  const simulated = options.simulateMissingBackends
+    ? createSimulatedEdgeBackend(options.simulation)
+    : undefined;
+  const byForm = new Map<string, TakoformV1FormBackend>();
+  for (const form of forms) {
+    const kind = (Object.entries(EDGE_FORM_URLS) as [EdgeFormKind, string][]).find(
+      ([, url]) => url === form.form,
+    )?.[0];
+    const v2 =
+      options.v2Backends &&
+      (registryGet(options.v2Backends, form.form) ||
+        (kind ? registryGet(options.v2Backends, kind) : undefined));
+    const liveObserve =
+      options.v2Observers &&
+      (options.v2Observers[form.form] || (kind && options.v2Observers[kind]));
+    if (v2) {
+      byForm.set(
+        form.form,
+        adaptV2BackendToV1(v2, {
+          observe:
+            liveObserve ??
+            (async () => {
+              throw temporarilyUnavailable();
+            }),
+        }),
+      );
+    } else if (simulated) {
+      byForm.set(form.form, simulated);
+    } else {
+      throw new TypeError(`Missing real Takoform v1 backend for ${form.form}`);
+    }
+  }
+  const select = (form: string): TakoformV1FormBackend => {
+    const backend = byForm.get(form);
+    if (!backend) throw new TypeError("No backend for retained Resource Form");
+    return backend;
+  };
+  return {
+    create: (context) => select(context.resource.form).create(context),
+    update: (context) => select(context.resource.form).update(context),
+    delete: (context) => select(context.resource.form).delete(context),
+    reconcile: (context) => select(context.resource.form).reconcile(context),
+    observe: (context) => select(context.resource.form).observe(context),
+  } satisfies TakoformV1FormBackend;
+}
+
+/** The request principal object carries current key scopes; direct sessions recheck owner status. */
+export function createTakoformV1AccountAccess(
+  accounts: AccountAccess,
+  consoleOrigin?: string,
+): TakoformV1PrincipalAuth {
+  const actorsByRequest = new WeakMap<PrincipalInfo, Actor>();
+  return {
+    async authenticate(request) {
+      const actor = await accounts.authenticate(requestAuthorization(request, consoleOrigin));
+      if (!actor) return null;
+      let organizationId: string;
+      if (actor.kind === "api_key") {
+        if (!actor.organizationId) return null;
+        if (
+          ![
+            "resources:read",
+            "resources:write",
+            "wallet:read",
+            "wallet:write",
+            "payments:write",
+            "usage:read",
+          ].some((scope) => grants(actor.scopes, scope as (typeof actor.scopes)[number]))
+        )
+          return null;
+        organizationId = actor.organizationId;
+      } else {
+        const selected = request.headers.get("takoform-organization");
+        if (!selected) return null;
+        try {
+          await accounts.requireOwner(actor, selected);
+        } catch (error) {
+          if (error instanceof AuthError && error.code === "not_found") return null;
+          throw error;
+        }
+        organizationId = selected;
+      }
+      const principal: PrincipalInfo = {
+        principal: `org:${organizationId}`,
+        label: null,
+        actor: actor.kind === "api_key" ? actor.hostPrincipalId : actor.principalId,
+      };
+      actorsByRequest.set(principal, actor);
+      return principal;
+    },
+    async authorize(principal, action) {
+      if (!principal.principal.startsWith("org:")) return false;
+      const organizationId = principal.principal.slice(4);
+      if (!organizationId) return false;
+      const actor = actorsByRequest.get(principal);
+      if (!actor) {
+        if (!principal.sessionId || !principal.actor) return false;
+        try {
+          await accounts.requireOwner(
+            {
+              principalId: principal.actor,
+              hostPrincipalId: principal.actor,
+              kind: "session",
+              scopes: [],
+            },
+            organizationId,
+          );
+        } catch (error) {
+          if (error instanceof AuthError && error.code === "not_found") return false;
+          throw error;
+        }
+        return true;
+      }
+      if (actor.kind === "session") return true;
+      const has = (scope: (typeof actor.scopes)[number]) => grants(actor.scopes, scope);
+      const canWriteMethod = (method: string | undefined) => {
+        if (method === TAKOFORM_V1_PAYMENT_METHODS.orgWallet) return has("wallet:write");
+        if (method === TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout) return has("payments:write");
+        return has("wallet:write") && has("payments:write");
+      };
+      switch (action.kind) {
+        case "resource.read":
+        case "operation.read":
+          return has("resources:read");
+        case "resource.reference":
+          return has(action.mutatesTarget ? "resources:write" : "resources:read");
+        case "resource.create":
+        case "resource.update":
+        case "resource.delete":
+          return has("resources:write");
+        case "allowance.read":
+          return has("wallet:read") || canWriteMethod(action.allowance.method);
+        case "billing.read":
+          return has("wallet:read");
+        case "allowance.create":
+          return canWriteMethod(action.method);
+        case "allowance.fund":
+        case "allowance.close":
+          return canWriteMethod(action.allowance.method);
+        case "allowance.charge":
+          return has("wallet:write");
+        case "session.list":
+        case "session.revoke":
+          return false;
+      }
+    },
+  };
+}
+
+/** Builds one durable v1 authority and its HTTP transport. The caller applies its schema separately. */
+export function createTakoformV1Host(options: TakoformV1HostOptions) {
+  const baseUrl = baseUrlFrom(options);
+  if (!parseBaseUrl(baseUrl, { allowLoopbackHttp: options.allowLoopbackHttp === true }))
+    throw new TypeError("Invalid Takoform v1 baseUrl");
+  if (options.privateInputs === true && !options.privateInputsSealKey)
+    throw new TypeError("Private inputs require a durable seal key");
+  if (options.auth && options.accounts) throw new TypeError("Select auth or accounts");
+  const noAuth = options.authentication?.schemes.length === 0;
+  if (options.unauthenticatedPrincipal && !noAuth)
+    throw new TypeError("unauthenticatedPrincipal requires empty authentication schemes");
+  const localPrincipal = options.unauthenticatedPrincipal ?? { principal: "local", label: null };
+  const host = new URL(baseUrl).hostname;
+  const localOnly = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (noAuth && !options.auth && !options.accounts && !localOnly)
+    throw new TypeError("Credential-free Host requires a loopback origin");
+  if (noAuth && (!localPrincipal.principal || localPrincipal.sessionId))
+    throw new TypeError("Invalid credential-free Principal");
+  const callerAuth =
+    options.auth ??
+    (options.accounts && createTakoformV1AccountAccess(options.accounts, options.consoleOrigin)) ??
+    (noAuth
+      ? ({
+          authenticate: async () => localPrincipal,
+          authorize: async () => true,
+        } satisfies TakoformV1PrincipalAuth)
+      : undefined);
+  if (!callerAuth) throw new TypeError("Takoform v1 requires a caller authentication authority");
+  const forms = options.forms ?? listEdgeFormDefinitions();
+  const allForms = [...forms, ...(options.retiredForms ?? [])];
+  const backend = backendFrom(options, allForms);
+  const registry = options.v2Backends;
+  const identityByForm = new Map<string, string>();
+  if (registry)
+    for (const form of allForms) {
+      const kind = (Object.entries(EDGE_FORM_URLS) as [EdgeFormKind, string][]).find(
+        ([, url]) => url === form.form,
+      )?.[0];
+      const selected =
+        registryGet(registry, form.form) || (kind ? registryGet(registry, kind) : undefined);
+      if (selected && (!selected.id || !selected.targetKey))
+        throw new TypeError(`Invalid v2 backend identity for ${form.form}`);
+      identityByForm.set(
+        form.form,
+        selected ? JSON.stringify(["v2", selected.id, selected.targetKey]) : "simulated:edge-v1",
+      );
+    }
+  const backendId =
+    options.backendId ??
+    (registry
+      ? (form: string) => identityByForm.get(form) ?? "unavailable:form"
+      : options.simulateMissingBackends
+        ? "simulated:edge-v1"
+        : "default");
+  const clock = options.clock;
+  const store = createTakoformV1Store({
+    sql: options.sql,
+    cursorKey: options.cursorKey,
+    ...(options.privateInputsSealKey && { privateInputsSealKey: options.privateInputsSealKey }),
+    ...(clock && { nowMs: () => clock().getTime() }),
+  });
+  const limits = {
+    ...options.limits,
+    ...(options.maxPageSize !== undefined && { maxPageSize: options.maxPageSize }),
+    ...(options.maxRequestBytes !== undefined && { maxRequestBytes: options.maxRequestBytes }),
+    ...(options.replayWindowSeconds !== undefined && {
+      replayWindowSeconds: options.replayWindowSeconds,
+    }),
+    ...(options.operationTimeoutSeconds !== undefined && {
+      operationTimeoutSeconds: options.operationTimeoutSeconds,
+    }),
+  };
+  const rails = [
+    ...(options.paymentRails ?? []),
+    ...(options.orgBilling ? [createOrgWalletPaymentRailAdapter(options.orgBilling)] : []),
+    ...(options.stripeCheckout
+      ? [createStripeCheckoutPaymentRailAdapter(options.stripeCheckout)]
+      : []),
+  ];
+  const settlementEnabled =
+    options.enableSettlement ??
+    (options.pricingConfig !== undefined || options.offerings !== undefined || rails.length > 0);
+  if (!settlementEnabled && (options.pricingConfig || options.offerings || rails.length))
+    throw new TypeError("Settlement inputs require enableSettlement");
+  if (options.pricingConfig && options.offerings)
+    throw new TypeError("Choose pricingConfig or explicit offerings");
+  if (settlementEnabled && !options.termsUrl)
+    throw new TypeError("Settlement requires a public termsUrl");
+  const termsUrl = options.termsUrl;
+  const offerings =
+    options.offerings ??
+    (options.pricingConfig
+      ? buildTakoserverEdgeOfferings(options.pricingConfig, {
+          termsUrl: termsUrl ?? "",
+          acceptedMethods: rails.map((rail) => rail.support.method),
+        })
+      : []);
+  const settlement = settlementEnabled
+    ? createTakoformV1SettlementEngine({
+        store,
+        sql: options.sql,
+        cursorKey: options.cursorKey,
+        auth: callerAuth,
+        ...(options.clock && { clock: options.clock }),
+        offerings,
+        ...(options.historicalOfferings && { historicalOfferings: options.historicalOfferings }),
+        paymentRails: rails,
+        ...(options.retiredPaymentRails && { retiredPaymentRails: options.retiredPaymentRails }),
+        forms,
+        publicOfferings: options.publicOfferings ?? true,
+        termsUrl: termsUrl ?? "",
+        taxMode: options.taxMode ?? "exclusive",
+        ...(options.taxRate !== undefined && { taxRate: options.taxRate }),
+        ...(options.taxPrecision !== undefined && { taxPrecision: options.taxPrecision }),
+        reconcileLimitSeconds: options.reconcileLimitSeconds ?? 300,
+        usageDelayLimitSeconds: options.usageDelayLimitSeconds ?? 3600,
+        ...(limits.maxPageSize !== undefined && { maxPageSize: limits.maxPageSize }),
+        ...(limits.replayWindowSeconds !== undefined && {
+          replayWindowSeconds: limits.replayWindowSeconds,
+        }),
+        ...(options.isIncludedEligible && { isIncludedEligible: options.isIncludedEligible }),
+        ...(options.meteringDrained && { meteringDrained: options.meteringDrained }),
+        ...(options.refundAfterRailFees && { refundAfterRailFees: options.refundAfterRailFees }),
+      })
+    : undefined;
+  let core!: ReturnType<typeof createTakoformV1CoreEngine>;
+  const auth: TakoformV1PrincipalAuth = {
+    authenticate: async (request) => {
+      const bearer = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/iu.exec(
+        request.headers.get("authorization") ?? "",
+      );
+      if (bearer?.[1]) {
+        const direct = await core.authenticateLoginToken(bearer[1]);
+        if (direct) {
+          if (options.accounts) {
+            if (!direct.principal.startsWith("org:") || !direct.actor) return null;
+            try {
+              await options.accounts.requireOwner(
+                {
+                  principalId: direct.actor,
+                  hostPrincipalId: direct.actor,
+                  kind: "session",
+                  scopes: [],
+                },
+                direct.principal.slice(4),
+              );
+            } catch (error) {
+              if (error instanceof AuthError && error.code === "not_found") return null;
+              throw error;
+            }
+          }
+          return direct;
+        }
+      }
+      return callerAuth.authenticate(request);
+    },
+    authorize: (principal, action) => callerAuth.authorize(principal, action),
+  };
+  core = createTakoformV1CoreEngine({
+    store,
+    sql: options.sql,
+    objects: options.objects,
+    backend,
+    backendId,
+    forms,
+    ...(options.retiredForms && { retiredForms: options.retiredForms }),
+    authorize: auth.authorize,
+    ...(options.clock && { clock: options.clock }),
+    cursorKey: options.cursorKey,
+    ...(settlement && { settlement }),
+    baseUrl,
+    ...(options.name !== undefined && { name: options.name }),
+    ...(options.documentation !== undefined && { documentation: options.documentation }),
+    ...(options.authentication && { authentication: options.authentication }),
+    ...(options.publicForms !== undefined && { publicForms: options.publicForms }),
+    privateInputs: options.privateInputs ?? Boolean(options.privateInputsSealKey),
+    ...(options.login !== undefined && { login: options.login }),
+    ...(options.allowLoopbackHttp !== undefined && {
+      allowLoopbackHttp: options.allowLoopbackHttp,
+    }),
+    ...(options.verificationUrl !== undefined && { verificationUrl: options.verificationUrl }),
+    ...(options.loginTtlSeconds !== undefined && { loginTtlSeconds: options.loginTtlSeconds }),
+    ...(options.pollIntervalSeconds !== undefined && {
+      pollIntervalSeconds: options.pollIntervalSeconds,
+    }),
+    limits,
+    ...(options.privateInputsTtlSeconds !== undefined && {
+      privateInputsTtlSeconds: options.privateInputsTtlSeconds,
+    }),
+    ...(options.leaseMs !== undefined && { leaseMs: options.leaseMs }),
+    autoExecute: false,
+  } satisfies TakoformV1CoreEngineOptions);
+  const routes = createTakoformV1Routes({
+    core,
+    baseUrl,
+    auth,
+    ...(settlement && { settlement }),
+    ...(options.allowedOrigins && { allowedOrigins: options.allowedOrigins }),
+  });
+  const discovery = core.getDiscovery();
+  let inFlight: Promise<number> | null = null;
+  const drain = (limit = 100): Promise<number> => {
+    if (inFlight) return inFlight;
+    const work = core.drainPendingOperations(limit);
+    inFlight = work;
+    void work
+      .finally(() => {
+        if (inFlight === work) inFlight = null;
+      })
+      .catch(() => undefined);
+    return work;
+  };
+  let pendingWake = false;
+  let pump: Promise<void> | null = null;
+  const schedule = (): Promise<void> => {
+    pendingWake = true;
+    if (pump) return pump;
+    const work = Promise.resolve().then(async () => {
+      while (pendingWake) {
+        pendingWake = false;
+        let count: number;
+        do {
+          count = await drain(100);
+        } while (count === 100);
+      }
+    });
+    pump = work.finally(() => {
+      pump = null;
+    });
+    void pump.catch((error) => options.onBackgroundError?.(error));
+    return pump;
+  };
+  const wake = (waitUntil?: (work: Promise<void>) => void) => {
+    if (options.autoExecute === false) return;
+    const work = schedule();
+    (waitUntil ?? options.waitUntil)?.(work);
+  };
+  return {
+    fetch: (request: Request, context?: unknown) => {
+      const workerContext =
+        context &&
+        typeof context === "object" &&
+        "waitUntil" in context &&
+        typeof context.waitUntil === "function"
+          ? (context as { waitUntil(work: Promise<void>): void })
+          : undefined;
+      return routes.fetch(request, () => wake(workerContext?.waitUntil.bind(workerContext)));
+    },
+    runNext: () => core.runNext(),
+    drain,
+    alarm: () => drain(),
+    discovery,
+    core,
+    settlement,
+    store,
+  };
+}
+
+/** Concrete application composition for an embedder that supplies durable ports. */
+export function createTakoformV1Application(options: TakoformV1HostOptions) {
+  return createTakoformV1Host(options);
+}

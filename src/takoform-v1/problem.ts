@@ -113,7 +113,9 @@ export function problemResponse(
     ...(error.detail !== undefined && { detail: error.detail }),
     ...(error.operationId !== undefined && { operationId: error.operationId }),
   };
-  return new Response(headOnly ? null : JSON.stringify(body), { status: error.status, headers });
+  const payload = new TextEncoder().encode(JSON.stringify(body));
+  headers.set("Content-Length", String(payload.byteLength));
+  return new Response(headOnly ? null : payload, { status: error.status, headers });
 }
 
 function namedProblem(problemName: keyof typeof registry) {

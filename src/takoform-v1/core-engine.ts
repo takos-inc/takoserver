@@ -72,7 +72,8 @@ export interface TakoformV1CoreEngineOptions {
   sql: Sql;
   objects: ObjectStore;
   backend: TakoformV1FormBackend;
-  backendId?: string;
+  /** Durable identity of the adapter selected for each accepted Form. */
+  backendId?: string | ((form: string) => string);
   forms?: readonly TakoformV1EdgeFormSpec[];
   /** Previously advertised definitions still needed by live Resources. */
   retiredForms?: readonly TakoformV1EdgeFormSpec[];
@@ -304,6 +305,13 @@ export class TakoformV1CoreEngine {
   private now() {
     return this.clock().getTime();
   }
+  private backendIdFor(form: string) {
+    const configured = this.options.backendId;
+    const backendId =
+      typeof configured === "function" ? configured(form) : (configured ?? "default");
+    if (!backendId) throw temporarilyUnavailable();
+    return backendId;
+  }
   private async require(principal: PrincipalInfo, action: TakoformV1AuthAction) {
     if (!(await this.authorize(principal, action))) throw forbidden();
   }
@@ -411,6 +419,13 @@ export class TakoformV1CoreEngine {
     }
     if (refresh !== true && refresh !== "true") return target.resource;
     if (target.busyOperation) throw resourceBusy({ operationId: target.busyOperation });
+    if (
+      target.backendId !== this.backendIdFor(target.resource.form) ||
+      target.targetKey !== target.resource.uid
+    )
+      throw temporarilyUnavailable({
+        detail: "Retained backend identity differs from the accepted Resource.",
+      });
     const started = this.clock().toISOString();
     let observation: { observed: JsonObject; output: JsonObject };
     try {
@@ -655,7 +670,7 @@ export class TakoformV1CoreEngine {
         uid,
         operationId,
         principal: p.principal,
-        backendId: this.options.backendId ?? "default",
+        backendId: this.backendIdFor(formUrl),
         targetKey: uid,
         form: formUrl,
         name,
@@ -1062,16 +1077,17 @@ export class TakoformV1CoreEngine {
       leaseToken = crypto.randomUUID();
     const claim = await this.store.claimNextPendingOperation(now, this.leaseMs, leaseToken);
     if (!claim) return null;
-    const {
-      operation,
-      resource: { resource },
-      stagedPrivateInputs,
-      confirmedPrivateInputs,
-    } = claim;
+    const { operation, resource: stored, stagedPrivateInputs, confirmedPrivateInputs } = claim;
+    const { resource } = stored;
     const principal = { principal: claim.principal, label: null };
     if (operation.settlement)
       await this.options.settlement?.releaseExpiredOperationHold(principal, operation, now);
-    const ctx = { ...this.context(principal, resource), operation };
+    const ctx = {
+      ...this.context(principal, resource),
+      operation,
+      backendKey: claim.backendKey,
+      leaseToken: claim.leaseToken,
+    };
     const started = Date.parse(operation.createdAt);
     const timeout = this.limits.operationTimeoutSeconds;
     const expired = timeout !== undefined && now >= started + 1000 * timeout;
@@ -1123,6 +1139,13 @@ export class TakoformV1CoreEngine {
       };
     } else {
       const backend = this.options.backend;
+      if (
+        stored.backendId !== this.backendIdFor(resource.form) ||
+        stored.targetKey !== resource.uid
+      )
+        throw temporarilyUnavailable({
+          detail: "Retained backend identity differs from the accepted Resource.",
+        });
       if (
         !operation.reconciling &&
         !(await this.store.markOperationDispatchPossible(operation.id, leaseToken, this.now()))
