@@ -20,12 +20,13 @@ export interface TakoformV1HttpOptions {
   readonly baseUrl: string;
   readonly auth: TakoformV1PrincipalAuth;
   readonly settlement?: TakoformV1SettlementEngine | undefined;
+  readonly accountSessionAuth?: boolean;
   /** Browser origins trusted by this Host. The API origin is always allowed. */
   readonly allowedOrigins?: readonly string[] | undefined;
 }
 
 export interface TakoformV1Router {
-  fetch(request: Request, wake?: () => void): Promise<Response>;
+  fetch(request: Request, wake?: () => void | Promise<void>): Promise<Response>;
 }
 
 type Route = {
@@ -208,20 +209,13 @@ function decoded(value: string, plus = false): string {
   }
 }
 
-function safePath(path: string): string {
-  if (path.includes("//") || /%(?![0-9a-fA-F]{2})/u.test(path) || /%2f|%5c|%2e/iu.test(path))
-    throw invalidRequest();
-  const parts = path.split("/").map((part) => decoded(part));
-  for (const decodedPart of parts) {
-    if (
-      decodedPart === "." ||
-      decodedPart === ".." ||
-      decodedPart.includes("/") ||
-      decodedPart.includes("\\")
-    )
+function validatePath(path: string): void {
+  if (path.includes("//")) throw invalidRequest();
+  for (const segment of path.split("/")) {
+    const value = decoded(segment);
+    if (value === "." || value === ".." || value.includes("/") || value.includes("\\"))
       throw invalidRequest();
   }
-  return parts.join("/");
 }
 
 function queryObject(raw: string, allowed: readonly string[]): Record<string, string> {
@@ -406,17 +400,13 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
             throw about(413, "Content Too Large");
         }
         if (!raw || new URL(raw.origin).origin !== base.origin) throw notFound();
-        const decodedPath = safePath(raw.path);
+        validatePath(raw.path);
+        const path = raw.path;
         const mounted =
-          decodedPath === "/.well-known/takoform" ||
-          decodedPath === root ||
-          decodedPath.startsWith(`${root}/`);
+          path === "/.well-known/takoform" || path === root || path.startsWith(`${root}/`);
         if (!mounted) throw notFound();
-        const routePath =
-          decodedPath === "/.well-known/takoform"
-            ? decodedPath
-            : decodedPath.slice(root.length) || "/";
-        if (routePath === "/.well-known/takoform" && decodedPath !== "/.well-known/takoform")
+        const routePath = path === "/.well-known/takoform" ? path : path.slice(root.length) || "/";
+        if (routePath === "/.well-known/takoform" && path !== "/.well-known/takoform")
           throw notFound();
         const candidate = routes
           .map((route) => ({ route, match: route.pattern.exec(routePath) }))
@@ -439,8 +429,9 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers":
-              "Authorization, Content-Type, Idempotency-Key, Expected-Generation",
+            "Access-Control-Allow-Headers": options.accountSessionAuth
+              ? "Authorization, Content-Type, Idempotency-Key, Expected-Generation, Takoform-Organization"
+              : "Authorization, Content-Type, Idempotency-Key, Expected-Generation",
             "Access-Control-Expose-Headers": "Retry-After",
             Vary: "Origin",
           });
@@ -465,7 +456,7 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
         const allowedQuery = method === "GET" ? (route.query ?? []) : [];
         const query = queryObject(raw.query, allowedQuery);
         if (!options.settlement && query.allowanceId !== undefined) throw invalidRequest();
-        const params = match?.slice(1) ?? [];
+        const params = (match?.slice(1) ?? []).map((param) => decoded(param));
         for (const param of params) {
           if (!isIdentifier(param)) throw route.name === "offering" ? notFound() : invalidRequest();
         }
@@ -509,7 +500,7 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
                 false,
                 result.status === 202 ? 1 : undefined,
               );
-              if (result.status === 202) wake?.();
+              if (result.status === 202) await wake?.();
             }
             break;
           case "resource":
@@ -529,7 +520,7 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
                       false,
                       result.status === 202 ? 1 : undefined,
                     );
-              if (result.status === 202) wake?.();
+              if (result.status === 202) await wake?.();
             } else {
               const result = await options.core.deleteResource(p, routeId(params, 0), {
                 idempotencyKey: idempotency(request),
@@ -541,7 +532,7 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
                 false,
                 result.status === 202 ? 1 : undefined,
               );
-              if (result.status === 202) wake?.();
+              if (result.status === 202) await wake?.();
             }
             break;
           case "operations":

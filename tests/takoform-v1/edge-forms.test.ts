@@ -457,7 +457,7 @@ function bridgeContext(
 describe("v2 backend bridge", () => {
   test("maps all five v2 results and preserves accepted execution context and secret scope", async () => {
     const results: V2BackendResult[] = [
-      { kind: "complete", observed: { ready: true }, output: { url: "https://service.example" } },
+      { kind: "complete", observed: { ready: true, resolvedBindings: true }, output: {} },
       { kind: "continue" },
       { kind: "no_effect", code: "rejected", message: "No effect" },
       {
@@ -486,6 +486,7 @@ describe("v2 backend bridge", () => {
     const bridge = adaptV2BackendToV1(backend, {
       principalToSpace: (principal) => `space:${principal}`,
       leaseToken: () => "lease-token",
+      observe: async () => ({ observed: { ready: true, resolvedBindings: true }, output: {} }),
     });
     const ctx = bridgeContext();
     const invoke = (action: "create" | "update" | "delete") =>
@@ -494,8 +495,8 @@ describe("v2 backend bridge", () => {
     expect(await invoke("create")).toEqual({
       status: "succeeded",
       effect: "complete",
-      observed: { ready: true },
-      output: { url: "https://service.example" },
+      observed: { ready: true, resolvedBindings: true },
+      output: {},
     });
     expect(await invoke("update")).toEqual({ status: "pending", effect: "partial" });
     expect(await invoke("update")).toEqual({
@@ -550,6 +551,27 @@ describe("v2 backend bridge", () => {
     });
   });
 
+  test("malformed native snapshots keep completion pending and fail live observation", async () => {
+    const unsafe = {
+      observed: { ready: true, resolvedBindings: true, privateDebug: "internal" },
+      output: {},
+    };
+    const result = async () => ({ kind: "complete" as const, ...unsafe });
+    const bridge = adaptV2BackendToV1(
+      {
+        id: "native-worker-version",
+        targetKey: "target",
+        execute: result,
+        reconcile: result,
+      },
+      { observe: async () => unsafe },
+    );
+    const ctx = bridgeContext();
+    expect(await bridge.create(ctx)).toEqual({ status: "pending", effect: "unknown" });
+    expect(await bridge.reconcile(ctx)).toEqual({ status: "pending", effect: "unknown" });
+    await expect(bridge.observe(ctx)).rejects.toMatchObject({ status: 503 });
+  });
+
   test("uses the documented default space mapping and supplied observe callback", async () => {
     let execution: V2Execution | undefined;
     const backend: V2Backend = {
@@ -567,13 +589,16 @@ describe("v2 backend bridge", () => {
     const bridge = adaptV2BackendToV1(backend, {
       observe: async (context) => {
         observedContext = context;
-        return { observed: { custom: true }, output: {} };
+        return { observed: { ready: true, resolvedBindings: true }, output: {} };
       },
     });
-    const ctx = bridgeContext("create", false);
+    const ctx = bridgeContext();
     await bridge.create(ctx);
     expect(execution?.space).toBe("org-1");
-    expect(await bridge.observe(ctx)).toEqual({ observed: { custom: true }, output: {} });
+    expect(await bridge.observe(ctx)).toEqual({
+      observed: { ready: true, resolvedBindings: true },
+      output: {},
+    });
     expect(observedContext?.resource.uid).toBe("resource-1");
   });
 });
@@ -1078,9 +1103,14 @@ describe("Takoserver payment rails", () => {
     const open = paymentContext("direct-wallet", "direct-wallet-open");
     expect(
       await wallet.open(open, { method, asset: "USD", maxAmount: "4.00", windowSeconds: 3600 }),
-    ).toEqual({ status: "confirmed", receiptUrl: null });
-    const allowance = paymentAllowance("direct-wallet", method, "1.00", "4.50");
-    expect(await wallet.reconcile(open, allowance)).toEqual({
+    ).toMatchObject({ status: "confirmed", receiptUrl: null });
+    const startedAt = Date.now();
+    const allowance = {
+      ...paymentAllowance("direct-wallet", method, "1.00", "4.50"),
+      windowStartedAt: new Date(startedAt).toISOString(),
+      windowExpiresAt: new Date(startedAt + 3_600_000).toISOString(),
+    };
+    expect(await wallet.reconcile(open, allowance)).toMatchObject({
       status: "confirmed",
       receiptUrl: null,
     });
@@ -1139,7 +1169,7 @@ describe("Takoserver payment rails", () => {
     rails.failAttempt(failedContext.attemptId, "Card was declined");
     expect(await rails.checkout.reconcile(failedContext, allowance)).toEqual({
       status: "failed",
-      detail: "Card was declined",
+      detail: "Payment authorization declined",
     });
 
     const close = paymentContext(allowance.id, "stripe-close");
@@ -1203,7 +1233,7 @@ describe("Takoserver payment rails", () => {
           "0",
         ),
       ),
-    ).toEqual({ status: "failed", detail: "Checkout cancelled by customer" });
+    ).toEqual({ status: "failed", detail: "Payment checkout cancelled" });
 
     const unsafe = createStripeCheckoutPaymentRailAdapter({
       stripe: {
@@ -1233,10 +1263,7 @@ describe("Takoserver payment rails", () => {
       asset: "USD",
       maxAmount: "1.00",
     });
-    expect(unsafeResult).toEqual({
-      status: "failed",
-      detail: "Stripe returned an unsafe checkout URL",
-    });
+    expect(unsafeResult).toEqual({ status: "pending", nextAction: null });
   });
 });
 

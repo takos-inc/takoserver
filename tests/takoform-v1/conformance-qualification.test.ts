@@ -128,7 +128,7 @@ async function createV1QualificationRuntime(mode: QualificationMode, root: strin
           authorize,
         },
       }),
-      backend: createSimulatedEdgeBackend(),
+      simulateMissingBackends: true,
       termsUrl,
       ...(mode === "full"
         ? { offerings: [paidOffering], paymentRails: [rails.wallet, rails.checkout] }
@@ -879,6 +879,13 @@ test("the native v2 adapter receives the durable operation identity and current 
     const principal = { principal: "org:test", label: null };
     let now = 1700000000000;
     const calls: { backendKey: string; leaseToken: string }[] = [];
+    const observation = {
+      namespaceExists: true,
+      maxKeyBytes: 467,
+      maxValueBytes: 26214400,
+      maxMetadataBytes: 1024,
+      consistency: "eventual",
+    };
     const host = createTakoformV1Host({
       baseUrl: root,
       sql,
@@ -887,6 +894,7 @@ test("the native v2 adapter receives the durable operation identity and current 
       forms: Object.values(EDGE_FORM_DEFINITIONS).filter(
         (form) => form.form === EDGE_FORM_URLS.EdgeKVNamespace,
       ),
+      v2Observers: { EdgeKVNamespace: async () => ({ observed: observation, output: {} }) },
       v2Backends: new Map([
         [
           EDGE_FORM_URLS.EdgeKVNamespace,
@@ -899,7 +907,7 @@ test("the native v2 adapter receives the durable operation identity and current 
             },
             async reconcile(input: V2Execution) {
               calls.push(input);
-              return { kind: "complete" as const, observed: {}, output: {} };
+              return { kind: "complete" as const, observed: observation, output: {} };
             },
           },
         ],
@@ -948,7 +956,7 @@ test("private catalogs, CORS, and request limits apply at the Worker fetch bound
       sql,
       objects: createMemoryObjectStore(),
       cursorKey: crypto.getRandomValues(new Uint8Array(32)),
-      backend: createSimulatedEdgeBackend(),
+      simulateMissingBackends: true,
       auth: {
         authenticate: async (r) =>
           r.headers.get("authorization") === "Bearer owner"
@@ -992,7 +1000,7 @@ test("private catalogs, CORS, and request limits apply at the Worker fetch bound
       "/forms?limit=1&limit=2",
       "/resources//bad",
       "/resources/a%2Fb",
-      "/resources/x%2eabc",
+      "/resources/a%5Cb",
       "/resources/%ff",
       "/forms?cursor=%ff",
     ]) {
@@ -1347,6 +1355,8 @@ test("all 18 Takoform v1 Edge Forms complete their HTTP lifecycle with real wall
       stripeCheckout: stripe.deps,
       simulateMissingBackends: true,
       simulation: { state: targets },
+      // This simulator has no buffered metering producer after its resources are deleted.
+      meteringDrained: async () => targets.size === 0,
       enableSettlement: true,
       termsUrl,
       publicForms: true,

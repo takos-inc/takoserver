@@ -36,6 +36,8 @@ import type {
 } from "./types.ts";
 import { parseBaseUrl } from "./validation.ts";
 
+const OPERATION_IDLE_SWEEP_MS = 60_000;
+
 type AccountAccess = Pick<Accounts, "authenticate" | "requireOwner">;
 type PricingConfig = Parameters<typeof buildTakoserverEdgeOfferings>[0];
 type BackendRegistry =
@@ -110,6 +112,10 @@ export interface TakoformV1HostOptions {
   /** Default true. Worker embedders may pass ctx.waitUntil here. */
   readonly autoExecute?: boolean;
   readonly waitUntil?: (work: Promise<void>) => void;
+  /** Durably deliver host.alarm() at or before this Unix millisecond deadline.
+   * Concurrent calls retain the earliest wake. A rejected alarm delivery must be retried.
+   */
+  readonly ensureOperationAlarm?: (deadlineMs: number) => Promise<void>;
   readonly onBackgroundError?: (error: unknown) => void;
 }
 
@@ -140,7 +146,11 @@ function registryGet(registry: BackendRegistry, key: string): V2Backend | undefi
 function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1EdgeFormSpec[]) {
   if (options.backend && (options.v2Backends || options.simulateMissingBackends))
     throw new TypeError("Select one backend strategy");
-  if (options.backend) return options.backend;
+  if (options.backend) {
+    if (typeof options.backend.observe !== "function")
+      throw new TypeError("A real Takoform v1 backend requires a live observer");
+    return options.backend;
+  }
   const simulated = options.simulateMissingBackends
     ? createSimulatedEdgeBackend(options.simulation)
     : undefined;
@@ -157,16 +167,9 @@ function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1E
       options.v2Observers &&
       (options.v2Observers[form.form] || (kind && options.v2Observers[kind]));
     if (v2) {
-      byForm.set(
-        form.form,
-        adaptV2BackendToV1(v2, {
-          observe:
-            liveObserve ??
-            (async () => {
-              throw temporarilyUnavailable();
-            }),
-        }),
-      );
+      if (typeof liveObserve !== "function")
+        throw new TypeError(`Missing live Takoform v1 observer for ${form.form}`);
+      byForm.set(form.form, adaptV2BackendToV1(v2, { observe: liveObserve }));
     } else if (simulated) {
       byForm.set(form.form, simulated);
     } else {
@@ -321,6 +324,7 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
   const forms = options.forms ?? listEdgeFormDefinitions();
   const allForms = [...forms, ...(options.retiredForms ?? [])];
   const backend = backendFrom(options, allForms);
+  let hasRealBackend = options.backend !== undefined;
   const registry = options.v2Backends;
   const identityByForm = new Map<string, string>();
   if (registry)
@@ -332,11 +336,18 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
         registryGet(registry, form.form) || (kind ? registryGet(registry, kind) : undefined);
       if (selected && (!selected.id || !selected.targetKey))
         throw new TypeError(`Invalid v2 backend identity for ${form.form}`);
+      if (selected) hasRealBackend = true;
       identityByForm.set(
         form.form,
         selected ? JSON.stringify(["v2", selected.id, selected.targetKey]) : "simulated:edge-v1",
       );
     }
+  if (
+    hasRealBackend &&
+    options.autoExecute !== false &&
+    typeof options.ensureOperationAlarm !== "function"
+  )
+    throw new TypeError("An automatically executing Host requires ensureOperationAlarm");
   const backendId =
     options.backendId ??
     (registry
@@ -362,9 +373,25 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       operationTimeoutSeconds: options.operationTimeoutSeconds,
     }),
   };
+  const usageDelayLimitSeconds = options.usageDelayLimitSeconds ?? 3600;
+  const reconcileLimitSeconds = options.reconcileLimitSeconds ?? 300;
+  const walletBuffer = options.orgBilling?.settlementBufferSeconds ?? 0;
+  if (!Number.isSafeInteger(walletBuffer) || walletBuffer < 0)
+    throw new RangeError("Wallet settlementBufferSeconds must be a nonnegative integer.");
   const rails = [
     ...(options.paymentRails ?? []),
-    ...(options.orgBilling ? [createOrgWalletPaymentRailAdapter(options.orgBilling)] : []),
+    ...(options.orgBilling
+      ? [
+          createOrgWalletPaymentRailAdapter({
+            ...options.orgBilling,
+            settlementBufferSeconds: Math.max(
+              walletBuffer,
+              usageDelayLimitSeconds,
+              reconcileLimitSeconds,
+            ),
+          }),
+        ]
+      : []),
     ...(options.stripeCheckout
       ? [createStripeCheckoutPaymentRailAdapter(options.stripeCheckout)]
       : []),
@@ -404,8 +431,8 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
         taxMode: options.taxMode ?? "exclusive",
         ...(options.taxRate !== undefined && { taxRate: options.taxRate }),
         ...(options.taxPrecision !== undefined && { taxPrecision: options.taxPrecision }),
-        reconcileLimitSeconds: options.reconcileLimitSeconds ?? 300,
-        usageDelayLimitSeconds: options.usageDelayLimitSeconds ?? 3600,
+        reconcileLimitSeconds,
+        usageDelayLimitSeconds,
         ...(limits.maxPageSize !== undefined && { maxPageSize: limits.maxPageSize }),
         ...(limits.replayWindowSeconds !== undefined && {
           replayWindowSeconds: limits.replayWindowSeconds,
@@ -448,6 +475,17 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     },
     authorize: (principal, action) => callerAuth.authorize(principal, action),
   };
+  const now = () => clock?.().getTime() ?? Date.now();
+  const ensureAlarm = options.ensureOperationAlarm;
+  const scheduleAlarm = async (deadline: number) => {
+    if (!ensureAlarm) return;
+    try {
+      await ensureAlarm(deadline);
+    } catch (error) {
+      options.onBackgroundError?.(error);
+      throw temporarilyUnavailable({ retryAfter: 1 });
+    }
+  };
   core = createTakoformV1CoreEngine({
     store,
     sql: options.sql,
@@ -480,12 +518,19 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       privateInputsTtlSeconds: options.privateInputsTtlSeconds,
     }),
     ...(options.leaseMs !== undefined && { leaseMs: options.leaseMs }),
+    // Register recovery before the admission commit. Even if a request dies
+    // after commit and before its immediate wake, the idle sweep will see it.
+    ...(ensureAlarm &&
+      options.autoExecute !== false && {
+        beforeOperation: () => scheduleAlarm(now() + OPERATION_IDLE_SWEEP_MS),
+      }),
     autoExecute: false,
   } satisfies TakoformV1CoreEngineOptions);
   const routes = createTakoformV1Routes({
     core,
     baseUrl,
     auth,
+    accountSessionAuth: options.accounts !== undefined,
     ...(settlement && { settlement }),
     ...(options.allowedOrigins && { allowedOrigins: options.allowedOrigins }),
   });
@@ -502,6 +547,27 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       .catch(() => undefined);
     return work;
   };
+  const armNext = async () => {
+    if (!ensureAlarm) return;
+    // The claim index sorts NULL (undispatched work) before expiring/retry leases.
+    const [pending] = await options.sql.query(
+      "SELECT lease_until_ms FROM tf_v1_operations WHERE status='pending' ORDER BY lease_until_ms LIMIT 1",
+    );
+    const time = now();
+    if (!pending) {
+      await scheduleAlarm(time + OPERATION_IDLE_SWEEP_MS);
+    } else {
+      const due = pending.lease_until_ms;
+      await scheduleAlarm(typeof due === "number" ? Math.max(time, due) : time);
+    }
+  };
+  const alarm = async () => {
+    // Bound each durable delivery. The next due row drives the following alarm,
+    // including an expired lease left by a different or interrupted isolate.
+    const count = await drain(options.ensureOperationAlarm ? 1 : 100);
+    await armNext();
+    return count;
+  };
   let pendingWake = false;
   let pump: Promise<void> | null = null;
   const schedule = (): Promise<void> => {
@@ -510,10 +576,13 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     const work = Promise.resolve().then(async () => {
       while (pendingWake) {
         pendingWake = false;
-        let count: number;
-        do {
-          count = await drain(100);
-        } while (count === 100);
+        if (options.ensureOperationAlarm) await alarm();
+        else {
+          let count: number;
+          do {
+            count = await drain(100);
+          } while (count === 100);
+        }
       }
     });
     pump = work.finally(() => {
@@ -522,8 +591,11 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     void pump.catch((error) => options.onBackgroundError?.(error));
     return pump;
   };
-  const wake = (waitUntil?: (work: Promise<void>) => void) => {
+  const wake = async (waitUntil?: (work: Promise<void>) => void) => {
     if (options.autoExecute === false) return;
+    // Before acknowledging acceptance, arrange a wake independent of this isolate.
+    // A client can retry with the same key after a scheduler outage.
+    await armNext();
     const work = schedule();
     (waitUntil ?? options.waitUntil)?.(work);
   };
@@ -540,7 +612,7 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     },
     runNext: () => core.runNext(),
     drain,
-    alarm: () => drain(),
+    alarm,
     discovery,
     core,
     settlement,

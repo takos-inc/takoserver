@@ -54,9 +54,14 @@ test("batch and migration SQL create the same additive schema and preserve rows 
   expect(before.filter((row) => row.type === "table").map((row) => row.name)).toEqual([
     "tf_v1_allowance_fundings",
     "tf_v1_allowances",
+    "tf_v1_close_invoice_reservations",
     "tf_v1_idempotency",
+    "tf_v1_invoice_months",
     "tf_v1_login_pending",
+    "tf_v1_login_rate_limits",
     "tf_v1_login_sessions",
+    "tf_v1_meter_quantities",
+    "tf_v1_meter_readings",
     "tf_v1_operations",
     "tf_v1_private_inputs",
     "tf_v1_receipts",
@@ -79,6 +84,49 @@ test("batch and migration SQL create the same additive schema and preserve rows 
   migration.exec("PRAGMA foreign_keys = ON");
   migration.exec(TAKOFORM_V1_MIGRATION_SQL);
   expect(migration.query(catalog).all()).toEqual([...before]);
+});
+
+test("upgrading a ledger treats pre-existing pending funding as possibly dispatched", async () => {
+  const sql = await freshDatabase();
+  for (const [table, column] of [
+    ["tf_v1_allowances", "public_visible"],
+    ["tf_v1_allowances", "meter_overflow_pending"],
+    ["tf_v1_allowance_fundings", "dispatch_possible"],
+  ])
+    await sql.run(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+  await allowance(sql);
+  await sql.run(
+    `INSERT INTO tf_v1_allowance_fundings
+      (attempt_id, allowance_id, principal, kind, amount_scaled, status, created_at, updated_at, retain_until_ms)
+      VALUES ('legacy', 'a', 'p', 'fund', '1', 'pending', ?, ?, 1)`,
+    [now, now],
+  );
+  await resource(sql, "r");
+  for (const id of ["one", "two"]) {
+    await sql.run(
+      `INSERT INTO tf_v1_usage_records(
+        id,principal,allowance_id,resource_uid,offering_id,offering_revision,kind,meter,
+        period_start,period_end,quantity,amount_scaled,asset,dedupe_key,created_at,component_id)
+       VALUES (?,'p','a','r','off','1','metered','https://example.org/meter',
+        ?,?,'999999999999999999','1','USD',?,?,'reads')`,
+      [id, now, now, id, now],
+    );
+  }
+  await applyTakoformV1Schema(sql);
+  expect(await sql.query("SELECT quantity FROM tf_v1_meter_quantities")).toEqual([
+    { quantity: "1999999999999999998" },
+  ]);
+  expect(await sql.query("SELECT dispatch_possible FROM tf_v1_allowance_fundings")).toEqual([
+    { dispatch_possible: 1 },
+  ]);
+  expect(
+    await sql.query("SELECT public_visible, meter_overflow_pending FROM tf_v1_allowances"),
+  ).toEqual([{ public_visible: 1, meter_overflow_pending: 0 }]);
+  await sql.run("UPDATE tf_v1_allowance_fundings SET dispatch_possible=0");
+  await applyTakoformV1Schema(sql);
+  expect(await sql.query("SELECT dispatch_possible FROM tf_v1_allowance_fundings")).toEqual([
+    { dispatch_possible: 0 },
+  ]);
 });
 
 test("live names are unique per Principal through failed deletes, and reusable after deletion", async () => {

@@ -1,4 +1,6 @@
 import type { JsonObject, JsonValue } from "../ports.ts";
+import { WORKER_BUNDLE_BACKEND_ID } from "../takoform-v2/forms/worker-bundle-backend.ts";
+import { MODULE_WORKER_LIFECYCLE_BACKEND_ID } from "../takoform-v2/module-worker-lifecycle-backend.ts";
 import type { V2Backend, V2BackendResult, V2Execution } from "../takoform-v2/types.ts";
 import {
   EDGE_FORM_URLS,
@@ -6,6 +8,8 @@ import {
   type EdgeFormKind,
   edgeMeterForPricingKey,
 } from "./edge-catalog.ts";
+import { isEdgeCron } from "./edge-cron.ts";
+import { validateEdgeSnapshot } from "./edge-snapshots.ts";
 import { DECIMAL_SCALE, formatDecimalAmount } from "./money.ts";
 import { invalidSpec, temporarilyUnavailable } from "./problem.ts";
 import type {
@@ -39,12 +43,16 @@ export interface ExtractedResourceReference {
 
 export interface TakoformV1EdgeFormSpec extends TakoformV1FormDefinition {
   validateUpdate(previousSpec: JsonObject, nextSpec: JsonObject): void;
-  /** The Host supplies its last confirmed (or initially staged) secret map. */
   validateUpdatePrivateInputs?(
     nextSpec: JsonObject,
     previous: Readonly<Record<string, string>>,
     inputs?: Readonly<Record<string, string>>,
   ): void;
+  /** Materialize an encrypted replacement when omission removes confirmed secret names. */
+  inheritedPrivateInputs?(
+    nextSpec: JsonObject,
+    previous: Readonly<Record<string, string>>,
+  ): Readonly<Record<string, string>> | undefined;
   extractReferences(spec: JsonObject): readonly ExtractedResourceReference[];
 }
 
@@ -390,34 +398,8 @@ const reservedClassNames = new Set(
 
 function cronSpec(s: JsonObject): JsonObject {
   fields(s, ["worker", "cron"]);
-  const cron = stringValue(ownGet(s, "cron"), 64, 1);
-  const parts = cron.split(" ");
-  const limits = [
-    [0, 59],
-    [0, 23],
-    [1, 31],
-    [1, 12],
-    [0, 6],
-  ] as const;
-  requireSpec(parts.length === limits.length, "Expected five UTC cron fields.");
-  for (const [i, [min, max]] of limits.entries()) {
-    const selected = new Set<number>();
-    for (const term of (parts[i] ?? "").split(",")) {
-      const m = /^(?:(\*)|(0|[1-9]\d*)(?:-(0|[1-9]\d*))?)(?:\/([1-9]\d*))?$/.exec(term);
-      requireSpec(m && (!m[4] || m[1] || m[3]), "Invalid cron term.");
-      const lo = m[1] ? min : Number(m[2]),
-        hi = m[1] ? max : Number(m[3] ?? m[2]),
-        step = Number(m[4] ?? 1);
-      requireSpec(
-        lo >= min && hi <= max && lo <= hi && step <= max - min + 1,
-        "Cron field out of range.",
-      );
-      for (let v = lo; v <= hi; v += step) {
-        requireSpec(!selected.has(v), "Overlapping cron terms.");
-        selected.add(v);
-      }
-    }
-  }
+  const cron = ownGet(s, "cron");
+  requireSpec(isEdgeCron(cron), "Invalid UTC cron expression.");
   return { worker: ref(ownGet(s, "worker")), cron };
 }
 
@@ -640,6 +622,12 @@ function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
     ...(secrets
       ? {
           validatePrivateInputs: privateInputs,
+          inheritedPrivateInputs(next: JsonObject, previous: Readonly<Record<string, string>>) {
+            const names = sensitiveNames(next);
+            if (names.length !== Object.keys(previous).length)
+              return Object.fromEntries(names.map((name) => [name, previous[name] as string]));
+            return undefined;
+          },
           validateUpdatePrivateInputs(
             next: JsonObject,
             previous: Readonly<Record<string, string>>,
@@ -648,8 +636,7 @@ function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
             const names = sensitiveNames(next);
             if (inputs === undefined) {
               requireSpec(
-                (kind !== "WorkerVersion" || names.length === Object.keys(previous).length) &&
-                  names.every((k) => Object.hasOwn(previous, k)),
+                names.every((k) => Object.hasOwn(previous, k)),
                 "New sensitive variables require a full private input map.",
               );
               return;
@@ -657,8 +644,9 @@ function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
             privateInputs(next, inputs);
             if (kind === "WorkerVersion") {
               requireSpec(
-                names.length === Object.keys(previous).length &&
-                  names.every((k) => ownGet(previous, k) === ownGet(inputs, k)),
+                names.every(
+                  (k) => Object.hasOwn(previous, k) && ownGet(previous, k) === ownGet(inputs, k),
+                ),
                 "An immutable WorkerVersion secret changed.",
               );
             }
@@ -688,15 +676,10 @@ export function getEdgeFormDefinition(formUrl: string): TakoformV1EdgeFormSpec |
   return Object.hasOwn(EDGE_FORM_DEFINITIONS, formUrl) ? EDGE_FORM_DEFINITIONS[formUrl] : undefined;
 }
 
-function backendResult(result: V2BackendResult): TakoformV1BackendResult {
+function backendResult(
+  result: Exclude<V2BackendResult, { kind: "complete" }>,
+): TakoformV1BackendResult {
   switch (result.kind) {
-    case "complete":
-      return {
-        status: "succeeded",
-        effect: "complete",
-        observed: result.observed,
-        output: result.output,
-      };
     case "continue":
       return { status: "pending", effect: "partial" };
     case "unknown":
@@ -719,15 +702,22 @@ function backendResult(result: V2BackendResult): TakoformV1BackendResult {
 
 export interface EdgeBackendBridgeOptions {
   principalToSpace?(principal: string): string;
-  observe?: TakoformV1FormBackend["observe"];
+  observe: TakoformV1FormBackend["observe"];
   /** Provide the actual claim token for runtimes that fence against the Host ledger. */
   leaseToken?(context: TakoformV1ReconcileContext): string;
   backendKey?(context: TakoformV1ReconcileContext): string;
 }
 export function adaptV2BackendToV1(
   backend: V2Backend,
-  options: EdgeBackendBridgeOptions = {},
+  options: EdgeBackendBridgeOptions,
 ): TakoformV1FormBackend {
+  // Both implementations hard-code the released pre-1.0 Form and validate
+  // authority against the v2 operation/resource tables. A v1 lease cannot
+  // authenticate these sends, even when the same targetKey is configured.
+  if (backend.id === MODULE_WORKER_LIFECYCLE_BACKEND_ID || backend.id === WORKER_BUNDLE_BACKEND_ID)
+    throw new TypeError(`Backend ${backend.id} requires the Takoform v2 ledger and Form`);
+  if (typeof options?.observe !== "function")
+    throw new TypeError("A real Takoform v1 adapter requires a live observer");
   function execution(
     ctx: TakoformV1ReconcileContext,
     privateInputs?: Readonly<Record<string, string>>,
@@ -767,10 +757,16 @@ export function adaptV2BackendToV1(
   }
   async function dispatch(
     method: "execute" | "reconcile",
+    ctx: TakoformV1ReconcileContext,
     input: V2Execution,
   ): Promise<TakoformV1BackendResult> {
     try {
-      return backendResult(await backend[method](input));
+      const result = await backend[method](input);
+      if (result.kind === "complete") {
+        const snapshot = validateEdgeSnapshot(ctx.resource, result, ctx.operation.action);
+        return { status: "succeeded", effect: "complete", ...snapshot };
+      }
+      return backendResult(result);
     } catch {
       return { status: "pending", effect: "unknown" };
     }
@@ -778,20 +774,16 @@ export function adaptV2BackendToV1(
   const execute = (ctx: TakoformV1ExecutionContext) =>
     dispatch(
       "execute",
+      ctx,
       execution(ctx, ctx.operation.action === "delete" ? undefined : ctx.privateInputs),
     );
   return {
     create: execute,
     update: execute,
     delete: execute,
-    reconcile: (ctx) => dispatch("reconcile", execution(ctx)),
-    observe:
-      options.observe ??
-      (async ({ resource }) => {
-        if (!resource.confirmed)
-          throw temporarilyUnavailable({ detail: "No confirmed observation is available." });
-        return { observed: resource.observed, output: resource.output };
-      }),
+    reconcile: (ctx) => dispatch("reconcile", ctx, execution(ctx)),
+    observe: async (ctx) =>
+      validateEdgeSnapshot(ctx.resource, await options.observe(ctx), "observe"),
   };
 }
 
@@ -1000,6 +992,26 @@ function completed(target: Snapshot): TakoformV1BackendResult {
   return { status: "succeeded", effect: "complete", ...snapshot(target) };
 }
 const emptySnapshot: Snapshot = { observed: {}, output: {} };
+
+function attachmentHandler(form: ExactUrl) {
+  switch (form) {
+    case EDGE_FORM_URLS.WorkerEndpoint:
+    case EDGE_FORM_URLS.WorkerCustomDomain:
+      return "fetch";
+    case EDGE_FORM_URLS.WorkerCronTrigger:
+      return "scheduled";
+    case EDGE_FORM_URLS.QueueConsumer:
+      return "queue";
+  }
+}
+
+function versionProvidesHandler(spec: JsonObject, handler: string) {
+  const handlers = ownGet(spec, "handlers");
+  return (
+    Array.isArray(handlers) &&
+    (handlers.includes(handler) || (handler === "fetch" && Object.hasOwn(spec, "assets")))
+  );
+}
 
 function simulatedObservation(
   kind: EdgeFormKind,
@@ -1213,6 +1225,16 @@ export function createSimulatedEdgeBackend(
       for (const target of state.values()) {
         if (target.principal !== ctx.principal.principal) continue;
         if (
+          kind === "WorkerDeployment" &&
+          attachmentHandler(target.form) &&
+          ownGet(ownGet(target.spec, "worker"), "resourceUid") ===
+            ownGet(ownGet(resource.spec, "worker"), "resourceUid")
+        )
+          return simFailure(
+            "dependency_conflict",
+            "A serving attachment depends on this deployment.",
+          );
+        if (
           getEdgeFormDefinition(target.form)
             ?.extractReferences(target.spec)
             .some((r) => r.resourceUid === resource.uid)
@@ -1294,22 +1316,33 @@ export function createSimulatedEdgeBackend(
           "Selected versions must be ready and belong to the same Worker.",
         );
     }
-    if (
-      kind === "WorkerDeployment" &&
-      workerReady &&
-      worker?.observed.activeDeploymentUid !== resource.uid
-    )
-      return simFailure("dependency_conflict", "Another deployment is active for this Worker.");
-    // Route/consumer admission depends on every selected Version, including
-    // low-weight ones. A rehearsal never starts an undeclared handler.
-    const handler =
-      kind === "WorkerCronTrigger"
-        ? "scheduled"
-        : kind === "QueueConsumer"
-          ? "queue"
-          : kind === "WorkerEndpoint" || kind === "WorkerCustomDomain"
-            ? "fetch"
-            : undefined;
+    if (kind === "WorkerDeployment") {
+      const requiredHandlers = new Set<string>();
+      for (const [uid, other] of state) {
+        if (
+          other.principal !== ctx.principal.principal ||
+          ownGet(ownGet(other.spec, "worker"), "resourceUid") !== workerUid
+        )
+          continue;
+        if (other.form === EDGE_FORM_URLS.WorkerDeployment && uid !== resource.uid)
+          return simFailure("single_active_conflict", "Another deployment owns this Worker.");
+        const handler = attachmentHandler(other.form);
+        if (handler) requiredHandlers.add(handler);
+      }
+      for (const split of array(ownGet(spec, "versions"), 1, 8)) {
+        const version = state.get(ref(ownGet(split, "workerVersion")).resourceUid);
+        if (
+          !version ||
+          [...requiredHandlers].some((handler) => !versionProvidesHandler(version.spec, handler))
+        )
+          return simFailure(
+            "handler_mismatch",
+            "A selected version cannot serve an existing attachment.",
+          );
+      }
+    }
+    // Every selected Version must support an attachment, including low-weight ones.
+    const handler = attachmentHandler(resource.form);
     if (handler) {
       const deploymentId = ownGet(worker?.observed, "activeDeploymentUid");
       const deployment = typeof deploymentId === "string" ? state.get(deploymentId) : undefined;
@@ -1324,16 +1357,11 @@ export function createSimulatedEdgeBackend(
         return simFailure("dependency_conflict", "The Worker has no ready deployment.");
       for (const split of selected) {
         const version = state.get(ref(ownGet(split, "workerVersion")).resourceUid);
-        const handlers = ownGet(version?.spec, "handlers");
         if (
           !version ||
           version.form !== EDGE_FORM_URLS.WorkerVersion ||
           version.principal !== ctx.principal.principal ||
-          !(
-            Array.isArray(handlers) &&
-            (handlers.includes(handler) ||
-              (handler === "fetch" && Object.hasOwn(version.spec, "assets")))
-          )
+          !versionProvidesHandler(version.spec, handler)
         )
           return simFailure(
             "handler_mismatch",

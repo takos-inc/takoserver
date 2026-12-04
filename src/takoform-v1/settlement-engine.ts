@@ -8,11 +8,9 @@ import {
   formatDecimalAmount,
   isIso4217Currency,
   MAX_ALLOWANCE_SCALED,
-  MAX_DECIMAL_SCALED,
-  MoneyOverflowError,
-  mulQuantityRateCeil,
   parseDecimalAmount,
 } from "./money.ts";
+import { checkoutFailureDetail, TAKOFORM_V1_PAYMENT_METHODS } from "./payment-rails.ts";
 import {
   allowanceExhausted,
   allowanceStateConflict,
@@ -25,6 +23,7 @@ import {
   paymentFailed,
   referenceNotFound,
   resourceBusy,
+  TakoformV1Error,
   temporarilyUnavailable,
   unauthenticated,
 } from "./problem.ts";
@@ -32,12 +31,14 @@ import type {
   BillingBinding,
   CreateResourceInput,
   IdempotencyRecord,
+  MeteredUsageInput,
   ReceiptInput,
   RequestFingerprint,
   StoredResourceBilling,
   TakoformV1Store,
 } from "./store.ts";
 import { createTakoformV1Store } from "./store.ts";
+import { reserveCloseInvoice } from "./summary-bounds.ts";
 import type {
   Allowance,
   AllowanceSettlement,
@@ -146,6 +147,14 @@ function referenceText(value: unknown): value is string {
     typeof value === "string" && Array.from(value).length <= 128 && !/[\uD800-\uDFFF]/u.test(value)
   );
 }
+function publicFailure(method: string, detail: string) {
+  return method === TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout
+    ? checkoutFailureDetail("failed", detail)
+    : detail;
+}
+function isAssetCode(value: unknown): value is string {
+  return isIso4217Currency(value) || isExactUrl(value);
+}
 function identifier(value: unknown): string {
   if (!isIdentifier(value)) throw invalidRequest();
   return value;
@@ -201,7 +210,8 @@ export class TakoformV1SettlementEngine {
     this.retainedRails = [...this.rails, ...(options.retiredPaymentRails ?? [])];
     if (
       !positiveInteger(options.reconcileLimitSeconds) ||
-      !positiveInteger(options.usageDelayLimitSeconds) ||
+      !Number.isSafeInteger(options.usageDelayLimitSeconds) ||
+      options.usageDelayLimitSeconds < 0 ||
       !isSafeBrowserUrl(options.termsUrl) ||
       !options.cursorKey.length ||
       !positiveInteger(this.maxPageSize) ||
@@ -212,12 +222,13 @@ export class TakoformV1SettlementEngine {
     )
       throw new TypeError("Invalid Settlement configuration");
     const methods = new Set<string>();
-    for (const { support } of this.rails) {
+    for (const { support, settlementQuantum } of this.rails) {
       const key = JSON.stringify([support.method, support.asset]);
       if (
+        (settlementQuantum !== undefined && parseDecimalAmount(settlementQuantum) === 0n) ||
         methods.has(key) ||
         !isExactUrl(support.method) ||
-        !isIso4217Currency(support.asset) ||
+        !isAssetCode(support.asset) ||
         parseDecimalAmount(support.minAmount) > parseDecimalAmount(support.maxAmount) ||
         parseDecimalAmount(support.maxAmount) > MAX_ALLOWANCE_SCALED ||
         (support.maxWindowSeconds !== null && !positiveInteger(support.maxWindowSeconds)) ||
@@ -228,16 +239,34 @@ export class TakoformV1SettlementEngine {
       methods.add(key);
     }
     for (const o of options.offerings) {
+      const revision = this.addRevision(o);
       if (
         this.active.has(o.id) ||
-        o.acceptedMethods.some((m) => !methods.has(JSON.stringify([m, o.asset])))
+        o.acceptedMethods.some((m) => {
+          const rail = this.rail(m, o.asset);
+          return !rail || !this.canSettleOffering(o, rail);
+        })
       )
         throw new TypeError("Invalid active Offering");
-      this.active.set(o.id, this.addRevision(o));
+      this.active.set(o.id, revision);
     }
     for (const o of options.historicalOfferings ?? []) this.addRevision(o);
   }
 
+  private canSettleOffering(o: Offering, rail: TakoformV1PaymentRailAdapter) {
+    if (!rail.settlementQuantum) return true;
+    const quantum = parseDecimalAmount(rail.settlementQuantum);
+    const tick = 10n ** BigInt(8 - o.billingPrecision);
+    return o.components.every((c) => {
+      if (c.kind === "action") return parseDecimalAmount(c.price) % quantum === 0n;
+      const rate = parseDecimalAmount(c.unitPrice);
+      // A unit price can have extra digits when every rounded charge is representable.
+      const units = BigInt(c.unitQuantity);
+      return (
+        tick % quantum === 0n || (rate % (units * quantum) === 0n && rate % (units * tick) === 0n)
+      );
+    });
+  }
   private addRevision(o: Offering) {
     const revisions = this.revisions.get(o.id) ?? new Map<string, Offering>();
     if (
@@ -245,7 +274,7 @@ export class TakoformV1SettlementEngine {
       !isIdentifier(o.id) ||
       !isIdentifier(o.revision) ||
       !isExactUrl(o.form) ||
-      !isIso4217Currency(o.asset) ||
+      !isAssetCode(o.asset) ||
       !isSafeBrowserUrl(o.termsUrl) ||
       o.taxMode !== this.options.taxMode ||
       !positiveInteger(o.exitGraceSeconds) ||
@@ -291,7 +320,7 @@ export class TakoformV1SettlementEngine {
       taxMode,
       termsUrl,
       reconcileLimitSeconds,
-      usageDelayLimitSeconds,
+      usageDelayLimitSeconds: Math.max(1, usageDelayLimitSeconds),
       paymentMethods: this.rails.map((r) => ({ ...r.support })),
     };
   }
@@ -318,7 +347,7 @@ export class TakoformV1SettlementEngine {
     if (
       (form !== undefined && !isExactUrl(form)) ||
       (iface !== undefined && !isExactUrl(iface)) ||
-      (asset !== undefined && !isIso4217Currency(asset)) ||
+      (asset !== undefined && !isAssetCode(asset)) ||
       (pricing !== undefined &&
         pricing !== "free" &&
         pricing !== "metered" &&
@@ -393,11 +422,13 @@ export class TakoformV1SettlementEngine {
     return a;
   }
   private async raw(p: PrincipalInfo, id: string) {
-    const a = await this.store.getAllowance(p.principal, id);
+    const a = await this.store.getAllowance(p.principal, id, { includeUnpublished: true });
     if (!a) throw notFound();
     return a;
   }
   private async redact(p: PrincipalInfo, a: Allowance) {
+    if (a.failureMessage !== null)
+      a = { ...a, failureMessage: publicFailure(a.method, a.failureMessage) };
     return a.nextAction &&
       !(await this.options.auth.authorize(p, { kind: "allowance.fund", allowance: a }))
       ? { ...a, nextAction: null }
@@ -456,19 +487,76 @@ export class TakoformV1SettlementEngine {
     );
     return check.kind === "hit" ? check.record : null;
   }
+  private async admit(
+    p: PrincipalInfo,
+    m: SettlementMutationOptions,
+    commit: () => Promise<unknown>,
+    replay = () => this.replay(p, m),
+  ): Promise<IdempotencyRecord | null> {
+    try {
+      await commit();
+      return null;
+    } catch (error) {
+      if (error instanceof TakoformV1Error && error.problemName === "idempotency-conflict") {
+        const winner = await replay();
+        if (winner) return winner;
+      }
+      throw error;
+    }
+  }
   private async outcome(
     p: PrincipalInfo,
     m: SettlementMutationOptions,
     id: string,
   ): Promise<AllowanceOutcome> {
-    const a = await this.allowance(p, id);
-    const record = await this.replay(p, m);
+    let record = await this.replay(p, m);
+    // A replay can disclose another worker's top-up before its first rail call
+    // returns. Persist acceptance before returning that pending response.
+    if (record?.responseKind === "allowance_funding" && record.statusCode === 202) {
+      const pending = await this.store.acknowledgePendingFunding({
+        principal: p.principal,
+        allowanceId: id,
+        attemptId: record.targetId,
+        nowIso: this.clock().toISOString(),
+      });
+      if (!pending) record = await this.replay(p, m);
+    }
     if (!record) throw temporarilyUnavailable();
+    const a = await this.allowance(p, id);
     if (record.statusCode === 402) {
       const detail = ownGet(record.response, "detail");
-      throw paymentFailed({ detail: typeof detail === "string" ? detail : "Funding failed" });
+      throw paymentFailed({
+        detail: publicFailure(a.method, typeof detail === "string" ? detail : "Funding failed"),
+      });
     }
     return { status: record.statusCode === 202 ? 202 : 200, allowance: await this.redact(p, a) };
+  }
+
+  private async replayOpen(p: PrincipalInfo, m: SettlementMutationOptions) {
+    try {
+      return await this.replay(p, m);
+    } catch (error) {
+      if (!(error instanceof TakoformV1Error) || error.status !== 404) throw error;
+      const key = await this.store.checkIdempotency(
+        p.principal,
+        m.idempotencyKey,
+        m.requestFingerprint,
+        this.clock().getTime(),
+      );
+      if (key.kind !== "hit" || key.record.responseKind !== "allowance") throw error;
+      const a = await this.raw(p, key.record.targetId);
+      if (
+        a.status !== "pending" ||
+        !(await this.options.auth.authorize(p, { kind: "allowance.read", allowance: a }))
+      )
+        throw error;
+      const [pending] = await this.sql.query(
+        "SELECT attempt_id FROM tf_v1_allowance_fundings WHERE principal=? AND allowance_id=? AND kind='open' AND status='pending'",
+        [p.principal, a.id],
+      );
+      if (pending) await this.advanceFunding(p, a, String(pending.attempt_id), true);
+      return this.replay(p, m);
+    }
   }
 
   async openAllowance(
@@ -476,7 +564,7 @@ export class TakoformV1SettlementEngine {
     input: unknown,
     m: SettlementMutationOptions,
   ): Promise<AllowanceOutcome> {
-    const replay = await this.replay(p, m);
+    const replay = await this.replayOpen(p, m);
     if (replay) return this.outcome(p, m, replay.targetId);
     fields(input, [
       "method",
@@ -492,7 +580,7 @@ export class TakoformV1SettlementEngine {
     const reference = ownGet(input, "clientReference");
     if (
       !isExactUrl(method) ||
-      !isIso4217Currency(asset) ||
+      !isAssetCode(asset) ||
       (reference !== undefined && !referenceText(reference))
     )
       throw invalidRequest();
@@ -513,22 +601,30 @@ export class TakoformV1SettlementEngine {
     const allowanceId = crypto.randomUUID(),
       attemptId = crypto.randomUUID();
     const record = this.record(p, m, "allowance", allowanceId, 202);
-    await this.store.createAllowanceAndFundingAtomic({
-      principal: p.principal,
-      allowanceId,
-      attemptId,
-      method,
-      asset,
-      billingModel: rail.support.billingModel,
-      refundPolicy: rail.support.refundPolicy,
-      status: "pending",
-      amount: formatDecimalAmount(amount),
-      windowSeconds: window as number | null,
-      clientReference: reference ?? null,
-      nowIso: now.toISOString(),
-      retainUntilMs: record.retainUntilMs,
-      idempotency: record,
-    });
+    const winner = await this.admit(
+      p,
+      m,
+      () =>
+        this.store.createAllowanceAndFundingAtomic({
+          unpublished: true,
+          principal: p.principal,
+          allowanceId,
+          attemptId,
+          method,
+          asset,
+          billingModel: rail.support.billingModel,
+          refundPolicy: rail.support.refundPolicy,
+          status: "pending",
+          amount: formatDecimalAmount(amount),
+          windowSeconds: window as number | null,
+          clientReference: reference ?? null,
+          nowIso: now.toISOString(),
+          retainUntilMs: record.retainUntilMs,
+          idempotency: record,
+        }),
+      () => this.replayOpen(p, m),
+    );
+    if (winner) return this.outcome(p, m, winner.targetId);
     await this.advanceFunding(p, await this.raw(p, allowanceId), attemptId, true);
     return this.outcome(p, m, allowanceId);
   }
@@ -544,19 +640,18 @@ export class TakoformV1SettlementEngine {
     await this.allow(p, { kind: "allowance.fund", allowance: a });
     fields(input, ["addAmount", "extendSeconds", "extensions"]);
     a = await this.expireIfDue(p, a);
-    const rail = this.rail(a.method, a.asset);
-    if (!rail || (a.status !== "active" && a.status !== "exhausted"))
-      throw allowanceStateConflict();
     const add = ownGet(input, "addAmount"),
       extend = ownGet(input, "extendSeconds");
+    const rail = this.rail(a.method, a.asset, add === undefined);
+    if (!rail || (a.status !== "active" && a.status !== "exhausted"))
+      throw allowanceStateConflict();
     const amount = add === undefined ? 0n : decimal(add);
     if (add === undefined && extend === undefined) throw invalidSpec();
     if (add !== undefined) {
       if (
         !rail.support.supportsTopUp ||
         amount <= 0n ||
-        parseDecimalAmount(a.availableAmount) + amount >
-          parseDecimalAmount(rail.support.maxAmount) ||
+        parseDecimalAmount(a.maxAmount) + amount > parseDecimalAmount(rail.support.maxAmount) ||
         parseDecimalAmount(a.maxAmount) + amount > MAX_ALLOWANCE_SCALED
       )
         throw invalidSpec();
@@ -574,16 +669,21 @@ export class TakoformV1SettlementEngine {
       throw invalidSpec();
     const attemptId = crypto.randomUUID();
     const record = this.record(p, m, "allowance_funding", attemptId, 202);
-    await this.store.createFundingAttemptAtomic({
-      principal: p.principal,
-      allowanceId: id,
-      attemptId,
-      amount: formatDecimalAmount(amount),
-      ...(extend !== undefined && { extendSeconds: extend }),
-      nowIso: this.clock().toISOString(),
-      retainUntilMs: record.retainUntilMs,
-      idempotency: record,
-    });
+    const winner = await this.admit(p, m, () =>
+      this.store.createFundingAttemptAtomic({
+        maxAmount: rail.support.maxAmount,
+        maxWindowSeconds: rail.support.maxWindowSeconds,
+        principal: p.principal,
+        allowanceId: id,
+        attemptId,
+        amount: formatDecimalAmount(amount),
+        ...(extend !== undefined && { extendSeconds: extend }),
+        nowIso: this.clock().toISOString(),
+        retainUntilMs: record.retainUntilMs,
+        idempotency: record,
+      }),
+    );
+    if (winner) return this.outcome(p, m, id);
     await this.advanceFunding(p, a, attemptId, true);
     return this.outcome(p, m, id);
   }
@@ -621,6 +721,7 @@ export class TakoformV1SettlementEngine {
     // rail command with its stable key even after a restart before first send.
     // JSON "null" represents an acknowledged pending result with no nextAction.
     const unacknowledged = row.next_action_json === null;
+    if (!(await this.store.markFundingDispatchPossible(p.principal, a.id, attemptId))) return;
     let result: TakoformV1PaymentRailResult;
     try {
       if (!unacknowledged) result = await rail.reconcile(context, a);
@@ -640,6 +741,12 @@ export class TakoformV1SettlementEngine {
     } catch {
       // A transport error cannot establish a decline or that the rail accepted
       // the intent. A later poll retries with the same provider identity.
+      await this.store.acknowledgePendingFunding({
+        principal: p.principal,
+        allowanceId: a.id,
+        attemptId,
+        nowIso: this.clock().toISOString(),
+      });
       return;
     }
     const completedAt = this.clock();
@@ -652,12 +759,7 @@ export class TakoformV1SettlementEngine {
       // Funding evidence can arrive after expiry, including while fund() or
       // reconcile() is awaiting the processor. Stop before applying any cap or
       // extension. The close rail reconciles any already-transferred funds.
-      const current = await this.expireIfDue(p, await this.raw(p, a.id));
-      if (current.status === "closing") {
-        await this.finalizeClosingAllowanceIfReady(p, current);
-        return;
-      }
-      if (current.status === "closed") return;
+      await this.expireIfDue(p, await this.raw(p, a.id));
     }
     const completion = {
       ...context,
@@ -676,21 +778,65 @@ export class TakoformV1SettlementEngine {
           (action.url !== undefined && !isSafeBrowserUrl(action.url)))
       )
         throw temporarilyUnavailable();
-      const json = JSON.stringify(action);
-      await this.sql.batch([
-        {
-          sql: "UPDATE tf_v1_allowance_fundings SET next_action_json=?,updated_at=? WHERE principal=? AND allowance_id=? AND attempt_id=? AND status='pending'",
-          params: [json, nowIso, p.principal, a.id, attemptId],
-        },
-        {
-          sql: `UPDATE tf_v1_allowances SET next_action_json=?,updated_at=? WHERE principal=? AND id=? AND EXISTS
-          (SELECT 1 FROM tf_v1_allowance_fundings WHERE principal=? AND allowance_id=? AND attempt_id=? AND status='pending')`,
-          params: [action ? json : null, nowIso, p.principal, a.id, p.principal, a.id, attemptId],
-        },
-      ]);
+      await this.store.acknowledgePendingFunding({
+        principal: p.principal,
+        allowanceId: a.id,
+        attemptId,
+        nowIso,
+        nextAction: action,
+      });
     } else if (result.status === "confirmed") {
       if (result.receiptUrl !== null && !isSafeBrowserUrl(result.receiptUrl))
         throw temporarilyUnavailable();
+      let rejectedBacking = false;
+      if (
+        row.kind === "open" &&
+        result.activationDeadline !== undefined &&
+        (!isTimestamp(result.activationDeadline) ||
+          completedAt.getTime() > Date.parse(result.activationDeadline))
+      ) {
+        const m = {
+          idempotencyKey: `@backing/${a.id}`,
+          requestFingerprint: {
+            method: "INTERNAL",
+            routePath: "backing",
+            queryCanonical: "",
+            expectedGeneration: null,
+            bodyFingerprint: "backing",
+            privateInputsHmac: "internal",
+          },
+        };
+        try {
+          // A synchronous rejection leaves its caller free to reuse the key.
+          const store =
+            initial && unacknowledged
+              ? this.guardedStore(
+                  [],
+                  [
+                    {
+                      sql: "DELETE FROM tf_v1_idempotency WHERE principal=? AND response_kind='allowance' AND target_id=? AND status_code=402 AND EXISTS (SELECT 1 FROM tf_v1_allowances WHERE id=? AND public_visible=0)",
+                      params: [p.principal, a.id, a.id],
+                    },
+                  ],
+                )
+              : this.store;
+          await store.requestCloseAllowanceAtomic({
+            principal: p.principal,
+            allowanceId: a.id,
+            nowIso,
+            onlyIfPending: true,
+            idempotency: await this.closeRecord(p, m, a.id),
+          });
+          rejectedBacking = true;
+        } catch (error) {
+          if (
+            !(error instanceof TakoformV1Error) ||
+            (error.problemName !== "allowance-state-conflict" &&
+              error.problemName !== "idempotency-conflict")
+          )
+            throw error;
+        }
+      }
       const receipt: ReceiptInput = {
         id: crypto.randomUUID(),
         asset: a.asset,
@@ -702,29 +848,28 @@ export class TakoformV1SettlementEngine {
         url: result.receiptUrl,
         taxMode: "none",
       };
-      await this.store.confirmFundingAttemptAtomic({ ...completion, receipt });
-    } else {
-      const immediate = initial && unacknowledged;
-      const store = immediate
-        ? this.guardedStore(
-            [],
-            [
-              {
-                sql: "DELETE FROM tf_v1_idempotency WHERE principal=? AND response_kind=? AND target_id=? AND status_code=402",
-                params: [
-                  p.principal,
-                  row.kind === "open" ? "allowance" : "allowance_funding",
-                  row.kind === "open" ? a.id : attemptId,
-                ],
-              },
-            ],
-          )
-        : this.store;
-      const changed = await store.failFundingAttemptAtomic({
+      await this.store.confirmFundingAttemptAtomic({
         ...completion,
-        failureDetail: result.detail,
+        maxAmount: rail.support.maxAmount,
+        maxWindowSeconds: rail.support.maxWindowSeconds,
+        ...(amount !== "0" && { receipt }),
       });
-      if (changed && immediate) throw paymentFailed({ detail: result.detail });
+      if (rejectedBacking) {
+        await this.finalizeClosingAllowanceIfReady(p, await this.raw(p, a.id));
+        if (initial)
+          throw paymentFailed({
+            detail: "Wallet backing does not cover the requested funding window",
+          });
+      }
+    } else {
+      const immediate = initial && unacknowledged && a.status !== "closing";
+      const detail = publicFailure(a.method, result.detail);
+      const changed = await this.store.failFundingAttemptAtomic({
+        ...completion,
+        immediateDecline: immediate,
+        failureDetail: detail,
+      });
+      if (changed && immediate) throw paymentFailed({ detail });
     }
   }
 
@@ -734,9 +879,8 @@ export class TakoformV1SettlementEngine {
     attemptId: string,
   ): Promise<Allowance> {
     const a = await this.expireIfDue(p, await this.raw(p, identifier(allowanceId)));
-    if (a.status === "closing") return this.finalizeClosingAllowanceIfReady(p, a);
     await this.advanceFunding(p, a, identifier(attemptId));
-    return this.raw(p, allowanceId);
+    return this.finalizeClosingAllowanceIfReady(p, await this.raw(p, allowanceId));
   }
 
   private async expireIfDue(p: PrincipalInfo, a: Allowance) {
@@ -782,7 +926,8 @@ export class TakoformV1SettlementEngine {
       await store.requestCloseAllowanceAtomic({
         principal: p.principal,
         allowanceId: a.id,
-        nowIso: expiry,
+        stoppedAt: expiry,
+        nowIso: new Date(now).toISOString(),
         idempotency: await this.closeRecord(p, m, a.id),
       });
     } catch (e) {
@@ -801,38 +946,42 @@ export class TakoformV1SettlementEngine {
    * Core read authority does not grant access to funding or checkout data. */
   async reconcileResourceCutoff(p: PrincipalInfo, id: string) {
     const a = await this.raw(p, id);
-    const current = await this.expireIfDue(p, a);
-    if (
-      current.status === "closing" ||
-      current.status === "exhausted" ||
-      current.status === "closed"
-    )
-      await this.pauseConfirmed(p, id);
+    await this.expireIfDue(p, a);
   }
   private async settleDueWindows(p: PrincipalInfo) {
-    const rows = await this.sql.query(
-      `SELECT id FROM tf_v1_allowances WHERE principal=? AND
-      ((state='active' AND expires_at<=?) OR state='exhausted')`,
-      [p.principal, this.clock().toISOString()],
+    const now = this.clock().toISOString();
+    // Declined synchronous opens stay private even while a rail outage delays
+    // compensation. Recover at most one such close per Principal read.
+    const [compensation] = await this.sql.query(
+      "SELECT id FROM tf_v1_allowances WHERE principal=? AND public_visible=0 AND state='closing' ORDER BY updated_at,id LIMIT 1",
+      [p.principal],
     );
-    for (const row of rows) {
+    if (compensation) {
+      const id = String(compensation.id);
+      await this.sql.run(
+        "UPDATE tf_v1_allowances SET updated_at=? WHERE principal=? AND id=? AND public_visible=0 AND state='closing'",
+        [now, p.principal, id],
+      );
+      await this.reconcileAllowance(p, id);
+    }
+    // Bound lazy transitions per request. Never serve a stale balance as current
+    // while a larger overdue backlog still needs additional turns.
+    const rows = await this.sql.query(
+      `SELECT a.id FROM tf_v1_allowances a WHERE a.principal=? AND
+       ((a.state IN ('active','exhausted') AND a.expires_at<=?) OR
+       (a.state='exhausted' AND NOT EXISTS (SELECT 1 FROM tf_v1_resource_billing b
+        JOIN tf_v1_resources r ON r.uid=b.resource_uid WHERE b.allowance_id=a.id
+        AND r.deleted_at IS NULL AND r.confirmed_generation IS NOT NULL AND b.exit_deadline>?)))
+        ORDER BY a.id LIMIT 3`,
+      [p.principal, now, now],
+    );
+    for (const row of rows.slice(0, 2)) {
       const a = await this.expireIfDue(p, await this.raw(p, String(row.id)));
       if (a.status === "closing") {
-        await this.pauseConfirmed(p, a.id);
         await this.finalizeClosingAllowanceIfReady(p, a);
       }
     }
-  }
-
-  private async pauseConfirmed(p: PrincipalInfo, id: string) {
-    // The store atomically computes the deadline on stop, first confirmation
-    // and unblock. Guard the pause against a racing /fund or /billing switch.
-    await this.sql.run(
-      `UPDATE tf_v1_resource_billing SET paused=1 WHERE principal=? AND allowance_id=?
-      AND paused=0 AND exit_deadline IS NOT NULL
-      AND EXISTS(SELECT 1 FROM tf_v1_allowances WHERE principal=? AND id=? AND state IN ('exhausted','closing','closed'))`,
-      [p.principal, id, p.principal, id],
-    );
+    if (rows.length > 2) throw temporarilyUnavailable();
   }
 
   private async finalizeClosingAllowanceIfReady(
@@ -842,33 +991,53 @@ export class TakoformV1SettlementEngine {
     if (a.status !== "closing" || a.heldAmount !== "0") return a;
     const rail = this.rail(a.method, a.asset, true);
     if (!rail) throw temporarilyUnavailable();
-    // Without an external pipeline all readings enter through recordMeteredUsage.
-    // Its write-batch guard and the durable cutoff below serialize the last
-    // reading with closing, even when the rail acknowledgement is delayed.
     const now = this.clock();
     if (
-      this.options.meteringDrained &&
       a.stoppedAt &&
-      now.getTime() < Date.parse(a.stoppedAt) + this.options.usageDelayLimitSeconds * 1000 &&
-      !(await this.options.meteringDrained(p, a))
-    )
-      return a;
+      now.getTime() < Date.parse(a.stoppedAt) + this.options.usageDelayLimitSeconds * 1000
+    ) {
+      // A past binding can still deliver its final reading after a switch or deletion.
+      const past = await this.sql.query(
+        `SELECT DISTINCT j.value ->> '$.offering.id' AS id, j.value ->> '$.offering.revision' AS revision
+         FROM tf_v1_resource_billing b, json_each(b.binding_segments_json) j
+         WHERE b.principal=? AND j.value ->> '$.allowanceId'=? AND j.value ->> '$.pricing'='metered'
+         AND j.value ->> '$.start' < ?`,
+        [p.principal, a.id, a.stoppedAt],
+      );
+      if (
+        past.some(({ id, revision }) =>
+          this.pinnedOffering(String(id), String(revision)).components.some(
+            (c) => c.kind === "metered",
+          ),
+        ) &&
+        !(await this.options.meteringDrained?.(p, a))
+      )
+        return a;
+    }
     const attemptId = `close-${a.id}`;
-    await this.sql.run(
-      "UPDATE tf_v1_allowances SET rail_ref=? WHERE principal=? AND id=? AND state='closing' AND held_amount_scaled='0' AND rail_ref IS NULL",
-      [attemptId, p.principal, a.id],
+    const invoiceIssuedAt = await reserveCloseInvoice(
+      this.sql,
+      p.principal,
+      a.id,
+      attemptId,
+      now.toISOString(),
     );
     a = await this.raw(p, a.id);
-    if (a.status !== "closing" || a.heldAmount !== "0") return a;
+    if (invoiceIssuedAt === null || a.status !== "closing" || a.heldAmount !== "0") return a;
     const [row] = await this.sql.query(
-      `SELECT a.refund_policy,a.tax_total_scaled,i.method AS close_method,
+      `SELECT a.refund_policy,a.tax_total_scaled,i.method AS close_method,i.route_path AS close_route,
       i.retain_until_ms-i.created_at_ms AS replay_ms FROM tf_v1_allowances a JOIN tf_v1_idempotency i
       ON i.principal=a.principal AND i.target_id=a.id AND i.response_kind='allowance_close'
       WHERE a.principal=? AND a.id=? AND a.rail_ref=?`,
       [p.principal, a.id, attemptId],
     );
-    if (!row) throw temporarilyUnavailable();
-    const reason: CloseReason = row.close_method === "INTERNAL" ? "expired" : "client_requested";
+    if (!row) return a;
+    const reason: CloseReason =
+      row.close_route === "backing"
+        ? "funding_failed"
+        : row.close_method === "INTERNAL"
+          ? "expired"
+          : "client_requested";
     const outstanding = parseDecimalAmount(a.chargedAmount) - parseDecimalAmount(a.billedAmount);
     let tax = computeTaxRounded(outstanding, this.taxRate, this.taxPrecision);
     if (this.options.taxMode === "inclusive" && this.taxRate > 0n) {
@@ -903,7 +1072,7 @@ export class TakoformV1SettlementEngine {
       if (result.status === "failed")
         await this.sql.run(
           "UPDATE tf_v1_allowances SET failure_message=? WHERE principal=? AND id=? AND state='closing'",
-          [result.detail, p.principal, a.id],
+          [publicFailure(a.method, result.detail), p.principal, a.id],
         );
       return this.raw(p, a.id);
     }
@@ -932,7 +1101,7 @@ export class TakoformV1SettlementEngine {
           kind: "invoice",
           taxMode: this.options.taxMode,
           asset: a.asset,
-          issuedAt: settledAt,
+          issuedAt: invoiceIssuedAt,
           subtotal: formatDecimalAmount(subtotal),
           taxAmount: formatDecimalAmount(tax),
           total,
@@ -967,7 +1136,7 @@ export class TakoformV1SettlementEngine {
           params: [p.principal, op.id, p.principal, allowanceId, held.toString()],
         },
         {
-          sql: "UPDATE tf_v1_allowances SET held_amount_scaled=? WHERE principal=? AND id=? AND changes()=1",
+          sql: "UPDATE tf_v1_allowances SET held_amount_scaled=?,meter_overflow_pending=0 WHERE principal=? AND id=? AND changes()=1",
           params: [(held - amount).toString(), p.principal, allowanceId],
         },
       ]);
@@ -1012,17 +1181,13 @@ export class TakoformV1SettlementEngine {
       }
       if (rows.length) a = await this.raw(p, id);
     }
-    if (a.status === "closing" || a.status === "closed" || a.status === "exhausted") {
-      await this.pauseConfirmed(p, id);
-      if (a.status === "closing") return this.finalizeClosingAllowanceIfReady(p, a);
-      if (a.status === "closed") return a;
-    }
+    if (a.status === "closed") return a;
     const [pending] = await this.sql.query(
       "SELECT attempt_id FROM tf_v1_allowance_fundings WHERE principal=? AND allowance_id=? AND status='pending'",
       [p.principal, id],
     );
     if (pending) return this.completePendingFunding(p, id, String(pending.attempt_id));
-    return a;
+    return this.finalizeClosingAllowanceIfReady(p, a);
   }
 
   async getAllowance(p: PrincipalInfo, id: string) {
@@ -1043,12 +1208,15 @@ export class TakoformV1SettlementEngine {
     await this.allow(p, { kind: "allowance.close", allowance: a });
     const current = await this.expireIfDue(p, a);
     if (current.status === "closed" || current.status === "closing") throw allowanceStateConflict();
-    await this.store.requestCloseAllowanceAtomic({
-      principal: p.principal,
-      allowanceId: id,
-      nowIso: this.clock().toISOString(),
-      idempotency: await this.closeRecord(p, m, id),
-    });
+    const record = await this.closeRecord(p, m, id);
+    await this.admit(p, m, () =>
+      this.store.requestCloseAllowanceAtomic({
+        principal: p.principal,
+        allowanceId: id,
+        nowIso: this.clock().toISOString(),
+        idempotency: record,
+      }),
+    );
     await this.reconcileAllowance(p, id);
     return this.outcome(p, m, id);
   }
@@ -1064,7 +1232,7 @@ export class TakoformV1SettlementEngine {
     if (
       (status !== undefined && !allowanceStates.includes(status)) ||
       (method !== undefined && !isExactUrl(method)) ||
-      (asset !== undefined && !isIso4217Currency(asset)) ||
+      (asset !== undefined && !isAssetCode(asset)) ||
       (ref !== undefined && !referenceText(ref))
     )
       throw invalidRequest();
@@ -1139,7 +1307,14 @@ export class TakoformV1SettlementEngine {
     const a = await this.expireIfDue(p, readable);
     if (a.status === "exhausted") throw allowanceExhausted();
     if (a.status !== "active") throw allowanceStateConflict();
-    if (a.asset !== o.asset || !o.acceptedMethods.includes(a.method)) throw invalidSpec();
+    const rail = this.rail(a.method, a.asset, true);
+    if (
+      a.asset !== o.asset ||
+      !o.acceptedMethods.includes(a.method) ||
+      !rail ||
+      !this.canSettleOffering(o, rail)
+    )
+      throw invalidSpec();
     if (o.pricing === "included" && !(await this.options.isIncludedEligible?.(p, o, a)))
       throw forbidden();
     const component = o.components.find((c) => c.kind === "action" && c.action === action);
@@ -1209,21 +1384,22 @@ export class TakoformV1SettlementEngine {
         : this.resolveOffering(ref);
     if (offering.form !== target.resource.form) throw invalidSpec();
     const { billing } = await this.bindingPlan(p, offering, ownGet(input, "allowanceId"));
-    await this.store.changeResourceBillingAtomic({
-      principal: p.principal,
-      uid,
-      billing,
-      expectedGeneration: m.expectedGeneration,
-      nowIso: this.clock().toISOString(),
-      idempotency: this.record(p, m, "resource_billing", uid, 200),
-    });
+    const expectedGeneration = m.expectedGeneration;
+    await this.admit(p, m, () =>
+      this.store.changeResourceBillingAtomic({
+        principal: p.principal,
+        uid,
+        billing,
+        expectedGeneration,
+        nowIso: this.clock().toISOString(),
+        idempotency: this.record(p, m, "resource_billing", uid, 200),
+      }),
+    );
     return { status: 200 as const, resource: (await read()).resource };
   }
 
-  /** Producers supply the Meter's exact integer readings for each active half-open
-   * interval, with a durable dedupeKey per reading. Aggregate event counts do not
-   * determine their split across a tariff switch or a stop. Reject the entire
-   * crossing reading so the producer can submit the partitioned measurements. */
+  /** Allocate whole units by elapsed time across the binding and stop history.
+   * Each active subinterval is a separate tariff rounding bucket. */
   async recordMeteredUsage(input: {
     principal: PrincipalInfo;
     resourceUid: string;
@@ -1247,70 +1423,125 @@ export class TakoformV1SettlementEngine {
       !dedupeKey
     )
       throw invalidRequest();
-    const b = await this.store.getResourceBilling(p.principal, resourceUid);
-    if (!b) throw referenceNotFound();
-    const segment = b.bindingSegments.find(
-      (s) =>
-        Date.parse(s.start) <= start &&
-        (s.end === null || (start < Date.parse(s.end) && end <= Date.parse(s.end))),
+    const recordedAt = this.clock().toISOString();
+    if (end > Date.parse(recordedAt)) throw invalidSpec();
+    const parent = {
+      principal: p.principal,
+      resourceUid,
+      dedupeKey: JSON.stringify([p.principal, resourceUid, dedupeKey]),
+    };
+    const billing = await this.store.getResourceBilling(p.principal, resourceUid);
+    if (!billing) throw referenceNotFound();
+    const [resource] = await this.sql.query(
+      "SELECT created_at FROM tf_v1_resources WHERE principal=? AND uid=?",
+      [p.principal, resourceUid],
     );
-    if (segment?.pricing !== "metered" || segment.allowanceId === null) throw invalidSpec();
-    const o = this.pinnedOffering(segment.offering.id, segment.offering.revision);
-    const component = o.components.find((c) => c.kind === "metered" && c.meter === meter);
-    if (component?.kind !== "metered") throw invalidSpec();
-    let amount: bigint;
-    try {
-      amount = mulQuantityRateCeil(
-        BigInt(quantity),
-        parseDecimalAmount(component.unitPrice),
-        BigInt(component.unitQuantity),
-        o.billingPrecision,
-      );
-    } catch (e) {
-      if (!(e instanceof MoneyOverflowError)) throw e;
-      // Every Allowance is smaller than this sentinel. The store can therefore
-      // take its exact cap and record strict overflow without losing precision.
-      amount = MAX_DECIMAL_SCALED;
+    if (!resource || start < Date.parse(String(resource.created_at))) throw invalidSpec();
+    // Deletion cuts off metering from the earliest accepted DELETE until a
+    // successful recovery update. Overlapping retries are coalesced below.
+    const deletes = await this.sql.query(
+      `SELECT d.created_at AS start,(SELECT min(u.updated_at) FROM tf_v1_operations u
+        WHERE u.resource_uid=d.resource_uid AND u.generation>d.generation AND u.action='update'
+        AND u.status='succeeded') AS end FROM tf_v1_operations d
+        WHERE d.principal=? AND d.resource_uid=? AND d.action='delete' AND d.created_at<=?`,
+      [p.principal, resourceUid, new Date(end).toISOString()],
+    );
+    const windows = await this.sql.query(
+      `SELECT id,stopped_intervals_json,expires_at FROM tf_v1_allowances WHERE principal=? AND id IN
+       (SELECT j.value ->> '$.allowanceId' FROM tf_v1_resource_billing b,json_each(b.binding_segments_json) j
+        WHERE b.principal=? AND b.resource_uid=?)`,
+      [p.principal, p.principal, resourceUid],
+    );
+    const toWindow = (r: { start: unknown; end: unknown }) => ({
+      start: Date.parse(String(r.start)),
+      end: r.end === null ? Infinity : Date.parse(String(r.end)),
+    });
+    const deleteStops = deletes.map((r) => toWindow({ start: r.start, end: r.end }));
+    const stops = new Map(
+      windows.map((r) => {
+        const list = (
+          JSON.parse(String(r.stopped_intervals_json)) as { start: string; end: string | null }[]
+        ).map(toWindow);
+        if (typeof r.expires_at === "string")
+          list.push({ start: Date.parse(r.expires_at), end: Infinity });
+        return [String(r.id), [...deleteStops, ...list].sort((a, b) => a.start - b.start)] as const;
+      }),
+    );
+    const segments: MeteredUsageInput[] = [];
+    let wasStopped = false;
+    for (const binding of billing.bindingSegments) {
+      const from = Math.max(start, Date.parse(binding.start));
+      const until = Math.min(end, binding.end === null ? Infinity : Date.parse(binding.end));
+      const point =
+        start === end &&
+        from === start &&
+        (binding.end === null || start < Date.parse(binding.end));
+      if (
+        (!point && from >= until) ||
+        binding.pricing !== "metered" ||
+        binding.allowanceId === null
+      )
+        continue;
+      const o = this.pinnedOffering(binding.offering.id, binding.offering.revision);
+      const component = o.components.find((c) => c.kind === "metered" && c.meter === meter);
+      if (component?.kind !== "metered") continue;
+      let cursor = from;
+      const allowanceId = binding.allowanceId;
+      const add = (begin: number, finish: number) =>
+        segments.push({
+          ...parent,
+          id: crypto.randomUUID(),
+          allowanceId,
+          offering: binding.offering,
+          componentId: component.id,
+          asset: o.asset,
+          meter,
+          quantity: "0",
+          amount: "0",
+          tariff: {
+            unitPrice: component.unitPrice,
+            unitQuantity: component.unitQuantity,
+            billingPrecision: o.billingPrecision,
+          },
+          periodStart: new Date(begin).toISOString(),
+          periodEnd: new Date(finish).toISOString(),
+          recordedAt,
+        });
+      for (const stop of stops.get(binding.allowanceId) ?? []) {
+        if (stop.end <= cursor || stop.start > until || (!point && stop.start === until)) continue;
+        wasStopped = true;
+        if (cursor < stop.start) add(cursor, Math.min(stop.start, until));
+        cursor = Math.max(cursor, stop.end);
+        if (cursor > until || (!point && cursor === until)) break;
+      }
+      if (cursor < until || (point && cursor === from)) add(cursor, until);
     }
-    const id = segment.allowanceId;
-    const store = this.guardedStore([
-      {
-        sql: `SELECT CASE WHEN EXISTS (SELECT 1 FROM tf_v1_allowances
-      WHERE principal=? AND id=? AND rail_ref IS NULL) THEN 1 ELSE json('meter intake closed') END`,
-        params: [p.principal, id],
-      },
-    ]);
-    let inserted: boolean;
-    try {
-      inserted = await store.recordMeteredUsageAtomic({
-        principal: p.principal,
-        id: crypto.randomUUID(),
-        dedupeKey: JSON.stringify([p.principal, resourceUid, dedupeKey]),
-        allowanceId: id,
-        resourceUid,
-        offering: segment.offering,
-        componentId: component.id,
-        asset: o.asset,
-        meter,
-        quantity,
-        amount: formatDecimalAmount(amount),
-        periodStart,
-        periodEnd,
-        recordedAt: this.clock().toISOString(),
-      });
-    } catch (e) {
-      if (e instanceof SqlError && /malformed JSON/i.test(e.message))
-        throw allowanceStateConflict();
-      throw e;
+    if (!segments.length) {
+      if (await this.store.hasMeteredMeasurement(parent)) return false;
+      throw wasStopped ? allowanceStateConflict() : invalidSpec();
     }
-    await this.afterOperationSettled(p, id);
+    const quantities = BigInt(quantity);
+    const duration = (s: MeteredUsageInput) =>
+      BigInt(Date.parse(s.periodEnd) - Date.parse(s.periodStart));
+    const active = segments.reduce((sum, s) => sum + duration(s), 0n);
+    const full = BigInt(end - start);
+    let billable = full === 0n ? quantities : (quantities * active + full / 2n) / full;
+    if (quantities > 0n && billable === 0n) billable = 1n;
+    let remaining = billable;
+    for (const [i, s] of segments.entries()) {
+      const allocated = i === segments.length - 1 ? remaining : (billable * duration(s)) / active;
+      s.quantity = allocated.toString();
+      remaining -= allocated;
+    }
+    const inserted = await this.store.recordMeteredUsageSegmentsAtomic(parent, segments);
+    for (const id of new Set(segments.map((s) => s.allowanceId)))
+      await this.afterOperationSettled(p, id);
     return inserted;
   }
 
   async afterOperationSettled(p: PrincipalInfo, id?: string | null) {
     if (!id) return;
     const a = await this.expireIfDue(p, await this.raw(p, id));
-    if (["closed", "exhausted", "closing"].includes(a.status)) await this.pauseConfirmed(p, id);
     if (a.status === "closing") await this.finalizeClosingAllowanceIfReady(p, a);
   }
 

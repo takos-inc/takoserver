@@ -1,4 +1,5 @@
 import type { Sql } from "../ports.ts";
+import { invoiceSummaryBackfill, invoiceSummaryTables } from "./summary-bounds.ts";
 
 // SQLite length(TEXT) stops at U+0000. Mask literal backslashes and escaped NULs
 // in JSON before counting, so an opaque clientReference can contain either.
@@ -27,6 +28,13 @@ function compareSum(left: string, right: string, op: "<=" | "=", total: string):
   return `CHECK ((${high(left)} + ${high(right)} + ${sum} / 100000000000000000,
     ${sum} % 100000000000000000) ${op} (${high(total)}, ${low(total)}))`;
 }
+
+// Keep each additive column definition identical in fresh and upgraded ledgers.
+const flag = (name: string, defaultValue: 0 | 1) =>
+  `${name} INTEGER NOT NULL DEFAULT ${defaultValue} CHECK (${name} IN (0, 1))`;
+const visible = flag("public_visible", 1);
+const deferredOverflow = flag("meter_overflow_pending", 0);
+const fundingDispatched = flag("dispatch_possible", 0);
 
 // Host writes leave uid, principal, form_url, name and client_reference fixed
 // and keep a tombstone after deletion. last_operation and historical operation
@@ -189,6 +197,12 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     poll_attempts INTEGER NOT NULL DEFAULT 0 CHECK (poll_attempts >= 0),
     CHECK (state = 'approved' OR issued_token_sealed IS NULL)
   ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_login_pending_expiry ON tf_v1_login_pending (expires_at_ms)`,
+  `CREATE TABLE IF NOT EXISTS tf_v1_login_rate_limits (
+    scope TEXT PRIMARY KEY CHECK (scope IN ('start','failed-poll')),
+    window_start_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL CHECK (attempts > 0)
+  ) STRICT`,
 
   `CREATE TABLE IF NOT EXISTS tf_v1_allowances (
     id TEXT PRIMARY KEY,
@@ -218,6 +232,8 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     receipt_url TEXT,
     failure_message TEXT,
     settlement_json TEXT,
+    ${visible},
+    ${deferredOverflow},
     ${compareSum("spent_amount_scaled", "held_amount_scaled", "<=", "max_amount_scaled")},
     CHECK ((length(unbilled_amount_scaled), unbilled_amount_scaled) <= (length(spent_amount_scaled), spent_amount_scaled)),
     CHECK (state <> 'pending' OR max_amount_scaled = '0'),
@@ -241,6 +257,7 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     retain_until_ms INTEGER NOT NULL,
+    ${fundingDispatched},
     FOREIGN KEY (principal, allowance_id) REFERENCES tf_v1_allowances (principal, id)
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS tf_v1_allowance_fundings_status ON tf_v1_allowance_fundings (allowance_id, status)`,
@@ -269,6 +286,24 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS tf_v1_resource_billing_allowance
     ON tf_v1_resource_billing (principal, allowance_id, resource_uid)`,
+
+  `CREATE TABLE IF NOT EXISTS tf_v1_meter_readings (
+    principal TEXT NOT NULL,
+    resource_uid TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    PRIMARY KEY (principal, resource_uid, dedupe_key),
+    FOREIGN KEY (principal, resource_uid) REFERENCES tf_v1_resources (principal, uid)
+  ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS tf_v1_meter_quantities (
+    principal TEXT NOT NULL, resource_uid TEXT NOT NULL, allowance_id TEXT NOT NULL,
+    offering_id TEXT NOT NULL, offering_revision TEXT NOT NULL, component_id TEXT NOT NULL,
+    meter TEXT NOT NULL, period_start TEXT NOT NULL, period_end TEXT NOT NULL,
+    quantity TEXT NOT NULL CHECK (${unsignedDigits("quantity", 34)}),
+    PRIMARY KEY (principal, resource_uid, allowance_id, offering_id, offering_revision,
+      component_id, meter, period_start, period_end),
+    FOREIGN KEY (principal, resource_uid) REFERENCES tf_v1_resources (principal, uid),
+    FOREIGN KEY (principal, allowance_id) REFERENCES tf_v1_allowances (principal, id)
+  ) STRICT`,
 
   // Internal operation charges project to wire kind "action" with null meter,
   // quantity and period. Adjustment records are internal to the Host ledger.
@@ -321,10 +356,63 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     FOREIGN KEY (principal, allowance_id) REFERENCES tf_v1_allowances (principal, id)
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS tf_v1_receipts_recent ON tf_v1_receipts (principal, issued_at DESC, id DESC)`,
+  ...invoiceSummaryTables,
 ];
 
-export const TAKOFORM_V1_MIGRATION_SQL: string = `${TAKOFORM_V1_SCHEMA_STATEMENTS.join(";\n\n")};\n`;
+// This SQL initializes new databases. Use applyTakoformV1Schema on existing
+// installations so the funding dispatch marker is upgraded conservatively.
+const bootstrap = [...TAKOFORM_V1_SCHEMA_STATEMENTS, invoiceSummaryBackfill];
+export const TAKOFORM_V1_MIGRATION_SQL: string = `${bootstrap.join(";\n\n")};\n`;
+
+// Prior releases recorded each reading directly in the usage ledger. Seed the
+// interval quantity so the first new reading shares its original rounding bucket.
+// Six-digit limbs keep each partial sum within a SQLite INTEGER throughout D1.
+const backfillMeterQuantities = `WITH readings AS (
+  SELECT principal, resource_uid, allowance_id, offering_id, offering_revision, component_id,
+    meter, period_start, period_end, substr('000000000000000000' || quantity,-18) AS padded
+  FROM tf_v1_usage_records WHERE kind='metered' AND component_id IS NOT NULL
+), sums AS (
+  SELECT principal, resource_uid, allowance_id, offering_id, offering_revision, component_id,
+    meter, period_start, period_end, sum(CAST(substr(padded,1,6) AS INTEGER)) AS high,
+    sum(CAST(substr(padded,7,6) AS INTEGER)) AS middle,
+    sum(CAST(substr(padded,13,6) AS INTEGER)) AS low
+  FROM readings GROUP BY principal,resource_uid,allowance_id,offering_id,offering_revision,
+    component_id,meter,period_start,period_end
+)
+INSERT INTO tf_v1_meter_quantities (
+  principal,resource_uid,allowance_id,offering_id,offering_revision,component_id,meter,period_start,period_end,quantity)
+SELECT principal,resource_uid,allowance_id,offering_id,offering_revision,component_id,meter,period_start,period_end,
+  coalesce(nullif(ltrim(printf('%d%06d%06d', high+(middle+low/1000000)/1000000,
+    (middle+low/1000000)%1000000, low%1000000),'0'),''),'0') FROM sums`;
 
 export async function applyTakoformV1Schema(sql: Sql): Promise<void> {
-  await sql.batch(TAKOFORM_V1_SCHEMA_STATEMENTS.map((statement) => ({ sql: statement })));
+  await sql.batch(bootstrap.map((statement) => ({ sql: statement })));
+  // CREATE IF NOT EXISTS preserves existing installations. Upgrade old rows in
+  // a single batch so closing can never mistake an old payment for an unsent one.
+  const columns = async () => {
+    const [allowances, fundings] = await sql.batch([
+      { sql: "PRAGMA table_info(tf_v1_allowances)" },
+      { sql: "PRAGMA table_info(tf_v1_allowance_fundings)" },
+    ]);
+    const missing = [visible, deferredOverflow]
+      .filter((def) => !allowances?.rows.some(({ name }) => name === def.split(" ")[0]))
+      .map((def) => ({ sql: `ALTER TABLE tf_v1_allowances ADD COLUMN ${def}` }));
+    if (!fundings?.rows.some(({ name }) => name === "dispatch_possible")) {
+      missing.push(
+        { sql: `ALTER TABLE tf_v1_allowance_fundings ADD COLUMN ${fundingDispatched}` },
+        { sql: "UPDATE tf_v1_allowance_fundings SET dispatch_possible=1 WHERE status='pending'" },
+        { sql: backfillMeterQuantities },
+      );
+    }
+    return missing;
+  };
+  const upgrade = await columns();
+  if (upgrade.length) {
+    try {
+      await sql.batch(upgrade);
+    } catch (error) {
+      // A concurrent schema initializer can commit the same batch first.
+      if ((await columns()).length) throw error;
+    }
+  }
 }

@@ -639,11 +639,17 @@ describe("private inputs and crash recovery", () => {
     expect((await recovered.getResource(alice, operation.resourceUid)).phase).toBe("idle");
   });
 
-  test("reconciliation times out after the published bound and releases the action hold", async () => {
+  test("a target-confirmed timeout fence releases the action hold", async () => {
     const { makeCore, makeSettlement, advance } = await fixture();
     const settlement = makeSettlement();
     const backend = createSimulatedEdgeBackend({
       onCreate: () => ({ status: "pending", effect: "unknown" }),
+      onReconcile: () => ({
+        status: "failed",
+        effect: "unknown",
+        fenced: true,
+        error: { code: "operation_timeout", message: "Target confirms fencing." },
+      }),
     });
     const core = makeCore({ settlement, backend, limits: { operationTimeoutSeconds: 2 } });
     const { allowance } = await settlement.openAllowance(alice, walletInput(), openKey());
@@ -905,6 +911,9 @@ describe("Settlement catalogs, allowance validation and replay", () => {
       400,
       "invalid-request",
     );
+    const asset = "https://issuer.example.test/assets/credit";
+    expect((await settlement.listAllowances(alice, { asset })).items).toEqual([]);
+    expect((await settlement.listOfferings({ asset })).items).toEqual([]);
     for (const params of [{ asset: "usd" }, { method: "bad" }])
       await problem(
         settlement.listAllowances(alice, { ...params, limit: 3 }),
@@ -1118,7 +1127,7 @@ describe("billing, action holds, metering boundaries and protected exit", () => 
     advance(5000);
     expect(await core.runNextOperation()).toMatchObject({ status: "succeeded" });
     expect((await core.getResource(alice, operation.resourceUid)).settlement).toMatchObject({
-      paused: true,
+      paused: false,
       exitDeadline: new Date(clock().getTime() + 1000 * paid.exitGraceSeconds).toISOString(),
     });
   });
@@ -1154,7 +1163,7 @@ describe("billing, action holds, metering boundaries and protected exit", () => 
     expect((await store.getAllowance(alice.principal, id))?.status).toBe("closed");
     expect((await core.getResource(alice, uid)).settlement).toMatchObject({
       exitDeadline: new Date(startMs + 63000).toISOString(),
-      paused: true,
+      paused: false,
     });
     expect(await settlement.closeAllowance(alice, id, close)).toMatchObject({
       status: 200,
@@ -1184,7 +1193,7 @@ describe("billing, action holds, metering boundaries and protected exit", () => 
     expect(await core.runNextOperation()).toMatchObject({ action: "delete", status: "succeeded" });
   });
 
-  test("billing switch partitions readings including exact switch points and rejects post-stop and unpartitioned quantities", async () => {
+  test("a single reading partitions across a billing switch, exact switch points use the new binding, and replay is atomic", async () => {
     const { makeCore, makeSettlement, advance, clock } = await fixture();
     const settlement = makeSettlement(),
       core = makeCore({ settlement });
@@ -1241,20 +1250,25 @@ describe("billing, action holds, metering boundaries and protected exit", () => 
     await record(created, boundary, "1", "before-switch");
     await record(created, boundary, "1", "before-switch");
     await record(boundary, end, "2", "after-switch");
-    await expect(record(created, end, "3", "straddling-reading")).rejects.toThrow();
-    expect((await settlement.getAllowance(alice, first.id)).chargedAmount).toBe("2.34");
-    expect((await settlement.getAllowance(alice, second.id)).chargedAmount).toBe("1.01");
-    const stop = await settlement.closeAllowance(alice, second.id, closeKey(second.id));
-    expect(stop.allowance).toMatchObject({
+    expect(await record(created, end, "3", "straddling-reading")).toBe(true);
+    expect(await record(created, end, "3", "straddling-reading")).toBe(false);
+    expect((await settlement.getAllowance(alice, first.id)).chargedAmount).toBe("2.67");
+    expect((await settlement.getAllowance(alice, second.id)).chargedAmount).toBe("1.68");
+    const close = closeKey(second.id);
+    const stop = await settlement.closeAllowance(alice, second.id, close);
+    expect(stop.allowance).toMatchObject({ status: "closing", stoppedAt: end });
+    advance(500);
+    // Six of seven units fall before stoppedAt. They enter the same tariff bucket
+    // as four units already recorded from boundary to end.
+    await record(boundary, clock().toISOString(), "7", "partial-stop");
+    advance(500);
+    expect((await settlement.closeAllowance(alice, second.id, close)).allowance).toMatchObject({
       status: "closed",
-      stoppedAt: end,
-      settlement: { finalAmount: "1.01" },
+      settlement: { finalAmount: "3.68" },
     });
-    advance(1000);
     await expect(record(end, clock().toISOString(), "2", "after-stop")).rejects.toThrow();
-    expect((await settlement.getAllowance(alice, second.id)).chargedAmount).toBe("1.01");
     const usage = await settlement.listAllowanceUsage(alice, second.id, { limit: 10, resourceUid });
-    expect(usage.items.map((u) => u.amount).sort()).toEqual(["0.34", "0.67"]);
+    expect(usage.items.map((u) => u.amount).sort()).toEqual(["0.34", "0.67", "0.67", "2"]);
     expect(
       usage.items.every((u) => u.kind === "metered" && u.offering.revision === paid.revision),
     ).toBe(true);
@@ -1263,9 +1277,9 @@ describe("billing, action holds, metering boundaries and protected exit", () => 
       currencies: [
         {
           asset: "USD",
-          estimatedSpend: "3.35",
-          billedSpend: "1.01",
-          availableBalance: "7.66",
+          estimatedSpend: "6.35",
+          billedSpend: "3.68",
+          availableBalance: "7.33",
           activeAllowances: 1,
         },
       ],
@@ -1350,7 +1364,7 @@ describe("billing, action holds, metering boundaries and protected exit", () => 
       heldAmount: "0",
     });
     expect((await core.getResource(alice, uid)).settlement).toMatchObject({
-      paused: true,
+      paused: false,
       exitDeadline: new Date(clock().getTime() + 60000).toISOString(),
     });
     advance(2000);
@@ -1558,6 +1572,8 @@ test("immediate decline leaves the key retryable, accepted async failure replays
     input = walletInput();
   rails.setWalletBalance(alice.principal, "0");
   await problem(settlement.openAllowance(alice, input, syncKey), 402, "payment-failed");
+  expect((await settlement.listAllowances(alice)).items).toEqual([]);
+  expect((await settlement.getBillingSummary(alice)).currencies).toEqual([]);
   rails.setWalletBalance(alice.principal, "10");
   expect(await settlement.openAllowance(alice, input, syncKey)).toMatchObject({
     status: 200,
@@ -1578,7 +1594,7 @@ test("immediate decline leaves the key retryable, accepted async failure replays
   await expect(settlement.openAllowance(alice, checkout, asyncKey)).rejects.toMatchObject({
     status: 402,
     problemName: "payment-failed",
-    detail: "Card declined",
+    detail: "Payment authorization declined",
   });
 });
 
@@ -1765,5 +1781,336 @@ test("a restart with shorter replay limits honors the window promised before com
   expect(await settlement.openAllowance(alice, checkout, open)).toMatchObject({
     status: 200,
     allowance: { id: allowance.id, status: "active" },
+  });
+});
+
+test("a top-up dispatch interrupted before the rail journal cannot escape a financially closed Allowance", async () => {
+  const { makeSettlement, rails } = await fixture();
+  const started = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  let calls = 0;
+  const wallet = {
+    ...rails.wallet,
+    fund: async (...args: Parameters<typeof rails.wallet.fund>) => {
+      if (++calls > 1) throw new Error("Rail transport unavailable during recovery");
+      started.resolve();
+      await release.promise;
+      return rails.wallet.fund(...args);
+    },
+  };
+  const settlement = makeSettlement({ paymentRails: [wallet, rails.checkout] });
+  const { allowance } = await settlement.openAllowance(alice, walletInput(), openKey());
+  const fund = fundKey(allowance.id);
+  const inFlight = settlement.fundAllowance(alice, allowance.id, { addAmount: "2" }, fund);
+  await started.promise;
+  try {
+    const close = await settlement.closeAllowance(alice, allowance.id, closeKey(allowance.id));
+    expect(close.allowance).toMatchObject({ status: "closing", settlement: null });
+    expect(rails.getWalletBalance(alice.principal)).toBe("990");
+  } finally {
+    release.resolve();
+  }
+  await problem(inFlight, 402, "payment-failed");
+  expect(await settlement.getAllowance(alice, allowance.id)).toMatchObject({
+    status: "closed",
+    settlement: { refundedAmount: "12" },
+  });
+  expect(rails.getWalletBalance(alice.principal)).toBe("1000");
+});
+
+test("admission rechecks Payment Method amount and window ceilings after competing top-up confirmation", async () => {
+  let raced: (() => Promise<void>) | undefined;
+  const { makeSettlement, rails } = await fixture(async (_, action) => {
+    if (action.kind === "allowance.fund" && raced) {
+      const run = raced;
+      raced = undefined;
+      await run();
+    }
+    return true;
+  });
+  const wallet = {
+    ...rails.wallet,
+    support: { ...rails.wallet.support, maxAmount: "12", maxWindowSeconds: 125 },
+  };
+  const settlement = makeSettlement({ paymentRails: [wallet, rails.checkout] });
+  for (const [first, second] of [
+    [{ addAmount: "2" }, { addAmount: "1" }],
+    [{ extendSeconds: 4 }, { extendSeconds: 2 }],
+  ] as const) {
+    const { allowance } = await settlement.openAllowance(alice, walletInput(), openKey());
+    raced = async () => {
+      expect(
+        (await settlement.fundAllowance(alice, allowance.id, first, fundKey(allowance.id))).status,
+      ).toBe(200);
+    };
+    await problem(
+      settlement.fundAllowance(alice, allowance.id, second, fundKey(allowance.id)),
+      422,
+      "invalid-spec",
+    );
+  }
+});
+
+test("idempotent open racing another actor of the same Principal rechecks winner visibility", async () => {
+  const limited = { ...alice, actor: "restricted" };
+  let another: (() => Promise<void>) | undefined;
+  const { makeSettlement } = await fixture(async (p, action) => {
+    if (action.kind === "allowance.create" && p.actor === "restricted" && another) {
+      const run = another;
+      another = undefined;
+      await run();
+    }
+    return p.actor !== "restricted" || action.kind !== "allowance.read";
+  });
+  const settlement = makeSettlement();
+  const key = openKey();
+  another = async () => {
+    await settlement.openAllowance(alice, walletInput(), key);
+  };
+  await problem(
+    settlement.openAllowance(limited, walletInput("11"), {
+      ...openKey(),
+      idempotencyKey: key.idempotencyKey,
+    }),
+    404,
+    "not-found",
+  );
+  expect((await settlement.listAllowances(alice)).items).toHaveLength(1);
+});
+
+test("late expiry starts cancellation replay retention at actual observation time", async () => {
+  const { makeSettlement, rails, advance, clock, sql } = await fixture();
+  const settlement = makeSettlement({ replayWindowSeconds: 2 });
+  const open = await settlement.openAllowance(
+    alice,
+    { ...walletInput(), method: rails.checkout.support.method, windowSeconds: 2 },
+    openKey(),
+  );
+  const attempt = requireValue([...rails.attempts.values()][0]);
+  rails.completeAttempt(attempt.attemptId);
+  await settlement.getAllowance(alice, open.allowance.id);
+  const fund = fundKey(open.allowance.id);
+  expect(
+    (await settlement.fundAllowance(alice, open.allowance.id, { addAmount: "1" }, fund)).status,
+  ).toBe(202);
+  advance(12000);
+  expect(await settlement.getAllowance(alice, open.allowance.id)).toMatchObject({
+    status: "closing",
+    stoppedAt: new Date(startMs + 2000).toISOString(),
+  });
+  const [registered] = await sql.query(
+    "SELECT retain_until_ms FROM tf_v1_idempotency WHERE principal=? AND key=?",
+    [alice.principal, fund.idempotencyKey],
+  );
+  expect(Number(registered?.retain_until_ms)).toBeGreaterThanOrEqual(clock().getTime() + 2000);
+  await problem(
+    settlement.fundAllowance(alice, open.allowance.id, { addAmount: "1" }, fund),
+    402,
+    "payment-failed",
+  );
+});
+
+test("an action exactly spending its last hold leaves the Allowance active", async () => {
+  const { makeSettlement, makeCore } = await fixture();
+  const actions = { ...paid, components: paid.components.filter((c) => c.kind === "action") };
+  const settlement = makeSettlement({ offerings: [actions], usageDelayLimitSeconds: 0 });
+  expect(settlement.getSettlementDiscovery().usageDelayLimitSeconds).toBe(1);
+  const core = makeCore({ settlement });
+  const { allowance } = await settlement.openAllowance(alice, walletInput("2"), openKey());
+  await core.createResource(alice, bound("exact-action", allowance.id), write());
+  expect(await core.runNextOperation()).toMatchObject({ settlement: { status: "captured" } });
+  expect(await settlement.getAllowance(alice, allowance.id)).toMatchObject({
+    status: "active",
+    heldAmount: "0",
+    availableAmount: "0",
+    stoppedAt: null,
+  });
+  expect(
+    (await settlement.closeAllowance(alice, allowance.id, closeKey(allowance.id))).status,
+  ).toBe(200);
+});
+
+test("publication rejects action or metered charges finer than the accepted rail's quantum", async () => {
+  const { makeSettlement, rails } = await fixture();
+  const wallet = { ...rails.wallet, settlementQuantum: "0.000001" };
+  const options = { paymentRails: [wallet, rails.checkout] };
+  for (const c of [
+    { kind: "action", id: "create", action: "create", price: "0.00000001" },
+    { kind: "metered", id: "reads", meter, unitPrice: "0.000001", unitQuantity: "100" },
+  ] as const) {
+    const o = { ...paid, billingPrecision: 8, components: [c] };
+    expect(() => makeSettlement({ ...options, offerings: [o] })).toThrow("Invalid active Offering");
+  }
+  expect(() =>
+    makeSettlement({ ...options, offerings: [{ ...paid, billingPrecision: 2 }] }),
+  ).not.toThrow();
+});
+
+test("the last hold capture exhausts only when metering previously incurred unpaid overflow", async () => {
+  const { makeCore, makeSettlement, advance, clock } = await fixture();
+  const settlement = makeSettlement(),
+    core = makeCore({ settlement });
+  const { allowance } = await settlement.openAllowance(alice, walletInput("4"), openKey());
+  const { operation } = await core.createResource(alice, bound("last-hold", allowance.id), write());
+  await core.runNextOperation();
+  const uid = operation.resourceUid;
+  await core.updateResource(alice, uid, { spec: {}, force: true }, updateKey(uid, 1));
+  advance(1000);
+  const instant = clock().toISOString();
+  await settlement.recordMeteredUsage({
+    principal: alice,
+    resourceUid: uid,
+    meter,
+    quantity: "12",
+    periodStart: instant,
+    periodEnd: instant,
+    dedupeKey: "unpaid",
+  });
+  expect(await settlement.getAllowance(alice, allowance.id)).toMatchObject({
+    status: "active",
+    availableAmount: "0",
+    heldAmount: "1",
+    stoppedAt: null,
+  });
+  advance(1000);
+  await core.runNextOperation();
+  expect(await settlement.getAllowance(alice, allowance.id)).toMatchObject({
+    status: "exhausted",
+    heldAmount: "0",
+    chargedAmount: "4",
+    stoppedAt: clock().toISOString(),
+  });
+});
+
+test("each half of a crossing metered interval rounds its cumulative quantity just once", async () => {
+  const { makeCore, makeSettlement, advance, clock } = await fixture();
+  const cents: Offering = {
+    ...paid,
+    components: [{ kind: "metered", id: "reads", meter, unitPrice: "0.007", unitQuantity: "1000" }],
+  };
+  const settlement = makeSettlement({ offerings: [cents], usageDelayLimitSeconds: 0 });
+  const core = makeCore({ settlement });
+  const a = (await settlement.openAllowance(alice, walletInput("2"), openKey())).allowance;
+  const b = (await settlement.openAllowance(alice, walletInput("2"), openKey())).allowance;
+  const { operation } = await core.createResource(alice, bound("round-per-bucket", a.id), write());
+  await core.runNextOperation();
+  const start = clock().toISOString();
+  advance(30000);
+  await settlement.changeResourceBilling(
+    alice,
+    operation.resourceUid,
+    { allowanceId: b.id },
+    billingKey(operation.resourceUid, 1),
+  );
+  advance(30000);
+  const periodEnd = clock().toISOString();
+  const sample = (quantity: string, dedupeKey: string) =>
+    settlement.recordMeteredUsage({
+      principal: alice,
+      resourceUid: operation.resourceUid,
+      meter,
+      quantity,
+      periodStart: start,
+      periodEnd,
+      dedupeKey,
+    });
+  for (const [i, qty, ceiling] of [
+    [1, "500", "0.01"],
+    [2, "500", "0.01"],
+    [3, "2000", "0.02"],
+    [4, "2", "0.02"],
+  ] as const) {
+    await sample(qty, String(i));
+    for (const id of [a.id, b.id])
+      expect((await settlement.getAllowance(alice, id)).chargedAmount).toBe(ceiling);
+  }
+  const closed = await settlement.closeAllowance(alice, b.id, closeKey(b.id));
+  expect(closed).toMatchObject({ status: 200, allowance: { settlement: { finalAmount: "0.02" } } });
+});
+
+test("a slower synchronous decline cannot erase a 202 open already returned by a racing replay", async () => {
+  const { makeSettlement, rails } = await fixture();
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  let calls = 0;
+  const wallet = {
+    ...rails.wallet,
+    open: async () => {
+      if (++calls === 1) {
+        entered.resolve();
+        await release.promise;
+        return { status: "failed", detail: "Funding unavailable" } as const;
+      }
+      return { status: "pending", nextAction: null } as const;
+    },
+  };
+  const settlement = makeSettlement({ paymentRails: [wallet, rails.checkout] });
+  const key = openKey(),
+    first = settlement.openAllowance(alice, walletInput(), key);
+  await entered.promise;
+  const pending = await settlement.openAllowance(alice, walletInput(), key);
+  expect(pending.status).toBe(202);
+  release.resolve();
+  await problem(first, 402, "payment-failed");
+  expect(await settlement.getAllowance(alice, pending.allowance.id)).toMatchObject({
+    status: "closed",
+    failureMessage: "Funding unavailable",
+  });
+  await problem(settlement.openAllowance(alice, walletInput(), key), 402, "payment-failed");
+  expect(calls).toBe(2);
+});
+
+test("a replay that returns 202 for a top-up before its first response preserves the eventual decline", async () => {
+  const { makeSettlement, rails } = await fixture();
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  let calls = 0;
+  const wallet = {
+    ...rails.wallet,
+    fund: async () => {
+      calls++;
+      entered.resolve();
+      await release.promise;
+      return { status: "failed", detail: "Top-up declined" } as const;
+    },
+  };
+  const settlement = makeSettlement({ paymentRails: [wallet, rails.checkout] });
+  const { allowance } = await settlement.openAllowance(alice, walletInput(), openKey());
+  const key = fundKey(allowance.id),
+    topup = () => settlement.fundAllowance(alice, allowance.id, { addAmount: "2" }, key);
+  const first = topup();
+  await entered.promise;
+  expect((await topup()).status).toBe(202);
+  release.resolve();
+  await problem(first, 402, "payment-failed");
+  await problem(topup(), 402, "payment-failed");
+  expect(calls).toBe(1);
+});
+
+test("historical Stripe failure details stay private on Allowance reads and 402 replay", async () => {
+  const { makeSettlement, rails, sql } = await fixture();
+  const settlement = makeSettlement(),
+    key = openKey(),
+    input = { ...walletInput(), method: rails.checkout.support.method };
+  const { allowance } = await settlement.openAllowance(alice, input, key);
+  const attempt = requireValue([...rails.attempts.values()][0]);
+  rails.failAttempt(attempt.attemptId, "declined");
+  await settlement.getAllowance(alice, allowance.id);
+  const legacy = "provider diagnostic previously persisted";
+  await sql.run("UPDATE tf_v1_allowances SET failure_message=? WHERE id=?", [legacy, allowance.id]);
+  await sql.run("UPDATE tf_v1_idempotency SET response_json=? WHERE principal=? AND key=?", [
+    JSON.stringify({ detail: legacy }),
+    alice.principal,
+    key.idempotencyKey,
+  ]);
+  expect((await settlement.getAllowance(alice, allowance.id)).failureMessage).toBe(
+    "Payment checkout failed",
+  );
+  expect((await settlement.listAllowances(alice)).items[0]?.failureMessage).toBe(
+    "Payment checkout failed",
+  );
+  await expect(settlement.openAllowance(alice, input, key)).rejects.toMatchObject({
+    status: 402,
+    detail: "Payment checkout failed",
   });
 });

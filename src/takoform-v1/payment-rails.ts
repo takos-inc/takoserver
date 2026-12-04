@@ -5,7 +5,6 @@ import { formatDecimalAmount, parseAllowanceAmount } from "./money.ts";
 import type {
   Allowance,
   CreateAllowanceRequest,
-  FundAllowanceRequest,
   NextAction,
   PaymentMethodSupport,
   PrincipalInfo,
@@ -13,14 +12,17 @@ import type {
   TakoformV1PaymentRailAdapter,
   TakoformV1PaymentRailResult,
 } from "./types.ts";
-import { isSafeBrowserUrl } from "./validation.ts";
+import { isSafeBrowserUrl, isWithinYear9999 } from "./validation.ts";
 
 const USD_MICRO_SCALE = 100n;
 const USD_CENT_SCALE = 1_000_000n;
 const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_SAFE_CENTS = BigInt(Number.MAX_SAFE_INTEGER);
 const WALLET_MAX_AMOUNT = formatDecimalAmount(MAX_SAFE_MICROS * USD_MICRO_SCALE);
-const STRIPE_MAX_AMOUNT = formatDecimalAmount(MAX_SAFE_CENTS * USD_CENT_SCALE);
+// A fully unused checkout must also be creditable through the USD-micros wallet.
+const STRIPE_MAX_AMOUNT = formatDecimalAmount(
+  ((MAX_SAFE_MICROS * USD_MICRO_SCALE) / USD_CENT_SCALE) * USD_CENT_SCALE,
+);
 const ALLOWANCE_MAX_AMOUNT = "999999999999999999.99999999";
 
 export const TAKOFORM_V1_PAYMENT_METHODS = Object.freeze({
@@ -37,7 +39,7 @@ export interface PaymentRailJournal {
   read(key: string): Promise<JsonObject | null>;
   /** Durable per-key replacement; callers must preserve their own idempotency keys. */
   write(key: string, value: JsonObject): Promise<void>;
-  /** Enumerates a bounded namespace prefix so close can settle all top-ups. */
+  /** Return every committed intent in the Allowance prefix with strong read-after-write consistency. */
   list(prefix: string): Promise<readonly { readonly key: string; readonly value: JsonObject }[]>;
 }
 
@@ -226,15 +228,7 @@ function attemptError(error: unknown): TakoformV1PaymentRailResult {
 }
 
 function nextAction(url: string): NextAction {
-  if (!isSafeBrowserUrl(url)) throw new UnsafePaymentUrlError();
   return { kind: "redirect", url, instructions: "Complete checkout to fund this Allowance." };
-}
-
-class UnsafePaymentUrlError extends Error {
-  constructor() {
-    super("Payment rail returned an unsafe browser URL");
-    this.name = "UnsafePaymentUrlError";
-  }
 }
 
 function amountForOpen(request: CreateAllowanceRequest): string {
@@ -242,11 +236,39 @@ function amountForOpen(request: CreateAllowanceRequest): string {
   return request.maxAmount;
 }
 
-function amountForFund(request: FundAllowanceRequest): string {
-  if (request.addAmount === undefined || request.addAmount === "0") {
-    throw new PaymentInputError("This Payment Method requires a positive addAmount");
+function extensionEnd(allowance: Allowance, seconds: number): number {
+  const expiry = Date.parse(allowance.windowExpiresAt ?? "");
+  const end = expiry + seconds * 1000;
+  if (
+    !Number.isSafeInteger(seconds) ||
+    seconds < 1 ||
+    allowance.windowSeconds === null ||
+    !isWithinYear9999(end)
+  ) {
+    throw new PaymentInputError("A funding extension requires a valid finite window.");
   }
-  return request.addAmount;
+  return end;
+}
+
+// The Host absorbs any fraction of one USD micro on an already accepted charge.
+// Keep the exact public ledger amount and round only the final rail movement.
+function billableWalletMicros(amount: string): bigint {
+  return parseAllowanceAmount(amount) / USD_MICRO_SCALE;
+}
+
+async function confirmExtension(journal: PaymentRailJournal, key: string, seconds: number) {
+  const prior = await journal.read(key);
+  if (prior && (prior.kind !== "extension" || prior.extendSeconds !== seconds))
+    throw new PaymentInputError("Payment attempt identity conflict");
+  if (!prior) await journal.write(key, { kind: "extension", extendSeconds: seconds });
+  return { status: "confirmed", receiptUrl: null } as const;
+}
+
+// Before the journal acknowledges the intent there is nothing for reconcile()
+// to look up. Throw transient errors so the engine replays the original command.
+function dispatchError(error: unknown): TakoformV1PaymentRailResult {
+  if (error instanceof PaymentInputError) return paymentFailure(error);
+  throw error;
 }
 
 function attemptRecordKey(
@@ -314,13 +336,28 @@ export function createOrgWalletPaymentRailAdapter(
     const mode = record.mode === "escrow" ? "escrow" : "hold";
     if (receipt.status === "expired" || receipt.status === "released")
       return paymentFailure(`Organization wallet hold is ${receipt.status}`);
+    let activationDeadline: string | undefined;
     if (mode === "hold" && receipt.expiresAt !== null) {
       const expires = Date.parse(receipt.expiresAt);
       const requiredUntil = typeof record.requiredUntil === "number" ? record.requiredUntil : null;
+      const margin =
+        typeof record.bufferSeconds === "number"
+          ? record.bufferSeconds
+          : deps.settlementBufferSeconds;
       if (
+        record.kind === "open" &&
+        requiredWindowSeconds !== null &&
+        margin !== undefined &&
+        Number.isFinite(expires)
+      ) {
+        // Only the Host knows the actual activation instant. A late duplicate
+        // must never release a hold that an earlier dispatch may have activated.
+        const deadline = expires - (requiredWindowSeconds + margin) * 1000;
+        // Out-of-range historical deadlines cannot authorize activation.
+        activationDeadline = new Date(Math.max(-8_640_000_000_000_000, deadline)).toISOString();
+      } else if (
+        record.kind === "open" ||
         !Number.isFinite(expires) ||
-        expires <= Date.now() ||
-        requiredWindowSeconds === null ||
         requiredUntil === null ||
         expires < requiredUntil
       ) {
@@ -367,7 +404,7 @@ export function createOrgWalletPaymentRailAdapter(
         : receipt.status === "live";
     await deps.journal.write(key, jsonRecord({ ...record, mode, receiptStatus: receipt.status }));
     return funded
-      ? { status: "confirmed", receiptUrl: null }
+      ? { status: "confirmed", receiptUrl: null, ...(activationDeadline && { activationDeadline }) }
       : paymentFailure(`Organization wallet hold is ${receipt.status}`);
   }
 
@@ -377,6 +414,7 @@ export function createOrgWalletPaymentRailAdapter(
     amount: string,
     kind: "open" | "fund",
     requiredWindowSeconds: number | null,
+    windowEnd: number | null = null,
   ): Promise<TakoformV1PaymentRailResult> {
     const org = await orgFor(context);
     const micros = toMicros(amount);
@@ -392,13 +430,10 @@ export function createOrgWalletPaymentRailAdapter(
       existing && typeof existing.reference === "string"
         ? existing.reference
         : await holdReference(kind, org, allowanceId, context.attemptId);
-    // Retain the original deadline across retries; re-reading a live hold does
-    // not start a new Allowance window or extend its drain margin.
-    const requiredUntil = existing
-      ? existing.requiredUntil
-      : requiredWindowSeconds === null || deps.settlementBufferSeconds === undefined
-        ? null
-        : Date.now() + (requiredWindowSeconds + deps.settlementBufferSeconds) * 1000;
+    const requiredUntil =
+      kind === "fund" && windowEnd !== null && deps.settlementBufferSeconds !== undefined
+        ? windowEnd + deps.settlementBufferSeconds * 1000
+        : null;
     const record: Record<string, unknown> = {
       ...existing,
       kind,
@@ -410,7 +445,8 @@ export function createOrgWalletPaymentRailAdapter(
       reference,
       mode: existing?.mode ?? (deps.credit ? "escrow" : "hold"),
       requiredWindowSeconds,
-      requiredUntil,
+      bufferSeconds: existing?.bufferSeconds ?? deps.settlementBufferSeconds ?? null,
+      requiredUntil: existing?.requiredUntil ?? requiredUntil,
       pricingRevision: existing?.pricingRevision ?? deps.pricingRevision,
     };
     await deps.journal.write(key, jsonRecord(record));
@@ -445,6 +481,40 @@ export function createOrgWalletPaymentRailAdapter(
     }
   }
 
+  async function verifyExtensionBacking(
+    org: string,
+    allowance: Allowance,
+    end: number,
+    attemptId: string,
+  ) {
+    const rows = await deps.journal.list(
+      `takoform-v1/payment/org-wallet/${safeKey(org)}/${safeKey(allowance.id)}/`,
+    );
+    let backed = 0n;
+    for (const { value } of rows) {
+      if (
+        (value.kind !== "open" && value.kind !== "fund") ||
+        value.terminalDetail ||
+        value.attemptId === attemptId ||
+        typeof value.reference !== "string"
+      )
+        continue;
+      const receipt = await deps.billing.readHold(org, value.reference);
+      if (value.mode === "escrow" && receipt.status === "captured")
+        backed += BigInt(receipt.capturedMicros);
+      else if (
+        value.mode !== "escrow" &&
+        receipt.status === "live" &&
+        (receipt.expiresAt === null ||
+          (deps.settlementBufferSeconds !== undefined &&
+            Date.parse(receipt.expiresAt) >= end + deps.settlementBufferSeconds * 1000))
+      )
+        backed += BigInt(receipt.amountMicros);
+    }
+    if (backed * USD_MICRO_SCALE < parseAllowanceAmount(allowance.maxAmount))
+      throw new PaymentInputError(ORG_WALLET_HOLD_TTL_PRECONDITION);
+  }
+
   async function settleClose(
     context: TakoformV1PaymentAttemptContext,
     allowance: Allowance,
@@ -455,8 +525,8 @@ export function createOrgWalletPaymentRailAdapter(
     const closeKey = attemptRecordKey("org-wallet-close", org, allowance.id, context.attemptId);
     const priorClose = asRecord(await deps.journal.read(closeKey));
     // The caller closes only after metering drains and freezes final chargedAmount.
-    const targetMicros = toMicros(allowance.chargedAmount);
-    if (priorClose && priorClose.targetMicros !== targetMicros)
+    const targetMicros = billableWalletMicros(allowance.chargedAmount);
+    if (priorClose && String(priorClose.targetMicros) !== String(targetMicros))
       return paymentFailure("Close attempt does not match its durable settlement amount");
     if (priorClose?.status === "confirmed") return { status: "confirmed", receiptUrl: null };
     if (!priorClose) {
@@ -468,7 +538,7 @@ export function createOrgWalletPaymentRailAdapter(
           allowanceId: allowance.id,
           attemptId: context.attemptId,
           idempotencyKey: context.idempotencyKey,
-          targetMicros,
+          targetMicros: targetMicros.toString(),
           status: "settling",
         }),
       );
@@ -495,8 +565,7 @@ export function createOrgWalletPaymentRailAdapter(
         if (receipt.status === "captured") deposits += BigInt(receipt.capturedMicros);
       } else holds.push(receipt);
     }
-    const target = BigInt(targetMicros);
-    let remaining = target > deposits ? target - deposits : 0n;
+    let remaining = targetMicros > deposits ? targetMicros - deposits : 0n;
     for (let receipt of holds) {
       const reference = receipt.reference;
       if (receipt.status === "live") {
@@ -533,8 +602,8 @@ export function createOrgWalletPaymentRailAdapter(
     }
     if (remaining > 0n)
       return paymentFailure("Organization wallet holds do not cover the billed amount");
-    if (deposits > target) {
-      const credit = Number(deposits - target);
+    if (deposits > targetMicros) {
+      const credit = Number(deposits - targetMicros);
       if (!Number.isSafeInteger(credit))
         return paymentFailure("Wallet credit exceeds exact USD micros range.");
       if (!deps.credit) return { status: "pending", nextAction: null };
@@ -556,7 +625,7 @@ export function createOrgWalletPaymentRailAdapter(
         allowanceId: allowance.id,
         attemptId: context.attemptId,
         idempotencyKey: context.idempotencyKey,
-        targetMicros,
+        targetMicros: targetMicros.toString(),
         status: "confirmed",
       }),
     );
@@ -565,6 +634,7 @@ export function createOrgWalletPaymentRailAdapter(
 
   return {
     support: ORG_WALLET_SUPPORT,
+    settlementQuantum: "0.000001",
     async open(context, request) {
       try {
         return await reserve(
@@ -575,18 +645,40 @@ export function createOrgWalletPaymentRailAdapter(
           request.windowSeconds ?? null,
         );
       } catch (error) {
-        return attemptError(error);
+        return dispatchError(error);
       }
     },
     async fund(context, allowance, request) {
       try {
-        const extendedWindow =
-          allowance.windowSeconds === null
-            ? null
-            : allowance.windowSeconds + (request.extendSeconds ?? 0);
-        return await reserve(context, allowance.id, amountForFund(request), "fund", extendedWindow);
+        const extend = request.extendSeconds;
+        const end =
+          extend === undefined
+            ? allowance.windowExpiresAt === null
+              ? null
+              : Date.parse(allowance.windowExpiresAt)
+            : extensionEnd(allowance, extend);
+        if (extend !== undefined && end !== null) {
+          const org = await orgFor(context);
+          await verifyExtensionBacking(org, allowance, end, context.attemptId);
+          if (request.addAmount === undefined)
+            return await confirmExtension(
+              deps.journal,
+              attemptRecordKey("org-wallet", org, allowance.id, context.attemptId),
+              extend,
+            );
+        }
+        if (request.addAmount === undefined)
+          throw new PaymentInputError("Funding requires an amount or extension.");
+        return await reserve(
+          context,
+          allowance.id,
+          request.addAmount,
+          "fund",
+          allowance.windowSeconds === null ? null : allowance.windowSeconds + (extend ?? 0),
+          end,
+        );
       } catch (error) {
-        return attemptError(error);
+        return dispatchError(error);
       }
     },
     async close(context, allowance) {
@@ -602,6 +694,7 @@ export function createOrgWalletPaymentRailAdapter(
       if (await deps.journal.read(closeKey)) return settleClose(context, allowance);
       const key = attemptRecordKey("org-wallet", org, allowance.id, context.attemptId);
       const record = asRecord(await deps.journal.read(key));
+      if (record?.kind === "extension") return { status: "confirmed", receiptUrl: null };
       if (!record || typeof record.reference !== "string")
         return paymentFailure("Payment attempt is not recorded");
       if (typeof record.terminalDetail === "string") return paymentFailure(record.terminalDetail);
@@ -642,6 +735,31 @@ export function createOrgWalletPaymentRailAdapter(
       }
     },
   };
+}
+
+export function checkoutFailureDetail(status: string, detail: unknown): string {
+  // Older journals may contain upstream diagnostics. Only expose local text.
+  if (
+    status === "cancelled" ||
+    detail === "Payment checkout cancelled" ||
+    detail === "Funding cancelled on close" ||
+    detail === "Stripe checkout cancelled"
+  )
+    return "Payment checkout cancelled";
+  if (
+    status === "expired" ||
+    detail === "Payment checkout expired" ||
+    detail === "Stripe checkout expired"
+  )
+    return "Payment checkout expired";
+  if (
+    detail === "Card was declined" ||
+    detail === "Card declined" ||
+    detail === "Checkout was declined" ||
+    detail === "Payment authorization declined"
+  )
+    return "Payment authorization declined";
+  return "Payment checkout failed";
 }
 
 function checkoutJournalKey(org: string, allowanceId: string, attemptId: string): string {
@@ -699,9 +817,8 @@ export function createStripeCheckoutPaymentRailAdapter(
         (status.allowanceId !== undefined && status.allowanceId !== record.allowanceId) ||
         (status.attemptId !== undefined && status.attemptId !== record.attemptId)
       )
-        return paymentFailure(
-          "Stripe session confirmation does not match the durable funding attempt",
-        );
+        // Unmatched evidence cannot establish either funding or a final decline.
+        return { status: "pending", nextAction: null };
       const safeReceiptUrl =
         receiptUrl !== null && isSafeBrowserUrl(receiptUrl) ? receiptUrl : null;
       await journal.write(
@@ -718,14 +835,14 @@ export function createStripeCheckoutPaymentRailAdapter(
       status.status === "expired" ||
       status.status === "cancelled"
     ) {
-      const detail = status.detail ?? `Stripe checkout ${status.status}`;
+      const detail = checkoutFailureDetail(status.status, status.detail);
       await journal.write(key, jsonRecord({ ...record, status: status.status, detail }));
       return { status: "failed", detail };
     }
     const statusUrl = "url" in status ? status.url : undefined;
     const url =
       statusUrl ?? (typeof record.checkoutUrl === "string" ? record.checkoutUrl : undefined);
-    return { status: "pending", nextAction: url ? nextAction(url) : null };
+    return { status: "pending", nextAction: url && isSafeBrowserUrl(url) ? nextAction(url) : null };
   }
 
   async function close(
@@ -775,8 +892,9 @@ export function createStripeCheckoutPaymentRailAdapter(
     }
     if (paidScaled < spent)
       return paymentFailure("Confirmed Stripe funding does not cover the Allowance charged amount");
-    const creditScaled = paidScaled - spent;
-    if (creditScaled % USD_MICRO_SCALE !== 0n || creditScaled / USD_MICRO_SCALE > MAX_SAFE_MICROS)
+    const creditScaled =
+      paidScaled - billableWalletMicros(allowance.chargedAmount) * USD_MICRO_SCALE;
+    if (creditScaled / USD_MICRO_SCALE > MAX_SAFE_MICROS)
       return paymentFailure("Stripe credit amount is outside the supported USD-micros range");
     const amount = formatDecimalAmount(creditScaled);
     const creditKey = await holdReference("stripe-close", org, allowance.id, "credit");
@@ -827,6 +945,7 @@ export function createStripeCheckoutPaymentRailAdapter(
     record: Record<string, unknown>,
     key: string,
   ): Promise<TakoformV1PaymentRailResult> {
+    if (record.kind === "extension") return { status: "confirmed", receiptUrl: null };
     if (record.status === "paid") {
       const receiptUrl = typeof record.receiptUrl === "string" ? record.receiptUrl : null;
       return {
@@ -835,7 +954,7 @@ export function createStripeCheckoutPaymentRailAdapter(
       };
     }
     if (record.status === "failed" || record.status === "expired" || record.status === "cancelled")
-      return { status: "failed", detail: String(record.detail ?? "Stripe checkout failed") };
+      return paymentFailure(checkoutFailureDetail(record.status, record.detail));
     if (typeof record.sessionRef !== "string") {
       try {
         const session = await deps.stripe.createCheckoutSession({
@@ -852,14 +971,13 @@ export function createStripeCheckoutPaymentRailAdapter(
             paymentMethod: TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout,
           },
         });
-        if (!session.id || !isSafeBrowserUrl(session.url)) {
-          const detail = "Stripe returned an unsafe checkout URL";
-          await deps.journal.write(key, jsonRecord({ ...record, status: "failed", detail }));
-          return paymentFailure(detail);
-        }
-        record = { ...record, sessionRef: session.id, checkoutUrl: session.url, status: "pending" };
+        if (!session.id) return { status: "pending", nextAction: null };
+        // A session may still settle even when its redirect is unusable.
+        // Retain its identity and poll without exposing the unsafe URL.
+        const url = isSafeBrowserUrl(session.url) ? session.url : null;
+        record = { ...record, sessionRef: session.id, checkoutUrl: url, status: "pending" };
         await deps.journal.write(key, jsonRecord(record));
-        return { status: "pending", nextAction: nextAction(session.url) };
+        return { status: "pending", nextAction: url ? nextAction(url) : null };
       } catch {
         return { status: "pending", nextAction: null };
       }
@@ -871,27 +989,53 @@ export function createStripeCheckoutPaymentRailAdapter(
         key,
         deps.journal,
       );
-    } catch (error) {
-      if (error instanceof UnsafePaymentUrlError)
-        return paymentFailure("Stripe returned an unsafe checkout URL");
+    } catch {
       return { status: "pending", nextAction: null };
     }
   }
 
   return {
     support: STRIPE_CHECKOUT_SUPPORT,
+    settlementQuantum: "0.000001",
     async open(context, request) {
       try {
         return await start(context, context.allowanceId, amountForOpen(request), "open");
       } catch (error) {
-        return attemptError(error);
+        return dispatchError(error);
       }
     },
     async fund(context, allowance, request) {
       try {
-        return await start(context, allowance.id, amountForFund(request), "fund");
+        if (request.extendSeconds !== undefined) {
+          extensionEnd(allowance, request.extendSeconds);
+          // A paid checkout already backs the extended spending window.
+          if (request.addAmount === undefined) {
+            const org = await deps.organizationId(context.principal);
+            if (!org) throw new PaymentInputError("Organization billing identity is required");
+            const rows = await deps.journal.list(
+              `takoform-v1/payment/stripe-checkout/${safeKey(org)}/${safeKey(allowance.id)}/`,
+            );
+            const paid = rows.reduce(
+              (total, { value }) =>
+                value.status === "paid"
+                  ? total + parseAllowanceAmount(String(value.amount))
+                  : total,
+              0n,
+            );
+            if (paid < parseAllowanceAmount(allowance.maxAmount))
+              throw new PaymentInputError("Confirmed Stripe funding does not cover this window.");
+            return await confirmExtension(
+              deps.journal,
+              checkoutJournalKey(org, allowance.id, context.attemptId),
+              request.extendSeconds,
+            );
+          }
+        }
+        if (request.addAmount === undefined)
+          throw new PaymentInputError("Funding requires an amount or extension.");
+        return await start(context, allowance.id, request.addAmount, "fund");
       } catch (error) {
-        return attemptError(error);
+        return dispatchError(error);
       }
     },
     async close(context, allowance) {

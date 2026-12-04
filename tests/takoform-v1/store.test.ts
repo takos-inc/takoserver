@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
+import { EDGE_FORM_URLS } from "../../src/takoform-v1/edge-catalog.ts";
 import { applyTakoformV1Schema } from "../../src/takoform-v1/schema.ts";
 import {
   type CreateResourceInput,
@@ -1740,7 +1741,7 @@ test("denied and expired login approvals never issue bearer credentials", async 
   ).toMatchObject({ id: "expires", status: "expired" });
 });
 
-test("a final capture exhausts fully spent funds and starts the replay window at completion", async () => {
+test("a final capture after unpaid metered overflow exhausts funds and starts replay retention", async () => {
   const { store } = await setup();
   const acceptedAt = Date.parse(now);
   const allowanceId = "bounded";
@@ -1892,4 +1893,496 @@ test("a final capture exhausts fully spent funds and starts the replay window at
       activeAllowances: 0,
     },
   ]);
+});
+
+test("closing an opening payment keeps its replay and refundable proceeds until rail reconciliation", async () => {
+  const { store } = await setup();
+  const at = Date.parse(now);
+  const openKey = idempotency("open-race", "race", {
+    responseKind: "allowance",
+    retainUntilMs: at + 10,
+  });
+  await store.createAllowanceAndFundingAtomic({
+    principal,
+    allowanceId: "race",
+    attemptId: "open",
+    amount: "7",
+    method,
+    asset: "USD",
+    billingModel: "prepaid",
+    status: "pending",
+    nowIso: now,
+    retainUntilMs: at + 10,
+    idempotency: openKey,
+  });
+  expect(await store.markFundingDispatchPossible(principal, "race", "open")).toBe(true);
+  await store.requestCloseAllowanceAtomic({
+    principal,
+    allowanceId: "race",
+    nowIso: next,
+    stoppedAt: now,
+    idempotency: idempotency("stop-race", "race", {
+      responseKind: "allowance_close",
+      createdAtMs: at + 1000,
+      retainUntilMs: at + 1010,
+    }),
+  });
+  const finish = {
+    principal,
+    allowanceId: "race",
+    nowIso: next,
+    replayWindowMs: 10,
+    settlement: {
+      settledAt: next,
+      closeReason: "client_requested" as const,
+      finalAmount: "0",
+      taxAmount: "0",
+      billedAmount: "0",
+      refundedAmount: "0",
+      receiptUrl: null,
+    },
+  };
+  await expectProblem(store.finalizeCloseAllowanceAtomic(finish), "allowance-state-conflict");
+  expect(await store.checkIdempotency(principal, openKey.key, openKey, at + 2000)).toMatchObject({
+    kind: "hit",
+    record: { statusCode: 402 },
+  });
+  expect(
+    await store.confirmFundingAttemptAtomic({
+      principal,
+      allowanceId: "race",
+      attemptId: "open",
+      nowIso: next,
+      replayWindowMs: 10,
+    }),
+  ).toBe(true);
+  expect(await store.getAllowance(principal, "race")).toMatchObject({
+    status: "closing",
+    stoppedAt: now,
+    availableAmount: "7",
+    windowStartedAt: null,
+  });
+  await store.finalizeCloseAllowanceAtomic({
+    ...finish,
+    settlement: { ...finish.settlement, refundedAmount: "7" },
+  });
+  expect(await store.getAllowance(principal, "race")).toMatchObject({
+    status: "closed",
+    settlement: { refundedAmount: "7" },
+  });
+  expect(
+    await store.confirmFundingAttemptAtomic({
+      principal,
+      allowanceId: "race",
+      attemptId: "open",
+      nowIso: next,
+      replayWindowMs: 10,
+    }),
+  ).toBe(false);
+});
+
+test("exact action capture without unpaid overflow leaves an active Allowance", async () => {
+  const { store } = await setup();
+  await store.createAllowanceAndFundingAtomic({
+    principal,
+    allowanceId: "action",
+    attemptId: "open",
+    amount: "5",
+    method,
+    asset: "USD",
+    billingModel: "prepaid",
+    status: "succeeded",
+    nowIso: now,
+    retainUntilMs: Date.parse(next),
+    idempotency: idempotency("action-funds", "action", { responseKind: "allowance" }),
+  });
+  await store.createResourceAtomic(
+    createInput("exact-action", "exact-action", {
+      billing: {
+        offering: { id: "action", revision: "r1" },
+        allowanceId: "action",
+        asset: "USD",
+        pricing: "metered",
+        exitGraceSeconds: 60,
+      },
+      hold: { amount: "5", componentId: "create" },
+    }),
+  );
+  await completeNext(store);
+  expect(await store.getAllowance(principal, "action")).toMatchObject({
+    status: "active",
+    heldAmount: "0",
+    chargedAmount: "5",
+    availableAmount: "0",
+    stoppedAt: null,
+  });
+  expect((await store.getResourceBilling(principal, "exact-action"))?.exitDeadline).toBeNull();
+});
+
+test("one measurement rolls back all segments on conflict and rounds once per interval", async () => {
+  const { store } = await setup();
+  const binding = {
+    offering: { id: "rate", revision: "r1" },
+    allowanceId: "metered",
+    asset: "USD",
+    pricing: "metered" as const,
+    exitGraceSeconds: 10,
+  };
+  await store.createAllowanceAndFundingAtomic({
+    principal,
+    allowanceId: "metered",
+    attemptId: "open",
+    amount: "2",
+    method,
+    asset: "USD",
+    billingModel: "prepaid",
+    status: "succeeded",
+    nowIso: now,
+    retainUntilMs: Date.parse(next),
+    idempotency: idempotency("meter-funds", "metered", { responseKind: "allowance" }),
+  });
+  await store.createResourceAtomic(createInput("partition", "partition", { billing: binding }));
+  await completeNext(store);
+  const segment = {
+    principal,
+    resourceUid: "partition",
+    dedupeKey: "measure",
+    id: "first",
+    allowanceId: "metered",
+    offering: binding.offering,
+    componentId: "units",
+    asset: "USD",
+    meter: "https://example.test/units",
+    quantity: "250",
+    amount: "0.01",
+    periodStart: now,
+    periodEnd: next,
+    recordedAt: next,
+    tariff: { unitPrice: "0.007", unitQuantity: "1000", billingPrecision: 2 },
+  };
+  await expectProblem(
+    store.recordMeteredUsageSegmentsAtomic(segment, [
+      segment,
+      { ...segment, id: "second", offering: { id: "absent", revision: "1" } },
+    ]),
+    "invalid-spec",
+  );
+  expect(await store.hasMeteredMeasurement(segment)).toBe(false);
+  expect(await store.recordMeteredUsageSegmentsAtomic(segment, [segment])).toBe(true);
+  const second = { ...segment, id: "another", dedupeKey: "another" };
+  expect(await store.recordMeteredUsageSegmentsAtomic(second, [second])).toBe(true);
+  expect(await store.recordMeteredUsageSegmentsAtomic(segment, [segment])).toBe(false);
+  expect(await store.getAllowance(principal, "metered")).toMatchObject({ chargedAmount: "0.01" });
+});
+
+test("deployment admission serializes the Worker slot, selected Version and entry attachments", async () => {
+  const { store } = await setup();
+  const ref = (resourceUid: string) => ({ resourceUid });
+  for (const uid of ["worker", "unrelated"]) {
+    await store.createResourceAtomic(
+      createInput(uid, uid, { form: EDGE_FORM_URLS.ModuleWorker, spec: {} }),
+    );
+    await completeNext(store);
+  }
+  await store.createResourceAtomic(
+    createInput("version", "version", {
+      form: EDGE_FORM_URLS.WorkerVersion,
+      spec: { worker: ref("worker"), handlers: ["fetch"] },
+      targetUids: ["worker"],
+    }),
+  );
+  await completeNext(store);
+  const deployment = (uid: string, worker = "worker") =>
+    createInput(uid, uid, {
+      form: EDGE_FORM_URLS.WorkerDeployment,
+      spec: { worker: ref(worker), versions: [{ workerVersion: ref("version"), weight: 10000 }] },
+      targetUids: [worker, "version"],
+    });
+  await expectProblem(
+    store.createResourceAtomic(deployment("wrong-worker", "unrelated")),
+    "dependency-conflict",
+  );
+  const race = await Promise.allSettled([
+    store.createResourceAtomic(deployment("a")),
+    store.createResourceAtomic(deployment("b")),
+  ]);
+  expect(race.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  expect(race.find((r) => r.status === "rejected")).toMatchObject({
+    reason: { problemName: "dependency-conflict" },
+  });
+  const winner = race[0]?.status === "fulfilled" ? "a" : "b";
+  const claim = await store.claimNextPendingOperation(Date.parse(now), 1000, "publish");
+  expect(claim?.operation.resourceUid).toBe(winner);
+  expect(
+    await store.settleOperationSucceeded({
+      opId: `create-${winner}`,
+      leaseToken: "publish",
+      nowIso: now,
+      nowMs: Date.parse(now),
+      replayWindowMs: 1000,
+      observed: { ready: true, active: true },
+      output: {},
+    }),
+  ).toBe(true);
+  await store.createResourceAtomic(
+    createInput("endpoint", "endpoint", {
+      form: EDGE_FORM_URLS.WorkerEndpoint,
+      spec: { worker: ref("worker") },
+      targetUids: ["worker"],
+    }),
+  );
+  const remove = () =>
+    store.deleteResourceAtomic({
+      ...updateInput(winner, "remove-deployment"),
+      idempotency: idempotency("remove-deployment", "remove-deployment"),
+    });
+  await expectProblem(remove(), "dependency-conflict");
+  await completeNext(store);
+  await expectProblem(remove(), "dependency-conflict");
+  await store.deleteResourceAtomic({
+    ...updateInput("endpoint", "remove-endpoint"),
+    idempotency: idempotency("remove-endpoint", "remove-endpoint"),
+  });
+  await expectProblem(remove(), "dependency-conflict");
+  await completeNext(store);
+  expect((await remove()).action).toBe("delete");
+  await expectProblem(
+    store.createResourceAtomic(
+      createInput("raced-endpoint", "raced-endpoint", {
+        form: EDGE_FORM_URLS.WorkerEndpoint,
+        spec: { worker: ref("worker") },
+        targetUids: ["worker"],
+      }),
+    ),
+    "dependency-conflict",
+  );
+});
+
+test("collection reaching the database after expiry returns no bearer", async () => {
+  const { store, sql } = await setup();
+  const at = Date.now(),
+    id = "late-collect";
+  await store.createPendingLogin({
+    id,
+    clientName: "client",
+    userCode: "late",
+    pollSecretHash: "hash",
+    expiresAtMs: at + 250,
+    createdAt: new Date(at).toISOString(),
+  });
+  await store.approvePendingLogin(id, {
+    principal,
+    actor: null,
+    label: null,
+    sessionId: "late",
+    tokenHash: "late-hash",
+    issuedTokenSealed: "sealed",
+    sessionCreatedAt: new Date(at).toISOString(),
+    sessionExpiresAt: null,
+    nowIso: new Date(at).toISOString(),
+  });
+  let delayed = false;
+  const delayedStore = createTakoformV1Store({
+    cursorKey,
+    sql: {
+      ...sql,
+      async batch(statements) {
+        if (!delayed && statements.some(({ sql }) => sql.includes("SET state='collected'"))) {
+          delayed = true;
+          await Bun.sleep(Math.max(0, at + 260 - Date.now()));
+        }
+        return sql.batch(statements);
+      },
+    },
+  });
+  expect(await delayedStore.collectApprovedLogin(id, "hash", Date.now())).toEqual({
+    id,
+    status: "expired",
+  });
+  expect(delayed).toBe(true);
+  expect(await store.collectApprovedLogin(id, "hash", at)).toEqual({ id, status: "expired" });
+});
+
+test("a rejected provisional open remains an internal audit record", async () => {
+  const { store, sql } = await setup();
+  const allowanceId = "private-decline",
+    attemptId = "declined-at-open";
+  await store.createAllowanceAndFundingAtomic({
+    principal,
+    allowanceId,
+    attemptId,
+    nowIso: now,
+    retainUntilMs: Date.parse(next),
+    amount: "2",
+    method,
+    asset: "USD",
+    billingModel: "prepaid",
+    status: "pending",
+    unpublished: true,
+    idempotency: idempotency("decline-key", allowanceId, { responseKind: "allowance" }),
+  });
+  expect(await store.getAllowance(principal, allowanceId)).toBeNull();
+  expect(await store.markFundingDispatchPossible(principal, allowanceId, attemptId)).toBe(true);
+  expect(
+    await store.failFundingAttemptAtomic({
+      principal,
+      allowanceId,
+      attemptId,
+      nowIso: next,
+      replayWindowMs: 60_000,
+      failureDetail: "Declined",
+      immediateDecline: true,
+    }),
+  ).toBe(true);
+  expect(
+    await store.acknowledgePendingFunding({ principal, allowanceId, attemptId, nowIso: next }),
+  ).toBe(false);
+  expect(await store.getAllowance(principal, allowanceId)).toBeNull();
+  expect(
+    (await store.listAllowances({ principal, limit: 10, nowMs: Date.parse(next) })).items,
+  ).toEqual([]);
+  expect(
+    (
+      await store.getBillingSummary(principal, {
+        asOf: next,
+        periodStart: now,
+        periodEnd: next,
+        latestReceiptsLimit: 5,
+      })
+    ).currencies,
+  ).toEqual([]);
+  expect(
+    await sql.query("SELECT status FROM tf_v1_allowance_fundings WHERE attempt_id=?", [attemptId]),
+  ).toEqual([{ status: "failed" }]);
+});
+
+test("top-up admission and confirmation check the current method limits and cancellation uses processing time", async () => {
+  const { store } = await setup();
+  const allowanceId = "limits",
+    at = Date.parse(now);
+  await store.createAllowanceAndFundingAtomic({
+    principal,
+    allowanceId,
+    attemptId: "open-limit",
+    nowIso: now,
+    retainUntilMs: at + 100,
+    amount: "5",
+    windowSeconds: 10,
+    method,
+    asset: "USD",
+    billingModel: "prepaid",
+    status: "succeeded",
+    idempotency: idempotency("limit-key", allowanceId, { responseKind: "allowance" }),
+  });
+  const attempt = {
+    principal,
+    allowanceId,
+    attemptId: "top-up",
+    nowIso: now,
+    retainUntilMs: at + 100,
+    amount: "2",
+    extendSeconds: 2,
+  };
+  const completion = { ...attempt, nowIso: next, replayWindowMs: 100 };
+  await expectProblem(
+    store.createFundingAttemptAtomic({ ...attempt, maxAmount: "6" }),
+    "invalid-spec",
+  );
+  await expectProblem(
+    store.createFundingAttemptAtomic({ ...attempt, maxWindowSeconds: 11 }),
+    "invalid-spec",
+  );
+  await store.createFundingAttemptAtomic({ ...attempt, maxAmount: "7", maxWindowSeconds: 12 });
+  await expectProblem(
+    store.confirmFundingAttemptAtomic({ ...completion, maxAmount: "6" }),
+    "invalid-spec",
+  );
+  await expectProblem(
+    store.confirmFundingAttemptAtomic({ ...completion, maxWindowSeconds: 11 }),
+    "invalid-spec",
+  );
+  await store.confirmFundingAttemptAtomic({ ...completion, maxAmount: "7", maxWindowSeconds: 12 });
+  const pending = idempotency("cancel-me", "future", {
+    responseKind: "allowance_funding",
+    retainUntilMs: at + 100,
+  });
+  await store.createFundingAttemptAtomic({ ...attempt, attemptId: "future", idempotency: pending });
+  const late = at + 50_000;
+  await store.requestCloseAllowanceAtomic({
+    principal,
+    allowanceId,
+    stoppedAt: new Date(at + 12_000).toISOString(),
+    nowIso: new Date(late).toISOString(),
+    idempotency: idempotency("delayed-close", allowanceId, {
+      responseKind: "allowance_close",
+      createdAtMs: late,
+      retainUntilMs: late + 100,
+    }),
+  });
+  expect(await store.markFundingDispatchPossible(principal, allowanceId, "future")).toBe(false);
+  expect(await store.checkIdempotency(principal, pending.key, pending, late + 99)).toMatchObject({
+    kind: "hit",
+    record: { statusCode: 402, retainUntilMs: late + 100 },
+  });
+  expect(await store.checkIdempotency(principal, pending.key, pending, late + 100)).toMatchObject({
+    kind: "miss",
+  });
+});
+
+test("pending responses survive a concurrent original dispatch reporting a decline", async () => {
+  const { store } = await setup();
+  for (const opening of [true, false]) {
+    const allowanceId = opening ? "open-ack" : "fund-ack",
+      attemptId = opening ? "opening" : "funding";
+    const key = idempotency(`ack-${allowanceId}`, opening ? allowanceId : attemptId, {
+      responseKind: opening ? "allowance" : "allowance_funding",
+    });
+    await store.createAllowanceAndFundingAtomic({
+      principal,
+      allowanceId,
+      attemptId: opening ? attemptId : "funding-source",
+      nowIso: now,
+      retainUntilMs: Date.parse(next),
+      amount: "2",
+      method,
+      asset: "USD",
+      billingModel: "prepaid",
+      status: opening ? "pending" : "succeeded",
+      unpublished: opening,
+      idempotency: opening
+        ? key
+        : idempotency("ack-source", allowanceId, { responseKind: "allowance" }),
+    });
+    if (!opening)
+      await store.createFundingAttemptAtomic({
+        principal,
+        allowanceId,
+        attemptId,
+        amount: "1",
+        nowIso: now,
+        retainUntilMs: Date.parse(next),
+        idempotency: key,
+      });
+    expect(await store.markFundingDispatchPossible(principal, allowanceId, attemptId)).toBe(true);
+    // An uncertain transport is acknowledged publicly without marking the downstream rail as reached.
+    expect(
+      await store.acknowledgePendingFunding({ principal, allowanceId, attemptId, nowIso: now }),
+    ).toBe(true);
+    expect(
+      await store.failFundingAttemptAtomic({
+        principal,
+        allowanceId,
+        attemptId,
+        immediateDecline: true,
+        failureDetail: "Declined",
+        nowIso: next,
+        replayWindowMs: 100,
+      }),
+    ).toBe(true);
+    expect(await store.checkIdempotency(principal, key.key, key, Date.parse(next))).toMatchObject({
+      kind: "hit",
+      record: { statusCode: 402 },
+    });
+    expect(await store.getAllowance(principal, allowanceId)).not.toBeNull();
+  }
 });

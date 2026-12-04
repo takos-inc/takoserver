@@ -1,5 +1,6 @@
-import type { Clock, JsonObject, JsonValue, ObjectStore, Sql, SqlParam } from "../ports.ts";
+import type { Clock, JsonObject, JsonValue, ObjectStore, Row, Sql, SqlParam } from "../ports.ts";
 import { listEdgeFormDefinitions, type TakoformV1EdgeFormSpec } from "./edge-forms.ts";
+import { admitLoginStart, recordFailedLoginPoll } from "./login-guard.ts";
 import {
   dependencyConflict,
   forbidden,
@@ -8,19 +9,23 @@ import {
   invalidRequest,
   invalidSpec,
   notFound,
-  rateLimited,
   referenceNotFound,
   resourceBusy,
   TakoformV1Error,
   temporarilyUnavailable,
   unauthenticated,
 } from "./problem.ts";
+import { checkResourceSpecSize, maxSpecBytes, resourceSnapshotFits } from "./resource-size.ts";
 import type { TakoformV1SettlementEngine } from "./settlement-engine.ts";
-import type {
-  IdempotencyRecord,
-  RequestFingerprint,
-  StoredResource,
-  TakoformV1Store,
+import {
+  type IdempotencyRecord,
+  inFlight,
+  projectOperation,
+  projectResource,
+  type RequestFingerprint,
+  resourceSelect,
+  type StoredResource,
+  type TakoformV1Store,
 } from "./store.ts";
 import type {
   Discovery,
@@ -98,6 +103,8 @@ export interface TakoformV1CoreEngineOptions {
   autoExecute?: boolean;
   /** Pass the Worker's waitUntil to keep the execution driver alive after acceptance. */
   scheduleExecution?: (work: Promise<void>) => void;
+  /** Install a recovery wake before a new operation becomes durable. */
+  beforeOperation?: () => Promise<void>;
 }
 function object(input: unknown, allowed: readonly string[]): JsonObject {
   if (!isPlainObject(input) || Object.keys(input).some((k) => !allowed.includes(k)))
@@ -127,10 +134,18 @@ function privateMap(body: JsonObject): Secrets | undefined {
 }
 /** Adapters must return public observation data, even when a provider echoes its input. */
 function checkPublicSnapshot(
+  spec: JsonObject,
+  confirmedSpec: JsonObject,
   observed: JsonObject,
   output: JsonObject,
   ...maps: (Secrets | null)[]
 ) {
+  if (
+    !isPlainObject(observed) ||
+    !isPlainObject(output) ||
+    !resourceSnapshotFits(spec, confirmedSpec, observed, output)
+  )
+    throw temporarilyUnavailable();
   const secrets = [...new Set(maps.flatMap((map) => Object.values(map ?? {}).filter(Boolean)))];
   const containsPrivateInput = (text: string) => secrets.some((secret) => text.includes(secret));
   function check(value: JsonValue): void {
@@ -138,7 +153,7 @@ function checkPublicSnapshot(
       if (containsPrivateInput(value)) throw temporarilyUnavailable();
     } else if (value !== null && typeof value === "object") {
       for (const [key, item] of Object.entries(value)) {
-        if (key === "privateInputs" || containsPrivateInput(key)) throw temporarilyUnavailable();
+        if (key === "privateInputs") throw temporarilyUnavailable();
         check(item);
       }
     }
@@ -248,7 +263,7 @@ export class TakoformV1CoreEngine {
     this.activeForms = o.forms ?? listEdgeFormDefinitions();
     this.forms = new Map([...(o.retiredForms ?? []), ...this.activeForms].map((f) => [f.form, f]));
     this.limits = {
-      maxRequestBytes: 1048576,
+      maxRequestBytes: 524288,
       maxPageSize: 100,
       replayWindowSeconds: 86400,
       operationTimeoutSeconds: 300,
@@ -267,6 +282,7 @@ export class TakoformV1CoreEngine {
         !isSafeBrowserUrl(o.authentication.documentation, urlPolicy)) ||
       !o.cursorKey.length ||
       !Object.values(this.limits).every(positive) ||
+      this.limits.maxRequestBytes > maxSpecBytes ||
       !positive(this.leaseMs) ||
       !positive(o.loginTtlSeconds ?? 600) ||
       !positive(o.pollIntervalSeconds ?? 2) ||
@@ -280,6 +296,7 @@ export class TakoformV1CoreEngine {
   }
   getDiscovery(): Discovery {
     const o = this.options;
+    const { operationTimeoutSeconds, ...limits } = this.limits;
     return {
       api: "takoform.com/v1",
       baseUrl: o.baseUrl,
@@ -291,7 +308,11 @@ export class TakoformV1CoreEngine {
       login: o.login ?? false,
       ...(o.settlement && { settlement: o.settlement.getSettlementDiscovery() }),
       extensions: {},
-      limits: { ...this.limits },
+      limits: {
+        ...limits,
+        ...(o.backend.supportsTargetFencing &&
+          operationTimeoutSeconds !== undefined && { operationTimeoutSeconds }),
+      },
     };
   }
   getMe(principal: PrincipalInfo): PrincipalInfo {
@@ -431,6 +452,8 @@ export class TakoformV1CoreEngine {
     try {
       observation = await this.options.backend.observe(this.context(p, target.resource));
       checkPublicSnapshot(
+        target.resource.spec,
+        target.resource.confirmed?.spec ?? {},
         observation.observed,
         observation.output,
         await this.store.getPrivateInputs(p.principal, uid, "confirmed"),
@@ -509,16 +532,21 @@ export class TakoformV1CoreEngine {
     const enabled = (this.options.privateInputs ?? false) && form.privateInputs;
     if (inputs !== undefined && !enabled) throw invalidSpec();
     const previous =
-      resource && enabled
+      resource && form.privateInputs
         ? ((await this.store.getPrivateInputs(p.principal, resource.uid, "confirmed")) ?? {})
         : {};
     // Form validators may inspect cleartext. Their diagnostic strings are never forwarded.
     try {
-      if (resource) {
-        if (form.validateUpdatePrivateInputs)
-          form.validateUpdatePrivateInputs(spec, enabled ? previous : {}, inputs);
-        else form.validatePrivateInputs?.(spec, inputs ?? (enabled ? previous : {}));
-      } else form.validatePrivateInputs?.(spec, inputs ?? {});
+      if (resource && form.validateUpdatePrivateInputs) {
+        form.validateUpdatePrivateInputs(spec, previous, inputs);
+        const inherited =
+          inputs === undefined ? form.inheritedPrivateInputs?.(spec, previous) : undefined;
+        if (!enabled && Object.keys(inherited ?? inputs ?? previous).length) throw invalidSpec();
+        return inputs ?? inherited;
+      }
+      form.validatePrivateInputs?.(spec, inputs ?? previous);
+      if (!enabled && Object.keys(previous).length) throw invalidSpec();
+      return inputs;
     } catch {
       throw invalidSpec();
     }
@@ -659,6 +687,7 @@ export class TakoformV1CoreEngine {
       const form = this.activeForms.find((f) => f.form === formUrl);
       if (!form) throw invalidSpec();
       const spec = form.normalizeSpec(rawSpec as JsonObject);
+      checkResourceSpecSize(spec);
       await this.inputs(p, form, spec, inputs);
       const targetUids = await this.references(p, uid, form, spec);
       const binding = await this.options.settlement?.validateCreateBinding(
@@ -666,6 +695,7 @@ export class TakoformV1CoreEngine {
         formUrl,
         ownGet(body, "settlement"),
       );
+      await this.options.beforeOperation?.();
       const op = await this.store.createResourceAtomic({
         uid,
         operationId,
@@ -691,7 +721,7 @@ export class TakoformV1CoreEngine {
     // The decision and key registration must observe the same live generation. An
     // expired key can be reused only after its previous asynchronous work finished.
     const wrote = await this.options.sql.run(
-      `INSERT INTO tf_v1_idempotency
+      `INSERT INTO tf_v1_idempotency AS i
       (principal,key,method,route_path,query_canonical,expected_generation,body_fingerprint,private_inputs_hmac,response_kind,target_id,status_code,response_json,created_at_ms,retain_until_ms)
       SELECT ?,?,?,?,?,?,?,?,'no_content',?,204,NULL,?,? FROM tf_v1_resources
       WHERE principal=? AND uid=? AND generation=? AND deleted_at IS NULL AND busy_operation IS NULL AND phase='idle'
@@ -700,8 +730,7 @@ export class TakoformV1CoreEngine {
       body_fingerprint=excluded.body_fingerprint,private_inputs_hmac=excluded.private_inputs_hmac,
       response_kind='no_content',target_id=excluded.target_id,status_code=204,response_json=NULL,
       created_at_ms=excluded.created_at_ms,retain_until_ms=excluded.retain_until_ms
-      WHERE tf_v1_idempotency.retain_until_ms<=excluded.created_at_ms
-      AND NOT (tf_v1_idempotency.response_kind IN ('operation','allowance','allowance_close','allowance_funding') AND tf_v1_idempotency.status_code=202)`,
+      WHERE i.retain_until_ms<=excluded.created_at_ms AND NOT ${inFlight}`,
       [
         r.principal,
         r.key,
@@ -758,12 +787,14 @@ export class TakoformV1CoreEngine {
       const form = this.forms.get(resource.form);
       if (!form?.update) throw invalidSpec();
       const spec = form.normalizeSpec(rawSpec as JsonObject);
+      checkResourceSpecSize(spec, resource.confirmed?.spec, resource.observed, resource.output);
       form.validateUpdate(resource.confirmed?.spec ?? resource.spec, spec);
-      await this.inputs(p, form, spec, inputs, resource);
+      const stage = await this.inputs(p, form, spec, inputs, resource);
       const targetUids = await this.references(p, uid, form, spec);
       if (
         force !== true &&
         inputs === undefined &&
+        stage === undefined &&
         resource.phase === "idle" &&
         resource.confirmed &&
         canonicalDeterministicJson(spec) === canonicalDeterministicJson(resource.confirmed.spec) &&
@@ -779,6 +810,7 @@ export class TakoformV1CoreEngine {
             resource,
           )
         : undefined;
+      await this.options.beforeOperation?.();
       const op = await this.store.updateResourceAtomic({
         uid,
         operationId,
@@ -786,7 +818,7 @@ export class TakoformV1CoreEngine {
         expectedGeneration: generation,
         spec,
         targetUids,
-        ...(inputs !== undefined && { privateInputs: inputs }),
+        ...(stage !== undefined && { privateInputs: stage }),
         ...(hold && { hold }),
         nowIso: this.clock().toISOString(),
         retainUntilMs: record.retainUntilMs,
@@ -830,6 +862,7 @@ export class TakoformV1CoreEngine {
       if (!target) throw notFound();
       await this.require(p, { kind: "resource.delete", resource: target.resource });
       checkGeneration(target, generation);
+      await this.options.beforeOperation?.();
       const op = await this.store.deleteResourceAtomic({
         uid,
         operationId,
@@ -864,8 +897,8 @@ export class TakoformV1CoreEngine {
     cursor: string | undefined,
     read: (
       after: readonly string[] | null,
-    ) => Promise<readonly { key: readonly string[]; id: string }[]>,
-    visible: (id: string) => Promise<T | null>,
+    ) => Promise<readonly { key: readonly string[]; row: Row }[]>,
+    visible: (row: Row) => Promise<T | null>,
     width: number,
   ): Promise<Page<T>> {
     const first = await this.startCursor(context, cursor);
@@ -880,7 +913,7 @@ export class TakoformV1CoreEngine {
     for (;;) {
       const rows = await read(after);
       for (const row of rows) {
-        const value = await visible(row.id);
+        const value = await visible(row.row);
         if (value !== null) {
           if (items.length === limit && last)
             return { items, nextCursor: await this.cursor(context, last) };
@@ -976,7 +1009,6 @@ export class TakoformV1CoreEngine {
       );
       params.push(f.allowanceId);
     }
-    const refreshedAllowances = new Set<string>();
     const context = {
       route: "/resources",
       principal: JSON.stringify([p.principal, p.actor ?? null]),
@@ -989,25 +1021,34 @@ export class TakoformV1CoreEngine {
       cursor,
       async (after) => {
         const rows = await this.options.sql.query(
-          `SELECT r.uid FROM tf_v1_resources r WHERE ${conditions.join(" AND ")} ${after ? "AND r.uid COLLATE BINARY > ?" : ""} ORDER BY r.uid COLLATE BINARY LIMIT 64`,
+          `SELECT resources.*, a.state AS allowance_state, a.expires_at AS allowance_expires_at FROM
+           (${resourceSelect} WHERE ${conditions.join(" AND ")} ${after ? "AND r.uid COLLATE BINARY > ?" : ""} ORDER BY r.uid COLLATE BINARY LIMIT 64) resources
+           LEFT JOIN tf_v1_allowances a ON a.principal=resources.principal AND a.id=resources.allowance_id
+           ORDER BY resources.uid COLLATE BINARY`,
           [...params, ...(after ?? [])],
         );
-        return rows.map((r) => ({ id: String(r.uid), key: [String(r.uid)] }));
+        return rows.map((row) => ({ row, key: [String(row.uid)] }));
       },
-      async (uid) => {
-        const target = await this.store.getResource(p.principal, uid);
+      async (row) => {
+        let { resource } = projectResource(row);
+        const binding = resource.settlement;
+        // Window expiry is an effective cutoff, even if the recovery job has not
+        // yet recorded it. Project the same deadline without driving payment from a list.
         if (
-          !target ||
-          !(await this.authorize(p, { kind: "resource.read", resource: target.resource }))
-        )
-          return null;
-        const allowanceId = target.resource.settlement?.allowanceId;
-        if (allowanceId && this.options.settlement && !refreshedAllowances.has(allowanceId)) {
-          refreshedAllowances.add(allowanceId);
-          await this.options.settlement.reconcileResourceCutoff(p, allowanceId);
-          return (await this.store.getResource(p.principal, uid))?.resource ?? null;
+          resource.confirmed &&
+          binding &&
+          !binding.exitDeadline &&
+          row.allowance_state === "active" &&
+          typeof row.allowance_expires_at === "string" &&
+          Date.parse(row.allowance_expires_at) <= this.now()
+        ) {
+          const deadline = Date.parse(row.allowance_expires_at) + 1000 * binding.exitGraceSeconds;
+          const exitDeadline = isWithinYear9999(deadline)
+            ? new Date(deadline).toISOString()
+            : "9999-12-31T23:59:59.999Z";
+          resource = { ...resource, settlement: { ...binding, exitDeadline } };
         }
-        return target.resource;
+        return (await this.authorize(p, { kind: "resource.read", resource })) ? resource : null;
       },
       1,
     );
@@ -1058,16 +1099,14 @@ export class TakoformV1CoreEngine {
       cursor,
       async (after) => {
         const rows = await this.options.sql.query(
-          `SELECT created_at,id FROM tf_v1_operations WHERE ${conditions.join(" AND ")} ${after ? "AND (created_at,id)<(?,?)" : ""} ORDER BY created_at COLLATE BINARY DESC,id COLLATE BINARY DESC LIMIT 64`,
+          `SELECT * FROM tf_v1_operations WHERE ${conditions.join(" AND ")} ${after ? "AND (created_at,id)<(?,?)" : ""} ORDER BY created_at COLLATE BINARY DESC,id COLLATE BINARY DESC LIMIT 64`,
           [...params, ...(after ?? [])],
         );
-        return rows.map((r) => ({ id: String(r.id), key: [String(r.created_at), String(r.id)] }));
+        return rows.map((r) => ({ row: r, key: [String(r.created_at), String(r.id)] }));
       },
-      async (id) => {
-        const op = await this.store.getOperation(p.principal, id, now, { ignoreRetention: true });
-        return op && (await this.authorize(p, { kind: "operation.read", operation: op }))
-          ? op
-          : null;
+      async (row) => {
+        const op = projectOperation(row);
+        return (await this.authorize(p, { kind: "operation.read", operation: op })) ? op : null;
       },
       2,
     );
@@ -1090,7 +1129,6 @@ export class TakoformV1CoreEngine {
     };
     const started = Date.parse(operation.createdAt);
     const timeout = this.limits.operationTimeoutSeconds;
-    const expired = timeout !== undefined && now >= started + 1000 * timeout;
     const staged = (
       await this.options.sql.query(
         "SELECT expires_at_ms,updated_at FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot='staged' AND operation_id=?",
@@ -1109,26 +1147,34 @@ export class TakoformV1CoreEngine {
         [claim.principal, operation.id],
       )
     )[0];
+    const form = this.forms.get(resource.form);
     let missingStage = false;
-    if (
-      !staged &&
-      !operation.reconciling &&
-      operation.action !== "delete" &&
-      this.forms.get(resource.form)?.privateInputs
-    ) {
-      if (accepted)
-        missingStage =
-          accepted.private_inputs_hmac !==
+    if ((!staged || !stagedPrivateInputs) && operation.action !== "delete" && form?.privateInputs) {
+      missingStage =
+        !accepted ||
+        accepted.private_inputs_hmac !==
           (await privateInputsDigest(this.options.cursorKey, undefined));
+      if (!missingStage && operation.action === "update" && form.validateUpdatePrivateInputs) {
+        // An older accepted subset update or a lost derived stage can have an omitted-input fingerprint.
+        try {
+          const previous = confirmedPrivateInputs ?? {};
+          form.validateUpdatePrivateInputs(resource.spec, previous);
+          missingStage = form.inheritedPrivateInputs?.(resource.spec, previous) !== undefined;
+        } catch {
+          missingStage = true;
+        }
+      }
     }
     let result: TakoformV1BackendResult;
-    if (operation.reconciling && expired) {
+    const dispatchTime = this.now();
+    const expired = timeout !== undefined && dispatchTime >= started + 1000 * timeout;
+    if (!claim.dispatchPossible && expired) {
       result = {
         status: "failed",
-        effect: "unknown",
-        error: { code: "operation_timeout", message: "Operation timed out during reconciliation." },
+        effect: "none",
+        error: { code: "operation_timeout", message: "Operation timed out before dispatch." },
       };
-    } else if (!operation.reconciling && (missingStage || (staged && expiresAt <= now))) {
+    } else if (!claim.dispatchPossible && (missingStage || (staged && expiresAt <= dispatchTime))) {
       result = {
         status: "failed",
         effect: "none",
@@ -1147,13 +1193,18 @@ export class TakoformV1CoreEngine {
           detail: "Retained backend identity differs from the accepted Resource.",
         });
       if (
-        !operation.reconciling &&
-        !(await this.store.markOperationDispatchPossible(operation.id, leaseToken, this.now()))
+        !claim.dispatchPossible &&
+        !(await this.store.markOperationDispatchPossible(
+          operation.id,
+          leaseToken,
+          dispatchTime,
+          Boolean(staged),
+        ))
       )
         return operation;
       try {
-        result = operation.reconciling
-          ? await backend.reconcile(ctx)
+        result = claim.dispatchPossible
+          ? await backend.reconcile({ ...ctx, timedOut: expired })
           : await backend[operation.action]({
               ...ctx,
               privateInputs:
@@ -1161,8 +1212,11 @@ export class TakoformV1CoreEngine {
                   ? {}
                   : (stagedPrivateInputs ?? confirmedPrivateInputs ?? {}),
             });
-        if (result.status === "succeeded")
+        if (result.status === "succeeded" && missingStage) throw temporarilyUnavailable();
+        if (result.status === "succeeded" && operation.action !== "delete")
           checkPublicSnapshot(
+            resource.spec,
+            resource.spec,
             result.observed,
             result.output,
             stagedPrivateInputs,
@@ -1170,11 +1224,19 @@ export class TakoformV1CoreEngine {
           );
         // Only the backend's established effect crosses the trust boundary. Its
         // diagnostics can contain raw target bodies or secrets.
-        if (result.status === "failed")
+        if (result.status === "failed" && result.effect === "unknown" && result.fenced !== true)
+          result = { status: "pending", effect: "unknown" };
+        else if (result.status === "failed")
           result = {
             status: "failed",
             effect: result.effect,
-            error: { code: "execution_failed", message: "The execution target reported failure." },
+            error:
+              expired && result.effect === "unknown"
+                ? {
+                    code: "operation_timeout",
+                    message: "The timed-out operation was fenced at the target.",
+                  }
+                : { code: "execution_failed", message: "The execution target reported failure." },
           };
         else if (result.status === "pending" && result.error)
           result = {
@@ -1241,6 +1303,10 @@ export class TakoformV1CoreEngine {
       }
       terminal = await this.store.settleOperationFailed({
         ...common,
+        requiresUndispatched:
+          !claim.dispatchPossible &&
+          (result.error.code === "operation_timeout" ||
+            result.error.code === "private_inputs_expired"),
         effect: result.effect,
         nextPhase: "error",
         errorCode: result.error.code,
@@ -1285,6 +1351,7 @@ export class TakoformV1CoreEngine {
     const now = this.now(),
       expiresAtMs = now + 1000 * (this.options.loginTtlSeconds ?? 600);
     if (!isWithinYear9999(expiresAtMs)) throw invalidRequest();
+    await admitLoginStart(this.options.sql, now);
     await this.store.createPendingLogin({
       id,
       userCode,
@@ -1357,17 +1424,10 @@ export class TakoformV1CoreEngine {
       secret = ownGet(body, "pollSecret");
     if (typeof secret !== "string") throw invalidRequest();
     const hash = await sha256Hex(secret);
-    const result = await this.store.collectApprovedLogin(loginId, hash, this.now());
-    if (!result) {
-      // On repeated wrong guesses, retire the attempt. Anonymous source-level
-      // limits on login initiation and polling belong at the HTTP ingress.
-      const retired = await this.options.sql.run(
-        "UPDATE tf_v1_login_pending SET state='expired',issued_token_sealed=NULL WHERE id=? AND state IN ('pending','approved') AND poll_attempts>=10",
-        [loginId],
-      );
-      if (retired.changes) throw rateLimited({ retryAfter: 60 });
-      throw notFound();
-    }
+    const result = await this.store.collectApprovedLogin(loginId, hash, this.now(), () =>
+      recordFailedLoginPoll(this.options.sql, this.now()),
+    );
+    if (!result) throw notFound();
     if (result.status !== "approved") return result;
     return {
       id: loginId,

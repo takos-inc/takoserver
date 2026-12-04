@@ -454,6 +454,8 @@ export interface TakoformV1ObservationContext {
 
 export interface TakoformV1ReconcileContext extends TakoformV1ObservationContext {
   readonly operation: Operation;
+  /** A timed-out dispatch may settle only from a terminal target result or permanent target fence. */
+  readonly timedOut?: boolean;
 }
 
 export interface TakoformV1ExecutionContext extends TakoformV1ReconcileContext {
@@ -475,11 +477,16 @@ export type TakoformV1BackendResult =
     }
   | {
       readonly status: "failed";
+      /** A terminal known effect certifies that no outstanding send can change the target. */
       readonly effect: "none" | "partial" | "unknown";
+      /** For an unknown effect, all execution attempts have been permanently stopped or fenced at the target. */
+      readonly fenced?: true;
       readonly error: OperationError;
     };
 
 export interface TakoformV1FormBackend {
+  /** All accepted targets can permanently fence an unresolved attempt by the Host timeout. */
+  readonly supportsTargetFencing?: boolean;
   create(context: TakoformV1ExecutionContext): Promise<TakoformV1BackendResult>;
   update(context: TakoformV1ExecutionContext): Promise<TakoformV1BackendResult>;
   delete(context: TakoformV1ExecutionContext): Promise<TakoformV1BackendResult>;
@@ -526,6 +533,8 @@ export interface TakoformV1PaymentAttemptContext {
 
 /** Payment execution remains behind a Host-owned adapter. */
 export interface TakoformV1PaymentRailAdapter {
+  /** Smallest positive charge or credit representable on this rail. */
+  readonly settlementQuantum?: string;
   readonly support: PaymentMethodSupport;
   open(
     context: TakoformV1PaymentAttemptContext,
@@ -549,5 +558,10 @@ export interface TakoformV1PaymentRailAdapter {
 /** Rail evidence is distinct from the Host-owned Allowance accounting record. */
 export type TakoformV1PaymentRailResult =
   | { readonly status: "pending"; readonly nextAction: NextAction | null }
-  | { readonly status: "confirmed"; readonly receiptUrl: SafeBrowserUrl | null }
+  | {
+      readonly status: "confirmed";
+      readonly receiptUrl: SafeBrowserUrl | null;
+      /** Latest inclusive confirmation time supported by the remaining backing period. */
+      readonly activationDeadline?: string;
+    }
   | { readonly status: "failed"; readonly detail: string };

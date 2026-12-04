@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import pricing from "../../config/shared-hosted-pricing.json";
+import { createMemoryObjectStore } from "../../src/objects-mem.ts";
+import { createMemorySql } from "../../src/sql-sqlite.ts";
 import {
   EDGE_FORM_URLS,
   EDGE_METER_URLS,
   edgeMeterForPricingKey,
 } from "../../src/takoform-v1/edge-catalog.ts";
+import { createTakoformV1Host } from "../../src/takoform-v1/host.ts";
 import {
   addDecimal,
   computeTaxRounded,
@@ -21,6 +24,7 @@ import {
   subDecimal,
 } from "../../src/takoform-v1/money.ts";
 import * as problems from "../../src/takoform-v1/problem.ts";
+import { applyTakoformV1Schema } from "../../src/takoform-v1/schema.ts";
 import {
   canonicalDeterministicJson,
   decodeCursor,
@@ -619,4 +623,73 @@ describe("Edge catalogs", () => {
     for (const key of ["unknown", "constructor", "__proto__"])
       expect(edgeMeterForPricingKey(key)).toBeUndefined();
   });
+});
+
+test("the router matches literal static segments, decodes identifiers and preflights organization sessions", async () => {
+  const baseUrl = "https://host.example/api/v1";
+  const origin = "https://console.example";
+  const sql = createMemorySql();
+  await applyTakoformV1Schema(sql);
+  const options = {
+    baseUrl,
+    sql,
+    objects: createMemoryObjectStore(),
+    cursorKey: new Uint8Array(32).fill(17),
+    simulateMissingBackends: true as const,
+    allowedOrigins: [origin],
+    autoExecute: false,
+  };
+  const host = createTakoformV1Host({
+    ...options,
+    auth: {
+      authenticate: async () => ({ principal: "p", label: null }),
+      authorize: async () => true,
+    },
+  });
+  const get = (path: string) => host.fetch(new Request(baseUrl + path));
+  expect((await get("/me")).status).toBe(200);
+  for (const path of ["/%6De", "/%72esources/uid", "/login/uid/%70oll"])
+    expect((await get(path)).status).toBe(404);
+  await sql.run(
+    `INSERT INTO tf_v1_resources(uid,principal,form_url,name,generation,phase,spec_json,
+       observed_json,output_json,last_operation,created_at,backend_id,target_key)
+     VALUES ('x.abc','p',?,'example',1,'idle','{}','{}','{}','op',?,'backend','x.abc')`,
+    [EDGE_FORM_URLS.EdgeKVNamespace, new Date().toISOString()],
+  );
+  const resource = await get("/resources/x%2Eabc");
+  expect(resource.status).toBe(200);
+  expect(await resource.json()).toMatchObject({ uid: "x.abc" });
+  for (const path of ["/resources/a%2fb", "/resources/a%5Cb", "/resources/%FF"])
+    expect((await get(path)).status).toBe(400);
+  // Some Fetch implementations normalize dot segments while constructing Request.
+  // Exercise the original request target when the transport preserves it.
+  for (const part of [".", "..", "%2e", ".%2E", "%2e%2E"]) {
+    const request = new Request(baseUrl);
+    Object.defineProperty(request, "url", { value: `${baseUrl}/resources/${part}` });
+    expect((await host.fetch(request)).status).toBe(400);
+  }
+  const preflight = () =>
+    new Request(`${baseUrl}/me`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: origin,
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "Takoform-Organization",
+      },
+    });
+  expect((await host.fetch(preflight())).headers.get("Access-Control-Allow-Headers")).not.toContain(
+    "Takoform-Organization",
+  );
+  const accountHost = createTakoformV1Host({
+    ...options,
+    accounts: {
+      authenticate: async () => null,
+      requireOwner: async () => {
+        throw new Error("Preflight must not authenticate");
+      },
+    },
+  });
+  const result = await accountHost.fetch(preflight());
+  expect(result.status).toBe(204);
+  expect(result.headers.get("Access-Control-Allow-Headers")).toContain("Takoform-Organization");
 });
