@@ -56,6 +56,69 @@ interface Layer {
 }
 
 const LAYERS: readonly Layer[] = [
+  // Takoform v1 (`takoform.com/v1`) Core + Direct Login + Settlement + Edge Forms 1.0.0.
+  // Kept cleanly layered with zero `node:*` imports and explicit v2 backend bridge edges.
+  {
+    name: "takoform-v1-primitives",
+    match:
+      /^src\/takoform-v1\/(?:types|validation|money|problem|edge-catalog|edge-cron|resource-size|summary-bounds|login-guard|schema)\.ts$/u,
+    may: ["core", "takoform-v1-primitives"],
+  },
+  {
+    name: "takoform-v1-store",
+    match: /^src\/takoform-v1\/store\.ts$/u,
+    may: ["core", "takoform-v1-primitives"],
+  },
+  {
+    name: "takoform-v1-edge",
+    match: /^src\/takoform-v1\/(?:edge-forms|edge-snapshots)\.ts$/u,
+    may: [
+      "core",
+      "takoform-v1-primitives",
+      "takoform-v1-edge",
+      "v2-contract",
+      "v2-form",
+      "v2-runtime",
+    ],
+  },
+  {
+    name: "takoform-v1-rails",
+    match: /^src\/takoform-v1\/payment-rails\.ts$/u,
+    may: ["core", "domain", "takoform-v1-primitives"],
+  },
+  {
+    name: "takoform-v1-engine",
+    match: /^src\/takoform-v1\/(?:core-engine|settlement-engine)\.ts$/u,
+    may: [
+      "core",
+      "takoform-v1-primitives",
+      "takoform-v1-store",
+      "takoform-v1-edge",
+      "takoform-v1-rails",
+      "takoform-v1-engine",
+    ],
+  },
+  {
+    name: "takoform-v1-routes",
+    match: /^src\/takoform-v1\/routes\.ts$/u,
+    may: ["core", "takoform-v1-primitives", "takoform-v1-store", "takoform-v1-engine"],
+  },
+  {
+    name: "takoform-v1-host",
+    match: /^src\/takoform-v1\/(?:host|index)\.ts$/u,
+    may: [
+      "core",
+      "domain",
+      "v2-contract",
+      "takoform-v1-primitives",
+      "takoform-v1-store",
+      "takoform-v1-edge",
+      "takoform-v1-rails",
+      "takoform-v1-engine",
+      "takoform-v1-routes",
+      "takoform-v1-host",
+    ],
+  },
   {
     name: "v2-container-parent-io",
     match: /^src\/takoform-v2\/container-parent-completion\.ts$/u,
