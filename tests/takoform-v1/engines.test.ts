@@ -753,6 +753,59 @@ const bound = (name: string, allowanceId: string) => ({
 });
 
 describe("Settlement catalogs, allowance validation and replay", () => {
+  test("rejects nonzero exclusive tax on either prepaid rail during startup", async () => {
+    const { makeSettlement, rails } = await fixture();
+    for (const rail of [rails.wallet, rails.checkout]) {
+      const options = { paymentRails: [rail], offerings: [], historicalOfferings: [] };
+      expect(() => makeSettlement({ ...options, taxRate: "0.1" })).toThrow(
+        /Prepaid Payment Methods require inclusive tax or a zero tax rate/,
+      );
+      expect(() =>
+        makeSettlement({ ...options, taxMode: "inclusive", taxRate: "0.1" }),
+      ).not.toThrow();
+    }
+  });
+
+  test("freezes the exact tax-inclusive invoice total across rail close retries", async () => {
+    const { makeCore, makeSettlement, rails, sql } = await fixture();
+    const collected: (string | undefined)[] = [];
+    const invoice = {
+      ...rails.invoice,
+      close: async (...args: Parameters<typeof rails.invoice.close>) => {
+        collected.push(args[2]);
+        if (collected.length === 1) return { status: "pending", nextAction: null } as const;
+        return rails.invoice.close(...args);
+      },
+    };
+    const options = {
+      paymentRails: [invoice],
+      offerings: [{ ...paid, acceptedMethods: [invoice.support.method] }],
+      historicalOfferings: [],
+      usageDelayLimitSeconds: 0,
+    };
+    const settlement = makeSettlement({ ...options, taxRate: "0.1" });
+    const core = makeCore({ settlement });
+    const { allowance } = await settlement.openAllowance(
+      alice,
+      { method: invoice.support.method, asset: "USD", maxAmount: "10" },
+      openKey(),
+    );
+    await core.createResource(alice, bound("tax-close", allowance.id), write());
+    await core.runNextOperation();
+    const key = closeKey(allowance.id);
+    expect((await settlement.closeAllowance(alice, allowance.id, key)).status).toBe(202);
+    const restarted = makeSettlement({ ...options, taxRate: "0.2" });
+    const closed = await restarted.closeAllowance(alice, allowance.id, key);
+    expect(closed).toMatchObject({
+      status: 200,
+      allowance: { settlement: { finalAmount: "2", billedAmount: "2", taxAmount: "0.2" } },
+    });
+    expect(collected).toEqual(["2.2", "2.2"]);
+    expect(await sql.query("SELECT total_scaled FROM tf_v1_receipts WHERE kind='invoice'")).toEqual(
+      [{ total_scaled: "220000000" }],
+    );
+  });
+
   test("public and private catalog cursors, immutable historical revisions, and pinned bindings", async () => {
     const { makeSettlement, makeCore } = await fixture();
     const settlement = makeSettlement();
@@ -999,6 +1052,37 @@ describe("Settlement catalogs, allowance validation and replay", () => {
 });
 
 describe("asynchronous funding and cancellation", () => {
+  test("bounded reconciliation advances expired windows and pending funding without reads", async () => {
+    const { makeSettlement, rails, sql, advance } = await fixture();
+    const settlement = makeSettlement();
+    const finite = await settlement.openAllowance(
+      alice,
+      { method: rails.wallet.support.method, asset: "USD", maxAmount: "10", windowSeconds: 60 },
+      openKey(),
+    );
+    advance(1_000);
+    const pending = await settlement.openAllowance(
+      alice,
+      { method: rails.checkout.support.method, asset: "USD", maxAmount: "10" },
+      openKey(),
+    );
+    expect(pending.status).toBe(202);
+    const [attempt] = await sql.query(
+      "SELECT attempt_id FROM tf_v1_allowance_fundings WHERE allowance_id=?",
+      [pending.allowance.id],
+    );
+    rails.completeAttempt(String(attempt?.attempt_id));
+    advance(60_000);
+    const state = async (id: string) =>
+      (await sql.query("SELECT state FROM tf_v1_allowances WHERE id=?", [id]))[0]?.state;
+    expect(await settlement.reconcilePendingAllowances(1)).toBe(1);
+    expect(await state(finite.allowance.id)).toBe("closed");
+    expect(await state(pending.allowance.id)).toBe("pending");
+    expect(await settlement.reconcilePendingAllowances(1)).toBe(1);
+    expect(await state(pending.allowance.id)).toBe("active");
+    expect(await settlement.reconcilePendingAllowances(1)).toBe(0);
+  });
+
   const checkout = { ...walletInput(), method: TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout };
   test("checkout replays its own pending/failed/confirmed attempt even after another top-up succeeds", async () => {
     const { makeSettlement, rails } = await fixture();

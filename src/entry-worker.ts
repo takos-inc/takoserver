@@ -1934,12 +1934,8 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       assertSelectedNativeRequest(connection);
       const results = await Promise.allSettled([
         Promise.resolve().then(() => app.tick()),
-        ...(app.takoformV1Host
-          ? [
-              Promise.resolve().then(() => app.drainTakoformV1()),
-              Promise.resolve().then(() => app.takoformV1Host?.alarm()),
-            ]
-          : []),
+        // Run the v1 operation and allowance recovery pass once per cron tick.
+        Promise.resolve().then(() => app.takoformV1Host?.alarm(100)),
         Promise.resolve().then(() => drainV2Operations(() => app.tickTakoformV2())),
         // Every cron tick: payments nobody presented and no webhook delivered.
         Promise.resolve().then(() => app.reconcilePayments()),

@@ -63,7 +63,6 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0,
 } from "./takoform-v2/forms/sqlite-migration-application.ts";
 import { createSQLiteMigrationApplicationForm } from "./takoform-v2/forms/sqlite-migration-application-backend.ts";
-import { createSQLiteMigrationApplicationNativePort } from "./takoform-v2/forms/sqlite-migration-application-native.ts";
 import {
   SQLITE_MIGRATION_SET_FORM_URL_0_2_0,
   SQLITE_MIGRATION_SET_FORM_URL_0_3_0,
@@ -83,6 +82,7 @@ import {
   WORKER_VERSION_FORM_URL,
 } from "./takoform-v2/forms/worker-specs.ts";
 import { createV2ServiceBindingAuthority } from "./takoform-v2/service-binding-authority.ts";
+import { createSQLiteMigrationApplicationNativePort } from "./takoform-v2/sqlite-migration-application-native.ts";
 import {
   createContainerConsumerWorkerCronTriggerAdmissionReader,
   createForwardWorkerCronTriggerAdmissionReader,

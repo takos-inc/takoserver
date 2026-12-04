@@ -7,6 +7,7 @@ import { isSafeBrowserUrl } from "./validation.ts";
 
 const MAX_CONFIG_BYTES = 64 * 1024;
 const DEFAULT_BASE_PATH = "/takoform/v1";
+const RESERVED_BASE_PATHS = ["/v1", "/apis", "/auth", "/.well-known"];
 // Core multiplies seconds by 1,000; keep the resulting millisecond count exact.
 const MAX_DURATION_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
 
@@ -122,6 +123,11 @@ function sealKeyBytes(value: string | undefined): Uint8Array {
 
 function validBasePath(value: string): boolean {
   if (!value.startsWith("/") || value.endsWith("/") || value.includes("//") || value.includes(".."))
+    return false;
+  if (
+    value === "/openapi.json" ||
+    RESERVED_BASE_PATHS.some((path) => value === path || value.startsWith(`${path}/`))
+  )
     return false;
   for (const char of value) {
     const code = char.codePointAt(0) ?? 0;

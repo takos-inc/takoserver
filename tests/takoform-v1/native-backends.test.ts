@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { MIGRATIONS } from "../../src/db-schema.ts";
 import { executeSqliteMigrationStatements, migrateSqlite } from "../../src/migrate-sqlite.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
-import type { JsonObject } from "../../src/ports.ts";
+import { type JsonObject, SqlError, type SqlParam } from "../../src/ports.ts";
 import { createSelfhostV2KvStore } from "../../src/providers/selfhost-v2-kv-store.ts";
 import { createSelfhostV2ObjectBucketStore } from "../../src/providers/selfhost-v2-object-bucket-store.ts";
 import {
@@ -227,7 +227,15 @@ function nativeHost(db: Database, ports: Ports, consumers: Record<string, V2Back
     expect(resource.observed).toEqual(observed);
     expect(resource.output).toEqual({});
   }
-  return { host, create, update, remove, snapshot, complete, advanceLease: () => (time += 1_001) };
+  return {
+    host,
+    create,
+    update,
+    remove,
+    snapshot,
+    complete,
+    advanceLease: (ms = 1_001) => (time += ms),
+  };
 }
 
 const artifactCases = [
@@ -306,7 +314,13 @@ for (const { kind, path, mediaType, content } of artifactCases) {
     ).toBeGreaterThan(0);
     await snapshot(uid, {}, true, 1);
     expect(reads).toEqual(acquired);
-    await remove(uid, 1);
+    db.prepare("DELETE FROM tf_v1_artifact_owners WHERE resource_uid = ?").run(uid);
+    const forced = await host.core.updateResource(owner, uid, { spec, force: true }, key(1));
+    if (!("operation" in forced)) throw new Error("Forced update did not issue an operation");
+    expect(await host.runNext()).toMatchObject({ status: "failed", effect: "none" });
+    expect((await host.core.getResource(owner, uid)).confirmed?.generation).toBe(1);
+    expect(reads).toEqual(acquired);
+    await remove(uid, 2);
     expect(
       db.prepare("SELECT resource_uid FROM tf_v1_artifact_owners WHERE resource_uid = ?").all(uid),
     ).toEqual([]);
@@ -314,6 +328,155 @@ for (const { kind, path, mediaType, content } of artifactCases) {
     expect(db.query("SELECT id FROM tf_v2_operations").all()).toEqual([]);
   });
 }
+
+test("a 61-file confirmed bundle refresh validates held bytes with bounded SQL and no origin read", async () => {
+  using db = new Database(":memory:");
+  migrateSqlite(db);
+  const base = createSqliteSql(db);
+  await applyTakoformV1Schema(base);
+  await applyTakoformV1ArtifactCustodySchema(base);
+  let custodyQueries = 0;
+  const sql = {
+    ...base,
+    query(statement: string, params?: readonly SqlParam[]) {
+      if (statement.includes("tf_v1_artifact_")) custodyQueries += 1;
+      return base.query(statement, params);
+    },
+  };
+  const root = "https://publisher.example.com/many/";
+  const blobs = new Map<string, Uint8Array>();
+  const files = Array.from({ length: 61 }, (_, index) => {
+    const path = `file-${index}.txt`;
+    const url = `${root}${path}`;
+    const bytes = new TextEncoder().encode(`held-${index}`);
+    blobs.set(url, bytes);
+    return { path, url, mediaType: "text/plain", sha256: digest(bytes) };
+  });
+  const manifest = new TextEncoder().encode(JSON.stringify({ files }));
+  const manifestUrl = `${root}manifest.json`;
+  blobs.set(manifestUrl, manifest);
+  let reads = 0;
+  const { create, host } = nativeHost(db, {
+    sql,
+    artifactSource: {
+      async read({ url }) {
+        reads += 1;
+        const bytes = blobs.get(url);
+        if (!bytes) throw new Error("origin absent");
+        return bytes;
+      },
+    },
+  });
+  const uid = await create("StaticAssetBundle", {
+    artifact: { url: manifestUrl, sha256: digest(manifest) },
+  });
+  const acquired = reads;
+  blobs.clear();
+  custodyQueries = 0;
+  const resource = await host.core.getResource(owner, uid, { refresh: true });
+  expect(resource.observed.fileCount).toBe(61);
+  expect(custodyQueries).toBeLessThan(10);
+  expect(reads).toBe(acquired);
+});
+
+test("a timed-out artifact claim terminates under its SQL fence without another origin read", async () => {
+  using db = new Database(":memory:");
+  migrateSqlite(db);
+  const sql = createSqliteSql(db);
+  await applyTakoformV1Schema(sql);
+  await applyTakoformV1ArtifactCustodySchema(sql);
+  let reads = 0;
+  const { host, advanceLease } = nativeHost(db, {
+    artifactSource: {
+      async read() {
+        reads += 1;
+        throw new SqlError("unavailable", "transport unresolved");
+      },
+    },
+  });
+  const { operation } = await host.core.createResource(
+    owner,
+    {
+      form: forms.StaticAssetBundle,
+      name: "timed-out",
+      spec: { artifact: { url: "https://publisher.example.com/a.json", sha256: "a".repeat(64) } },
+    },
+    key(),
+  );
+  expect(await host.runNext()).toMatchObject({ status: "pending", effect: "unknown" });
+  expect(reads).toBe(1);
+  advanceLease(301_000);
+  expect(await host.runNext()).toMatchObject({
+    status: "failed",
+    effect: "unknown",
+    error: { code: "operation_timeout" },
+  });
+  expect(reads).toBe(1);
+  expect(
+    db.prepare("SELECT status,lease_token FROM tf_v1_operations WHERE id=?").get(operation.id),
+  ).toEqual({
+    status: "failed",
+    lease_token: null,
+  });
+});
+
+test("a timed-out artifact claim can settle its previously verified custody without the origin", async () => {
+  using db = new Database(":memory:");
+  migrateSqlite(db);
+  const base = createSqliteSql(db);
+  await applyTakoformV1Schema(base);
+  await applyTakoformV1ArtifactCustodySchema(base);
+  let interruptSettlement = true;
+  const sql = {
+    ...base,
+    batch(statements: Parameters<typeof base.batch>[0]) {
+      if (
+        interruptSettlement &&
+        statements.some(
+          ({ sql, params }) =>
+            sql.startsWith("UPDATE tf_v1_operations SET status=?") && params?.[0] === "succeeded",
+        )
+      ) {
+        interruptSettlement = false;
+        throw new SqlError("unavailable", "fixture interrupted before Core settlement");
+      }
+      return base.batch(statements);
+    },
+  };
+  const bytes = new TextEncoder().encode("held file");
+  const fileUrl = "https://publisher.example.com/held.txt";
+  const manifestUrl = "https://publisher.example.com/held.json";
+  const manifest = new TextEncoder().encode(
+    JSON.stringify({
+      files: [{ path: "held.txt", url: fileUrl, mediaType: "text/plain", sha256: digest(bytes) }],
+    }),
+  );
+  let reads = 0;
+  const { host, advanceLease } = nativeHost(db, {
+    sql,
+    artifactSource: {
+      async read({ url }) {
+        reads += 1;
+        if (!interruptSettlement) throw new Error("origin unavailable");
+        return url === manifestUrl ? manifest : bytes;
+      },
+    },
+  });
+  const { operation } = await host.core.createResource(
+    owner,
+    {
+      form: forms.StaticAssetBundle,
+      name: "verified-before-timeout",
+      spec: { artifact: { url: manifestUrl, sha256: digest(manifest) } },
+    },
+    key(),
+  );
+  await expect(host.runNext()).rejects.toThrow("fixture interrupted before Core settlement");
+  expect(reads).toBe(2);
+  advanceLease(301_000);
+  expect(await host.runNext()).toMatchObject({ id: operation.id, status: "succeeded" });
+  expect(reads).toBe(2);
+});
 
 const namespaceLimits = {
   maxKeyBytes: 467,
@@ -375,7 +538,7 @@ for (const kind of ["EdgeKVNamespace", "ObjectBucket"] as const) {
   });
 }
 
-test("SQLiteDatabase refresh detects disappearance of the scoped physical database file", async () => {
+test("SQLiteDatabase refresh and forced update observe absent storage without advancing confirmation", async () => {
   using db = new Database(":memory:");
   migrateSqlite(db);
   await applyTakoformV1Schema(createSqliteSql(db));
@@ -413,7 +576,7 @@ test("SQLiteDatabase refresh detects disappearance of the scoped physical databa
         return existsSync(path(identity.resourceUid)) ? "present" : "absent";
       },
     };
-    const { create, update, remove, snapshot } = nativeHost(db, { sqliteStore });
+    const { create, update, remove, snapshot, host } = nativeHost(db, { sqliteStore });
     const uid = await create("SQLiteDatabase", {});
     {
       using physical = new Database(path(uid), { readwrite: true });
@@ -432,10 +595,32 @@ test("SQLiteDatabase refresh detects disappearance of the scoped physical databa
     const retained = join(directory, "detached.sqlite");
     renameSync(path(uid), retained);
     await snapshot(uid, { databaseExists: false }, true, 2);
+    const forced = await host.core.updateResource(owner, uid, { spec: {}, force: true }, key(2));
+    if (!("operation" in forced)) throw new Error("Forced update did not issue an operation");
+    expect(await host.runNext()).toMatchObject({
+      status: "failed",
+      effect: "none",
+      error: { code: "backend_unavailable" },
+    });
+    const failed = await host.core.getResource(owner, uid);
+    expect(failed.generation).toBe(3);
+    expect(failed.confirmed?.generation).toBe(2);
+    expect(failed.observed).toEqual({ databaseExists: false });
+    expect(
+      db
+        .prepare(
+          "SELECT confirmed_generation,observed_json,last_error_code FROM tf_v1_resources WHERE uid=?",
+        )
+        .get(uid),
+    ).toEqual({
+      confirmed_generation: 2,
+      observed_json: '{"databaseExists":false}',
+      last_error_code: "backend_unavailable",
+    });
     renameSync(retained, path(uid));
-    await remove(uid, 2);
+    await remove(uid, 3);
     expect(existsSync(path(uid))).toBe(false);
-    expect(actions).toEqual(["create", "update", "delete"]);
+    expect(actions).toEqual(["create", "update", "update", "delete"]);
   } finally {
     rmSync(directory, { force: true, recursive: true });
   }

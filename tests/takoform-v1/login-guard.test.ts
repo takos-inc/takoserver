@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import type { Actor } from "../../src/auth.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
 import { createTakoformV1Host } from "../../src/takoform-v1/host.ts";
+import { createTakoformV1LoginApproval } from "../../src/takoform-v1/login-approval.ts";
 import { recordFailedLoginPoll } from "../../src/takoform-v1/login-guard.ts";
 import { applyTakoformV1Schema } from "../../src/takoform-v1/schema.ts";
 
@@ -155,4 +157,61 @@ test("a retry of the challenge update charges the same failed poll only once", a
   expect(
     await sql.query("SELECT attempts FROM tf_v1_login_rate_limits WHERE scope='failed-poll'"),
   ).toEqual([{ attempts: 10 }]);
+});
+
+test("approval lookup authenticates first and scopes its durable budget to the browser session", async () => {
+  using db = new Database(":memory:");
+  const { sql, restart } = await fixture(db);
+  const host = restart();
+  const challenge = await host.core.startLogin();
+  const actor: Actor = {
+    hostPrincipalId: "user:owner",
+    principalId: "owner",
+    scopes: [],
+    kind: "session",
+  };
+  const tokens = new Set(["session-one", "session-two"]);
+  const accounts = {
+    authenticate: async (authorization: string | null) =>
+      authorization && tokens.has(authorization.replace(/^Bearer /u, "")) ? actor : null,
+    requireOwner: async (_actor: Actor, id: string) => {
+      if (id !== "org-owner") throw new Error("not found");
+      return { id, name: "Owner organization", ownerPrincipalId: "owner" };
+    },
+    organizations: async () => [
+      { id: "org-owner", name: "Owner organization", ownerPrincipalId: "owner" },
+    ],
+  } as unknown as NonNullable<Parameters<typeof createTakoformV1LoginApproval>[0]["accounts"]>;
+  const approval = createTakoformV1LoginApproval({
+    baseUrl,
+    cursorKey: new Uint8Array(32).fill(47),
+    sql,
+    store: host.store,
+    core: host.core,
+    clock: () => new Date(windowStart + 59_500),
+    accounts,
+  });
+  const lookup = (token: string | null, userCode: string) =>
+    approval.fetchOrNull(
+      new Request(`${baseUrl}/login/approve?userCode=${userCode}&organizationId=org-owner`, {
+        headers: token ? { Cookie: `takoserver_session=${token}` } : {},
+      }),
+    );
+  const anonymousGet = await lookup(null, challenge.userCode);
+  expect(anonymousGet?.status).toBe(401);
+  expect(anonymousGet?.headers.get("Cache-Control")).toBe("no-store");
+  const anonymousPost = await approval.fetchOrNull(
+    new Request(`${baseUrl}/login/approve`, {
+      method: "POST",
+      headers: { Origin: "https://example.test", "Content-Type": "application/json" },
+      body: JSON.stringify({ userCode: challenge.userCode, csrf: "x", decision: "approve" }),
+    }),
+  );
+  expect(anonymousPost?.status).toBe(401);
+  for (let attempt = 0; attempt < 12; attempt++)
+    expect((await lookup(null, challenge.userCode))?.status).toBe(401);
+  for (let attempt = 0; attempt < 10; attempt++)
+    expect((await lookup("session-one", "AAAAAAAAAAAA"))?.status).toBe(404);
+  expect((await lookup("session-one", "AAAAAAAAAAAA"))?.status).toBe(429);
+  expect((await lookup("session-two", challenge.userCode))?.status).toBe(200);
 });

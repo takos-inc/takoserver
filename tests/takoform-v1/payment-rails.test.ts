@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import type { HoldReceipt } from "../../src/org-billing.ts";
 import type { JsonObject } from "../../src/ports.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
+import { createSqlPaymentRailJournal } from "../../src/takoform-v1/org-wallet-bridge.ts";
 import {
   createInMemoryPaymentRailAdapters,
   createOrgWalletPaymentRailAdapter,
@@ -239,6 +240,172 @@ test("checkout tracks an in-flight payment through close even when the redirect 
   expect(await fixture.rail.reconcile(context("close"), a)).toEqual(confirmed);
   expect(fixture.credits).toEqual(["4"]);
   expect(fixture.sessions()).toBe(1);
+});
+
+test("SQL wallet close checkpoints old escrow attempts and aggregates new attempts without historical hold reads", async () => {
+  using db = new Database(":memory:");
+  const sql = createSqliteSql(db);
+  await applyTakoformV1Schema(sql);
+  const journal = createSqlPaymentRailJournal(sql);
+  const prefix = "takoform-v1/payment/org-wallet/org/allowance/";
+  const oldCount = 33;
+  for (let i = 0; i < oldCount; i++)
+    await journal.write(`${prefix}old-${i.toString().padStart(3, "0")}`, {
+      kind: "fund",
+      mode: "escrow",
+      amount: "1",
+      reference: `old-${i}`,
+      receiptStatus: "captured",
+    });
+  // Current funding already journals its captured amount under the attempt key.
+  await journal.write(`${prefix}new`, {
+    kind: "fund",
+    mode: "escrow",
+    amount: "1",
+    reference: "new",
+    receiptStatus: "captured",
+    capturedMicros: 1_000_000,
+  });
+  let historicalReads = 0;
+  const credits: { amountMicros: number; idempotencyKey: string }[] = [];
+  const receipt = (reference: string): HoldReceipt => ({
+    organizationId: "org",
+    reference,
+    amountMicros: 1_000_000,
+    status: "captured",
+    moneyPolicy: "usd-micros-v2",
+    workspaceRef: null,
+    attributionPeriodStart: null,
+    attributionPeriodEnd: null,
+    pricingRevision: "test",
+    capturedMicros: 1_000_000,
+    releasedMicros: 0,
+    actualMicros: "1000000",
+    createdAt: instant(0),
+    expiresAt: null,
+    closedAt: instant(1),
+  });
+  const rail = createOrgWalletPaymentRailAdapter({
+    journal,
+    organizationId: () => "org",
+    pricingRevision: "test",
+    billing: {
+      async hold() {
+        throw new Error("unexpected hold");
+      },
+      async readHold(_org, reference) {
+        historicalReads++;
+        return receipt(reference);
+      },
+      async capture() {
+        throw new Error("unexpected capture");
+      },
+      async release() {
+        throw new Error("unexpected release");
+      },
+    },
+    async credit(input) {
+      credits.push(input);
+    },
+  });
+  const close = context("close");
+  const a = allowance(rail.support.method, "0");
+  for (let i = 0; i < Math.ceil(oldCount / 2) - 1; i++) {
+    const before = historicalReads;
+    expect(await rail.close(close, a, "30")).toEqual(pending);
+    expect(historicalReads - before).toBe(2);
+  }
+  const before = historicalReads;
+  expect(await rail.close(close, a, "30")).toEqual(confirmed);
+  expect(historicalReads - before).toBe(1);
+  expect(credits).toHaveLength(1);
+  expect(credits[0]?.amountMicros).toBe(4_000_000);
+  expect(
+    await journal.read("takoform-v1/payment/org-wallet-escrow-summary/org/allowance/total"),
+  ).toEqual({
+    kind: "escrow-summary",
+    depositsMicros: "34000000",
+    unresolvedCount: 0,
+    invalidCount: 0,
+  });
+  expect(await rail.reconcile(close, a)).toEqual(confirmed);
+  expect(historicalReads).toBe(oldCount);
+  expect(credits).toHaveLength(1);
+});
+
+test("new escrow funding stamps one durable amount and close does not reread its hold", async () => {
+  using db = new Database(":memory:");
+  const sql = createSqliteSql(db);
+  await applyTakoformV1Schema(sql);
+  const journal = createSqlPaymentRailJournal(sql);
+  let reads = 0;
+  const credits: number[] = [];
+  const creditCalls: string[] = [];
+  const appliedCredits = new Set<string>();
+  const held = (reference: string, status: HoldReceipt["status"]): HoldReceipt => ({
+    organizationId: "org",
+    reference,
+    amountMicros: 4_000_000,
+    status,
+    moneyPolicy: "usd-micros-v2",
+    workspaceRef: null,
+    attributionPeriodStart: null,
+    attributionPeriodEnd: null,
+    pricingRevision: "test",
+    capturedMicros: status === "captured" ? 4_000_000 : 0,
+    releasedMicros: 0,
+    actualMicros: status === "captured" ? "4000000" : null,
+    createdAt: instant(0),
+    expiresAt: instant(200),
+    closedAt: status === "captured" ? instant(1) : null,
+  });
+  const rail = createOrgWalletPaymentRailAdapter({
+    journal,
+    organizationId: () => "org",
+    pricingRevision: "test",
+    billing: {
+      async hold(input) {
+        return held(input.reference, "live");
+      },
+      async readHold(_org, reference) {
+        reads++;
+        return held(reference, "captured");
+      },
+      async capture(input) {
+        return held(input.reference, "captured");
+      },
+      async release() {
+        throw new Error("unexpected release");
+      },
+    },
+    async credit(input) {
+      creditCalls.push(input.idempotencyKey);
+      if (!appliedCredits.has(input.idempotencyKey)) {
+        appliedCredits.add(input.idempotencyKey);
+        credits.push(input.amountMicros);
+      }
+    },
+  });
+  const a = allowance(rail.support.method);
+  expect(
+    await rail.open(context("open"), {
+      method: a.method,
+      asset: a.asset,
+      maxAmount: a.maxAmount,
+      windowSeconds: null,
+    }),
+  ).toEqual(confirmed);
+  expect(await journal.read("takoform-v1/payment/org-wallet/org/allowance/open")).toMatchObject({
+    receiptStatus: "captured",
+    capturedMicros: 4_000_000,
+  });
+  expect(
+    await Promise.all([rail.close(context("close"), a, "1"), rail.close(context("close"), a, "1")]),
+  ).toEqual([confirmed, confirmed]);
+  expect(await rail.close(context("close"), a, "1")).toEqual(confirmed);
+  expect(reads).toBe(0);
+  expect(credits).toEqual([3_000_000]);
+  expect(new Set(creditCalls).size).toBe(1);
 });
 
 test("checkout diagnostics are allowlisted on first failure and legacy journal replay", async () => {

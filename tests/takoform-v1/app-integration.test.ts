@@ -88,6 +88,13 @@ async function fixture(
   const owner = await accounts.authenticate(`Bearer ${ownerSession.sessionToken}`);
   if (!owner) throw new Error("owner session did not authenticate");
   const organization = await accounts.createOrganization({ actor: owner, name: "V1 Host Org" });
+  const alternateOrganization = await accounts.createOrganization({
+    actor: owner,
+    name: "V1 Host Alternate Org",
+  });
+  const ownerSecondSession = await accounts.signIn({ provider: "google", assertion: "owner" });
+  if (ownerSecondSession.sessionToken === ownerSession.sessionToken)
+    throw new Error("second owner session token was reused");
   const apiKey = await accounts.createApiKey({
     actor: owner,
     organizationId: organization.id,
@@ -201,7 +208,9 @@ async function fixture(
     accounts,
     organization,
     ownerSession,
+    ownerSecondSession,
     apiKey,
+    alternateOrganization,
     secondaryKey,
     readOnlyKey,
     ledger,
@@ -360,6 +369,13 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
       Host: verification.host,
       Cookie: `takoserver_session=${f.ownerSession.sessionToken}`,
     };
+    const anonymousGet = await f.app.fetch(new Request(verification));
+    expect(anonymousGet.status).toBe(401);
+    expect(anonymousGet.headers.get("Cache-Control")).toBe("no-store");
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const anonymousLookup = await f.app.fetch(new Request(verification));
+      expect(anonymousLookup.status).toBe(401);
+    }
     const unauthenticated = await f.app.fetch(
       new Request(started.body.verificationUrl, {
         method: "POST",
@@ -372,7 +388,17 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
       }),
     );
     expect(unauthenticated.status).toBe(401);
-    const form = await f.app.fetch(new Request(verification));
+    expect(unauthenticated.headers.get("Cache-Control")).toBe("no-store");
+    const chooseOrganizationUrl = new URL(verification);
+    chooseOrganizationUrl.searchParams.delete("organizationId");
+    const chooseOrganization = await f.app.fetch(
+      new Request(chooseOrganizationUrl, { headers: browserHeaders }),
+    );
+    expect(chooseOrganization.status).toBe(200);
+    const organizationChoiceHtml = await chooseOrganization.text();
+    expect(organizationChoiceHtml).toContain('name="organizationId"');
+    expect(organizationChoiceHtml).not.toContain("V1 &lt;integration&gt; client");
+    const form = await f.app.fetch(new Request(verification, { headers: browserHeaders }));
     expect(form.status).toBe(200);
     expect(form.headers.get("Content-Type")).toContain("text/html");
     expect(form.headers.get("Content-Security-Policy")).toContain("form-action 'self'");
@@ -393,6 +419,31 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
       csrf: hidden("csrf"),
       decision: "approve",
     });
+    const originalCsrf = hidden("csrf");
+    const alternateVerification = new URL(verification);
+    alternateVerification.searchParams.set("organizationId", f.alternateOrganization.id);
+    const alternatePage = await f.app.fetch(
+      new Request(alternateVerification, { headers: browserHeaders }),
+    );
+    expect(alternatePage.status).toBe(200);
+    const alternateHtml = await alternatePage.text();
+    const alternateCsrf = /name="csrf" value="([^"]+)"/u.exec(alternateHtml)?.[1];
+    expect(alternateCsrf).toBeString();
+    expect(alternateCsrf).not.toBe(originalCsrf);
+    const otherSessionPage = await f.app.fetch(
+      new Request(verification, {
+        headers: {
+          Host: verification.host,
+          Cookie: `takoserver_session=${f.ownerSecondSession.sessionToken}`,
+        },
+      }),
+    );
+    const otherSessionCsrf = /name="csrf" value="([^"]+)"/u.exec(
+      await otherSessionPage.text(),
+    )?.[1];
+    expect(otherSessionPage.status).toBe(200);
+    expect(otherSessionCsrf).toBeString();
+    expect(otherSessionCsrf).not.toBe(originalCsrf);
     const postDecision = (headers: Record<string, string>, body: URLSearchParams | string) =>
       f.app.fetch(
         new Request(started.body.verificationUrl, {
@@ -411,6 +462,49 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
     const badCsrf = new URLSearchParams(decision);
     badCsrf.set("csrf", "0".repeat(64));
     expect((await postDecision({ Origin: ORIGIN }, badCsrf)).status).toBe(403);
+    const switchedOrgWithOldCsrf = new URLSearchParams(decision);
+    switchedOrgWithOldCsrf.set("organizationId", f.alternateOrganization.id);
+    expect((await postDecision({ Origin: ORIGIN }, switchedOrgWithOldCsrf)).status).toBe(403);
+    const crossSession = await f.app.fetch(
+      new Request(started.body.verificationUrl, {
+        method: "POST",
+        headers: {
+          Host: verification.host,
+          Cookie: `takoserver_session=${f.ownerSecondSession.sessionToken}`,
+          Origin: ORIGIN,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: decision,
+      }),
+    );
+    expect(crossSession.status).toBe(403);
+    const secondSessionCookie = {
+      Host: verification.host,
+      Cookie: `takoserver_session=${f.ownerSecondSession.sessionToken}`,
+    };
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const lookup = await f.app.fetch(
+        new Request(
+          `${started.body.verificationUrl}?userCode=AAAAAAAAAAAA&organizationId=${f.organization.id}`,
+          {
+            headers: secondSessionCookie,
+          },
+        ),
+      );
+      expect(lookup.status).toBe(404);
+    }
+    const secondSessionLimited = await f.app.fetch(
+      new Request(
+        `${started.body.verificationUrl}?userCode=AAAAAAAAAAAA&organizationId=${f.organization.id}`,
+        {
+          headers: secondSessionCookie,
+        },
+      ),
+    );
+    expect(secondSessionLimited.status).toBe(429);
+    expect((await f.app.fetch(new Request(verification, { headers: browserHeaders }))).status).toBe(
+      200,
+    );
     expect(
       (
         await postDecision(
@@ -467,11 +561,21 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
     );
     const another = (await jsonResponse(await f.request("/login", { method: "POST" }))).body;
     const anotherPage = await f.app.fetch(
-      new Request(`${another.verificationUrl}?userCode=${another.userCode}`),
+      new Request(
+        `${another.verificationUrl}?userCode=${another.userCode}&organizationId=${f.organization.id}`,
+        {
+          headers: browserHeaders,
+        },
+      ),
     );
     const csrf = /name="csrf" value="([^"]+)"/u.exec(await anotherPage.text())?.[1];
     expect(csrf).toBeString();
-    const denial = JSON.stringify({ decision: "deny", csrf, userCode: another.userCode });
+    const denial = JSON.stringify({
+      decision: "deny",
+      csrf,
+      userCode: another.userCode,
+      organizationId: f.organization.id,
+    });
     const jsonHeaders = { "Content-Type": "application/json; charset=utf-8" };
     expect(
       (await postDecision({ ...jsonHeaders, "Sec-Fetch-Site": "same-origin" }, denial)).status,
@@ -613,6 +717,54 @@ test("org wallet escrow rejects expiring purchased credit without minting durabl
       [f.organization.id],
     );
     expect(credits).toEqual([]);
+  } finally {
+    f.db.close();
+  }
+});
+
+test("the Host alarm credits late Stripe payment and finalizes close without client polling", async () => {
+  let paid = false;
+  const stripe: StripeCheckoutClient = {
+    async createCheckoutSession() {
+      return { id: "cs_v1_late", url: "https://checkout.stripe.test/v1-late" };
+    },
+    async getCheckoutSessionStatus() {
+      return paid ? { status: "paid", amountCents: 1_000, currency: "USD" } : { status: "pending" };
+    },
+  };
+  const f = await fixture(ORIGIN, 0, stripe);
+  try {
+    const opening = await jsonResponse(
+      await f.request("/allowances", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({
+          method: TAKOFORM_V1_PAYMENT_METHODS.stripeCheckout,
+          asset: "USD",
+          maxAmount: "10",
+        }),
+      }),
+    );
+    expect(opening).toMatchObject({ status: 202, body: { status: "pending" } });
+    const id = opening.body.id;
+    const close = await jsonResponse(
+      await f.request(`/allowances/${id}/close`, {
+        method: "POST",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      }),
+    );
+    expect(close).toMatchObject({ status: 202, body: { status: "closing" } });
+    expect((await f.ledger.wallet(f.organization.id)).availableMicros).toBe(50_000_000);
+
+    paid = true;
+    const host = f.app.takoformV1Host;
+    if (!host) throw new Error("v1 Host was not composed");
+    await host.alarm();
+    await host.alarm();
+    expect(await f.sql.query("SELECT state FROM tf_v1_allowances WHERE id=?", [id])).toEqual([
+      { state: "closed" },
+    ]);
+    expect((await f.ledger.wallet(f.organization.id)).availableMicros).toBe(60_000_000);
   } finally {
     f.db.close();
   }

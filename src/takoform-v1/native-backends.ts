@@ -314,7 +314,11 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
     };
     for (const kind of ["WorkerBundle", "StaticAssetBundle", "SQLiteMigrationSet"] as const) {
       const { form, custody } = hosts[kind];
-      register(kind, form.backend, (context) => custody.observe(context.resource.uid));
+      register(
+        kind,
+        { ...form.backend, fenceTimedOut: (input) => custody.fenceTimedOut(input) },
+        (context) => custody.observe(context.resource.uid),
+      );
     }
   }
   if (kvStore) {
@@ -375,9 +379,38 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
         ensureDeleted: (input) => sqliteStore.ensureDeleted(current(input)),
       },
     }).backend;
+    const v1Backend: V2Backend = {
+      ...backend,
+      async execute(input) {
+        const result = await backend.execute(input);
+        return input.action === "update" &&
+          result.kind === "complete" &&
+          result.observed.databaseExists === false
+          ? {
+              kind: "no_effect",
+              code: "backend_unavailable",
+              message: "Previously confirmed storage is absent.",
+              observed: { databaseExists: false },
+            }
+          : result;
+      },
+      async reconcile(input) {
+        const result = await backend.reconcile(input);
+        return input.action === "update" &&
+          result.kind === "complete" &&
+          result.observed.databaseExists === false
+          ? {
+              kind: "no_effect",
+              code: "backend_unavailable",
+              message: "Previously confirmed storage is absent.",
+              observed: { databaseExists: false },
+            }
+          : result;
+      },
+    };
     register(
       "SQLiteDatabase",
-      versionedBackend("SQLiteDatabase", backend, SQLITE_DATABASE_FORM_URL),
+      versionedBackend("SQLiteDatabase", v1Backend, SQLITE_DATABASE_FORM_URL),
       async (context) =>
         snapshot({
           databaseExists: exists(await sqliteStore.observe(identity(context, targetKey))),

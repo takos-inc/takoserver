@@ -8,19 +8,19 @@ import {
   type MigrationSqlStatement,
   type MigrationSqlTable,
   prepareNativeMigrationSql,
-} from "../../sqlite-migration-policy.ts";
+} from "../sqlite-migration-policy.ts";
 import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0,
   type SQLiteMigrationApplicationFormUrl,
-} from "./sqlite-migration-application.ts";
+} from "./forms/sqlite-migration-application.ts";
 import type {
   SQLiteMigrationApplicationPort,
   SQLiteMigrationEntry,
   SQLiteMigrationFileResult,
   SQLiteMigrationRecord,
-} from "./sqlite-migration-application-port.ts";
+} from "./forms/sqlite-migration-application-port.ts";
 
 const LEDGER = "_takoform_sqlite_migrations";
 

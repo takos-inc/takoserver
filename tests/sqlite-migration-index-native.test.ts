@@ -6,7 +6,7 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0,
 } from "../src/takoform-v2/forms/sqlite-migration-application.ts";
-import { createSQLiteMigrationApplicationNativePort } from "../src/takoform-v2/forms/sqlite-migration-application-native.ts";
+import { createSQLiteMigrationApplicationNativePort } from "../src/takoform-v2/sqlite-migration-application-native.ts";
 
 const LEDGER = "_takoform_sqlite_migrations";
 const PROFILES = [

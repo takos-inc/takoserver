@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
+import { parseTakoformV1ApplicationConfig } from "../../src/takoform-v1/config.ts";
 import { EDGE_FORM_URLS } from "../../src/takoform-v1/edge-catalog.ts";
 import { adaptV2BackendToV1, getEdgeFormDefinition } from "../../src/takoform-v1/edge-forms.ts";
 import {
@@ -81,6 +82,46 @@ test("a native bridge must supply its own live observer at registration", () => 
       v2Observers: { [form]: observed },
     }),
   ).toThrow(/requires ensureOperationAlarm/);
+});
+
+test("implicit Forms catalogs contain only registered backends", async () => {
+  using db = new Database(":memory:");
+  const { forms, ...base } = options(db);
+  if (!forms) throw new Error("missing fixture Forms");
+  const backend = {
+    id: "native-module-identity",
+    targetKey: "test-target",
+    execute: async () => ({ kind: "complete" as const, ...absentWorker }),
+    reconcile: async () => ({ kind: "complete" as const, ...absentWorker }),
+  };
+  const empty = createTakoformV1Host({ ...base, publicForms: true, autoExecute: false });
+  expect((await empty.core.listForms({})).items).toEqual([]);
+  const partial = createTakoformV1Host({
+    ...base,
+    publicForms: true,
+    autoExecute: false,
+    v2Backends: new Map([["ModuleWorker", backend]]),
+    v2Observers: { [EDGE_FORM_URLS.ModuleWorker]: observed },
+  });
+  expect((await partial.core.listForms({})).items.map(({ form }) => form)).toEqual([
+    EDGE_FORM_URLS.ModuleWorker,
+  ]);
+  expect(() => createTakoformV1Host({ ...base, forms })).toThrow(/Missing real .* backend/);
+});
+
+test("embedded v1 mounts reject reserved route prefixes", () => {
+  const env = { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: "A".repeat(43) };
+  for (const prefix of ["/v1", "/apis", "/auth", "/.well-known"]) {
+    for (const basePath of [prefix, `${prefix}/nested`])
+      expect(() => parseTakoformV1ApplicationConfig(JSON.stringify({ basePath }), env)).toThrow();
+  }
+  for (const basePath of ["/", "/openapi.json"])
+    expect(() => parseTakoformV1ApplicationConfig(JSON.stringify({ basePath }), env)).toThrow();
+  expect(parseTakoformV1ApplicationConfig("{}", env)?.basePath).toBe("/takoform/v1");
+  for (const basePath of ["/takoform", "/v1-tools"])
+    expect(parseTakoformV1ApplicationConfig(JSON.stringify({ basePath }), env)?.basePath).toBe(
+      basePath,
+    );
 });
 
 function submit(host: ReturnType<typeof createTakoformV1Host>, key: string = crypto.randomUUID()) {

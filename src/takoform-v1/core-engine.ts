@@ -269,7 +269,9 @@ export class TakoformV1CoreEngine {
       operationTimeoutSeconds: 300,
       ...o.limits,
     };
-    this.leaseMs = o.leaseMs ?? 10000;
+    // A public artifact read may take 30 seconds. Keep its first lease alive
+    // through that deadline, then renew it while the backend is still working.
+    this.leaseMs = o.leaseMs ?? 35000;
     this.verificationUrl = o.verificationUrl ?? `${o.baseUrl}/login/verify`;
     const base = parseBaseUrl(o.baseUrl, { allowLoopbackHttp: o.allowLoopbackHttp === true });
     const urlPolicy = { allowLoopbackHttp: base?.protocol === "http:" };
@@ -1167,7 +1169,9 @@ export class TakoformV1CoreEngine {
     }
     let result: TakoformV1BackendResult;
     const dispatchTime = this.now();
-    const expired = timeout !== undefined && dispatchTime >= started + 1000 * timeout;
+    const renewalDeadline =
+      timeout === undefined ? Number.POSITIVE_INFINITY : started + 1000 * timeout;
+    const expired = dispatchTime >= renewalDeadline;
     if (!claim.dispatchPossible && expired) {
       result = {
         status: "failed",
@@ -1203,15 +1207,49 @@ export class TakoformV1CoreEngine {
       )
         return operation;
       try {
-        result = claim.dispatchPossible
-          ? await backend.reconcile({ ...ctx, timedOut: expired })
-          : await backend[operation.action]({
-              ...ctx,
-              privateInputs:
-                operation.action === "delete"
-                  ? {}
-                  : (stagedPrivateInputs ?? confirmedPrivateInputs ?? {}),
-            });
+        let active = true;
+        let renewalFailed = false;
+        let renewal: Promise<void> | null = null;
+        const renew = async () => {
+          if (!active || renewalFailed || renewal) return;
+          const at = this.now();
+          // An in-flight backend may cross its first lease, but a hung backend
+          // cannot keep the Operation owned beyond its timeout forever.
+          if (at >= renewalDeadline) return;
+          renewal = (async () => {
+            try {
+              renewalFailed = !(await this.store.renewOperationLease(
+                operation.id,
+                leaseToken,
+                at + this.leaseMs,
+              ));
+            } catch {
+              renewalFailed = true;
+            }
+          })();
+          await renewal;
+          renewal = null;
+        };
+        const heartbeat = setInterval(
+          () => void renew(),
+          Math.max(10, Math.floor(this.leaseMs / 3)),
+        );
+        try {
+          result = claim.dispatchPossible
+            ? await backend.reconcile({ ...ctx, timedOut: expired })
+            : await backend[operation.action]({
+                ...ctx,
+                privateInputs:
+                  operation.action === "delete"
+                    ? {}
+                    : (stagedPrivateInputs ?? confirmedPrivateInputs ?? {}),
+              });
+        } finally {
+          active = false;
+          clearInterval(heartbeat);
+          if (renewal) await renewal;
+        }
+        if (renewalFailed) return operation;
         if (result.status === "succeeded" && missingStage) throw temporarilyUnavailable();
         if (result.status === "succeeded" && operation.action !== "delete")
           checkPublicSnapshot(
@@ -1219,6 +1257,18 @@ export class TakoformV1CoreEngine {
             resource.spec,
             result.observed,
             result.output,
+            stagedPrivateInputs,
+            confirmedPrivateInputs,
+          );
+        if (
+          result.status === "failed" &&
+          (result.observed !== undefined || result.output !== undefined)
+        )
+          checkPublicSnapshot(
+            resource.spec,
+            resource.confirmed?.spec ?? resource.spec,
+            result.observed ?? {},
+            result.output ?? {},
             stagedPrivateInputs,
             confirmedPrivateInputs,
           );
@@ -1230,13 +1280,20 @@ export class TakoformV1CoreEngine {
           result = {
             status: "failed",
             effect: result.effect,
+            ...(result.observed !== undefined && { observed: result.observed }),
+            ...(result.output !== undefined && { output: result.output }),
             error:
               expired && result.effect === "unknown"
                 ? {
                     code: "operation_timeout",
                     message: "The timed-out operation was fenced at the target.",
                   }
-                : { code: "execution_failed", message: "The execution target reported failure." },
+                : result.error.code === "backend_unavailable" && result.effect === "none"
+                  ? {
+                      code: "backend_unavailable",
+                      message: "The backend is unavailable.",
+                    }
+                  : { code: "execution_failed", message: "The execution target reported failure." },
           };
         else if (result.status === "pending" && result.error)
           result = {
@@ -1311,6 +1368,8 @@ export class TakoformV1CoreEngine {
         nextPhase: "error",
         errorCode: result.error.code,
         errorMessage: result.error.message,
+        ...(result.observed !== undefined && { observed: result.observed }),
+        ...(result.output !== undefined && { output: result.output }),
       });
     } else {
       await this.store.renewOperationLease(operation.id, leaseToken, finishMs + this.leaseMs, {

@@ -481,6 +481,9 @@ export type TakoformV1BackendResult =
       readonly effect: "none" | "partial" | "unknown";
       /** For an unknown effect, all execution attempts have been permanently stopped or fenced at the target. */
       readonly fenced?: true;
+      /** An authoritative absence may be recorded in the same transaction as failure. */
+      readonly observed?: JsonObject;
+      readonly output?: JsonObject;
       readonly error: OperationError;
     };
 
@@ -548,6 +551,8 @@ export interface TakoformV1PaymentRailAdapter {
   close(
     context: TakoformV1PaymentAttemptContext,
     allowance: Allowance,
+    /** Cumulative amount to collect or retain, including tax. */
+    billedAmount?: DecimalAmount,
   ): Promise<TakoformV1PaymentRailResult>;
   reconcile(
     context: TakoformV1PaymentAttemptContext,

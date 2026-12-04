@@ -18,8 +18,8 @@ import { SQLITE_DATABASE_FORM_URL } from "../../src/takoform-v2/forms/sqlite-dat
 import { createSQLiteDatabaseForm } from "../../src/takoform-v2/forms/sqlite-database-backend.ts";
 import { SQLITE_MIGRATION_APPLICATION_FORM_URL } from "../../src/takoform-v2/forms/sqlite-migration-application.ts";
 import { createSQLiteMigrationApplicationForm } from "../../src/takoform-v2/forms/sqlite-migration-application-backend.ts";
-import { createSQLiteMigrationApplicationNativePort } from "../../src/takoform-v2/forms/sqlite-migration-application-native.ts";
 import { createSQLiteMigrationSetCustody } from "../../src/takoform-v2/forms/sqlite-migration-set-backend.ts";
+import { createSQLiteMigrationApplicationNativePort } from "../../src/takoform-v2/sqlite-migration-application-native.ts";
 
 const [
   root,

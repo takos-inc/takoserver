@@ -774,6 +774,7 @@ export function buildApp(ports: AppPorts): App {
       ...(ports.v1PricingConfig && { pricingConfig: ports.v1PricingConfig }),
       ...payment,
       ...(v1.enableSettlement &&
+        !ports.hostedBilling &&
         orgBilling &&
         ports.billingConfig && {
           orgBilling: {

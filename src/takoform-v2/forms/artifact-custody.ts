@@ -11,6 +11,10 @@ const CHUNKS_PER_WRITE = 15; // six bindings each; D1 permits at most 100.
 const CHUNK_WRITES_PER_PASS = 4;
 const FILES_PER_PASS = 6;
 const CHUNKS_PER_READ = 16;
+// An 80-chunk page is at most 5 MiB of held BLOBs. The 128 MiB
+// aggregate limit plus up to 512 partial final chunks needs at most 33
+// pages, independently of file count.
+const OBSERVE_CHUNKS_PER_READ = 80;
 // Reserve at least twelve D1 queries for the surrounding Host claim/settle.
 const VERIFY_SQL_STATEMENTS_PER_PASS = 38;
 
@@ -259,6 +263,7 @@ export interface SqlArtifactCustodyOptions {
 
 export interface SqlArtifactCustody<M extends { readonly files: readonly ArtifactFile[] }> {
   execute(input: V2Execution): Promise<V2BackendResult>;
+  fenceTimedOut(input: V2Execution): Promise<boolean>;
   observe(resourceUid: string): Promise<{ observed: JsonObject; output: JsonObject }>;
   /** Read verified bytes only while this exact accepted reference is leased. */
   readVerified(input: {
@@ -619,7 +624,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     return updated;
   }
 
-  async function verify(input: V2Execution): Promise<V2BackendResult> {
+  async function verify(input: V2Execution, mayAcquire = true): Promise<V2BackendResult> {
     let remainingSql = VERIFY_SQL_STATEMENTS_PER_PASS;
     const spend = (statements = 1) => {
       if (remainingSql < statements) throw new WorkBudgetExhausted();
@@ -639,7 +644,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         return sql.batch(statements);
       },
     };
-    const { current, manifestBytes, manifest } = await ensureManifest(input, true, input, db);
+    const { current, manifestBytes, manifest } = await ensureManifest(input, mayAcquire, input, db);
     const observedFiles = current.observation_json
       ? (JSON.parse(current.observation_json) as { files?: readonly { byteSize?: number }[] }).files
       : undefined;
@@ -693,6 +698,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         checkpoint = await beginFile(input, checkpoint, file.sha256, bytes.byteLength, db);
       }
       if (!bytes) {
+        if (!mayAcquire) throw options.invalidArtifact();
         if (current.state === "verified") throw options.invalidArtifact();
         const remaining = options.limits.aggregateBytes - checkpoint.total_bytes;
         const sourceBytes = await acquire(
@@ -1327,19 +1333,69 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     } catch {
       return absent;
     }
-    // Read held bytes only, one file at a time. The source and the previous
-    // public Resource snapshot cannot establish that the bytes still exist.
+    // Validate every held byte, but page by chunk across file boundaries.
+    // One-query-per-file would exceed D1's Free query budget for a valid
+    // many-file manifest (all three released Forms permit 512 files).
     const fileSizes: number[] = [];
     let chunks = 0;
     let total = 0;
-    for (const [index, file] of manifest.files.entries()) {
-      const bytes = await heldFile(resourceUid, index, file.sha256);
-      if (!bytes) return absent;
-      fileSizes.push(bytes.byteLength);
-      total += bytes.byteLength;
-      if (total > options.limits.aggregateBytes) return absent;
-      chunks += Math.max(1, Math.ceil(bytes.byteLength / CHUNK_BYTES));
+    let fileIndex = 0;
+    let nextChunk = 0;
+    let lastLength = CHUNK_BYTES;
+    let parts: Uint8Array[] = [];
+    let fileSize = 0;
+    let cursorFile = -1;
+    let cursorChunk = 0;
+    async function finishFile(): Promise<boolean> {
+      const file = manifest.files[fileIndex];
+      if (!file || !parts.length) return false;
+      const bytes = new Uint8Array(fileSize);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.byteLength;
+      }
+      if (!(await validFile(bytes, file.sha256))) return false;
+      fileSizes.push(fileSize);
+      fileIndex += 1;
+      nextChunk = 0;
+      lastLength = CHUNK_BYTES;
+      parts = [];
+      fileSize = 0;
+      return true;
     }
+    for (;;) {
+      const page = await sql.query(
+        `SELECT file_index, chunk_index, bytes FROM ${tables.chunks}
+         WHERE resource_uid = ? AND (file_index, chunk_index) >= (?, ?)
+         ORDER BY file_index, chunk_index LIMIT ?`,
+        [resourceUid, cursorFile, cursorChunk, OBSERVE_CHUNKS_PER_READ],
+      );
+      for (const row of page) {
+        const index = row.file_index;
+        const chunkIndex = row.chunk_index;
+        if (!Number.isSafeInteger(index) || !Number.isSafeInteger(chunkIndex)) return absent;
+        if (index !== fileIndex) {
+          if (index !== fileIndex + 1 || !(await finishFile())) return absent;
+        }
+        if (chunkIndex !== nextChunk || lastLength !== CHUNK_BYTES) return absent;
+        const bytes = asBytes(row.bytes);
+        if (bytes.byteLength > CHUNK_BYTES || (bytes.byteLength === 0 && nextChunk !== 0))
+          return absent;
+        fileSize += bytes.byteLength;
+        total += bytes.byteLength;
+        chunks += 1;
+        if (fileSize > options.limits.fileBytes || total > options.limits.aggregateBytes)
+          return absent;
+        parts.push(bytes);
+        lastLength = bytes.byteLength;
+        nextChunk += 1;
+        cursorFile = index;
+        cursorChunk = chunkIndex + 1;
+      }
+      if (page.length < OBSERVE_CHUNKS_PER_READ) break;
+    }
+    if (!(await finishFile()) || fileIndex !== manifest.files.length) return absent;
     const verified = await options.projectVerified({ spec, manifestBytes, fileSizes });
     const observed = canonicalJson(verified.observed);
     if (row.observation_json !== observed) return absent;
@@ -1361,7 +1417,10 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     };
   }
 
-  async function v1AcceptedExecution(execution: V2Execution): Promise<V2Execution> {
+  async function v1AcceptedExecution(execution: V2Execution): Promise<{
+    input: V2Execution;
+    mayAcquire: boolean;
+  }> {
     // Capture scalar claim fields before awaiting SQL. Source access uses the
     // accepted principal, its derived Space, and the ledger's own spec.
     const input = { ...execution };
@@ -1369,7 +1428,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     const claim = v1Claim(input);
     const row = (
       await sql.query(
-        `SELECT op.principal, op.accepted_spec_json FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+        `SELECT op.principal, op.accepted_spec_json, r.confirmed_generation FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
        WHERE ${claim.where} AND r.form_url = ?`,
         [...claim.params, options.formUrl],
       )
@@ -1377,14 +1436,20 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     if (!row || typeof row.principal !== "string") throw denied();
     const spec = JSON.parse(String(row.accepted_spec_json)) as JsonObject;
     if (canonicalJson(spec) !== expectedSpec) throw denied();
-    return { ...input, principal: row.principal, space: v1Space(row.principal), spec };
+    return {
+      input: { ...input, principal: row.principal, space: v1Space(row.principal), spec },
+      mayAcquire: row.confirmed_generation === null,
+    };
   }
 
   async function execute(execution: V2Execution): Promise<V2BackendResult> {
-    const input = v1 ? await v1AcceptedExecution(execution) : execution;
+    const accepted = v1
+      ? await v1AcceptedExecution(execution)
+      : { input: execution, mayAcquire: true };
+    const { input, mayAcquire } = accepted;
     if (input.action === "delete") return await release(input);
     try {
-      return await verify(input);
+      return await verify(input, mayAcquire);
     } catch (error) {
       if (error instanceof WorkBudgetExhausted) return { kind: "continue" };
       if (error instanceof SqlError) throw error;
@@ -1404,8 +1469,24 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     }
   }
 
+  async function fenceTimedOut(execution: V2Execution): Promise<boolean> {
+    if (!v1 || execution.action === "delete") return false;
+    try {
+      // Re-read the current fenced claim. This implementation has only held
+      // SQL writes, all guarded by that lease; an origin read cannot mutate it.
+      const { input } = await v1AcceptedExecution(execution);
+      const held = await owner(input.resourceUid);
+      // A completed custody write can still need its Host settlement after an
+      // interrupted acknowledgement. That replay uses the verified bytes.
+      return held?.verified_operation_id !== input.operationId;
+    } catch {
+      return false;
+    }
+  }
+
   return {
     execute,
+    fenceTimedOut,
     observe,
     readVerified,
     openAcceptedUnverified,

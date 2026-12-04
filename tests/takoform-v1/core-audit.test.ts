@@ -50,6 +50,7 @@ async function fixture(db: Database, limits?: Partial<TakoformV1CoreEngineOption
   return {
     sql,
     store,
+    cursorKey,
     make,
     advance: (ms: number) => {
       time += ms;
@@ -113,6 +114,71 @@ test("an expired unsent operation fails without dispatch, a dispatched operation
     error: { code: "operation_timeout" },
   });
   expect(dispatches).toBe(1);
+});
+
+test("the default claim lease covers the public HTTPS artifact deadline", async () => {
+  using db = new Database(":memory:");
+  const { store, sql, cursorKey } = await fixture(db);
+  const core = createTakoformV1CoreEngine({
+    store,
+    sql,
+    cursorKey,
+    clock: () => new Date("2026-12-04T10:00:00Z"),
+    objects: createMemoryObjectStore(),
+    backend: createSimulatedEdgeBackend({
+      onCreate: () => ({ status: "pending", effect: "unknown" }),
+    }),
+    authorize: () => true,
+    baseUrl: "https://host.test/v1",
+    autoExecute: false,
+  });
+  const { operation } = await core.createResource(
+    owner,
+    { form: forms.EdgeKVNamespace, name: "default-lease", spec: {} },
+    key(),
+  );
+  await core.runNext();
+  const row = (
+    await sql.query("SELECT lease_until_ms FROM tf_v1_operations WHERE id=?", [operation.id])
+  )[0];
+  expect(Number(row?.lease_until_ms) - Date.parse(operation.createdAt)).toBe(35_000);
+});
+
+test("an active backend keeps its SQL claim while a bounded read crosses the first lease", async () => {
+  using db = new Database(":memory:");
+  const { make, store, advance } = await fixture(db);
+  let signalRenewal: (() => void) | undefined;
+  const renewed = new Promise<void>((resolve) => {
+    signalRenewal = resolve;
+  });
+  const originalRenew = store.renewOperationLease.bind(store);
+  store.renewOperationLease = async (...args) => {
+    const held = await originalRenew(...args);
+    if (held) signalRenewal?.();
+    return held;
+  };
+  const core = make({
+    leaseMs: 120,
+    backend: createSimulatedEdgeBackend({
+      async onCreate(_ctx, apply) {
+        advance(90);
+        await Promise.race([
+          renewed,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("lease heartbeat did not run")), 1_000),
+          ),
+        ]);
+        advance(90);
+        return apply();
+      },
+    }),
+  });
+  await core.createResource(
+    owner,
+    { form: forms.EdgeKVNamespace, name: "renewed-lease", spec: {} },
+    key(),
+  );
+  expect(await core.runNext()).toMatchObject({ status: "succeeded" });
 });
 
 test("Container subset inheritance stages only declared values and keeps omitted fingerprints distinct", async () => {

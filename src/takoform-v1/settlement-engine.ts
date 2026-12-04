@@ -209,6 +209,12 @@ export class TakoformV1SettlementEngine {
     this.rails = [...options.paymentRails];
     this.retainedRails = [...this.rails, ...(options.retiredPaymentRails ?? [])];
     if (
+      options.taxMode === "exclusive" &&
+      this.taxRate !== 0n &&
+      this.retainedRails.some(({ support }) => support.billingModel === "prepaid")
+    )
+      throw new TypeError("Prepaid Payment Methods require inclusive tax or a zero tax rate");
+    if (
       !positiveInteger(options.reconcileLimitSeconds) ||
       !Number.isSafeInteger(options.usageDelayLimitSeconds) ||
       options.usageDelayLimitSeconds < 0 ||
@@ -1038,12 +1044,41 @@ export class TakoformV1SettlementEngine {
         : row.close_method === "INTERNAL"
           ? "expired"
           : "client_requested";
+    // Usage is frozen by the close reservation. Pin its tax policy before
+    // rail dispatch so a config change cannot alter a retried collection.
+    const taxPolicyKey = `settlement-close-tax:${a.id}`;
+    const [, taxPolicy] = await this.sql.batch([
+      {
+        sql: `INSERT INTO tf_v1_payment_rail_journal (key,value_json,updated_at)
+              VALUES (?,json_object('mode',?,'rate',?,'precision',?),?)
+              ON CONFLICT(key) DO NOTHING`,
+        params: [
+          taxPolicyKey,
+          this.options.taxMode,
+          this.taxRate.toString(),
+          this.taxPrecision,
+          invoiceIssuedAt,
+        ],
+      },
+      {
+        sql: `SELECT value_json->>'$.mode' AS mode, value_json->>'$.rate' AS rate,
+                     value_json->>'$.precision' AS precision
+              FROM tf_v1_payment_rail_journal WHERE key=?`,
+        params: [taxPolicyKey],
+      },
+    ]);
+    const policy = taxPolicy?.rows[0];
+    if (!policy || (policy.mode !== "inclusive" && policy.mode !== "exclusive"))
+      throw temporarilyUnavailable();
+    const mode = policy.mode;
+    const rate = BigInt(String(policy.rate));
+    const precision = Number(policy.precision);
     const outstanding = parseDecimalAmount(a.chargedAmount) - parseDecimalAmount(a.billedAmount);
-    let tax = computeTaxRounded(outstanding, this.taxRate, this.taxPrecision);
-    if (this.options.taxMode === "inclusive" && this.taxRate > 0n) {
-      const unit = 10n ** BigInt(8 - this.taxPrecision);
-      const denom = (DECIMAL_SCALE + this.taxRate) * unit;
-      tax = ((2n * outstanding * this.taxRate + denom) / (2n * denom)) * unit;
+    let tax = computeTaxRounded(outstanding, rate, precision);
+    if (mode === "inclusive" && rate > 0n) {
+      const unit = 10n ** BigInt(8 - precision);
+      const denom = (DECIMAL_SCALE + rate) * unit;
+      tax = ((2n * outstanding * rate + denom) / (2n * denom)) * unit;
       if (tax > outstanding) tax = outstanding;
     }
     const taxAmount = formatDecimalAmount(tax + BigInt(String(row.tax_total_scaled)));
@@ -1057,14 +1092,20 @@ export class TakoformV1SettlementEngine {
           : parseDecimalAmount(a.availableAmount);
       if (refunded > parseDecimalAmount(a.availableAmount)) throw invalidSpec();
     }
-    const subtotal = this.options.taxMode === "inclusive" ? outstanding - tax : outstanding;
+    const subtotal = mode === "inclusive" ? outstanding - tax : outstanding;
     const total = formatDecimalAmount(subtotal + tax);
+    // The public billedAmount tracks usage in the tax mode's basis. The rail
+    // receives the cumulative collection amount, including any exclusive tax.
+    const billedAmount = formatDecimalAmount(
+      parseDecimalAmount(a.chargedAmount) +
+        (mode === "exclusive" ? parseDecimalAmount(taxAmount) : 0n),
+    );
     const context = { principal: p, allowanceId: a.id, attemptId, idempotencyKey: attemptId };
     // close() adapters are idempotent on this write-ahead identity. Re-driving
     // is safe both before first dispatch and after a lost acknowledgement.
     let result: TakoformV1PaymentRailResult;
     try {
-      result = await rail.close(context, a);
+      result = await rail.close(context, a, billedAmount);
     } catch {
       return a;
     }
@@ -1094,12 +1135,12 @@ export class TakoformV1SettlementEngine {
         allowanceId: a.id,
         nowIso: settledAt,
         replayWindowMs: Math.max(this.replayMs, Number(row.replay_ms)),
-        taxMode: this.options.taxMode,
+        taxMode: mode,
         settlement,
         receipt: {
           id: crypto.randomUUID(),
           kind: "invoice",
-          taxMode: this.options.taxMode,
+          taxMode: mode,
           asset: a.asset,
           issuedAt: invoiceIssuedAt,
           subtotal: formatDecimalAmount(subtotal),
@@ -1188,6 +1229,46 @@ export class TakoformV1SettlementEngine {
     );
     if (pending) return this.completePendingFunding(p, id, String(pending.attempt_id));
     return this.finalizeClosingAllowanceIfReady(p, a);
+  }
+
+  /** Drive durable payment attempts even after the client stops polling. */
+  async reconcilePendingAllowances(limit = 20): Promise<number> {
+    if (!positiveInteger(limit)) throw new RangeError("Invalid allowance reconciliation limit");
+    const now = this.clock().toISOString();
+    // Move attempted rows to the back of the sweep, including pending or
+    // failing closes whose previous reconciliation did not update the row.
+    const { rows } = await this.sql.run(
+      `UPDATE tf_v1_allowances SET updated_at=max(updated_at,?)
+       WHERE id IN (
+         SELECT a.id FROM tf_v1_allowances a
+         WHERE a.state IN ('pending','closing')
+           OR (a.state IN ('active','exhausted') AND (
+             a.expires_at<=? OR EXISTS (
+               SELECT 1 FROM tf_v1_allowance_fundings f
+               WHERE f.allowance_id=a.id AND f.status='pending'
+             ) OR (a.state='exhausted' AND NOT EXISTS (
+               SELECT 1 FROM tf_v1_resource_billing b JOIN tf_v1_resources r ON r.uid=b.resource_uid
+               WHERE b.allowance_id=a.id AND r.deleted_at IS NULL
+                 AND r.confirmed_generation IS NOT NULL AND b.exit_deadline>?
+             ))
+           ))
+         ORDER BY a.updated_at,a.id LIMIT ?
+       ) RETURNING id,principal`,
+      [now, now, now, limit],
+    );
+    const failures: unknown[] = [];
+    for (const row of rows) {
+      try {
+        await this.reconcileAllowance(
+          { principal: String(row.principal), label: null },
+          String(row.id),
+        );
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, "Allowance reconciliation failed");
+    return rows.length;
   }
 
   async getAllowance(p: PrincipalInfo, id: string) {

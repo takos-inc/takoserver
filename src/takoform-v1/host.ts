@@ -113,7 +113,7 @@ export interface TakoformV1HostOptions {
   /** Serve the built-in approval page when the Host owns the verification URL. */
   readonly loginApproval?: boolean;
   readonly verificationUrl?: string;
-  /** Verified interactive human authority for the built-in approval screen. */
+  /** Verified interactive human authority, including a stable sessionId for the approval screen. */
   readonly authenticateBrowser?: (request: Request) => Promise<PrincipalInfo | null>;
   readonly loginTtlSeconds?: number;
   readonly pollIntervalSeconds?: number;
@@ -159,6 +159,16 @@ function registryGet(registry: BackendRegistry, key: string): V2Backend | undefi
       : undefined;
 }
 
+function registeredBackend(registry: BackendRegistry, form: string) {
+  const kind = (Object.entries(EDGE_FORM_URLS) as [EdgeFormKind, string][]).find(
+    ([, url]) => url === form,
+  )?.[0];
+  return {
+    kind,
+    backend: registryGet(registry, form) ?? (kind ? registryGet(registry, kind) : undefined),
+  };
+}
+
 function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1EdgeFormSpec[]) {
   if (options.backend && (options.v2Backends || options.simulateMissingBackends))
     throw new TypeError("Select one backend strategy");
@@ -172,13 +182,9 @@ function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1E
     : undefined;
   const byForm = new Map<string, TakoformV1FormBackend>();
   for (const form of forms) {
-    const kind = (Object.entries(EDGE_FORM_URLS) as [EdgeFormKind, string][]).find(
-      ([, url]) => url === form.form,
-    )?.[0];
-    const v2 =
-      options.v2Backends &&
-      (registryGet(options.v2Backends, form.form) ||
-        (kind ? registryGet(options.v2Backends, kind) : undefined));
+    const selection = options.v2Backends && registeredBackend(options.v2Backends, form.form);
+    const kind = selection?.kind;
+    const v2 = selection?.backend;
     const liveObserve =
       options.v2Observers &&
       (options.v2Observers[form.form] || (kind && options.v2Observers[kind]));
@@ -337,19 +343,22 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
         } satisfies TakoformV1PrincipalAuth)
       : undefined);
   if (!callerAuth) throw new TypeError("Takoform v1 requires a caller authentication authority");
-  const forms = options.forms ?? listEdgeFormDefinitions();
+  const registry = options.v2Backends;
+  const forms =
+    options.forms ??
+    listEdgeFormDefinitions().filter(
+      ({ form }) =>
+        options.backend ||
+        options.simulateMissingBackends ||
+        (registry && registeredBackend(registry, form).backend),
+    );
   const allForms = [...forms, ...(options.retiredForms ?? [])];
   const backend = backendFrom(options, allForms);
   let hasRealBackend = options.backend !== undefined;
-  const registry = options.v2Backends;
   const identityByForm = new Map<string, string>();
   if (registry)
     for (const form of allForms) {
-      const kind = (Object.entries(EDGE_FORM_URLS) as [EdgeFormKind, string][]).find(
-        ([, url]) => url === form.form,
-      )?.[0];
-      const selected =
-        registryGet(registry, form.form) || (kind ? registryGet(registry, kind) : undefined);
+      const { backend: selected } = registeredBackend(registry, form.form);
       if (selected && (!selected.id || !selected.targetKey))
         throw new TypeError(`Invalid v2 backend identity for ${form.form}`);
       if (selected) hasRealBackend = true;
@@ -616,12 +625,26 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       await scheduleAlarm(typeof due === "number" ? Math.max(time, due) : time);
     }
   };
-  const alarm = async () => {
+  const drainAndArm = async (operationLimit: number) => {
     // Bound each durable delivery. The next due row drives the following alarm,
     // including an expired lease left by a different or interrupted isolate.
-    const count = await drain(options.ensureOperationAlarm ? 1 : 100);
+    const count = await drain(operationLimit);
     await armNext();
     return count;
+  };
+  const alarm = async (operationLimit = options.ensureOperationAlarm ? 1 : 100) => {
+    const [operations, allowances] = await Promise.allSettled([
+      drainAndArm(operationLimit),
+      settlement?.reconcilePendingAllowances(),
+    ]);
+    if (operations.status === "rejected" || allowances.status === "rejected")
+      throw new AggregateError(
+        [operations, allowances].flatMap((result) =>
+          result.status === "rejected" ? [result.reason] : [],
+        ),
+        "Takoform v1 operation or allowance reconciliation failed",
+      );
+    return operations.value;
   };
   let pendingWake = false;
   let pump: Promise<void> | null = null;
@@ -631,7 +654,7 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     const work = Promise.resolve().then(async () => {
       while (pendingWake) {
         pendingWake = false;
-        if (options.ensureOperationAlarm) await alarm();
+        if (options.ensureOperationAlarm) await drainAndArm(1);
         else {
           let count: number;
           do {

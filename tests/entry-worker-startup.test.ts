@@ -96,6 +96,20 @@ async function envelope(response: Response) {
 }
 
 describe("Worker startup diagnostics", () => {
+  test("the shipped Worker keeps existing routes available with v1 enabled and no backends", async () => {
+    const env = workerEnv({
+      TAKOSERVER_TAKOFORM_V1_CONFIG: "{}",
+      TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: "A".repeat(43),
+    });
+    for (const path of ["/.well-known/takoserver", "/openapi.json"]) {
+      const response = await worker.fetch(new Request(`${ORIGIN}${path}`), env);
+      expect(response.status).toBe(200);
+    }
+    const forms = await worker.fetch(new Request(`${ORIGIN}/takoform/v1/forms`), env);
+    expect(forms.status).toBe(200);
+    expect(await forms.json()).toEqual({ items: [], nextCursor: null });
+  });
+
   test("the code-selected shared-login entry refuses foreign origins before opening a primary", async () => {
     let sessions = 0;
     const entry = createWorkerEntry({

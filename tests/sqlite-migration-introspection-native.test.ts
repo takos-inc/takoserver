@@ -10,13 +10,13 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0,
   sqliteMigrationApplicationReferences,
 } from "../src/takoform-v2/forms/sqlite-migration-application.ts";
-import { createSQLiteMigrationApplicationNativePort } from "../src/takoform-v2/forms/sqlite-migration-application-native.ts";
 import type { SQLiteMigrationRecord } from "../src/takoform-v2/forms/sqlite-migration-application-port.ts";
 import {
   SQLITE_MIGRATION_SET_FORM_URL,
   SQLITE_MIGRATION_SET_FORM_URL_0_3_0,
   SQLITE_MIGRATION_SET_FORM_URL_0_4_0,
 } from "../src/takoform-v2/forms/sqlite-migration-set.ts";
+import { createSQLiteMigrationApplicationNativePort } from "../src/takoform-v2/sqlite-migration-application-native.ts";
 import corpus from "./fixtures/sqlite-migration-pragma-040-cases.json";
 
 const LEDGER = "_takoform_sqlite_migrations";

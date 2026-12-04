@@ -154,7 +154,7 @@ async function createV1QualificationRuntime(mode: QualificationMode, root: strin
         if (new URL(request.url).pathname !== "/approve")
           return new Response(null, { status: 404 });
         if (request.headers.get("authorization") !== "Bearer qualification-operator-browser")
-          return new Response(null, { status: 401 });
+          return new Response(null, { status: 401, headers: { "Cache-Control": "no-store" } });
         if (request.method === "GET") {
           const code = new URL(request.url).searchParams.get("userCode");
           const pending = code ? await host.store.getPendingLoginByUserCode(code) : null;
@@ -388,6 +388,9 @@ describe("Takoform v1 independent protocol qualification", () => {
       expect(before.json.status).toBe("pending");
       const browserHeaders = { authorization: "Bearer qualification-operator-browser" };
       const approvalUrl = `${fixture.origin}/approve`;
+      const anonymousDisplayed = await fetch(`${approvalUrl}?userCode=${started.json.userCode}`);
+      expect(anonymousDisplayed.status).toBe(401);
+      expect(anonymousDisplayed.headers.get("Cache-Control")).toBe("no-store");
       const displayed = await fetch(`${approvalUrl}?userCode=${started.json.userCode}`, {
         headers: browserHeaders,
       });

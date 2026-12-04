@@ -86,17 +86,60 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
     const actor = await options.accounts.authenticate(authorization);
     return actor?.kind === "session" ? actor : null;
   };
-  const csrfFor = (userCode: string, loginId: string, expiresAtMs: number) =>
+  const sessionBindingFor = (
+    request: Request,
+    actor: Actor | null,
+    browser: PrincipalInfo | null,
+  ) => {
+    if (browser) {
+      if (!browser.sessionId || !browser.actor || !browser.principal) return null;
+      return hmacSha256Hex(
+        options.cursorKey,
+        JSON.stringify([
+          "takoform-v1:login-approval:browser-session:v1",
+          browser.actor,
+          browser.sessionId,
+        ]),
+      );
+    }
+    if (!actor) return null;
+    const cookie = cookieSession(request);
+    const authorization =
+      request.headers.get("authorization") ?? (cookie ? `Bearer ${cookie}` : null);
+    if (!authorization) return null;
+    return hmacSha256Hex(
+      options.cursorKey,
+      JSON.stringify([
+        "takoform-v1:login-approval:account-session:v1",
+        actor.principalId,
+        authorization,
+      ]),
+    );
+  };
+  const csrfFor = (
+    sessionBinding: string,
+    principal: PrincipalInfo,
+    userCode: string,
+    loginId: string,
+    expiresAtMs: number,
+  ) =>
     hmacSha256Hex(
       options.cursorKey,
-      JSON.stringify(["takoform-v1:login-approval:v1", userCode, loginId, expiresAtMs]),
+      JSON.stringify([
+        "takoform-v1:login-approval:v2",
+        sessionBinding,
+        principal.principal,
+        userCode,
+        loginId,
+        expiresAtMs,
+      ]),
     );
-  const admitCode = async () => {
+  const admitCode = async (actorAndSession: string) => {
     const time = now();
     const windowStart = Math.floor(time / 60_000) * 60_000;
     const result = await options.sql.run(
       `INSERT INTO tf_v1_payment_rail_journal (key,value_json,updated_at)
-       VALUES ('login-approval-code-rate-limit',json_object('windowStart',?,'attempts',1),?)
+       VALUES ('approval:'||?,json_object('windowStart',?,'attempts',1),?)
        ON CONFLICT(key) DO UPDATE SET
        value_json=json_object(
          'windowStart',excluded.value_json->>'$.windowStart',
@@ -106,7 +149,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
        WHERE CAST(tf_v1_payment_rail_journal.value_json->>'$.windowStart' AS INTEGER)<CAST(excluded.value_json->>'$.windowStart' AS INTEGER)
           OR (tf_v1_payment_rail_journal.value_json->>'$.windowStart'=excluded.value_json->>'$.windowStart'
               AND CAST(tf_v1_payment_rail_journal.value_json->>'$.attempts' AS INTEGER)<10)`,
-      [windowStart, new Date(time).toISOString()],
+      [actorAndSession, windowStart, new Date(time).toISOString()],
     );
     return result.changes === 1;
   };
@@ -158,14 +201,12 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       )
     )
       return page("Forbidden", "", 403);
-    const browserPrincipal =
-      request.method === "POST" ? await options.authenticateBrowser?.(request) : null;
+    const browserPrincipal = options.authenticateBrowser
+      ? await options.authenticateBrowser(request)
+      : null;
     const actor = !options.authenticateBrowser ? await accountAuth(request) : null;
-    if (
-      request.method === "POST" &&
-      !actor &&
-      !(browserPrincipal?.principal && browserPrincipal.actor)
-    )
+    const sessionBinding = await sessionBindingFor(request, actor, browserPrincipal);
+    if (!sessionBinding)
       return page("Sign in required", "<p>Sign in to the Host and return to this page.</p>", 401);
     if (request.method === "GET") {
       const code = url.searchParams.get("userCode")?.trim().toUpperCase() ?? "";
@@ -192,13 +233,26 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
           `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><label>Code from your device <input name="userCode" value="${escapeHtml(code)}" required></label>${organizationInput}<button type="submit">Continue</button></form>`,
         );
       }
-      if (!(await admitCode())) return page("Too many attempts", "", 429);
+      const principal = actor
+        ? await organizationFor(actor, selectedOrg || null)
+        : browserPrincipal;
+      if (!principal) {
+        if (actor && organizations.length > 0 && !selectedOrg) {
+          return page(
+            "Select an organization",
+            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${organizationInput}<button type="submit">Continue</button></form>`,
+          );
+        }
+        return page("Select an organization you own to continue.", "", 403);
+      }
+      if (!(await admitCode(sessionBinding))) return page("Too many attempts", "", 429);
       const pending = await pendingFor(code);
       if (!pending) return page("Code unavailable", "<p>Check the code and try again.</p>", 404);
-      const csrf = await csrfFor(code, pending.id, pending.expiresAtMs);
+      const csrf = await csrfFor(sessionBinding, principal, code, pending.id, pending.expiresAtMs);
+      const selectedOrganization = actor ? organizationInput : "";
       return page(
         "Confirm device login",
-        `<p>Code: <strong>${escapeHtml(code)}</strong></p><p>Client: ${escapeHtml(pending.clientName || "Unnamed client")}</p><p>Confirm that this code is shown on a device you control.</p><form method="post" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}">${organizationInput}<button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
+        `<p>Code: <strong>${escapeHtml(code)}</strong></p><p>Client: ${escapeHtml(pending.clientName || "Unnamed client")}</p><p>Confirm that this code is shown on a device you control.</p>${actor && selectedOrganization ? `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${selectedOrganization}<button type="submit">Continue with this organization</button></form>` : ""}<form method="post" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}">${actor ? `<input type="hidden" name="organizationId" value="${escapeHtml(principal.principal.slice(4))}">` : ""}<button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
       );
     }
     const contentType = request.headers.get("content-type") ?? "";
@@ -235,12 +289,18 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
     const decision = field(params, "decision");
     if (!code || !csrf || (decision !== "approve" && decision !== "deny"))
       return page("Invalid request", "", 400);
-    if (!(await admitCode())) return page("Too many attempts", "", 429);
     const principal = actor ? await organizationFor(actor, organizationId) : browserPrincipal;
     if (!principal) return page("Forbidden", "", 403);
+    if (!(await admitCode(sessionBinding))) return page("Too many attempts", "", 429);
     const pending = await pendingFor(code);
     if (!pending) return page("Code unavailable", "", 404);
-    const expected = await csrfFor(code, pending.id, pending.expiresAtMs);
+    const expected = await csrfFor(
+      sessionBinding,
+      principal,
+      code,
+      pending.id,
+      pending.expiresAtMs,
+    );
     if (!(await timingSafeEqualStr(csrf, expected))) return page("Forbidden", "", 403);
     const changed =
       decision === "approve"

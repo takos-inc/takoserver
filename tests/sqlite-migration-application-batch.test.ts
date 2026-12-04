@@ -21,7 +21,6 @@ import {
   createSQLiteMigrationApplicationForm,
   runSQLiteMigrationApplication,
 } from "../src/takoform-v2/forms/sqlite-migration-application-backend.ts";
-import { createSQLiteMigrationApplicationNativePort } from "../src/takoform-v2/forms/sqlite-migration-application-native.ts";
 import type {
   SQLiteMigrationApplicationBatchInput,
   SQLiteMigrationApplicationBatchPort,
@@ -36,6 +35,7 @@ import {
   createSQLiteMigrationSetCustody,
   createSQLiteMigrationSetForm,
 } from "../src/takoform-v2/forms/sqlite-migration-set-backend.ts";
+import { createSQLiteMigrationApplicationNativePort } from "../src/takoform-v2/sqlite-migration-application-native.ts";
 import type { V2Form } from "../src/takoform-v2/types.ts";
 
 const MANIFEST_URL = "https://artifacts.example.test/migrations.json";

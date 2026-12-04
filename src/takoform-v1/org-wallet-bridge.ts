@@ -33,6 +33,14 @@ export function createSqlPaymentRailJournal(
   sql: Sql,
   clock: Clock = () => new Date(),
 ): PaymentRailJournal {
+  const parseRow = (row: Record<string, unknown>) => {
+    if (typeof row.key !== "string" || typeof row.value_json !== "string")
+      throw new TypeError("Invalid payment rail journal row");
+    const parsed: unknown = JSON.parse(row.value_json);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+      throw new TypeError("Invalid payment rail journal value");
+    return { key: row.key, value: parsed as JsonObject };
+  };
   return {
     async read(key) {
       const rows = await sql.query(
@@ -58,14 +66,94 @@ export function createSqlPaymentRailJournal(
         "SELECT key, value_json FROM tf_v1_payment_rail_journal WHERE substr(key, 1, length(?)) = ? ORDER BY key COLLATE BINARY",
         [prefix, prefix],
       );
-      return rows.map((row) => {
-        if (typeof row.key !== "string" || typeof row.value_json !== "string")
-          throw new TypeError("Invalid payment rail journal row");
-        const parsed: unknown = JSON.parse(row.value_json);
-        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-          throw new TypeError("Invalid payment rail journal value");
-        return { key: row.key, value: parsed as JsonObject };
-      });
+      return rows.map(parseRow);
+    },
+    async unresolvedEscrow(prefix, limit) {
+      const rows = await sql.query(
+        `SELECT key, value_json FROM tf_v1_payment_rail_journal
+         WHERE substr(key, 1, length(?)) = ?
+           AND json_extract(value_json, '$.mode') = 'escrow'
+           AND json_extract(value_json, '$.kind') IN ('open', 'fund')
+           AND json_type(value_json, '$.terminalDetail') IS NULL
+           AND json_type(value_json, '$.capturedMicros') IS NULL
+         ORDER BY key COLLATE BINARY LIMIT ?`,
+        [prefix, prefix, limit],
+      );
+      return rows.map(parseRow);
+    },
+    async resolveEscrow(key, capturedMicros) {
+      if (!Number.isSafeInteger(capturedMicros) || capturedMicros < 0)
+        throw new TypeError("Invalid captured escrow amount");
+      await sql.run(
+        `UPDATE tf_v1_payment_rail_journal
+         SET value_json = json_set(value_json, '$.capturedMicros', ?), updated_at = ?
+         WHERE key = ? AND json_extract(value_json, '$.mode') = 'escrow'
+           AND json_extract(value_json, '$.kind') IN ('open', 'fund')
+           AND json_type(value_json, '$.capturedMicros') IS NULL`,
+        [capturedMicros, clock().toISOString(), key],
+      );
+    },
+    async summarizeEscrow(prefix, summaryKey) {
+      // Recompute and persist in one statement. Concurrent close attempts
+      // cannot overwrite a newer snapshot with an older application result.
+      // Split each safe integer into limbs before SUM to avoid normal wallet
+      // totals overflowing SQLite's signed integer aggregate.
+      const { rows } = await sql.run(
+        `INSERT INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+         WITH totals AS (
+           SELECT SUM(CASE WHEN json_type(value_json, '$.capturedMicros') IS NULL THEN 1 ELSE 0 END) AS unresolved,
+                  SUM(CASE WHEN json_type(value_json, '$.capturedMicros') IS NOT NULL
+                            AND (json_type(value_json, '$.capturedMicros') <> 'integer'
+                              OR json_extract(value_json, '$.capturedMicros') < 0
+                              OR json_extract(value_json, '$.capturedMicros') > 9007199254740991)
+                           THEN 1 ELSE 0 END) AS invalid,
+                  SUM(CAST(json_extract(value_json, '$.capturedMicros') AS INTEGER) / 1000000) AS high,
+                  SUM(CAST(json_extract(value_json, '$.capturedMicros') AS INTEGER) % 1000000) AS low
+           FROM tf_v1_payment_rail_journal
+           WHERE substr(key, 1, length(?)) = ?
+             AND json_extract(value_json, '$.mode') = 'escrow'
+             AND json_extract(value_json, '$.kind') IN ('open', 'fund')
+             AND json_type(value_json, '$.terminalDetail') IS NULL
+         )
+         SELECT ?, json_object(
+           'kind', 'escrow-summary',
+           'depositsMicros', CASE WHEN COALESCE(high, 0) = 0 AND COALESCE(low, 0) = 0 THEN '0'
+             ELSE CAST(COALESCE(high, 0) + COALESCE(low, 0) / 1000000 AS TEXT)
+                  || printf('%06d', COALESCE(low, 0) % 1000000) END,
+           'unresolvedCount', COALESCE(unresolved, 0),
+           'invalidCount', COALESCE(invalid, 0)), ?
+         FROM totals WHERE 1
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+         RETURNING value_json`,
+        [prefix, prefix, summaryKey, clock().toISOString()],
+      );
+      const raw = rows[0]?.value_json;
+      if (typeof raw !== "string") throw new TypeError("Missing escrow summary");
+      const summary: unknown = JSON.parse(raw);
+      if (typeof summary !== "object" || summary === null || Array.isArray(summary))
+        throw new TypeError("Invalid escrow summary");
+      const row = summary as Record<string, unknown>;
+      if (row.kind !== "escrow-summary" || row.invalidCount !== 0)
+        throw new TypeError("Invalid captured escrow journal amount");
+      const unresolvedCount = Number(row.unresolvedCount);
+      if (!Number.isSafeInteger(unresolvedCount) || unresolvedCount < 0)
+        throw new TypeError("Invalid unresolved escrow count");
+      if (typeof row.depositsMicros !== "string" || !/^\d+$/.test(row.depositsMicros))
+        throw new TypeError("Invalid escrow summary amount");
+      const depositsMicros = BigInt(row.depositsMicros).toString();
+      return { depositsMicros, unresolvedCount };
+    },
+    async listWalletHolds(prefix) {
+      const rows = await sql.query(
+        `SELECT key, value_json FROM tf_v1_payment_rail_journal
+         WHERE substr(key, 1, length(?)) = ?
+           AND json_extract(value_json, '$.kind') IN ('open', 'fund')
+           AND json_type(value_json, '$.terminalDetail') IS NULL
+           AND COALESCE(json_extract(value_json, '$.mode'), 'hold') <> 'escrow'
+         ORDER BY key COLLATE BINARY`,
+        [prefix, prefix],
+      );
+      return rows.map(parseRow);
     },
   };
 }

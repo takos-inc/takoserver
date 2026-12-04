@@ -691,10 +691,17 @@ function backendResult(
           : {}),
       };
     case "no_effect":
+      return {
+        status: "failed",
+        effect: "none",
+        ...(result.observed !== undefined && { observed: result.observed }),
+        ...(result.output !== undefined && { output: result.output }),
+        error: { code: result.code, message: result.message },
+      };
     case "partial":
       return {
         status: "failed",
-        effect: result.kind === "partial" ? "partial" : "none",
+        effect: "partial",
         error: { code: result.code, message: result.message },
       };
   }
@@ -764,11 +771,31 @@ export function adaptV2BackendToV1(
     ctx: TakoformV1ReconcileContext,
     input: V2Execution,
   ): Promise<TakoformV1BackendResult> {
+    // A backend must prove the current claim is fenced before timeout becomes
+    // terminal. Older v2 adapters keep their existing reconciliation behavior.
+    if (method === "reconcile" && ctx.timedOut && (await backend.fenceTimedOut?.(input)))
+      return {
+        status: "failed",
+        effect: "unknown",
+        fenced: true,
+        error: { code: "operation_timeout", message: "Artifact operation timed out." },
+      };
     try {
       const result = await backend[method](input);
       if (result.kind === "complete") {
         const snapshot = validateEdgeSnapshot(ctx.resource, result, ctx.operation.action);
         return { status: "succeeded", effect: "complete", ...snapshot };
+      }
+      if (
+        result.kind === "no_effect" &&
+        (result.observed !== undefined || result.output !== undefined)
+      ) {
+        const snapshot = validateEdgeSnapshot(
+          ctx.resource,
+          { observed: result.observed ?? {}, output: result.output ?? {} },
+          ctx.operation.action,
+        );
+        return backendResult({ ...result, ...snapshot });
       }
       return backendResult(result);
     } catch {
@@ -871,13 +898,13 @@ export function buildTakoserverEdgeOfferings(
     throw new RangeError("Expected a USD micros tariff and positive integer markup.");
   const acceptedMethods = Object.freeze([...options.acceptedMethods]);
   if (
-    !acceptedMethods.length ||
     !acceptedMethods.every(isExactUrl) ||
     new Set(acceptedMethods).size !== acceptedMethods.length
   )
     throw new TypeError("Metered Offerings require distinct exact Payment Method URLs.");
+  const offeredKinds = kinds.filter((kind) => acceptedMethods.length > 0 || !rates[kind]);
   return Object.freeze(
-    kinds.map((kind): Offering => {
+    offeredKinds.map((kind): Offering => {
       const components = Object.freeze(
         (rates[kind] ?? []).map(([key, unit, factor]): OfferingPrice => {
           const meter = edgeMeterForPricingKey(key);

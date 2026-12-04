@@ -51,7 +51,7 @@ export type V2BackendResult =
    */
   | { kind: "continue" }
   /** code/message are safe public classifications, never raw provider responses. */
-  | { kind: "no_effect"; code: string; message: string }
+  | { kind: "no_effect"; code: string; message: string; observed?: JsonObject; output?: JsonObject }
   | { kind: "partial"; code: string; message: string; observed?: JsonObject; output?: JsonObject }
   | { kind: "unknown"; code?: string; message?: string };
 
@@ -82,6 +82,9 @@ export interface V2Backend {
   /** Immutable implementation identity and opaque non-secret target selection. */
   id: string;
   targetKey: string;
+  /** Optional Host timeout fence. A true result proves this accepted SQL claim
+   * has no outstanding external mutation and all future writes are lease-fenced. */
+  fenceTimedOut?(input: V2Execution): Promise<boolean>;
   /**
    * Dispatch once with the accepted backendKey. An expired SQL lease only fences
    * settlement; external effect fencing requires this backend's own protocol.

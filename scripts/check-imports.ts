@@ -238,7 +238,7 @@ const LAYERS: readonly Layer[] = [
     // Node's DatabaseSync and authorizer are the self-host-only realization.
     // Portable Form orchestration and the SDK index must not import it.
     name: "v2-sqlite-migration-native",
-    match: /^src\/takoform-v2\/forms\/sqlite-migration-application-native\.ts$/u,
+    match: /^src\/takoform-v2\/sqlite-migration-application-native\.ts$/u,
     may: ["core", "v2-form"],
   },
   {
@@ -1259,6 +1259,12 @@ function exactRpFinancialOriginImportEdge(path: string, target: string): boolean
 
 for (const path of walk("src")) {
   if (!path.endsWith(".ts") || path.endsWith(".d.ts")) continue;
+  if (/^src\/(?:takoform-v1\/|takoform-v2\/forms\/|(?:app|router|entry-worker)\.ts$)/u.test(path)) {
+    for (const specifier of importsOf(path)) {
+      if (specifier.startsWith("node:"))
+        violations.push(`${path} imports ${specifier} across the portable Host boundary`);
+    }
+  }
   const layer = layerOf(path);
   if (!layer) {
     violations.push(
@@ -1462,7 +1468,7 @@ const WORKER_ENTRIES = walk("src").filter((path) =>
   /^src\/entry-(?:[^/]+-)?worker\.ts$/u.test(path),
 );
 const HOST_ONLY = [
-  "src/takoform-v2/forms/sqlite-migration-application-native.ts",
+  "src/takoform-v2/sqlite-migration-application-native.ts",
   "src/sql-sqlite.ts",
   "src/objects-mem.ts",
   // A Worker has no filesystem. Reaching this would fail at runtime rather

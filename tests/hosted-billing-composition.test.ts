@@ -24,6 +24,11 @@ import { createStripeBilling } from "../src/stripe-billing.ts";
 import { createStripeBillingClient } from "../src/stripe-billing-client.ts";
 import { createStripeBillingStore } from "../src/stripe-billing-store.ts";
 import { InMemoryTakoformResourceDriver } from "../src/takoform/memory-driver.ts";
+import { parseTakoformV1ApplicationConfig } from "../src/takoform-v1/config.ts";
+import {
+  createInMemoryPaymentRailAdapters,
+  TAKOFORM_V1_PAYMENT_METHODS,
+} from "../src/takoform-v1/payment-rails.ts";
 import { TEST_TAKOFORM_V2_CONFIG } from "./helpers/takoform-v2-config.ts";
 
 const ORG = "org_composition";
@@ -86,6 +91,32 @@ function fixture(clock = () => new Date("2026-10-15T12:00:00.000Z")) {
 }
 
 describe("Hosted wallet composition", () => {
+  test("Takoform v1 only advertises a Hosted wallet when an explicit rail is composed", async () => {
+    const f = fixture();
+    const hostedBilling = await createHostedBillingComposition({
+      ...f.config,
+      warnings: warningsUnavailable,
+    });
+    const v1 = parseTakoformV1ApplicationConfig(
+      '{"enableSettlement":true,"termsUrl":"https://api.example.test/terms"}',
+      { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: "A".repeat(43) },
+    );
+    if (!v1) throw new Error("missing v1 configuration");
+    const ports = {
+      ...f.ports,
+      hostedBilling,
+      v1,
+      v1SimulateMissingBackends: true as const,
+      v1PricingConfig: sharedPricing,
+    };
+    const discovery = (app: ReturnType<typeof buildApp>) => app.takoformV1Host?.discovery;
+    expect(discovery(buildApp(ports))?.settlement?.paymentMethods).toEqual([]);
+    const { wallet } = createInMemoryPaymentRailAdapters();
+    expect(
+      discovery(buildApp({ ...ports, v1PaymentRails: [wallet] }))?.settlement?.paymentMethods,
+    ).toMatchObject([{ method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet }]);
+  });
+
   test("startup prequalification is read-only and declares payment authority unavailable", async () => {
     const f = fixture();
     const composition = await createHostedBillingComposition({
