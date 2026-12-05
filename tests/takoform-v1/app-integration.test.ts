@@ -1,3 +1,4 @@
+import type { SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
@@ -5,6 +6,7 @@ import pricing from "../../config/shared-hosted-pricing.json";
 import { buildApp } from "../../src/app.ts";
 import { createAccounts } from "../../src/auth.ts";
 import { type BillingConfig, parseBillingConfig } from "../../src/billing-config.ts";
+import { createWorkerEntry, type WorkerEnv } from "../../src/entry-worker.ts";
 import { createLedger } from "../../src/ledger.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
@@ -1115,3 +1117,85 @@ test("the mounted app passes independent Core and Settlement probes over a real 
     f?.db.close();
   }
 }, 120_000);
+
+test("createWorkerEntry boots a pure Takoform v1 Worker without v2 env vars and fails closed on partial v2", async () => {
+  const db = migratedDatabase();
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    const sql = createSqliteSql(db);
+    await sql.run(
+      "INSERT INTO stripe_mode_realm (singleton, mode, pinned_at) VALUES (1, 'test', ?)",
+      [new Date().toISOString()],
+    );
+    await applyTakoformV1Schema(sql);
+    const changeCount = db.query<{ total: number; last: number }, []>(
+      "SELECT total_changes() AS total, changes() AS last",
+    );
+    class LocalStmt {
+      constructor(
+        readonly source: string,
+        readonly params: readonly SQLQueryBindings[] = [],
+      ) {}
+      bind(...values: readonly SQLQueryBindings[]) {
+        return new LocalStmt(this.source, values);
+      }
+      execSync() {
+        const before = changeCount.get()?.total;
+        const rows = db
+          .query<Record<string, unknown>, SQLQueryBindings[]>(this.source)
+          .all(...this.params);
+        const after = changeCount.get();
+        return {
+          success: true,
+          results: rows,
+          meta: { changes: after && after.total !== before ? after.last : 0 },
+        };
+      }
+      async all() {
+        return this.execSync();
+      }
+    }
+    const STATE_DB: WorkerEnv["STATE_DB"] = {
+      prepare: (source) => new LocalStmt(source) as never,
+      batch: async (stmts) =>
+        db.transaction(() => stmts.map((s) => (s as unknown as LocalStmt).execSync()))() as never,
+    };
+    const OBJECTS: WorkerEnv["OBJECTS"] = {
+      put: async () => null,
+      get: async () => null,
+      head: async () => null,
+      delete: async () => {},
+      list: async () => ({ objects: [], truncated: false }),
+    };
+    const baseEnv: WorkerEnv = {
+      STATE_DB,
+      OBJECTS,
+      WORKER_VERSION: { id: "00000000-0000-4000-8000-000000000099" },
+      PUBLIC_ORIGIN: ORIGIN,
+      TAKOSERVER_TAKOFORM_V1_CONFIG: JSON.stringify({
+        enableSettlement: false,
+        login: true,
+        publicForms: true,
+      }),
+      TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: KEY,
+    };
+    const entry = createWorkerEntry();
+    const wellKnown = await entry.fetch(new Request(`${ORIGIN}/.well-known/takoform`), baseEnv);
+    expect(wellKnown.status).toBe(200);
+    const forms = await entry.fetch(new Request(`${ORIGIN}/takoform/v1/forms`), baseEnv);
+    expect(forms.status).toBe(200);
+    const signIn = await entry.fetch(new Request(`${ORIGIN}/account/signin`), baseEnv);
+    expect(signIn.status).toBe(200);
+    await entry.scheduled({}, baseEnv);
+
+    // Partial v2 configuration alongside v1 must still fail closed.
+    const partialV2Entry = createWorkerEntry();
+    const rejected = await partialV2Entry.fetch(new Request(`${ORIGIN}/.well-known/takoform`), {
+      ...baseEnv,
+      TAKOSERVER_TAKOFORM_V2_CURSOR_KEY: KEY,
+    });
+    expect(rejected.status).toBe(503);
+  } finally {
+    db.close();
+  }
+});

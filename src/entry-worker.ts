@@ -1098,11 +1098,19 @@ async function composeApp(
             throw new TypeError("v2 Worker entry fresh admission must be a boolean");
           return selected;
         });
-  const v2Config = startupStage("runtime-configuration", () =>
-    parseTakoformV2ApplicationConfig(env),
-  );
   const v1 = startupStage("runtime-configuration", () =>
     parseTakoformV1ApplicationConfig(env.TAKOSERVER_TAKOFORM_V1_CONFIG, env),
+  );
+  const hasV2Configuration =
+    env.TAKOSERVER_TAKOFORM_V2_CONFIG !== undefined ||
+    env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY !== undefined ||
+    composeV2Forms !== undefined ||
+    composeV2ArtifactSource !== undefined ||
+    composeV2FreshAdmission !== undefined ||
+    composeV2WorkerEndpointOrigin !== undefined ||
+    composeV2ContainerHostAcceptance !== undefined;
+  const v2Config = startupStage("runtime-configuration", () =>
+    v1 && !hasV2Configuration ? undefined : parseTakoformV2ApplicationConfig(env),
   );
   const billingConfig = startupStage("runtime-configuration", () =>
     parseBillingConfig(env.TAKOSERVER_BILLING_CONFIG),
@@ -1239,9 +1247,10 @@ async function composeApp(
     }
   }
   if (
-    v2Config.sqliteMigrationSet !== undefined ||
-    v2Config.workerBundle !== undefined ||
-    v2Config.staticAssetBundle !== undefined
+    v2Config !== undefined &&
+    (v2Config.sqliteMigrationSet !== undefined ||
+      v2Config.workerBundle !== undefined ||
+      v2Config.staticAssetBundle !== undefined)
   ) {
     try {
       await requireV2ArtifactProgressSchema(sql);
@@ -1530,7 +1539,7 @@ async function composeApp(
       ...(operatorPaymentsReconcile ? { operatorPaymentsReconcile } : {}),
       ...dataServices,
       publicOrigin: origin,
-      v2: v2Config,
+      ...(v2Config === undefined ? {} : { v2: v2Config }),
       ...v1Ports,
       ...(selectedV2ContainerHostAcceptance !== undefined && hostedBilling === undefined
         ? { clock }
