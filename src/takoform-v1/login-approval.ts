@@ -309,6 +309,13 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
             `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${organizationInput}<button type="submit">Continue</button></form>`,
           );
         }
+        if (actor && organizations.length === 0 && !selectedOrg && signInPath !== undefined) {
+          return page(
+            "Select an organization you own to continue.",
+            '<p>You do not own an organization yet. <a href="/account">Create an organization in your account</a>, then return to this page to approve your device login.</p>',
+            403,
+          );
+        }
         return page("Select an organization you own to continue.", "", 403);
       }
       if (!(await admitCode(sessionBinding))) return page("Too many attempts", "", 429);
