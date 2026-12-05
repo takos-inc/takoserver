@@ -673,11 +673,12 @@ export class TakoformV1CoreEngine {
       name = id(ownGet(body, "name")),
       clientReference = ownGet(body, "clientReference"),
       rawSpec = ownGet(body, "spec");
-    if (
-      !isExactUrl(formUrl) ||
-      !isPlainObject(rawSpec) ||
-      (clientReference !== undefined && !shortText(clientReference))
-    )
+    if (!isExactUrl(formUrl)) {
+      throw invalidRequest({
+        detail: "form must be an exact HTTPS URL matching a Form advertised by GET /forms.",
+      });
+    }
+    if (!isPlainObject(rawSpec) || (clientReference !== undefined && !shortText(clientReference)))
       throw invalidRequest();
     const uid = crypto.randomUUID(),
       operationId = crypto.randomUUID();
@@ -694,7 +695,12 @@ export class TakoformV1CoreEngine {
       await this.require(p, { kind: "resource.create", form: formUrl });
       extensions(ownGet(body, "extensions"));
       const form = this.activeForms.find((f) => f.form === formUrl);
-      if (!form) throw invalidSpec();
+      if (!form) {
+        throw invalidSpec({
+          detail:
+            "The requested form URL is not offered by this Host. Query GET /forms for supported exact Form URLs (including any trailing slash).",
+        });
+      }
       const spec = form.normalizeSpec(rawSpec as JsonObject);
       checkResourceSpecSize(spec);
       await this.inputs(p, form, spec, inputs);

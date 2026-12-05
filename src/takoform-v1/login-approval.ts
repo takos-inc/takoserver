@@ -30,7 +30,8 @@ const headers = {
   "X-Frame-Options": "DENY",
   "Content-Security-Policy":
     "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-  "Referrer-Policy": "no-referrer",
+  // Keeps the exact same-origin Origin on browser form POSTs while stripping Referer cross-origin.
+  "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
 } as const;
 
@@ -238,9 +239,14 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       (fetchSite === "same-site" || fetchSite === "cross-site") &&
       request.headers.get("sec-fetch-mode") === "navigate" &&
       request.headers.get("sec-fetch-dest") === "document";
+    const sameOriginNullOriginFormPost =
+      request.method === "POST" &&
+      (origin === null || origin === "null") &&
+      fetchSite === "same-origin" &&
+      formMedia.test(request.headers.get("content-type") ?? "");
     if (
       (request.headers.get("host") ?? url.host) !== approvalUrl.host ||
-      (origin !== null && origin !== approvalUrl.origin) ||
+      (origin !== null && origin !== approvalUrl.origin && !sameOriginNullOriginFormPost) ||
       (fetchSite !== null &&
         fetchSite !== "same-origin" &&
         fetchSite !== "none" &&
@@ -249,15 +255,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       return page("Forbidden", "", 403);
     if (request.method !== "GET" && request.method !== "POST")
       return new Response(null, { status: 405, headers: { ...headers, Allow: "GET, POST" } });
-    if (
-      request.method === "POST" &&
-      origin !== approvalUrl.origin &&
-      !(
-        origin === null &&
-        fetchSite === "same-origin" &&
-        formMedia.test(request.headers.get("content-type") ?? "")
-      )
-    )
+    if (request.method === "POST" && origin !== approvalUrl.origin && !sameOriginNullOriginFormPost)
       return page("Forbidden", "", 403);
     const browserPrincipal = options.authenticateBrowser
       ? await options.authenticateBrowser(request)

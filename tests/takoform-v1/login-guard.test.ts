@@ -215,3 +215,123 @@ test("approval lookup authenticates first and scopes its durable budget to the b
   expect((await lookup("session-one", "AAAAAAAAAAAA"))?.status).toBe(429);
   expect((await lookup("session-two", challenge.userCode))?.status).toBe(200);
 });
+
+test("approval page sets Referrer-Policy: same-origin and accepts Origin: null only on same-origin form POST", async () => {
+  using db = new Database(":memory:");
+  const { sql, restart } = await fixture(db);
+  const host = restart();
+  const challenge = await host.core.startLogin({ clientName: "Browser Device" });
+  const actor: Actor = {
+    hostPrincipalId: "user:owner",
+    principalId: "owner",
+    scopes: [],
+    kind: "session",
+  };
+  const accounts = {
+    authenticate: async (authorization: string | null) =>
+      authorization === "Bearer session-browser" ? actor : null,
+    requireOwner: async (_actor: Actor, id: string) => {
+      if (id !== "org-owner") throw new Error("not found");
+      return { id, name: "Owner organization", ownerPrincipalId: "owner" };
+    },
+    organizations: async () => [
+      { id: "org-owner", name: "Owner organization", ownerPrincipalId: "owner" },
+    ],
+  } as unknown as NonNullable<Parameters<typeof createTakoformV1LoginApproval>[0]["accounts"]>;
+  const approval = createTakoformV1LoginApproval({
+    baseUrl,
+    cursorKey: new Uint8Array(32).fill(47),
+    sql,
+    store: host.store,
+    core: host.core,
+    clock: () => new Date(windowStart + 59_500),
+    accounts,
+  });
+
+  const getPage = await approval.fetchOrNull(
+    new Request(
+      `${baseUrl}/login/approve?userCode=${challenge.userCode}&organizationId=org-owner`,
+      {
+        headers: {
+          Host: new URL(baseUrl).host,
+          Cookie: "takoserver_session=session-browser",
+        },
+      },
+    ),
+  );
+  expect(getPage?.status).toBe(200);
+  expect(getPage?.headers.get("Referrer-Policy")).toBe("same-origin");
+  const html = (await getPage?.text()) ?? "";
+  const csrf = /name="csrf" value="([^"]+)"/u.exec(html)?.[1];
+  expect(csrf).toBeString();
+
+  const body = new URLSearchParams({
+    userCode: challenge.userCode,
+    organizationId: "org-owner",
+    csrf: csrf ?? "",
+    decision: "approve",
+  }).toString();
+
+  // Origin: "null" with cross-site, same-site, none, or absent Sec-Fetch-Site MUST be rejected (403)
+  for (const extraHeaders of [
+    { Origin: "null", "Sec-Fetch-Site": "cross-site" },
+    { Origin: "null", "Sec-Fetch-Site": "same-site" },
+    { Origin: "null", "Sec-Fetch-Site": "none" },
+    { Origin: "null" },
+  ] as Record<string, string>[]) {
+    const rejected = await approval.fetchOrNull(
+      new Request(`${baseUrl}/login/approve`, {
+        method: "POST",
+        headers: {
+          Host: new URL(baseUrl).host,
+          Cookie: "takoserver_session=session-browser",
+          "Content-Type": "application/x-www-form-urlencoded",
+          ...extraHeaders,
+        },
+        body,
+      }),
+    );
+    expect(rejected?.status).toBe(403);
+    expect(rejected?.headers.get("Referrer-Policy")).toBe("same-origin");
+  }
+
+  // Origin: "null" with JSON content-type MUST still be rejected (403) even when Sec-Fetch-Site is same-origin
+  const rejectedJson = await approval.fetchOrNull(
+    new Request(`${baseUrl}/login/approve`, {
+      method: "POST",
+      headers: {
+        Host: new URL(baseUrl).host,
+        Cookie: "takoserver_session=session-browser",
+        Origin: "null",
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        userCode: challenge.userCode,
+        organizationId: "org-owner",
+        csrf,
+        decision: "approve",
+      }),
+    }),
+  );
+  expect(rejectedJson?.status).toBe(403);
+
+  // Origin: "null" + Sec-Fetch-Site: same-origin + form media + valid CSRF succeeds!
+  const approved = await approval.fetchOrNull(
+    new Request(`${baseUrl}/login/approve`, {
+      method: "POST",
+      headers: {
+        Host: new URL(baseUrl).host,
+        Cookie: "takoserver_session=session-browser",
+        Origin: "null",
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+    }),
+  );
+  expect(approved?.status).toBe(200);
+  expect(approved?.headers.get("Referrer-Policy")).toBe("same-origin");
+  const polled = await host.core.pollLogin(challenge.id, { pollSecret: challenge.pollSecret });
+  expect(polled.status).toBe("approved");
+});

@@ -331,6 +331,180 @@ test("buildApp mounts v1 discovery, protects its routes and retains unrelated ro
   }
 });
 
+test("buildApp boots v1-only loopback HTTP server with v2 omitted and serves discovery, sign-in, and login approval", async () => {
+  using db = migratedDatabase();
+  const sql = createSqliteSql(db);
+  await applyTakoformV1Schema(sql);
+  const clock = () => new Date();
+  const loopbackOrigin = "http://127.0.0.1:41234";
+  const loopbackHost = new URL(loopbackOrigin).host;
+  const identity = {
+    async verify({ assertion }: { assertion: string }) {
+      return {
+        providerSubject: assertion,
+        email: `${assertion}@example.test`,
+        displayName: assertion,
+      };
+    },
+  };
+  const accounts = createAccounts({ sql, identity, clock });
+  const ownerSession = await accounts.signIn({ provider: "google", assertion: "loopback-owner" });
+  const owner = await accounts.authenticate(`Bearer ${ownerSession.sessionToken}`);
+  if (!owner) throw new Error("loopback owner session did not authenticate");
+  await accounts.createOrganization({ actor: owner, name: "Loopback Org" });
+
+  // Omitting BOTH v1 and v2 fails closed.
+  expect(() =>
+    buildApp({
+      sql,
+      clock,
+      objects: createMemoryObjectStore(),
+      identity,
+      settlement: {
+        async verify() {
+          throw new Error("not configured");
+        },
+      },
+      publicOrigin: loopbackOrigin,
+      forms: [],
+      hostForms: [],
+      offerings: [],
+    }),
+  ).toThrow(TypeError);
+
+  // Omitting v2 when v1 is configured boots cleanly on loopback HTTP.
+  const app = buildApp({
+    sql,
+    clock,
+    objects: createMemoryObjectStore(),
+    identity,
+    settlement: {
+      async verify() {
+        throw new Error("not configured");
+      },
+    },
+    billingConfig,
+    publicOrigin: loopbackOrigin,
+    forms: [],
+    hostForms: [],
+    offerings: [],
+    v1: parsedConfig(),
+    v1PricingConfig: pricing,
+    v1SimulateMissingBackends: true,
+  });
+
+  expect(await app.tickTakoformV2()).toBeNull();
+
+  const discovery = await jsonResponse(
+    await app.fetch(
+      new Request(`${loopbackOrigin}/.well-known/takoform`, {
+        headers: { Host: loopbackHost },
+      }),
+    ),
+  );
+  expect(discovery).toMatchObject({
+    status: 200,
+    body: {
+      api: "takoform.com/v1",
+      baseUrl: `${loopbackOrigin}/takoform/v1`,
+      login: true,
+    },
+  });
+
+  // v2 route cleanly falls through to 404 when v2 is omitted.
+  const v2Discovery = await app.fetch(
+    new Request(`${loopbackOrigin}/.well-known/takoform/v2`, {
+      headers: { Host: loopbackHost },
+    }),
+  );
+  expect(v2Discovery.status).toBe(404);
+
+  const signIn = await app.fetch(
+    new Request(`${loopbackOrigin}/account/signin`, {
+      headers: { Host: loopbackHost },
+    }),
+  );
+  expect(signIn.status).toBe(200);
+  expect(signIn.headers.get("Referrer-Policy")).toBe("same-origin");
+
+  // Unauthenticated GET /takoform/v1/login/approve redirects to /account/signin.
+  const unauthApprove = await app.fetch(
+    new Request(`${loopbackOrigin}/takoform/v1/login/approve`, {
+      headers: { Host: loopbackHost },
+    }),
+  );
+  expect(unauthApprove.status).toBe(303);
+  expect(unauthApprove.headers.get("Referrer-Policy")).toBe("same-origin");
+  expect(unauthApprove.headers.get("Location")).toBe(
+    `/account/signin?returnTo=${encodeURIComponent("/takoform/v1/login/approve")}`,
+  );
+
+  // Authenticated GET /takoform/v1/login/approve renders the approval screen.
+  const authApprove = await app.fetch(
+    new Request(`${loopbackOrigin}/takoform/v1/login/approve`, {
+      headers: {
+        Host: loopbackHost,
+        Cookie: `takoserver_session=${ownerSession.sessionToken}`,
+      },
+    }),
+  );
+  expect(authApprove.status).toBe(200);
+  expect(authApprove.headers.get("Referrer-Policy")).toBe("same-origin");
+});
+
+test("POST /resources returns actionable RFC 9457 detail for unadvertised or malformed form URLs without echoing input", async () => {
+  const f = await fixture();
+  try {
+    const missingTrailingSlash = EDGE_FORM_URLS.EdgeKVNamespace.replace(/\/$/u, "");
+    const unadvertised = await jsonResponse(
+      await f.request("/resources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({
+          form: missingTrailingSlash,
+          name: "bad-form-slash",
+          spec: {},
+        }),
+      }),
+    );
+    expect(unadvertised.status).toBe(422);
+    expect(unadvertised.headers.get("Content-Type")).toContain("application/problem+json");
+    expect(unadvertised.body).toMatchObject({
+      type: "https://takoform.com/v1/problems/invalid-spec",
+      status: 422,
+      title: "Invalid content",
+    });
+    expect(typeof unadvertised.body.detail).toBe("string");
+    expect(unadvertised.body.detail).toContain("GET /forms");
+    expect(unadvertised.body.detail).not.toContain(missingTrailingSlash);
+
+    const untrustedMalformed = "not-a-form-url-<script>";
+    const malformed = await jsonResponse(
+      await f.request("/resources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({
+          form: untrustedMalformed,
+          name: "bad-form-syntax",
+          spec: {},
+        }),
+      }),
+    );
+    expect(malformed.status).toBe(400);
+    expect(malformed.headers.get("Content-Type")).toContain("application/problem+json");
+    expect(malformed.body).toMatchObject({
+      type: "https://takoform.com/v1/problems/invalid-request",
+      status: 400,
+      title: "Invalid request",
+    });
+    expect(typeof malformed.body.detail).toBe("string");
+    expect(malformed.body.detail).toContain("GET /forms");
+    expect(malformed.body.detail).not.toContain(untrustedMalformed);
+  } finally {
+    f.db.close();
+  }
+});
+
 test("Direct Login requires a same-origin human confirmation and revokes the issued session", async () => {
   const f = await fixture();
   try {
@@ -407,7 +581,7 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
     expect(form.headers.get("Content-Security-Policy")).toContain("form-action 'self'");
     expect(form.headers.get("X-Frame-Options")).toBe("DENY");
     expect(form.headers.get("Cache-Control")).toBe("no-store");
-    expect(form.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(form.headers.get("Referrer-Policy")).toBe("same-origin");
     const html = await form.text();
     expect(html).toContain("V1 &lt;integration&gt; client");
     expect(html).not.toContain("<integration>");

@@ -1,12 +1,13 @@
-import type { Database } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
   adaptV2BackendToV1,
   admitV1WorkerInvocation,
   applyTakoformV1ArtifactCustodySchema,
+  applyTakoformV1CustodySchema,
   applyTakoformV1Schema,
   applyTakoformV1StatefulSchema,
   applyTakoformV1WorkersSchema,
@@ -56,6 +57,9 @@ import {
   retireV1WorkerInvocation,
   sealV1WorkerVersionConfiguredInputs,
   stageV1WorkerNativeDeletion,
+  TAKOFORM_V1_CUSTODY_SCHEMA_SQL,
+  TAKOFORM_V1_CUSTODY_SCHEMA_STATEMENTS,
+  TAKOFORM_V1_EDGE_KV_CUSTODY_SCHEMA,
   TAKOFORM_V1_STATEFUL_SCHEMA_SQL,
   TAKOFORM_V1_WORKERS_SCHEMA_SQL,
   type TakoformV1NativeBackendOptions,
@@ -73,6 +77,7 @@ import { executeSqliteMigrationStatements } from "../../src/migrate-sqlite.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
 import type { JsonObject, Sql } from "../../src/ports.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
+import { TAKOFORM_V1_ARTIFACT_CUSTODY_SCHEMA } from "../../src/takoform-v2/forms/artifact-custody.ts";
 import { createQueueConsumerForm } from "../../src/takoform-v2/forms/queue-consumer-backend.ts";
 import { WORKER_BUNDLE_BACKEND_ID } from "../../src/takoform-v2/forms/worker-bundle-backend.ts";
 import { MODULE_WORKER_LIFECYCLE_BACKEND_ID } from "../../src/takoform-v2/module-worker-lifecycle-backend.ts";
@@ -284,6 +289,105 @@ test("0002 and 0003 migrations match canonical SQL, stay under 100KB, and apply 
   // Idempotent re-application
   await applyTakoformV1WorkersSchema(sql);
   await applyTakoformV1StatefulSchema(sql);
+  expect(await sql.query("PRAGMA foreign_key_check")).toEqual([]);
+});
+
+test("0004 custody migration matches canonical artifact + EdgeKV DDL, and raw SQL 0001..0100 + v1 0001..0004 create all startup probe tables", async () => {
+  expect(TAKOFORM_V1_CUSTODY_SCHEMA_STATEMENTS).toEqual([
+    ...TAKOFORM_V1_ARTIFACT_CUSTODY_SCHEMA,
+    ...TAKOFORM_V1_EDGE_KV_CUSTODY_SCHEMA,
+  ]);
+  const custodyFile = readFileSync(
+    new URL("../../migrations-takoform-v1/0004_takoform_v1_custody.sql", import.meta.url),
+    "utf8",
+  );
+  expect(custodyFile).toBe(TAKOFORM_V1_CUSTODY_SCHEMA_SQL);
+  expect(Buffer.byteLength(custodyFile, "utf8")).toBeLessThan(100_000);
+
+  // Apply migrations/0001..0100 and migrations-takoform-v1/0001..0004 from raw SQL files ONLY
+  // (ZERO programmatic apply*Schema calls!).
+  using db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys = ON");
+  const coreMigrationsDir = new URL("../../migrations/", import.meta.url);
+  const coreMigrationFiles = readdirSync(coreMigrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+  expect(coreMigrationFiles).toHaveLength(100);
+  expect(coreMigrationFiles[0]).toBe("0001_runtime_storage.sql");
+  expect(coreMigrationFiles[99]).toBe("0100_hosted_on_demand.sql");
+  for (const name of coreMigrationFiles) {
+    executeSqliteMigrationStatements(db, readFileSync(new URL(name, coreMigrationsDir), "utf8"));
+  }
+
+  const v1MigrationsDir = new URL("../../migrations-takoform-v1/", import.meta.url);
+  const v1MigrationFiles = readdirSync(v1MigrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
+  expect(v1MigrationFiles).toEqual([
+    "0001_takoform_v1.sql",
+    "0002_takoform_v1_workers.sql",
+    "0003_takoform_v1_stateful.sql",
+    "0004_takoform_v1_custody.sql",
+  ]);
+  for (const name of v1MigrationFiles) {
+    executeSqliteMigrationStatements(db, readFileSync(new URL(name, v1MigrationsDir), "utf8"));
+  }
+
+  const requiredTables = [
+    "tf_v1_resources",
+    "tf_v1_operations",
+    "tf_v1_idempotency",
+    "tf_v1_allowances",
+    "tf_v1_artifact_owners",
+    "tf_v1_artifact_chunks",
+    "tf_v1_artifact_progress",
+    "tf_v1_edge_kv_native_custody",
+    "tf_v1_worker_native_effects",
+    "tf_v1_worker_native_deletions",
+    "tf_v1_worker_version_configured_inputs",
+    "tf_v1_worker_invocations",
+    "tf_v1_worker_cron_matches",
+    "tf_v1_custom_domains",
+    "tf_v1_queue_clock_cursors",
+    "tf_v1_actor_namespace_custody",
+    "tf_v1_workflow_custody",
+  ].sort();
+
+  const existingTables = (
+    db
+      .query(
+        `SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN (${requiredTables.map(() => "?").join(", ")}) ORDER BY name`,
+      )
+      .all(...requiredTables) as { name: string }[]
+  ).map((row) => row.name);
+  expect(existingTables).toEqual(requiredTables);
+
+  const custodyTriggers = (
+    db
+      .query(
+        `SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'tf_v1_artifact_%' ORDER BY name`,
+      )
+      .all() as { name: string }[]
+  ).map((row) => row.name);
+  expect(custodyTriggers).toHaveLength(9);
+
+  const edgeKvIndexes = (
+    db
+      .query(
+        `SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'tf_v1_edge_kv_native_custody' AND name LIKE 'tf_v1_edge_kv_%' ORDER BY name`,
+      )
+      .all() as { name: string }[]
+  ).map((row) => row.name);
+  expect(edgeKvIndexes).toEqual([
+    "tf_v1_edge_kv_native_id",
+    "tf_v1_edge_kv_one_create",
+    "tf_v1_edge_kv_planned_title",
+    "tf_v1_edge_kv_resource_action",
+  ]);
+
+  // Idempotent re-application via programmatic helper after raw SQL migration
+  const sql = createSqliteSql(db);
+  await applyTakoformV1CustodySchema(sql);
   expect(await sql.query("PRAGMA foreign_key_check")).toEqual([]);
 });
 

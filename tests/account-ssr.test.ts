@@ -83,7 +83,7 @@ function assertStrictSsrHeaders(response: Response, expectedCsp = EXPECTED_CSP):
   expect(response.headers.get("cache-control")).toBe("no-store");
   expect(response.headers.get("x-frame-options")).toBe("DENY");
   expect(response.headers.get("content-security-policy")).toBe(expectedCsp);
-  expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(response.headers.get("referrer-policy")).toBe("same-origin");
   expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   expect(response.headers.get("access-control-allow-origin")).toBeNull();
   expect(response.headers.get("access-control-allow-credentials")).toBeNull();
@@ -2203,6 +2203,148 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
           )
         ).status,
       ).toBe(303);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("Referrer-Policy is same-origin and POST accepts Origin: null only when Sec-Fetch-Site is same-origin", async () => {
+    const f = await createOperatorFixture();
+    try {
+      const signInGet = await f.app.fetch(
+        new Request(`${ORIGIN}/account/signin`, {
+          headers: { host: HOST, "sec-fetch-site": "none" },
+        }),
+      );
+      expect(signInGet.status).toBe(200);
+      assertStrictSsrHeaders(signInGet);
+      const signInHtml = await signInGet.text();
+      const csrfCookie = extractSetCookiePair(signInGet, "__Host-takoserver_signin_csrf");
+      const signInCsrf = extractFormInput(signInHtml, "/account/signin", "csrf");
+      const assertion = await f.signAssertion("null-origin-user");
+      const signInBody = new URLSearchParams({
+        provider: "google",
+        assertion,
+        returnTo: "/account",
+        csrf: signInCsrf,
+      }).toString();
+
+      // Origin: "null" with cross-site, same-site, none, or absent Sec-Fetch-Site MUST be rejected (403)
+      for (const badHeaders of [
+        { origin: "null", "sec-fetch-site": "cross-site" },
+        { origin: "null", "sec-fetch-site": "same-site" },
+        { origin: "null", "sec-fetch-site": "none" },
+        { origin: "null" },
+      ] as Record<string, string>[]) {
+        const rejected = await f.app.fetch(
+          new Request(`${ORIGIN}/account/signin`, {
+            method: "POST",
+            headers: {
+              host: HOST,
+              cookie: csrfCookie,
+              "content-type": "application/x-www-form-urlencoded",
+              ...badHeaders,
+            },
+            body: signInBody,
+          }),
+        );
+        expect(rejected.status).toBe(403);
+        assertStrictSsrHeaders(rejected);
+      }
+
+      // Origin: "null" with non-form content-type MUST still be rejected (403) even with same-origin
+      const nonFormNullOrigin = await f.app.fetch(
+        new Request(`${ORIGIN}/account/signin`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            cookie: csrfCookie,
+            origin: "null",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ csrf: signInCsrf }),
+        }),
+      );
+      expect(nonFormNullOrigin.status).toBe(403);
+
+      // Origin: "null" + Sec-Fetch-Site: same-origin + form media + valid CSRF succeeds!
+      const signInPost = await f.app.fetch(
+        new Request(`${ORIGIN}/account/signin`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            cookie: csrfCookie,
+            origin: "null",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: signInBody,
+        }),
+      );
+      expect(signInPost.status).toBe(303);
+      assertStrictSsrHeaders(signInPost);
+      const sessionCookie = extractSetCookiePair(signInPost, "takoserver_session");
+
+      // GET with Origin: "null" stays rejected (read guard does not accept literal "null")
+      const getNullOrigin = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, {
+          headers: {
+            host: HOST,
+            cookie: sessionCookie,
+            origin: "null",
+            "sec-fetch-site": "same-origin",
+          },
+        }),
+      );
+      expect(getNullOrigin.status).toBe(403);
+
+      // Authenticated POST (/account/organizations) also accepts Origin: "null" + Sec-Fetch-Site: same-origin
+      const accountGet = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: sessionCookie } }),
+      );
+      expect(accountGet.status).toBe(200);
+      assertStrictSsrHeaders(accountGet, EXPECTED_ACCOUNT_BILLING_CSP);
+      const createOrgCsrf = extractFormInput(
+        await accountGet.text(),
+        "/account/organizations",
+        "csrf",
+      );
+
+      for (const badHeaders of [
+        { origin: "null", "sec-fetch-site": "cross-site" },
+        { origin: "null" },
+      ] as Record<string, string>[]) {
+        const rejectedOrg = await f.app.fetch(
+          new Request(`${ORIGIN}/account/organizations`, {
+            method: "POST",
+            headers: {
+              host: HOST,
+              cookie: sessionCookie,
+              "content-type": "application/x-www-form-urlencoded",
+              ...badHeaders,
+            },
+            body: new URLSearchParams({ name: "Blocked Org", csrf: createOrgCsrf }).toString(),
+          }),
+        );
+        expect(rejectedOrg.status).toBe(403);
+      }
+
+      const createdOrg = await f.app.fetch(
+        new Request(`${ORIGIN}/account/organizations`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            cookie: sessionCookie,
+            origin: "null",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({ name: "Null Origin Org", csrf: createOrgCsrf }).toString(),
+        }),
+      );
+      expect(createdOrg.status).toBe(303);
+      assertStrictSsrHeaders(createdOrg);
     } finally {
       f.db.close();
     }

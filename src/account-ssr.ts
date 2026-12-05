@@ -86,7 +86,8 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   "X-Frame-Options": "DENY",
   "Content-Security-Policy": STRICT_CSP,
-  "Referrer-Policy": "no-referrer",
+  // Keeps the exact same-origin Origin on browser form POSTs while stripping Referer cross-origin.
+  "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
 };
 
@@ -575,12 +576,15 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   }
 
   function passesSameOriginPostGuard(request: Request, url: URL): boolean {
-    if (!passesSameOriginReadGuard(request, url)) return false;
+    if (url.origin !== publicOrigin) return false;
+    if ((request.headers.get("host") ?? url.host) !== publicUrl.host) return false;
     const origin = request.headers.get("origin");
     const fetchSite = request.headers.get("sec-fetch-site");
-    if (origin === publicOrigin) return true;
+    if (origin === publicOrigin) {
+      return fetchSite === null || fetchSite === "same-origin" || fetchSite === "none";
+    }
     if (
-      origin === null &&
+      (origin === null || origin === "null") &&
       fetchSite === "same-origin" &&
       FORM_MEDIA.test(request.headers.get("content-type") ?? "")
     ) {

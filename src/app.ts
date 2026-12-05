@@ -219,8 +219,8 @@ export interface AppPorts extends RetainedHostPorts {
   readonly v1PricingConfig?: TakoformV1HostOptions["pricingConfig"];
   readonly v1SimulateMissingBackends?: true;
   readonly v1EnsureOperationAlarm?: TakoformV1HostOptions["ensureOperationAlarm"];
-  /** Required, explicit v2 wire identity and supported Form composition. */
-  readonly v2: V2ApplicationConfig;
+  /** Explicit v2 wire identity and supported Form composition; optional when `v1` is configured. */
+  readonly v2?: V2ApplicationConfig;
   /** Code-selected complete and retained-only v2 backends on one Host authority. */
   readonly v2FormFactory?: V2OperatorFormFactory;
   /** Code-selected full and retained-only maps; exclusive with v2FormFactory. */
@@ -507,6 +507,21 @@ export function buildApp(ports: AppPorts): App {
       "runtime input authority origin does not match this deployment's public origin",
     );
   }
+  if (ports.v2 === undefined && ports.v1 === undefined) {
+    throw new TypeError("buildApp requires either v2 or v1 configuration");
+  }
+  if (
+    ports.v2 === undefined &&
+    (ports.v2FormFactory !== undefined ||
+      ports.v2FormSelectionFactory !== undefined ||
+      ports.v2WorkerEndpointOrigin !== undefined ||
+      ports.v2ContainerHostAcceptance !== undefined ||
+      ports.v2AllowFreshCreateAndUpdate !== undefined ||
+      ports.v2ArtifactSourceFactory !== undefined ||
+      ports.v2PrivateInputCustody !== undefined)
+  ) {
+    throw new TypeError("v2 composition options require v2 configuration");
+  }
   const clock = ports.clock ?? (() => new Date());
   const selectedWorkerEndpointOrigin = ports.v2WorkerEndpointOrigin;
   const workerEndpointOriginConstruction =
@@ -650,33 +665,40 @@ export function buildApp(ports: AppPorts): App {
       apiKeyAdministration,
     });
   const v2AllowFreshCreateAndUpdate = ports.v2AllowFreshCreateAndUpdate;
-  const v2ApplicationOptions = {
-    sql: workerEndpointOriginConstruction?.sql ?? ports.sql,
-    objects: ports.objects,
-    accounts,
-    publicOrigin: ports.publicOrigin,
-    ...(ports.consoleOrigin === undefined ? {} : { consoleOrigin: ports.consoleOrigin }),
-    config: ports.v2,
-    clock,
-    ...(v2AllowFreshCreateAndUpdate === undefined
-      ? {}
-      : { allowFreshCreateAndUpdate: v2AllowFreshCreateAndUpdate }),
-    ...(ports.v2FormFactory === undefined ? {} : { formFactory: ports.v2FormFactory }),
-    ...(ports.v2FormSelectionFactory === undefined
-      ? {}
-      : { formSelectionFactory: ports.v2FormSelectionFactory }),
-    ...(ports.v2ArtifactSourceFactory === undefined
-      ? {}
-      : { artifactSourceFactory: ports.v2ArtifactSourceFactory }),
-    ...(ports.v2PrivateInputCustody === undefined
-      ? {}
-      : { privateInputCustody: ports.v2PrivateInputCustody }),
-  };
-  const v2HostAcceptance = composeV2HostAcceptances(
-    captureContainerHostAcceptance(ports.v2ContainerHostAcceptance, ports.sql),
-    workerEndpointOriginConstruction?.acceptance,
-  );
-  const takoformV2Host = createTakoformV2Application(v2ApplicationOptions, v2HostAcceptance);
+  const takoformV2Host =
+    ports.v2 === undefined
+      ? {
+          fetch: async () => null,
+          runNext: async () => null,
+        }
+      : createTakoformV2Application(
+          {
+            sql: workerEndpointOriginConstruction?.sql ?? ports.sql,
+            objects: ports.objects,
+            accounts,
+            publicOrigin: ports.publicOrigin,
+            ...(ports.consoleOrigin === undefined ? {} : { consoleOrigin: ports.consoleOrigin }),
+            config: ports.v2,
+            clock,
+            ...(v2AllowFreshCreateAndUpdate === undefined
+              ? {}
+              : { allowFreshCreateAndUpdate: v2AllowFreshCreateAndUpdate }),
+            ...(ports.v2FormFactory === undefined ? {} : { formFactory: ports.v2FormFactory }),
+            ...(ports.v2FormSelectionFactory === undefined
+              ? {}
+              : { formSelectionFactory: ports.v2FormSelectionFactory }),
+            ...(ports.v2ArtifactSourceFactory === undefined
+              ? {}
+              : { artifactSourceFactory: ports.v2ArtifactSourceFactory }),
+            ...(ports.v2PrivateInputCustody === undefined
+              ? {}
+              : { privateInputCustody: ports.v2PrivateInputCustody }),
+          },
+          composeV2HostAcceptances(
+            captureContainerHostAcceptance(ports.v2ContainerHostAcceptance, ports.sql),
+            workerEndpointOriginConstruction?.acceptance,
+          ),
+        );
   const integrationE2eCredentialRoute = integrationE2eCredentialAuthority
     ? createIntegrationE2eCredentialAuthority({
         configuration: integrationE2eCredentialAuthority,
@@ -1221,9 +1243,13 @@ export function buildApp(ports: AppPorts): App {
       ? ports.hostedBilling.billingPortal
       : undefined
     : ports.billingPortal;
+  const accountSsrSigningKey = ports.v1?.cursorKey ?? ports.v2?.cursorSigningKey;
+  if (!accountSsrSigningKey) {
+    throw new TypeError("buildApp requires either v2 or v1 configuration");
+  }
   const accountSsr = createAccountSsr({
     publicOrigin: ports.publicOrigin,
-    signingKey: ports.v1?.cursorKey ?? ports.v2.cursorSigningKey,
+    signingKey: accountSsrSigningKey,
     sql: ports.sql,
     accounts,
     identityProviders: ports.identityProviders ?? [],
