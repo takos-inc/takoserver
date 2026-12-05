@@ -19,6 +19,7 @@ import {
   isValidStripeCustomerId,
   StripeSettlementError,
   validateBillingPortalSessionUrl,
+  validateStripeCheckoutSessionUrl,
 } from "./stripe-settlement.ts";
 
 export interface TakoformV1LoginSessionView {
@@ -49,6 +50,9 @@ export interface TakoformV1AccountSessions {
     principal: TakoformV1LoginSessionPrincipal,
     sessionId: string,
   ): Promise<{ readonly revoked: true }>;
+  revokeAllLoginSessions(
+    principal: TakoformV1LoginSessionPrincipal,
+  ): Promise<{ readonly revokedCount: number }>;
 }
 
 export interface CreateAccountSsrOptions {
@@ -73,11 +77,15 @@ export interface AccountSsrHandler {
   fetchOrNull(request: Request): Promise<Response | null>;
 }
 
+const STRICT_CSP =
+  "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const ACCOUNT_BILLING_CSP =
+  "default-src 'none'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
+
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy":
-    "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  "Content-Security-Policy": STRICT_CSP,
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
 };
@@ -88,23 +96,22 @@ const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,240}$/u;
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_ORIGIN = "https://accounts.google.com";
-const STRIPE_CHECKOUT_ORIGIN = "https://checkout.stripe.com";
 
 const SESSION_COOKIE = "takoserver_session";
 const SHARED_SESSION_COOKIE = "__Host-takoserver_shared_session";
-const SIGNIN_CSRF_COOKIE = "takoserver_signin_csrf";
-const TAKOS_ID_OIDC_COOKIE = "takoserver_oidc_takos_id";
-const GOOGLE_OIDC_COOKIE = "takoserver_oidc_google";
+const SIGNIN_CSRF_COOKIE_BASE = "takoserver_signin_csrf";
+const TAKOS_ID_OIDC_COOKIE_BASE = "takoserver_oidc_takos_id";
+const GOOGLE_OIDC_COOKIE_BASE = "takoserver_oidc_google";
 
 const PREAUTH_TTL_MS = 15 * 60 * 1000;
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_REVOKE_ALL_PAGES = 50;
 
 const NOTICES: Readonly<Record<string, string>> = {
   org_created: "Organization created.",
   session_revoked: "Login session revoked.",
   sessions_revoked: "All active login sessions revoked.",
   api_key_revoked: "API key revoked.",
+  checkout_credited: "Payment verified and credited to your organization wallet.",
 };
 
 const OPERATOR_PROVIDER_IDS: readonly IdentityProvider[] = ["google", "github", "takos-id"];
@@ -171,8 +178,10 @@ function htmlResponse(
   body: string,
   status = 200,
   extraCookies: readonly string[] = [],
+  csp?: string,
 ): Response {
   const headers = new Headers(SECURITY_HEADERS);
+  if (csp !== undefined) headers.set("Content-Security-Policy", csp);
   headers.set("Content-Type", "text/html; charset=utf-8");
   for (const cookie of extraCookies) headers.append("Set-Cookie", cookie);
   return new Response(
@@ -195,20 +204,32 @@ function methodNotAllowed(allow: string): Response {
 }
 
 function hasCookie(request: Request, name: string): boolean {
-  return (request.headers.get("cookie") ?? "")
-    .split(";")
-    .some((part) => part.trim().split("=", 1)[0] === name);
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    const key = eq >= 0 ? trimmed.slice(0, eq) : trimmed;
+    if (key === name) return true;
+  }
+  return false;
 }
 
 function cookieValue(request: Request, name: string): string | null {
+  let found: string | null = null;
+  let count = 0;
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
-    const [key, ...rest] = part.trim().split("=");
-    if (key === name) {
-      const value = rest.join("=");
-      return value.length > 0 ? value : null;
-    }
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq);
+    if (key !== name) continue;
+    count += 1;
+    if (count > 1) return null;
+    const value = trimmed.slice(eq + 1);
+    found = value.length > 0 ? value : null;
   }
-  return null;
+  return found;
 }
 
 function sessionCookieHeader(token: string, secure: boolean): string {
@@ -335,10 +356,7 @@ function parseExactPositiveInt(value: string): number | null {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-async function parseFormBody(
-  request: Request,
-  allowedFields: ReadonlySet<string>,
-): Promise<URLSearchParams | null> {
+async function parseFormBodyRaw(request: Request): Promise<URLSearchParams | null> {
   const contentType = request.headers.get("content-type") ?? "";
   if (!FORM_MEDIA.test(contentType)) return null;
   const declared = request.headers.get("content-length");
@@ -353,11 +371,28 @@ async function parseFormBody(
   } catch {
     return null;
   }
-  const params = new URLSearchParams(text);
+  return new URLSearchParams(text);
+}
+
+async function parseFormBody(
+  request: Request,
+  allowedFields: ReadonlySet<string>,
+): Promise<URLSearchParams | null> {
+  const params = await parseFormBodyRaw(request);
+  if (!params) return null;
   for (const key of params.keys()) {
     if (!allowedFields.has(key) || params.getAll(key).length !== 1) return null;
   }
   return params;
+}
+
+function uniqueParam(
+  params: URLSearchParams,
+  name: string,
+): { readonly ok: true; readonly value: string | null } | { readonly ok: false } {
+  const values = params.getAll(name);
+  if (values.length > 1) return { ok: false };
+  return { ok: true, value: values[0] ?? null };
 }
 
 function formField(params: URLSearchParams, name: string): string | null {
@@ -414,16 +449,6 @@ async function readStripeCustomerId(sql: Sql, organizationId: string): Promise<s
   return isValidStripeCustomerId(customerId) ? customerId : null;
 }
 
-function validateStripeCheckoutUrl(url: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return false;
-  }
-  return parsed.origin === STRIPE_CHECKOUT_ORIGIN && !parsed.username && !parsed.password;
-}
-
 function isNotFoundProblem(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -438,6 +463,16 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   const publicUrl = new URL(options.publicOrigin);
   const publicOrigin = publicUrl.origin;
   const secureCookies = publicUrl.protocol === "https:";
+  const signinCsrfCookie = secureCookies
+    ? `__Host-${SIGNIN_CSRF_COOKIE_BASE}`
+    : SIGNIN_CSRF_COOKIE_BASE;
+  const takosIdOidcCookie = secureCookies
+    ? `__Host-${TAKOS_ID_OIDC_COOKIE_BASE}`
+    : TAKOS_ID_OIDC_COOKIE_BASE;
+  const googleOidcCookie = secureCookies
+    ? `__Host-${GOOGLE_OIDC_COOKIE_BASE}`
+    : GOOGLE_OIDC_COOKIE_BASE;
+  const transientCookiePath = "/";
   if (options.signingKey.byteLength < 32) {
     throw new TypeError("Account SSR requires a signing key of at least 32 bytes");
   }
@@ -520,11 +555,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return { actor, sessionToken: token, sessionBinding };
   }
 
-  function passesSameOriginReadGuard(
-    request: Request,
-    url: URL,
-    allowStripeReturnNavigation = false,
-  ): boolean {
+  function passesSameOriginReadGuard(request: Request, url: URL): boolean {
     if (url.origin !== publicOrigin) return false;
     if ((request.headers.get("host") ?? url.host) !== publicUrl.host) return false;
     const origin = request.headers.get("origin");
@@ -532,13 +563,11 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const fetchSite = request.headers.get("sec-fetch-site");
     if (fetchSite === null || fetchSite === "same-origin" || fetchSite === "none") return true;
     if (
-      allowStripeReturnNavigation &&
       request.method === "GET" &&
       origin === null &&
-      fetchSite === "cross-site" &&
+      (fetchSite === "same-site" || fetchSite === "cross-site") &&
       request.headers.get("sec-fetch-mode") === "navigate" &&
-      request.headers.get("sec-fetch-dest") === "document" &&
-      url.searchParams.has("checkout")
+      request.headers.get("sec-fetch-dest") === "document"
     ) {
       return true;
     }
@@ -592,8 +621,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       exp,
     });
     const csrf = await hmacHex("takoserver:account-ssr:preauth-form:v1", [nonce, String(exp)]);
-    const cookie = transientCookieHeader(SIGNIN_CSRF_COOKIE, sealedCookie, {
-      path: "/account/signin",
+    const cookie = transientCookieHeader(signinCsrfCookie, sealedCookie, {
+      path: transientCookiePath,
       maxAgeSeconds: Math.floor(PREAUTH_TTL_MS / 1000),
       secure: secureCookies,
       sameSite: "Lax",
@@ -660,7 +689,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   }
 
   async function handleAccountGet(request: Request, url: URL): Promise<Response> {
-    if (!passesSameOriginReadGuard(request, url, true)) {
+    if (!passesSameOriginReadGuard(request, url)) {
       return htmlResponse("Forbidden", "<p>Request origin is not permitted.</p>", 403);
     }
     const session = await authenticateBrowserSession(request);
@@ -694,52 +723,26 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       if (noticeMessage) banners.push(noticeMessage);
     }
 
+    let checkoutConfirmationHtml = "";
     const checkoutParam = url.searchParams.get("checkout");
     if (checkoutParam === "cancelled") {
       banners.push("Checkout was cancelled. No charge was made.");
     } else if (checkoutParam !== null && CHECKOUT_SESSION_ID.test(checkoutParam)) {
       if (selectedOrg && options.settlement && !(options.hostedBilling && !options.creditFunding)) {
-        const candidates =
-          requestedOrgId !== null && requestedOrgId !== ""
-            ? [selectedOrg]
-            : [selectedOrg, ...ownedOrgs.filter((org) => org.id !== selectedOrg?.id)];
-        let creditedOrg: Organization | null = null;
-        let creditedMinor = 0;
-        for (const candidate of candidates) {
-          try {
-            const settled = await options.settlement.verify({
-              organizationId: candidate.id,
-              settlementProof: checkoutParam,
-            });
-            if (options.creditFunding) {
-              await options.creditFunding({ ...settled, organizationId: candidate.id });
-            } else {
-              await options.ledger.fund({
-                organizationId: candidate.id,
-                fundingRef: settled.fundingRef,
-                amountMicros: minorToMicros(settled.amountMinor),
-                kind: "purchased",
-                consumptionClass: "purchased",
-              });
-            }
-            creditedOrg = candidate;
-            creditedMinor = settled.amountMinor;
-            break;
-          } catch (error) {
-            if (error instanceof StripeSettlementError && error.code === "wrong_organization") {
-              continue;
-            }
-            break;
-          }
-        }
-        if (creditedOrg) {
-          selectedOrg = creditedOrg;
-          banners.push(
-            `Payment verified: ${formatUsdMinor(creditedMinor)} USD credited to ${creditedOrg.name}.`,
-          );
-        } else {
-          banners.push("Payment could not be verified yet. Refresh after Stripe completes.");
-        }
+        const verifyCsrf = await csrfFor(
+          session.sessionBinding,
+          "billing.checkout.verify",
+          selectedOrg.id,
+        );
+        checkoutConfirmationHtml =
+          `<section aria-label="Verify Stripe Checkout payment"><h2>Verify Checkout Payment</h2>` +
+          `<p>Confirm payment for Checkout session <code>${escapeHtml(checkoutParam)}</code> on organization <strong>${escapeHtml(selectedOrg.name)}</strong> (<code>${escapeHtml(selectedOrg.id)}</code>).</p>` +
+          `<form method="post" action="/account/billing/checkout/verify">` +
+          `<input type="hidden" name="organizationId" value="${escapeHtml(selectedOrg.id)}">` +
+          `<input type="hidden" name="checkoutSessionId" value="${escapeHtml(checkoutParam)}">` +
+          `<input type="hidden" name="csrf" value="${escapeHtml(verifyCsrf)}">` +
+          `<button type="submit">Confirm and credit payment</button>` +
+          `</form></section>`;
       } else {
         banners.push("Payment verification is unavailable for this account.");
       }
@@ -751,6 +754,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const sections: string[] = [];
     for (const banner of banners) {
       sections.push(`<p role="status"><strong>${escapeHtml(banner)}</strong></p>`);
+    }
+    if (checkoutConfirmationHtml) {
+      sections.push(checkoutConfirmationHtml);
     }
 
     sections.push(
@@ -793,10 +799,12 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           `(Settled: ${escapeHtml(formatUsdMicros(wallet.settledMicros))}, Held: ${escapeHtml(formatUsdMicros(wallet.heldMicros))})</p>`,
       ];
 
-      const checkoutAvailable =
-        options.checkout !== undefined &&
-        !(options.hostedBilling && !options.checkout.referenceRequired);
-      if (checkoutAvailable && options.checkout) {
+      const checkoutAvailable = !options.hostedBilling && options.checkout !== undefined;
+      if (options.hostedBilling) {
+        billingParts.push(
+          `<p>Wallet top-ups in Hosted billing mode use the Hosted billing continuation flow.</p>`,
+        );
+      } else if (checkoutAvailable && options.checkout) {
         const checkoutCsrf = await csrfFor(session.sessionBinding, "billing.checkout", orgId);
         const minLabel = formatUsdMinor(options.checkout.bounds.minimumMinor);
         const maxLabel = formatUsdMinor(options.checkout.bounds.maximumMinor);
@@ -841,9 +849,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           label: selectedOrg.name,
           sessionId: `account-ssr:${session.sessionBinding}`,
         };
-        const page = await options.takoformV1Sessions.listLoginSessions(v1Principal, {
-          limit: 100,
-        });
+        const page = await options.takoformV1Sessions.listLoginSessions(v1Principal);
         const revokeOneCsrf = await csrfFor(session.sessionBinding, "sessions.revoke", orgId);
         const revokeAllCsrf = await csrfFor(session.sessionBinding, "sessions.revoke-all", orgId);
         if (page.items.length === 0) {
@@ -922,7 +928,16 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       }
     }
 
-    return htmlResponse("Account", sections.join(""));
+    const billingRedirectsEnabled =
+      (!options.hostedBilling && options.checkout !== undefined) ||
+      options.billingPortal !== undefined;
+    return htmlResponse(
+      "Account",
+      sections.join(""),
+      200,
+      [],
+      billingRedirectsEnabled ? ACCOUNT_BILLING_CSP : STRICT_CSP,
+    );
   }
 
   async function handleSignInGet(request: Request, url: URL): Promise<Response> {
@@ -953,7 +968,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
 
     const preAuth = await unsealCookiePayload<{ readonly n?: unknown; readonly exp?: unknown }>(
       "takoserver:account-ssr:preauth-cookie:v1",
-      cookieValue(request, SIGNIN_CSRF_COOKIE),
+      cookieValue(request, signinCsrfCookie),
     );
     if (
       !preAuth ||
@@ -995,8 +1010,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       });
       const cookies = [
         sessionCookieHeader(sessionToken, secureCookies),
-        transientCookieHeader(SIGNIN_CSRF_COOKIE, "", {
-          path: "/account/signin",
+        transientCookieHeader(signinCsrfCookie, "", {
+          path: transientCookiePath,
           maxAgeSeconds: 0,
           secure: secureCookies,
           sameSite: "Lax",
@@ -1130,22 +1145,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       label: org.name,
       sessionId: `account-ssr:${session.sessionBinding}`,
     };
-    let cursor: string | undefined;
-    for (let pageIndex = 0; pageIndex < MAX_REVOKE_ALL_PAGES; pageIndex++) {
-      const page = await options.takoformV1Sessions.listLoginSessions(v1Principal, {
-        limit: 100,
-        ...(cursor !== undefined ? { cursor } : {}),
-      });
-      for (const item of page.items) {
-        try {
-          await options.takoformV1Sessions.revokeLoginSession(v1Principal, item.id);
-        } catch (error) {
-          if (!isNotFoundProblem(error)) throw error;
-        }
-      }
-      if (!page.nextCursor) break;
-      cursor = page.nextCursor;
-    }
+    await options.takoformV1Sessions.revokeAllLoginSessions(v1Principal);
     return redirectResponse(`/account?org=${encodeURIComponent(org.id)}&notice=sessions_revoked`);
   }
 
@@ -1190,7 +1190,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
     const session = await authenticateBrowserSession(request);
     if (!session) return htmlResponse("Sign in required", "<p>Sign in to continue.</p>", 401);
-    if (!options.checkout || (options.hostedBilling && !options.checkout.referenceRequired)) {
+    if (options.hostedBilling) {
+      return htmlResponse(
+        "Forbidden",
+        "<p>Direct top-up checkout is disabled in Hosted billing mode. Use the Hosted billing continuation flow.</p>",
+        403,
+      );
+    }
+    if (!options.checkout) {
       return htmlResponse("Not found", "<p>Stripe Checkout is not configured.</p>", 404);
     }
     const params = await parseFormBody(
@@ -1232,10 +1239,94 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       amountMinor,
       ...(options.checkout.referenceRequired ? { reference: `topup_${randomHex(16)}` } : {}),
     });
-    if (!validateStripeCheckoutUrl(started.url)) {
+    let safeCheckoutUrl: string;
+    try {
+      safeCheckoutUrl = validateStripeCheckoutSessionUrl(started.url);
+    } catch {
       return htmlResponse("Billing unavailable", "<p>Invalid checkout destination.</p>", 503);
     }
-    return redirectResponse(started.url);
+    return redirectResponse(safeCheckoutUrl);
+  }
+
+  async function handleBillingCheckoutVerifyPost(request: Request, url: URL): Promise<Response> {
+    if (!passesSameOriginPostGuard(request, url)) {
+      return htmlResponse("Forbidden", "<p>Cross-origin form submission is forbidden.</p>", 403);
+    }
+    const session = await authenticateBrowserSession(request);
+    if (!session) return htmlResponse("Sign in required", "<p>Sign in to continue.</p>", 401);
+    if (!options.settlement || (options.hostedBilling && !options.creditFunding)) {
+      return htmlResponse("Not found", "<p>Payment verification is not configured.</p>", 404);
+    }
+    const params = await parseFormBody(
+      request,
+      new Set(["organizationId", "checkoutSessionId", "csrf"]),
+    );
+    if (!params) return htmlResponse("Invalid request", "<p>Malformed form submission.</p>", 400);
+    const organizationId = formField(params, "organizationId") ?? "";
+    const checkoutSessionId = formField(params, "checkoutSessionId") ?? "";
+    const csrf = formField(params, "csrf");
+    if (!organizationId || !CHECKOUT_SESSION_ID.test(checkoutSessionId)) {
+      return htmlResponse(
+        "Invalid request",
+        "<p>Provide a valid organization ID and Checkout session ID.</p>",
+        400,
+      );
+    }
+    const expected = await csrfFor(
+      session.sessionBinding,
+      "billing.checkout.verify",
+      organizationId,
+    );
+    if (!csrf || !timingSafeEqualString(csrf, expected)) {
+      return htmlResponse("Forbidden", "<p>Invalid CSRF token.</p>", 403);
+    }
+    const org = await requireOwnedOrganization(session.actor, organizationId);
+    if (!org) return htmlResponse("Forbidden", "<p>Organization access denied.</p>", 403);
+    try {
+      const settled = await options.settlement.verify({
+        organizationId: org.id,
+        settlementProof: checkoutSessionId,
+      });
+      if (options.creditFunding) {
+        await options.creditFunding({ ...settled, organizationId: org.id });
+      } else {
+        await options.ledger.fund({
+          organizationId: org.id,
+          fundingRef: settled.fundingRef,
+          amountMicros: minorToMicros(settled.amountMinor),
+          kind: "purchased",
+          consumptionClass: "purchased",
+        });
+      }
+    } catch (error) {
+      if (error instanceof StripeSettlementError) {
+        if (error.code === "wrong_organization") {
+          return htmlResponse(
+            "Forbidden",
+            "<p>Checkout session does not belong to this organization.</p>",
+            403,
+          );
+        }
+        if (
+          error.code === "unavailable" ||
+          error.code === "wrong_mode" ||
+          error.code === "invalid_configuration"
+        ) {
+          return htmlResponse(
+            "Billing unavailable",
+            "<p>Payment verification is temporarily unavailable.</p>",
+            503,
+          );
+        }
+        return htmlResponse(
+          "Payment not verified",
+          "<p>Payment could not be verified yet. Refresh after Stripe completes.</p>",
+          409,
+        );
+      }
+      throw error;
+    }
+    return redirectResponse(`/account?org=${encodeURIComponent(org.id)}&notice=checkout_credited`);
   }
 
   async function handleBillingPortalPost(request: Request, url: URL): Promise<Response> {
@@ -1268,12 +1359,29 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         404,
       );
     }
-    const portal = await options.billingPortal.createSession({
-      customerId,
-      returnUrl: `${publicOrigin}/account?org=${encodeURIComponent(org.id)}`,
-    });
-    const safeUrl = validateBillingPortalSessionUrl(portal.url);
-    return redirectResponse(safeUrl);
+    try {
+      const portal = await options.billingPortal.createSession({
+        sql: options.sql,
+        organizationId: org.id,
+        customerId,
+        returnUrl: `${publicOrigin}/account?org=${encodeURIComponent(org.id)}`,
+      });
+      const safeUrl = validateBillingPortalSessionUrl(portal.url);
+      return redirectResponse(safeUrl);
+    } catch (error) {
+      if (error instanceof StripeSettlementError && error.code === "wrong_organization") {
+        return htmlResponse(
+          "Forbidden",
+          "<p>Stripe billing customer binding could not be verified for this organization.</p>",
+          403,
+        );
+      }
+      return htmlResponse(
+        "Billing unavailable",
+        "<p>Stripe Billing Portal is temporarily unavailable.</p>",
+        503,
+      );
+    }
   }
 
   async function handleTakosIdLoginGet(request: Request, url: URL): Promise<Response> {
@@ -1295,8 +1403,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       returnTo,
       exp,
     });
-    const cookie = transientCookieHeader(TAKOS_ID_OIDC_COOKIE, sealed, {
-      path: "/auth/takos-id/callback",
+    const cookie = transientCookieHeader(takosIdOidcCookie, sealed, {
+      path: transientCookiePath,
       maxAgeSeconds: Math.floor(OIDC_STATE_TTL_MS / 1000),
       secure: secureCookies,
       sameSite: "Lax",
@@ -1313,22 +1421,15 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   }
 
   async function handleTakosIdCallbackGet(request: Request, url: URL): Promise<Response> {
-    if (
-      url.origin !== publicOrigin ||
-      (request.headers.get("host") ?? url.host) !== publicUrl.host
-    ) {
-      return htmlResponse("Forbidden", "<p>Request host is not permitted.</p>", 403);
-    }
-    const origin = request.headers.get("origin");
-    if (origin !== null && origin !== publicOrigin) {
+    if (!passesSameOriginReadGuard(request, url)) {
       return htmlResponse("Forbidden", "<p>Request origin is not permitted.</p>", 403);
     }
     const provider = takosIdProvider();
     if (!provider) {
       return htmlResponse("Not found", "<p>Takos ID sign-in is not configured.</p>", 404);
     }
-    const clearCookie = transientCookieHeader(TAKOS_ID_OIDC_COOKIE, "", {
-      path: "/auth/takos-id/callback",
+    const clearCookie = transientCookieHeader(takosIdOidcCookie, "", {
+      path: transientCookiePath,
       maxAgeSeconds: 0,
       secure: secureCookies,
       sameSite: "Lax",
@@ -1338,7 +1439,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       readonly codeVerifier?: unknown;
       readonly returnTo?: unknown;
       readonly exp?: unknown;
-    }>("takoserver:account-ssr:takos-id-oidc:v1", cookieValue(request, TAKOS_ID_OIDC_COOKIE));
+    }>("takoserver:account-ssr:takos-id-oidc:v1", cookieValue(request, takosIdOidcCookie));
     if (
       !stored ||
       typeof stored.state !== "string" ||
@@ -1352,7 +1453,22 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         clearCookie,
       ]);
     }
-    if (url.searchParams.get("error")) {
+    const stateParam = uniqueParam(url.searchParams, "state");
+    const codeParam = uniqueParam(url.searchParams, "code");
+    const errorParam = uniqueParam(url.searchParams, "error");
+    if (
+      !stateParam.ok ||
+      !stateParam.value ||
+      !timingSafeEqualString(stateParam.value, stored.state)
+    ) {
+      return htmlResponse("Forbidden", "<p>Invalid sign-in state.</p>", 403);
+    }
+    if (!codeParam.ok || !errorParam.ok) {
+      return htmlResponse("Invalid request", "<p>Malformed OAuth callback query.</p>", 400, [
+        clearCookie,
+      ]);
+    }
+    if (errorParam.value) {
       return htmlResponse(
         "Sign-in failed",
         '<p>Takos ID sign-in was cancelled or refused. <a href="/account/signin">Try again</a>.</p>',
@@ -1360,10 +1476,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         [clearCookie],
       );
     }
-    const code = url.searchParams.get("code") ?? "";
-    const state = url.searchParams.get("state") ?? "";
-    if (!code || !state || !timingSafeEqualString(state, stored.state)) {
-      return htmlResponse("Forbidden", "<p>Invalid sign-in state.</p>", 403, [clearCookie]);
+    const code = codeParam.value ?? "";
+    if (!code) {
+      return htmlResponse("Forbidden", "<p>Missing authorization code.</p>", 403, [clearCookie]);
     }
     let tokenResponse: Response;
     try {
@@ -1450,8 +1565,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       returnTo,
       exp,
     });
-    const cookie = transientCookieHeader(GOOGLE_OIDC_COOKIE, sealed, {
-      path: "/auth/google/callback",
+    const cookie = transientCookieHeader(googleOidcCookie, sealed, {
+      path: transientCookiePath,
       maxAgeSeconds: Math.floor(OIDC_STATE_TTL_MS / 1000),
       secure: secureCookies,
       sameSite: "None",
@@ -1482,8 +1597,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     if (!provider) {
       return htmlResponse("Not found", "<p>Google sign-in is not configured.</p>", 404);
     }
-    const clearCookie = transientCookieHeader(GOOGLE_OIDC_COOKIE, "", {
-      path: "/auth/google/callback",
+    const clearCookie = transientCookieHeader(googleOidcCookie, "", {
+      path: transientCookiePath,
       maxAgeSeconds: 0,
       secure: secureCookies,
       sameSite: "None",
@@ -1493,7 +1608,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       readonly nonce?: unknown;
       readonly returnTo?: unknown;
       readonly exp?: unknown;
-    }>("takoserver:account-ssr:google-oidc:v1", cookieValue(request, GOOGLE_OIDC_COOKIE));
+    }>("takoserver:account-ssr:google-oidc:v1", cookieValue(request, googleOidcCookie));
     if (
       !stored ||
       typeof stored.state !== "string" ||
@@ -1507,25 +1622,31 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         clearCookie,
       ]);
     }
-    const params = await parseFormBody(
-      request,
-      new Set([
-        "state",
-        "id_token",
-        "error",
-        "error_description",
-        "authuser",
-        "prompt",
-        "hd",
-        "scope",
-      ]),
-    );
+    const params = await parseFormBodyRaw(request);
     if (!params) {
+      return htmlResponse("Invalid request", "<p>Malformed OAuth callback body.</p>", 400);
+    }
+    const stateParam = uniqueParam(params, "state");
+    const idTokenParam = uniqueParam(params, "id_token");
+    const errorParam = uniqueParam(params, "error");
+    const errorDescriptionParam = uniqueParam(params, "error_description");
+    const issParam = uniqueParam(params, "iss");
+    if (
+      !stateParam.ok ||
+      !stateParam.value ||
+      !timingSafeEqualString(stateParam.value, stored.state)
+    ) {
+      return htmlResponse("Forbidden", "<p>Invalid sign-in state.</p>", 403);
+    }
+    if (!idTokenParam.ok || !errorParam.ok || !errorDescriptionParam.ok || !issParam.ok) {
       return htmlResponse("Invalid request", "<p>Malformed OAuth callback body.</p>", 400, [
         clearCookie,
       ]);
     }
-    if (formField(params, "error")) {
+    if (issParam.value !== null && issParam.value !== GOOGLE_ORIGIN) {
+      return htmlResponse("Forbidden", "<p>Invalid OAuth issuer.</p>", 403, [clearCookie]);
+    }
+    if (errorParam.value) {
       return htmlResponse(
         "Sign-in failed",
         '<p>Google sign-in was cancelled or refused. <a href="/account/signin">Try again</a>.</p>',
@@ -1533,11 +1654,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         [clearCookie],
       );
     }
-    const state = formField(params, "state") ?? "";
-    const idToken = formField(params, "id_token") ?? "";
-    if (!state || !timingSafeEqualString(state, stored.state)) {
-      return htmlResponse("Forbidden", "<p>Invalid sign-in state.</p>", 403, [clearCookie]);
-    }
+    const idToken = idTokenParam.value ?? "";
     if (!idToken) {
       return htmlResponse("Sign-in failed", "<p>Missing Google ID token.</p>", 401, [clearCookie]);
     }
@@ -1590,6 +1707,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       case "/account/billing/checkout":
         if (request.method !== "POST") return methodNotAllowed("POST");
         return await handleBillingCheckoutPost(request, url);
+      case "/account/billing/checkout/verify":
+        if (request.method !== "POST") return methodNotAllowed("POST");
+        return await handleBillingCheckoutVerifyPost(request, url);
       case "/account/billing/portal":
         if (request.method !== "POST") return methodNotAllowed("POST");
         return await handleBillingPortalPost(request, url);

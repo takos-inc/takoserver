@@ -1619,6 +1619,15 @@ export class TakoformV1CoreEngine {
     if (!result.changes) throw notFound();
     return { revoked: true };
   }
+  async revokeAllLoginSessions(p: PrincipalInfo): Promise<{ revokedCount: number }> {
+    this.requireLogin();
+    await this.require(p, { kind: "session.list" });
+    const now = this.clock().toISOString();
+    const revokedCount = await this.store.revokeAllSessions(p.principal, now, {
+      ...(p.actor != null && { actor: p.actor }),
+    });
+    return { revokedCount };
+  }
 }
 export function createTakoformV1CoreEngine(options: TakoformV1CoreEngineOptions) {
   return new TakoformV1CoreEngine(options);

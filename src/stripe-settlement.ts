@@ -1,4 +1,5 @@
 import type { FundingSettlementVerifier } from "./ledger.ts";
+import type { Sql } from "./ports.ts";
 import type { StripeMode } from "./stripe-mode-realm.ts";
 
 /**
@@ -39,10 +40,23 @@ export const STRIPE_API_VERSION = "2024-06-20";
 /** Stripe Checkout Session ids; short enough that `stripe:<id>` fits a ledger reference. */
 const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,240}$/u;
 const STRIPE_CUSTOMER_ID = /^cus_[A-Za-z0-9_]{1,240}$/u;
+const STRIPE_CHECKOUT_ORIGIN = "https://checkout.stripe.com";
 const STRIPE_BILLING_PORTAL_ORIGIN = "https://billing.stripe.com";
+const STRIPE_CHECKOUT_PATH_PREFIX = "/c/pay/";
+const STRIPE_BILLING_PORTAL_PATH_PREFIX = "/p/session/";
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 export interface BillingPortal {
   createSession(input: {
+    readonly sql: Sql;
+    readonly organizationId: string;
     readonly customerId: string;
     readonly returnUrl: string;
   }): Promise<{ readonly url: string }>;
@@ -53,6 +67,9 @@ export function isValidStripeCustomerId(value: unknown): value is string {
 }
 
 export function validateBillingPortalReturnUrl(returnUrl: string): void {
+  if (typeof returnUrl !== "string" || returnUrl.length > 2048 || hasAsciiControlChar(returnUrl)) {
+    throw new StripeSettlementError("invalid_configuration");
+  }
   let parsed: URL;
   try {
     parsed = new URL(returnUrl);
@@ -69,8 +86,8 @@ export function validateBillingPortalReturnUrl(returnUrl: string): void {
   }
 }
 
-export function validateBillingPortalSessionUrl(url: unknown): string {
-  if (typeof url !== "string") {
+export function validateStripeCheckoutSessionUrl(url: unknown): string {
+  if (typeof url !== "string" || url.length === 0 || hasAsciiControlChar(url)) {
     throw new StripeSettlementError("unavailable");
   }
   let parsed: URL;
@@ -79,10 +96,38 @@ export function validateBillingPortalSessionUrl(url: unknown): string {
   } catch {
     throw new StripeSettlementError("unavailable");
   }
-  if (parsed.origin !== STRIPE_BILLING_PORTAL_ORIGIN || parsed.username || parsed.password) {
+  if (
+    parsed.origin !== STRIPE_CHECKOUT_ORIGIN ||
+    !parsed.pathname.startsWith(STRIPE_CHECKOUT_PATH_PREFIX) ||
+    parsed.pathname.length <= STRIPE_CHECKOUT_PATH_PREFIX.length ||
+    parsed.username ||
+    parsed.password
+  ) {
     throw new StripeSettlementError("unavailable");
   }
-  return url;
+  return parsed.href;
+}
+
+export function validateBillingPortalSessionUrl(url: unknown): string {
+  if (typeof url !== "string" || url.length === 0 || hasAsciiControlChar(url)) {
+    throw new StripeSettlementError("unavailable");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new StripeSettlementError("unavailable");
+  }
+  if (
+    parsed.origin !== STRIPE_BILLING_PORTAL_ORIGIN ||
+    !parsed.pathname.startsWith(STRIPE_BILLING_PORTAL_PATH_PREFIX) ||
+    parsed.pathname.length <= STRIPE_BILLING_PORTAL_PATH_PREFIX.length ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new StripeSettlementError("unavailable");
+  }
+  return parsed.href;
 }
 
 export type StripeSettlementErrorCode =
@@ -122,6 +167,7 @@ export interface StripeOptions {
   readonly secretKey: string;
   readonly mode?: StripeMode;
   readonly currency?: "USD";
+  readonly requireHostMarker?: boolean;
   readonly apiOrigin?: string;
   readonly fetch?: (request: Request) => Promise<Response>;
 }
@@ -269,6 +315,7 @@ export function createStripeSettlement(options: StripeOptions): FundingSettlemen
       const funding = checkoutSessionFunding(session, {
         ...(options.currency ? { currency: options.currency } : {}),
         ...(options.mode ? { mode: options.mode } : {}),
+        ...(options.requireHostMarker === true ? { requireHostMarker: true } : {}),
         expectedOrganizationId: organizationId,
       });
       return {
@@ -287,6 +334,7 @@ export interface CheckoutSessionPage {
 
 export interface StripeClient {
   checkoutSession(id: string): Promise<CheckoutSession | null>;
+  retrieveCustomer(id: string): Promise<Record<string, unknown> | null>;
   /** Newest first, as Stripe lists them; `startingAfter` continues a listing. */
   listCheckoutSessions(input: {
     readonly status: "complete";
@@ -368,6 +416,13 @@ export function createStripeClient(options: StripeOptions): StripeClient {
       return session as CheckoutSession | null;
     },
 
+    async retrieveCustomer(id) {
+      if (!isValidStripeCustomerId(id)) return null;
+      const customer = await call("GET", `/customers/${id}`);
+      if (customer !== null) assertStripeMode(customer, mode);
+      return customer;
+    },
+
     async listCheckoutSessions({ status, limit, startingAfter }) {
       if (
         !Number.isSafeInteger(limit) ||
@@ -413,12 +468,15 @@ export function createStripeClient(options: StripeOptions): StripeClient {
         "payment_intent_data[metadata][organizationId]": organizationId,
         "payment_intent_data[metadata][takoserverPurpose]": WALLET_FUNDING_PURPOSE,
       });
-      if (created !== null) assertStripeMode(created, mode);
-      const id = created?.id;
-      const url = created?.url;
-      if (typeof id !== "string" || typeof url !== "string") {
+      if (created === null) {
         throw new StripeSettlementError("unavailable");
       }
+      assertStripeMode(created, mode);
+      const id = created.id;
+      if (typeof id !== "string" || !CHECKOUT_SESSION_ID.test(id)) {
+        throw new StripeSettlementError("unavailable");
+      }
+      const url = validateStripeCheckoutSessionUrl(created.url);
       return { id, url };
     },
 
@@ -431,8 +489,18 @@ export function createStripeClient(options: StripeOptions): StripeClient {
         customer: customerId,
         return_url: returnUrl,
       });
-      if (created !== null) assertStripeMode(created, mode);
-      const url = validateBillingPortalSessionUrl(created?.url);
+      if (created === null) {
+        throw new StripeSettlementError("unavailable");
+      }
+      assertStripeMode(created, mode);
+      if (
+        created.object !== "billing_portal.session" ||
+        created.customer !== customerId ||
+        created.return_url !== returnUrl
+      ) {
+        throw new StripeSettlementError("unavailable");
+      }
+      const url = validateBillingPortalSessionUrl(created.url);
       return { url };
     },
   };

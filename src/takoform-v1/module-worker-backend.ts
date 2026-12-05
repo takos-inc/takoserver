@@ -87,10 +87,14 @@ async function inspectDeployment(
     principal: identity.principal,
     workerUid: identity.resourceUid,
   });
-  if (!active?.active || !active.ready) {
+  if (!active) {
     return { kind: "confirmed", activeDeploymentUid: null, ready: false };
   }
-  return { kind: "confirmed", activeDeploymentUid: active.deploymentUid, ready: true };
+  return {
+    kind: "confirmed",
+    activeDeploymentUid: active.active ? active.deploymentUid : null,
+    ready: Boolean(active.active && active.ready),
+  };
 }
 
 /** Live observer for ModuleWorker/1.0.0/. Returns `{ activeDeploymentUid, ready }`. */

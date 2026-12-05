@@ -58,12 +58,39 @@ function page(title: string, body: string, status = 200): Response {
   );
 }
 
-function cookieSession(request: Request): string | null {
+const SESSION_COOKIE = "takoserver_session";
+const SHARED_SESSION_COOKIE = "__Host-takoserver_shared_session";
+
+function hasCookie(request: Request, name: string): boolean {
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
-    const [name, ...value] = part.trim().split("=");
-    if (name === "takoserver_session") return value.join("=") || null;
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    const key = eq >= 0 ? trimmed.slice(0, eq) : trimmed;
+    if (key === name) return true;
   }
-  return null;
+  return false;
+}
+
+function cookieSession(request: Request): string | null {
+  if (hasCookie(request, SESSION_COOKIE) && hasCookie(request, SHARED_SESSION_COOKIE)) {
+    return null;
+  }
+  let found: string | null = null;
+  let count = 0;
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq);
+    if (name !== SESSION_COOKIE) continue;
+    count += 1;
+    if (count > 1) return null;
+    const value = trimmed.slice(eq + 1);
+    found = value.length > 0 ? value : null;
+  }
+  return found;
 }
 
 function field(params: URLSearchParams, name: string): string | null {
@@ -205,10 +232,19 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
   const handle = async (request: Request, url: URL): Promise<Response> => {
     const origin = request.headers.get("origin");
     const fetchSite = request.headers.get("sec-fetch-site");
+    const safeTopLevelGetNavigation =
+      request.method === "GET" &&
+      origin === null &&
+      (fetchSite === "same-site" || fetchSite === "cross-site") &&
+      request.headers.get("sec-fetch-mode") === "navigate" &&
+      request.headers.get("sec-fetch-dest") === "document";
     if (
       (request.headers.get("host") ?? url.host) !== approvalUrl.host ||
       (origin !== null && origin !== approvalUrl.origin) ||
-      (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none")
+      (fetchSite !== null &&
+        fetchSite !== "same-origin" &&
+        fetchSite !== "none" &&
+        !safeTopLevelGetNavigation)
     )
       return page("Forbidden", "", 403);
     if (request.method !== "GET" && request.method !== "POST")

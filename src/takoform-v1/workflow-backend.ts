@@ -140,15 +140,15 @@ async function hasCustodyTable(sql: Sql): Promise<boolean> {
   return rows.length === 1;
 }
 
-async function recordRegisteredCustody(
+async function claimRegisteringCustody(
   sql: Sql,
   input: V1WorkflowRegistrationInput,
 ): Promise<boolean> {
-  if (!(await hasCustodyTable(sql))) return true;
+  if (!(await hasCustodyTable(sql))) return false;
   const nowMs = Date.now();
   const existing = await sql.query(
-    "SELECT state FROM tf_v1_workflow_custody WHERE workflow_uid = ? LIMIT 1",
-    [input.workflowUid],
+    "SELECT state, worker_uid, class_name FROM tf_v1_workflow_custody WHERE workflow_uid = ? AND principal = ? LIMIT 1",
+    [input.workflowUid, input.principal],
   );
   try {
     if (existing.length === 0) {
@@ -156,7 +156,7 @@ async function recordRegisteredCustody(
         `INSERT INTO tf_v1_workflow_custody
            (workflow_uid, principal, worker_uid, class_name, state, generation,
             operation_id, lease_token, updated_at_ms)
-         VALUES (?, ?, ?, ?, 'registered', ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, 'registering', ?, ?, ?, ?)`,
         [
           input.workflowUid,
           input.principal,
@@ -170,10 +170,19 @@ async function recordRegisteredCustody(
       );
       return write.changes === 1;
     }
+    const row = existing[0];
+    if (
+      !row ||
+      (row.state !== "registering" && row.state !== "registered") ||
+      row.worker_uid !== input.workerUid ||
+      row.class_name !== input.className
+    ) {
+      return false;
+    }
     const write = await sql.run(
       `UPDATE tf_v1_workflow_custody
-       SET state = 'registered', generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
-       WHERE workflow_uid = ? AND principal = ? AND state = 'registered'`,
+       SET generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
+       WHERE workflow_uid = ? AND principal = ? AND state IN ('registering', 'registered')`,
       [
         input.generation,
         input.operationId,
@@ -189,11 +198,40 @@ async function recordRegisteredCustody(
   }
 }
 
+async function recordRegisteredCustody(
+  sql: Sql,
+  input: V1WorkflowRegistrationInput,
+): Promise<boolean> {
+  if (!(await hasCustodyTable(sql))) return false;
+  const nowMs = Date.now();
+  try {
+    const write = await sql.run(
+      `UPDATE tf_v1_workflow_custody
+       SET state = 'registered', generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
+       WHERE workflow_uid = ? AND principal = ? AND worker_uid = ? AND class_name = ?
+         AND state IN ('registering', 'registered')`,
+      [
+        input.generation,
+        input.operationId,
+        input.leaseToken,
+        nowMs,
+        input.workflowUid,
+        input.principal,
+        input.workerUid,
+        input.className,
+      ],
+    );
+    return write.changes === 1;
+  } catch {
+    return false;
+  }
+}
+
 async function recordUnregisteredCustody(
   sql: Sql,
   input: V1WorkflowRegistrationInput,
 ): Promise<boolean> {
-  if (!(await hasCustodyTable(sql))) return true;
+  if (!(await hasCustodyTable(sql))) return false;
   const existing = await sql.query(
     "SELECT state FROM tf_v1_workflow_custody WHERE workflow_uid = ? LIMIT 1",
     [input.workflowUid],
@@ -203,7 +241,7 @@ async function recordUnregisteredCustody(
     const write = await sql.run(
       `UPDATE tf_v1_workflow_custody
        SET state = 'unregistered', generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
-       WHERE workflow_uid = ? AND principal = ? AND state = 'registered'`,
+       WHERE workflow_uid = ? AND principal = ? AND state IN ('registering', 'registered')`,
       [
         input.generation,
         input.operationId,
@@ -309,6 +347,7 @@ export function createV1DurableWorkflowBackend(options: V1WorkflowBackendOptions
     };
 
     if (execution.action === "delete") {
+      if (!(await hasCustodyTable(sql))) return { kind: "unknown" };
       if (
         await hasLiveV1InboundReferences(sql, {
           principal: execution.principal,
@@ -348,6 +387,9 @@ export function createV1DurableWorkflowBackend(options: V1WorkflowBackendOptions
         code: "worker_unconfirmed",
         message: "Target ModuleWorker is not confirmed.",
       };
+    }
+    if (!(await claimRegisteringCustody(sql, registration))) {
+      return { kind: "unknown" };
     }
     const registered = await runtime.register(registration);
     if (registered === "continue") return { kind: "continue" };

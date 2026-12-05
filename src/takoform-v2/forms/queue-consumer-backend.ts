@@ -368,7 +368,25 @@ export function createQueueConsumerForm(options: {
         return UNKNOWN;
       }
     } else {
-      if (!row || row.consumer_id !== execution.resourceUid) return UNKNOWN;
+      if (!row || row.consumer_id !== execution.resourceUid) {
+        if (execution.action !== "delete") return UNKNOWN;
+        const lingering = await sql.query(
+          `SELECT 1 AS busy
+           WHERE EXISTS (
+             SELECT 1 FROM queue_v2_batch_executions execution
+             WHERE execution.consumer_uid = ?
+               AND execution.state IN ('reserved', 'registered', 'send_authorized')
+           )
+           OR EXISTS (
+             SELECT 1 FROM selfhost_queue_messages
+             WHERE queue_id = ? AND lease_consumer_id = ? AND lease_token IS NOT NULL
+           )
+           OR NOT (${claimSql})`,
+          [execution.resourceUid, queueId, execution.resourceUid, ...claimParams(claim)],
+        );
+        if (lingering.length > 0 || !(await ownsClaim(sql, claim))) return UNKNOWN;
+        return { kind: "complete", observed: { consumerAttached: false }, output: {} };
+      }
       if (execution.action === "update" && row.state === "active" && samePolicy(row, spec, dlq)) {
         // A same-spec PUT is a new Host generation but has no new custody policy.
       } else if (row.state === "tombstone") {

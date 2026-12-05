@@ -533,7 +533,11 @@ export function buildApp(ports: AppPorts): App {
       clock,
       ...(ports.billingConfig === undefined ? {} : { billingConfig: ports.billingConfig }),
     });
-    if (ports.checkout !== undefined || ports.paymentEvents !== undefined) {
+    if (
+      ports.checkout !== undefined ||
+      ports.paymentEvents !== undefined ||
+      ports.billingPortal !== undefined
+    ) {
       throw new TypeError(
         "Hosted financial capabilities require the canonical custody and settlement adapter",
       );
@@ -769,7 +773,7 @@ export function buildApp(ports: AppPorts): App {
       sql: ports.sql,
       objects: ports.objects,
       accounts,
-      clock,
+      ...(ports.clock !== undefined ? { clock: ports.clock } : {}),
       publicOrigin: ports.publicOrigin,
       signInPath: "/account/signin",
       allowLoopbackHttp: new URL(ports.publicOrigin).protocol === "http:",
@@ -1209,12 +1213,14 @@ export function buildApp(ports: AppPorts): App {
     clock,
     randomId,
   });
-  const activeCheckout = ports.hostedBilling?.paymentActivation
-    ? ports.hostedBilling.checkout
-    : ports.checkout;
   const activeSettlement = ports.hostedBilling?.paymentActivation
     ? ports.hostedBilling.settlement
     : ports.settlement;
+  const activeBillingPortal = ports.hostedBilling
+    ? ports.hostedBilling.paymentActivation
+      ? ports.hostedBilling.billingPortal
+      : undefined
+    : ports.billingPortal;
   const accountSsr = createAccountSsr({
     publicOrigin: ports.publicOrigin,
     signingKey: ports.v1?.cursorKey ?? ports.v2.cursorSigningKey,
@@ -1224,10 +1230,10 @@ export function buildApp(ports: AppPorts): App {
     ledger,
     ...(orgBilling ? { orgBilling } : {}),
     settlement: activeSettlement,
-    ...(activeCheckout ? { checkout: activeCheckout } : {}),
+    ...(!ports.hostedBilling && ports.checkout ? { checkout: ports.checkout } : {}),
     ...(paymentEvents?.creditFunding ? { creditFunding: paymentEvents.creditFunding } : {}),
     ...(ports.hostedBilling ? { hostedBilling: true } : {}),
-    ...(ports.billingPortal ? { billingPortal: ports.billingPortal } : {}),
+    ...(activeBillingPortal ? { billingPortal: activeBillingPortal } : {}),
     ...(takoformV1Host
       ? {
           takoformV1Sessions: {
@@ -1236,6 +1242,8 @@ export function buildApp(ports: AppPorts): App {
               takoformV1Host.core.listLoginSessions(principal, query),
             revokeLoginSession: (principal, sessionId) =>
               takoformV1Host.core.revokeLoginSession(principal, sessionId),
+            revokeAllLoginSessions: (principal) =>
+              takoformV1Host.core.revokeAllLoginSessions(principal),
           },
         }
       : {}),

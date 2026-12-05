@@ -7,6 +7,7 @@ import {
   DEFAULT_CHECKOUT_MAXIMUM_MINOR,
   DEFAULT_CHECKOUT_MINIMUM_MINOR,
   type PaymentSettings,
+  resolveValidatedBillingReturnBase,
   validatePaymentSettings,
 } from "./payment-settings.ts";
 import { createStripeBilling } from "./stripe-billing.ts";
@@ -16,11 +17,19 @@ import {
   DEFAULT_STRIPE_RECONCILE_LOOKBACK_SECONDS,
   DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS,
 } from "./stripe-events.ts";
-import { parseStripeMode, type StripeMode } from "./stripe-mode-realm.ts";
+import {
+  assertStripeModeRealm,
+  parseStripeMode,
+  type StripeMode,
+  StripeModeRealmError,
+} from "./stripe-mode-realm.ts";
 import {
   type BillingPortal,
   createStripeClient,
   createStripeSettlement,
+  isValidStripeCustomerId,
+  StripeSettlementError,
+  validateBillingPortalReturnUrl,
 } from "./stripe-settlement.ts";
 
 /**
@@ -73,23 +82,6 @@ export interface PaymentSetup {
   readonly events?: (context: PaymentEventContext) => PaymentEvents;
 }
 
-function resolveBillingReturnBase(options: {
-  readonly consoleOrigin?: string | undefined;
-  readonly billingReturnUrl?: string | undefined;
-  readonly publicOrigin?: string | undefined;
-}): string | undefined {
-  if (options.consoleOrigin !== undefined && options.consoleOrigin !== "") {
-    return `${options.consoleOrigin}/billing`;
-  }
-  if (options.billingReturnUrl !== undefined && options.billingReturnUrl !== "") {
-    return options.billingReturnUrl;
-  }
-  if (options.publicOrigin !== undefined && options.publicOrigin !== "") {
-    return `${options.publicOrigin}/account`;
-  }
-  return undefined;
-}
-
 export function resolvePayment(options: PaymentSetupOptions): PaymentSetup {
   // Settings are checked even where payment is off, so a typo surfaces at
   // startup instead of on the day Stripe is turned on.
@@ -117,13 +109,65 @@ export function resolvePayment(options: PaymentSetupOptions): PaymentSetup {
   const consoleOrigin = options.consoleOrigin;
   const publicOrigin = options.publicOrigin;
   const billingReturnUrl = options.billingReturnUrl;
-  const returnBase = resolveBillingReturnBase({ consoleOrigin, billingReturnUrl, publicOrigin });
+  const returnBase = resolveValidatedBillingReturnBase({
+    consoleOrigin,
+    billingReturnUrl,
+    publicOrigin,
+  });
   const webhookSecret = options.stripeWebhookSecret?.trim();
 
   return {
     settlement: createStripeSettlement(stripeOptions),
     billingPortal: {
-      createSession: (input) => client.createBillingPortalSession(input),
+      async createSession({ sql, organizationId, customerId, returnUrl }) {
+        if (
+          typeof organizationId !== "string" ||
+          organizationId.length === 0 ||
+          organizationId.length > 128 ||
+          !isValidStripeCustomerId(customerId)
+        ) {
+          throw new StripeSettlementError("invalid_configuration");
+        }
+        validateBillingPortalReturnUrl(returnUrl);
+        try {
+          await assertStripeModeRealm(sql, mode);
+        } catch (error) {
+          if (error instanceof StripeModeRealmError && error.code === "mode_mismatch") {
+            throw new StripeSettlementError("wrong_mode");
+          }
+          throw new StripeSettlementError("unavailable");
+        }
+        const boundRows = await sql.query(
+          "SELECT customer_id FROM stripe_billing_customers WHERE org_id = ?",
+          [organizationId],
+        );
+        if (boundRows[0]?.customer_id !== customerId) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        const customer = await client.retrieveCustomer(customerId);
+        if (
+          customer?.object !== "customer" ||
+          customer.id !== customerId ||
+          customer.deleted === true ||
+          customer.livemode !== (mode === "live") ||
+          ["on_behalf_of", "transfer_data", "application", "account"].some(
+            (field) => customer[field] != null,
+          )
+        ) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        if (
+          customer.metadata != null &&
+          (typeof customer.metadata !== "object" || Array.isArray(customer.metadata))
+        ) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        const meta = (customer.metadata ?? {}) as Record<string, unknown>;
+        if (meta.organizationId != null && meta.organizationId !== organizationId) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        return await client.createBillingPortalSession({ customerId, returnUrl });
+      },
     },
     ...(returnBase === undefined
       ? {}
@@ -209,14 +253,16 @@ function createCheckout(
       maximumMinor: settings.checkoutMaximumMinor ?? DEFAULT_CHECKOUT_MAXIMUM_MINOR,
     },
     async begin({ organizationId, amountMinor }) {
+      const includeOrg = new URL(returnBase).pathname === "/account";
+      const prefix = includeOrg ? `org=${encodeURIComponent(organizationId)}&` : "";
       const session = await client.createCheckoutSession({
         organizationId,
         amountMinor,
         // The session id travels back in the URL, which is what the return page
         // presents as the proof. Nothing about the amount comes back with
         // it: the amount is asked of Stripe.
-        successUrl: `${returnBase}?checkout={CHECKOUT_SESSION_ID}`,
-        cancelUrl: `${returnBase}?checkout=cancelled`,
+        successUrl: `${returnBase}?${prefix}checkout={CHECKOUT_SESSION_ID}`,
+        cancelUrl: `${returnBase}?${prefix}checkout=cancelled`,
       });
       return { url: session.url };
     },

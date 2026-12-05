@@ -14,9 +14,19 @@ export function requestAuthorization(
 }
 
 function cookie(request: Request, name: string): string | null {
+  let found: string | null = null;
+  let count = 0;
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
-    const [key, ...value] = part.trim().split("=");
-    if (key === name) return value.join("=") || null;
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq);
+    if (key !== name) continue;
+    count += 1;
+    if (count > 1) return null;
+    const value = trimmed.slice(eq + 1);
+    found = value.length > 0 ? value : null;
   }
-  return null;
+  return found;
 }

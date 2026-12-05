@@ -4,18 +4,28 @@ import { sanitizeReturnTo } from "../src/account-ssr.ts";
 import { buildApp } from "../src/app.ts";
 import { type BillingConfig, parseBillingConfig } from "../src/billing-config.ts";
 import { createGoogleIdentity } from "../src/google-identity.ts";
+import { createCanonicalHostedBillingComposition } from "../src/hosted-billing-composition.ts";
+import { verifyHostedBillingFinancialRealm } from "../src/hosted-billing-realm.ts";
+import { compilePricingAuthoring, parseHostedPricing } from "../src/hosted-pricing.ts";
 import { resolveIdentity } from "../src/identity-setup.ts";
 import { base64UrlEncode } from "../src/json.ts";
 import { createMemoryObjectStore } from "../src/objects-mem.ts";
 import { signOperatorAssertion } from "../src/operator-key.ts";
 import { createOrgTopUps } from "../src/org-top-up.ts";
+import { resolveValidatedBillingReturnBase } from "../src/payment-settings.ts";
 import { resolvePayment } from "../src/payment-setup.ts";
+import { requestAuthorization } from "../src/request-authorization.ts";
 import { createSqliteSql } from "../src/sql-sqlite.ts";
 import {
   createStripeBillingClient,
   createStripeBillingPortal,
 } from "../src/stripe-billing-client.ts";
-import { createStripeClient } from "../src/stripe-settlement.ts";
+import { claimFreshStripeModeRealm } from "../src/stripe-mode-realm.ts";
+import {
+  createStripeClient,
+  validateBillingPortalSessionUrl,
+  validateStripeCheckoutSessionUrl,
+} from "../src/stripe-settlement.ts";
 import { parseTakoformV1ApplicationConfig } from "../src/takoform-v1/config.ts";
 import { applyTakoformV1Schema } from "../src/takoform-v1/schema.ts";
 import { createTakosIdIdentity } from "../src/takos-id-identity.ts";
@@ -29,6 +39,8 @@ const V1_CURSOR_KEY = Buffer.alloc(32, 0x42).toString("base64url");
 
 const EXPECTED_CSP =
   "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const EXPECTED_ACCOUNT_BILLING_CSP =
+  "default-src 'none'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
 
 const parsedBillingConfig = parseBillingConfig(
   JSON.stringify({
@@ -46,7 +58,7 @@ const parsedBillingConfig = parseBillingConfig(
 if (!parsedBillingConfig) throw new Error("billing fixture config was disabled");
 const billingConfig: BillingConfig = parsedBillingConfig;
 
-function v1Config() {
+function v1Config(extra: Record<string, unknown> = {}) {
   const parsed = parseTakoformV1ApplicationConfig(
     JSON.stringify({
       enableSettlement: true,
@@ -54,6 +66,7 @@ function v1Config() {
       publicForms: true,
       publicOfferings: true,
       usageDelayLimitSeconds: 0,
+      ...extra,
     }),
     { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY },
   );
@@ -66,10 +79,10 @@ function must<T>(value: T | null | undefined, label = "value"): T {
   return value;
 }
 
-function assertStrictSsrHeaders(response: Response): void {
+function assertStrictSsrHeaders(response: Response, expectedCsp = EXPECTED_CSP): void {
   expect(response.headers.get("cache-control")).toBe("no-store");
   expect(response.headers.get("x-frame-options")).toBe("DENY");
-  expect(response.headers.get("content-security-policy")).toBe(EXPECTED_CSP);
+  expect(response.headers.get("content-security-policy")).toBe(expectedCsp);
   expect(response.headers.get("referrer-policy")).toBe("no-referrer");
   expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   expect(response.headers.get("access-control-allow-origin")).toBeNull();
@@ -120,10 +133,15 @@ function formPost(
 }
 
 async function createOperatorFixture(
-  options: { readonly stripeFetch?: (request: Request) => Promise<Response> } = {},
+  options: {
+    readonly stripeFetch?: (request: Request) => Promise<Response>;
+    readonly disableBilling?: boolean;
+    readonly v1Extra?: Record<string, unknown>;
+  } = {},
 ) {
   const db = migratedDatabase();
   const sql = createSqliteSql(db);
+  await claimFreshStripeModeRealm(sql, "test");
   await applyTakoformV1Schema(sql);
   const clock = () => new Date();
 
@@ -141,6 +159,16 @@ async function createOperatorFixture(
     const body = request.method === "POST" ? await request.text() : "";
     stripeRequests.push({ method: request.method, url: request.url, body });
     const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname.startsWith("/v1/customers/")) {
+      const id = url.pathname.slice("/v1/customers/".length);
+      return Response.json({
+        id,
+        object: "customer",
+        livemode: false,
+        deleted: false,
+        metadata: {},
+      });
+    }
     if (request.method === "POST" && url.pathname === "/v1/checkout/sessions") {
       return Response.json({
         id: "cs_test_topup_1",
@@ -149,10 +177,13 @@ async function createOperatorFixture(
       });
     }
     if (request.method === "POST" && url.pathname === "/v1/billing_portal/sessions") {
+      const form = new URLSearchParams(body);
       return Response.json({
         id: "bps_test_portal_1",
         object: "billing_portal.session",
         livemode: false,
+        customer: form.get("customer"),
+        return_url: form.get("return_url"),
         url: "https://billing.stripe.com/p/session/test_portal_1",
       });
     }
@@ -160,11 +191,13 @@ async function createOperatorFixture(
   };
 
   // Console-less payment setup: consoleOrigin is deliberately omitted!
-  const payment = resolvePayment({
-    stripeSecretKey: "sk_test_consoleless_account_ssr",
-    publicOrigin: ORIGIN,
-    fetch: options.stripeFetch ?? defaultStripeFetch,
-  });
+  const payment = options.disableBilling
+    ? {}
+    : resolvePayment({
+        stripeSecretKey: "sk_test_consoleless_account_ssr",
+        publicOrigin: ORIGIN,
+        fetch: options.stripeFetch ?? defaultStripeFetch,
+      });
 
   const app = buildApp({
     sql,
@@ -172,9 +205,13 @@ async function createOperatorFixture(
     objects: createMemoryObjectStore(),
     identity: identity.verifier,
     identityProviders: identity.providers,
-    settlement: must(payment.settlement, "settlement"),
-    checkout: payment.checkout,
-    billingPortal: payment.billingPortal,
+    settlement: payment.settlement ?? {
+      async verify(): Promise<never> {
+        throw new Error("not configured");
+      },
+    },
+    ...(payment.checkout ? { checkout: payment.checkout } : {}),
+    ...(payment.billingPortal ? { billingPortal: payment.billingPortal } : {}),
     billingConfig,
     publicOrigin: ORIGIN,
     // consoleOrigin deliberately undefined!
@@ -182,7 +219,7 @@ async function createOperatorFixture(
     hostForms: [],
     offerings: [],
     v2: TEST_TAKOFORM_V2_CONFIG,
-    v1: v1Config(),
+    v1: v1Config(options.v1Extra),
     v1PricingConfig: pricing,
     v1SimulateMissingBackends: true,
   });
@@ -215,7 +252,13 @@ async function createOperatorFixture(
     assertStrictSsrHeaders(getRes);
     const getHtml = await getRes.text();
     expect(getHtml).not.toContain("<script");
-    const csrfCookie = extractSetCookiePair(getRes, "takoserver_signin_csrf");
+    const rawCsrfCookie = must(
+      getRes.headers.getSetCookie().find((c) => c.startsWith("__Host-takoserver_signin_csrf=")),
+      "signin csrf Set-Cookie",
+    );
+    expect(rawCsrfCookie).toContain("Path=/");
+    expect(rawCsrfCookie).toContain("Secure");
+    const csrfCookie = extractSetCookiePair(getRes, "__Host-takoserver_signin_csrf");
     const csrf = extractFormInput(getHtml, "/account/signin", "csrf");
     const assertion = await signAssertion(subject);
     const postRes = await app.fetch(
@@ -299,7 +342,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
       );
       expect(emptyAccount.status).toBe(200);
-      assertStrictSsrHeaders(emptyAccount);
+      assertStrictSsrHeaders(emptyAccount, EXPECTED_ACCOUNT_BILLING_CSP);
       const emptyHtml = await emptyAccount.text();
       expect(emptyHtml).toContain("alice@example.test");
       expect(emptyHtml).toContain("You do not own any organizations yet.");
@@ -445,7 +488,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
       );
       expect(accountRes.status).toBe(200);
-      assertStrictSsrHeaders(accountRes);
+      assertStrictSsrHeaders(accountRes, EXPECTED_ACCOUNT_BILLING_CSP);
       const accountHtml = await accountRes.text();
       expect(accountHtml).toContain("Alice Cloud");
       expect(accountHtml).toContain("CLI Laptop 1");
@@ -564,7 +607,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
     }
   });
 
-  test("console-less Stripe Checkout + idempotent GET /account?checkout=cs_... + Stripe Billing Portal", async () => {
+  test("console-less Stripe Checkout + zero-side-effect GET /account?org=...&checkout=cs_... + POST verify + Stripe Billing Portal", async () => {
     let checkoutOrgId = "";
     const stripeCalls: { method: string; path: string; body: string }[] = [];
     const f = await createOperatorFixture({
@@ -572,6 +615,15 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         const url = new URL(request.url);
         const body = request.method === "POST" ? await request.text() : "";
         stripeCalls.push({ method: request.method, path: url.pathname, body });
+        if (request.method === "GET" && url.pathname === "/v1/customers/cus_test_billing_01") {
+          return Response.json({
+            id: "cus_test_billing_01",
+            object: "customer",
+            livemode: false,
+            deleted: false,
+            metadata: { organizationId: checkoutOrgId },
+          });
+        }
         if (request.method === "POST" && url.pathname === "/v1/checkout/sessions") {
           return Response.json({
             id: "cs_test_consoleless_25",
@@ -607,10 +659,13 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
           });
         }
         if (request.method === "POST" && url.pathname === "/v1/billing_portal/sessions") {
+          const form = new URLSearchParams(body);
           return Response.json({
             id: "bps_test_portal_99",
             object: "billing_portal.session",
             livemode: false,
+            customer: form.get("customer"),
+            return_url: form.get("return_url"),
             url: "https://billing.stripe.com/p/session/test_99",
           });
         }
@@ -650,11 +705,12 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
           headers: { host: HOST, cookie },
         }),
       );
+      assertStrictSsrHeaders(accountPage, EXPECTED_ACCOUNT_BILLING_CSP);
       const html = await accountPage.text();
       expect(html).toContain("Top up via Stripe Checkout");
       expect(html).toContain("Manage billing in Stripe Portal");
 
-      // 1. Begin console-less Stripe Checkout -> success_url points to ${ORIGIN}/account?checkout={CHECKOUT_SESSION_ID}
+      // 1. Begin console-less Stripe Checkout -> success_url includes org=...&checkout={CHECKOUT_SESSION_ID}
       const checkoutCsrf = extractFormInput(html, "/account/billing/checkout", "csrf");
       const checkoutRes = await f.app.fetch(
         formPost(
@@ -673,47 +729,102 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         "checkoutPost",
       );
       const sentForm = new URLSearchParams(checkoutPost.body);
-      expect(sentForm.get("success_url")).toBe(`${ORIGIN}/account?checkout={CHECKOUT_SESSION_ID}`);
-      expect(sentForm.get("cancel_url")).toBe(`${ORIGIN}/account?checkout=cancelled`);
+      expect(sentForm.get("success_url")).toBe(
+        `${ORIGIN}/account?org=${encodeURIComponent(checkoutOrgId)}&checkout={CHECKOUT_SESSION_ID}`,
+      );
+      expect(sentForm.get("cancel_url")).toBe(
+        `${ORIGIN}/account?org=${encodeURIComponent(checkoutOrgId)}&checkout=cancelled`,
+      );
       expect(sentForm.get("line_items[0][price_data][unit_amount]")).toBe("2500");
 
-      // 2. Return from Stripe Checkout (including cross-site navigate headers) -> verifies & credits $25.00
+      // 2. Return from Stripe Checkout (cross-site top-level GET navigation): ZERO Stripe calls and ZERO ledger mutation!
+      const callsBeforeReturn = stripeCalls.length;
       const returned = await f.app.fetch(
-        new Request(`${ORIGIN}/account?checkout=cs_test_consoleless_25`, {
-          headers: {
-            host: HOST,
-            cookie,
-            "sec-fetch-site": "cross-site",
-            "sec-fetch-mode": "navigate",
-            "sec-fetch-dest": "document",
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(checkoutOrgId)}&checkout=cs_test_consoleless_25`,
+          {
+            headers: {
+              host: HOST,
+              cookie,
+              "sec-fetch-site": "cross-site",
+              "sec-fetch-mode": "navigate",
+              "sec-fetch-dest": "document",
+            },
           },
-        }),
+        ),
       );
       expect(returned.status).toBe(200);
-      assertStrictSsrHeaders(returned);
+      assertStrictSsrHeaders(returned, EXPECTED_ACCOUNT_BILLING_CSP);
+      expect(stripeCalls.length).toBe(callsBeforeReturn);
       const returnedHtml = await returned.text();
-      expect(returnedHtml).toContain("Payment verified: $25.00 USD credited to Billing Org.");
-      expect(returnedHtml).toContain("$25.00 USD");
+      expect(returnedHtml).toContain("Available balance: <strong>$0.00 USD</strong>");
+      expect(returnedHtml).toContain('action="/account/billing/checkout/verify"');
+      const verifyCsrf = extractFormInput(returnedHtml, "/account/billing/checkout/verify", "csrf");
+      expect(
+        extractFormInput(returnedHtml, "/account/billing/checkout/verify", "checkoutSessionId"),
+      ).toBe("cs_test_consoleless_25");
 
-      // Replay return -> idempotent, balance stays $25.00 USD (not $50.00!)
-      const replayed = await f.app.fetch(
-        new Request(`${ORIGIN}/account?checkout=cs_test_consoleless_25`, {
+      // 2b. POST /account/billing/checkout/verify credits $25.00 once and redirects with notice=checkout_credited
+      const verified = await f.app.fetch(
+        formPost(
+          "/account/billing/checkout/verify",
+          {
+            organizationId: checkoutOrgId,
+            checkoutSessionId: "cs_test_consoleless_25",
+            csrf: verifyCsrf,
+          },
+          { cookie },
+        ),
+      );
+      expect(verified.status).toBe(303);
+      assertStrictSsrHeaders(verified);
+      expect(verified.headers.get("location")).toBe(
+        `/account?org=${encodeURIComponent(checkoutOrgId)}&notice=checkout_credited`,
+      );
+
+      const creditedPage = await f.app.fetch(
+        new Request(`${ORIGIN}${verified.headers.get("location")}`, {
           headers: { host: HOST, cookie },
         }),
       );
-      expect(replayed.status).toBe(200);
-      expect(await replayed.text()).toContain("Available balance: <strong>$25.00 USD</strong>");
+      expect(creditedPage.status).toBe(200);
+      const creditedHtml = await creditedPage.text();
+      expect(creditedHtml).toContain("Payment verified and credited to your organization wallet.");
+      expect(creditedHtml).toContain("Available balance: <strong>$25.00 USD</strong>");
+
+      // Replay POST verify -> idempotent, balance stays $25.00 USD (not $50.00!)
+      const replayed = await f.app.fetch(
+        formPost(
+          "/account/billing/checkout/verify",
+          {
+            organizationId: checkoutOrgId,
+            checkoutSessionId: "cs_test_consoleless_25",
+            csrf: verifyCsrf,
+          },
+          { cookie },
+        ),
+      );
+      expect(replayed.status).toBe(303);
+      const afterReplay = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(checkoutOrgId)}`, {
+          headers: { host: HOST, cookie },
+        }),
+      );
+      expect(await afterReplay.text()).toContain("Available balance: <strong>$25.00 USD</strong>");
 
       // Cancelled return shows banner
       const cancelled = await f.app.fetch(
-        new Request(`${ORIGIN}/account?checkout=cancelled`, {
-          headers: { host: HOST, cookie },
-        }),
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(checkoutOrgId)}&checkout=cancelled`,
+          {
+            headers: { host: HOST, cookie },
+          },
+        ),
       );
       expect(cancelled.status).toBe(200);
       expect(await cancelled.text()).toContain("Checkout was cancelled.");
 
-      // 3. Open Stripe Billing Portal -> 303 to https://billing.stripe.com/p/session/test_99
+      // 3. Open Stripe Billing Portal -> verifies customer binding via GET /v1/customers/ first, then 303!
       const portalCsrf = extractFormInput(html, "/account/billing/portal", "csrf");
       const portalRes = await f.app.fetch(
         formPost(
@@ -727,10 +838,15 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(portalRes.headers.get("location")).toBe(
         "https://billing.stripe.com/p/session/test_99",
       );
-      const portalCall = must(
-        stripeCalls.find((c) => c.path === "/v1/billing_portal/sessions"),
-        "portalCall",
+      const customerIdx = stripeCalls.findIndex(
+        (c) => c.method === "GET" && c.path === "/v1/customers/cus_test_billing_01",
       );
+      const portalIdx = stripeCalls.findIndex(
+        (c) => c.method === "POST" && c.path === "/v1/billing_portal/sessions",
+      );
+      expect(customerIdx).toBeGreaterThanOrEqual(0);
+      expect(portalIdx).toBeGreaterThan(customerIdx);
+      const portalCall = must(stripeCalls[portalIdx], "portalCall");
       const portalForm = new URLSearchParams(portalCall.body);
       expect(portalForm.get("customer")).toBe("cus_test_billing_01");
       expect(portalForm.get("return_url")).toBe(
@@ -853,21 +969,64 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
       const state = must(authUrl.searchParams.get("state"), "state");
       const challenge = must(authUrl.searchParams.get("code_challenge"), "challenge");
-      const oidcCookie = extractSetCookiePair(loginStart, "takoserver_oidc_takos_id");
+      const rawOidcSetCookie = must(
+        loginStart.headers
+          .getSetCookie()
+          .find((c) => c.startsWith("__Host-takoserver_oidc_takos_id=")),
+        "takos-id set-cookie",
+      );
+      expect(rawOidcSetCookie).toContain("Path=/");
+      expect(rawOidcSetCookie).toContain("Secure");
+      const oidcCookie = extractSetCookiePair(loginStart, "__Host-takoserver_oidc_takos_id");
 
-      // Wrong state rejected
+      // Cross-site non-navigation fetch rejected (H1)
+      const crossSiteFetch = await app.fetch(
+        new Request(
+          `${ORIGIN}/auth/takos-id/callback?code=authcode1&state=${encodeURIComponent(state)}`,
+          {
+            headers: {
+              host: HOST,
+              cookie: oidcCookie,
+              "sec-fetch-site": "cross-site",
+              "sec-fetch-mode": "cors",
+              "sec-fetch-dest": "empty",
+            },
+          },
+        ),
+      );
+      expect(crossSiteFetch.status).toBe(403);
+
+      // Wrong state rejected WITHOUT clearing OIDC cookie (M3), even if error=access_denied is set
       const badState = await app.fetch(
-        new Request(`${ORIGIN}/auth/takos-id/callback?code=authcode1&state=wrong-state`, {
-          headers: { host: HOST, cookie: oidcCookie, "sec-fetch-site": "cross-site" },
-        }),
+        new Request(
+          `${ORIGIN}/auth/takos-id/callback?code=authcode1&error=access_denied&state=wrong-state`,
+          {
+            headers: {
+              host: HOST,
+              cookie: oidcCookie,
+              "sec-fetch-site": "cross-site",
+              "sec-fetch-mode": "navigate",
+              "sec-fetch-dest": "document",
+            },
+          },
+        ),
       );
       expect(badState.status).toBe(403);
+      expect(badState.headers.getSetCookie()).toHaveLength(0);
 
-      // Valid callback completes PKCE exchange and sets session cookie
+      // Valid callback top-level navigation completes PKCE exchange and sets session cookie
       const callback = await app.fetch(
         new Request(
           `${ORIGIN}/auth/takos-id/callback?code=authcode1&state=${encodeURIComponent(state)}`,
-          { headers: { host: HOST, cookie: oidcCookie, "sec-fetch-site": "cross-site" } },
+          {
+            headers: {
+              host: HOST,
+              cookie: oidcCookie,
+              "sec-fetch-site": "cross-site",
+              "sec-fetch-mode": "navigate",
+              "sec-fetch-dest": "document",
+            },
+          },
         ),
       );
       expect(callback.status).toBe(303);
@@ -983,11 +1142,14 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(authUrl.searchParams.get("redirect_uri")).toBe(`${ORIGIN}/auth/google/callback`);
       const state = must(authUrl.searchParams.get("state"), "state");
       const nonce = must(authUrl.searchParams.get("nonce"), "nonce");
-      const googleCookie = extractSetCookiePair(loginStart, "takoserver_oidc_google");
+      const googleCookie = extractSetCookiePair(loginStart, "__Host-takoserver_oidc_google");
       const rawSetCookie = must(
-        loginStart.headers.getSetCookie().find((c) => c.startsWith("takoserver_oidc_google=")),
+        loginStart.headers
+          .getSetCookie()
+          .find((c) => c.startsWith("__Host-takoserver_oidc_google=")),
         "google set-cookie",
       );
+      expect(rawSetCookie).toContain("Path=/");
       expect(rawSetCookie).toContain("SameSite=None");
       expect(rawSetCookie).toContain("Secure");
 
@@ -1009,6 +1171,44 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       );
       expect(evilOrigin.status).toBe(403);
 
+      // Wrong state (even with error=access_denied) does NOT clear OIDC cookie (M3)
+      const wrongStateGoogle = await app.fetch(
+        new Request(`${ORIGIN}/auth/google/callback`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: "https://accounts.google.com",
+            cookie: googleCookie,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            state: "wrong-state",
+            error: "access_denied",
+          }).toString(),
+        }),
+      );
+      expect(wrongStateGoogle.status).toBe(403);
+      expect(wrongStateGoogle.headers.getSetCookie()).toHaveLength(0);
+
+      // Bad iss rejected when state matches (M3)
+      const badIss = await app.fetch(
+        new Request(`${ORIGIN}/auth/google/callback`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: "https://accounts.google.com",
+            cookie: googleCookie,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            state,
+            id_token: validToken,
+            iss: "https://evil.example",
+          }).toString(),
+        }),
+      );
+      expect(badIss.status).toBe(403);
+
       // Wrong nonce rejected
       const badNonce = await app.fetch(
         new Request(`${ORIGIN}/auth/google/callback`, {
@@ -1024,7 +1224,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       );
       expect(badNonce.status).toBe(401);
 
-      // Valid Google form_post succeeds
+      // Valid Google form_post with extra standard OAuth/OIDC fields (iss, session_state, version_info) succeeds (M3)
       const ok = await app.fetch(
         new Request(`${ORIGIN}/auth/google/callback`, {
           method: "POST",
@@ -1035,7 +1235,14 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
             cookie: googleCookie,
             "content-type": "application/x-www-form-urlencoded",
           },
-          body: new URLSearchParams({ state, id_token: validToken }).toString(),
+          body: new URLSearchParams({
+            state,
+            id_token: validToken,
+            iss: "https://accounts.google.com",
+            session_state: "sess-state-1",
+            version_info: "v2",
+            authuser: "0",
+          }).toString(),
         }),
       );
       expect(ok.status).toBe(303);
@@ -1255,13 +1462,16 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
   });
 
   test("console-less Stripe helpers validate portal URLs and default org top-ups to /account", async () => {
-    // StripeClient.createBillingPortalSession rejects non-billing.stripe.com URLs
+    // StripeClient.createBillingPortalSession rejects non-billing.stripe.com URLs, bad object/customer/return_url, and bad paths
     const badPortalClient = createStripeClient({
       secretKey: "sk_test_portal_check",
       fetch: async () =>
         Response.json({
           id: "bps_bad",
+          object: "billing_portal.session",
           livemode: false,
+          customer: "cus_valid_1",
+          return_url: `${ORIGIN}/account`,
           url: "https://evil.example/phish",
         }),
     });
@@ -1272,31 +1482,106 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       }),
     ).rejects.toMatchObject({ code: "unavailable" });
 
-    // StripeBillingClient billing_portal/sessions + createStripeBillingPortal
-    const billingClient = createStripeBillingClient({
-      secretKey: "sk_test_portal_check",
-      fetch: async (request) => {
-        expect(new URL(request.url).pathname).toBe("/v1/billing_portal/sessions");
-        return Response.json({
-          id: "bps_valid_1",
-          object: "billing_portal.session",
-          livemode: false,
-          url: "https://billing.stripe.com/p/session/test_ok",
-        });
+    // Mismatched customer / return_url / object in Stripe Billing Portal response rejected (C2)
+    for (const mutated of [
+      { object: "checkout.session", customer: "cus_valid_1", return_url: `${ORIGIN}/account` },
+      { object: "billing_portal.session", customer: "cus_other", return_url: `${ORIGIN}/account` },
+      {
+        object: "billing_portal.session",
+        customer: "cus_valid_1",
+        return_url: "https://evil.example/account",
       },
-    });
-    const portal = createStripeBillingPortal(billingClient);
-    expect(
-      await portal.createSession({
-        customerId: "cus_valid_1",
-        returnUrl: `${ORIGIN}/account`,
-      }),
-    ).toEqual({ url: "https://billing.stripe.com/p/session/test_ok" });
+    ]) {
+      const mismatchClient = createStripeClient({
+        secretKey: "sk_test_portal_check",
+        fetch: async () =>
+          Response.json({
+            id: "bps_mismatch",
+            livemode: false,
+            url: "https://billing.stripe.com/p/session/test_ok",
+            ...mutated,
+          }),
+      });
+      await expect(
+        mismatchClient.createBillingPortalSession({
+          customerId: "cus_valid_1",
+          returnUrl: `${ORIGIN}/account`,
+        }),
+      ).rejects.toMatchObject({ code: "unavailable" });
+    }
 
-    // createOrgTopUps with publicOrigin (no consoleOrigin) defaults to ${publicOrigin}/account
+    // M9: URL validators reject control chars and wrong paths, return normalized parsed.href
+    expect(
+      validateBillingPortalSessionUrl("https://billing.stripe.com:443/p/session/test_ok"),
+    ).toBe("https://billing.stripe.com/p/session/test_ok");
+    expect(
+      validateStripeCheckoutSessionUrl("https://checkout.stripe.com:443/c/pay/cs_test_1"),
+    ).toBe("https://checkout.stripe.com/c/pay/cs_test_1");
+    for (const badPortal of [
+      "https://billing.stripe.com/not-session/abc",
+      "https://billing.stripe.com/p/session/",
+      "https://billing.stripe.com/p/session/abc\r\nX-Inject: 1",
+    ]) {
+      expect(() => validateBillingPortalSessionUrl(badPortal)).toThrow();
+    }
+    for (const badCheckout of [
+      "https://checkout.stripe.com/not-pay/cs_1",
+      "https://checkout.stripe.com/c/pay/",
+      "https://checkout.stripe.com/c/pay/cs_1\nEvil: 1",
+    ]) {
+      expect(() => validateStripeCheckoutSessionUrl(badCheckout)).toThrow();
+    }
+
+    // StripeBillingClient billing_portal/sessions + createStripeBillingPortal
     const db = migratedDatabase();
     const sql = createSqliteSql(db);
     try {
+      const billingClient = createStripeBillingClient({
+        secretKey: "sk_test_portal_check",
+        fetch: async (request) => {
+          const path = new URL(request.url).pathname;
+          if (request.method === "GET" && path === "/v1/customers/cus_valid_1") {
+            return Response.json({
+              id: "cus_valid_1",
+              object: "customer",
+              livemode: false,
+              deleted: false,
+              metadata: { organizationId: "org_1" },
+            });
+          }
+          expect(path).toBe("/v1/billing_portal/sessions");
+          const form = new URLSearchParams(await request.text());
+          return Response.json({
+            id: "bps_valid_1",
+            object: "billing_portal.session",
+            livemode: false,
+            customer: form.get("customer"),
+            return_url: form.get("return_url"),
+            url: "https://billing.stripe.com/p/session/test_ok",
+          });
+        },
+      });
+      const portal = createStripeBillingPortal(billingClient);
+      expect(
+        await portal.createSession({
+          sql,
+          organizationId: "org_1",
+          customerId: "cus_valid_1",
+          returnUrl: `${ORIGIN}/account`,
+        }),
+      ).toEqual({ url: "https://billing.stripe.com/p/session/test_ok" });
+
+      // Wrong organizationId metadata rejected before portal POST (C2)
+      await expect(
+        portal.createSession({
+          sql,
+          organizationId: "org_other",
+          customerId: "cus_valid_1",
+          returnUrl: `${ORIGIN}/account`,
+        }),
+      ).rejects.toMatchObject({ code: "wrong_organization" });
+
+      // createOrgTopUps with publicOrigin (no consoleOrigin) defaults to ${publicOrigin}/account with org=...
       await sql.run(
         "INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at) VALUES ('p1','google','s1','a@b.test','A','2026-10-01T00:00:00.000Z')",
       );
@@ -1355,10 +1640,571 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         amountMinor: 1000,
       });
       expect(started.url).toBe("https://checkout.stripe.com/c/pay/cs_test_topup_org1");
-      expect(capturedSuccessUrl).toBe(`${ORIGIN}/account?checkout={CHECKOUT_SESSION_ID}`);
-      expect(capturedCancelUrl).toBe(`${ORIGIN}/account?checkout=cancelled`);
+      expect(capturedSuccessUrl).toBe(`${ORIGIN}/account?org=org_1&checkout={CHECKOUT_SESSION_ID}`);
+      expect(capturedCancelUrl).toBe(`${ORIGIN}/account?org=org_1&checkout=cancelled`);
     } finally {
       db.close();
+    }
+  });
+
+  test("C2 & M4: Hosted mode disables direct SSR checkout, verifies realm+customer binding for Billing Portal, and validates return URLs", async () => {
+    // M4: resolveValidatedBillingReturnBase rejects non-loopback http, credentials, query/hash, control chars
+    expect(resolveValidatedBillingReturnBase({ publicOrigin: "http://127.0.0.1:8787" })).toBe(
+      "http://127.0.0.1:8787/account",
+    );
+    expect(resolveValidatedBillingReturnBase({ consoleOrigin: "http://localhost:3000" })).toBe(
+      "http://localhost:3000/billing",
+    );
+    expect(
+      resolveValidatedBillingReturnBase({ billingReturnUrl: "https://app.example.test/pay///" }),
+    ).toBe("https://app.example.test/pay");
+    for (const invalid of [
+      { consoleOrigin: "http://evil.example.test" },
+      { publicOrigin: "http://evil.example.test" },
+      { billingReturnUrl: "http://evil.example.test/account" },
+      { billingReturnUrl: "https://user:pass@app.example.test/account" },
+      { billingReturnUrl: "https://app.example.test/account?foo=1" },
+      { billingReturnUrl: "https://app.example.test/account#frag" },
+      { billingReturnUrl: "https://app.example.test/account\r\n" },
+    ]) {
+      expect(() => resolveValidatedBillingReturnBase(invalid)).toThrow(TypeError);
+    }
+
+    // Build canonical Hosted billing composition WITHOUT consoleOrigin (using publicOrigin — M4)
+    const db = migratedDatabase();
+    const sql = createSqliteSql(db);
+    await applyTakoformV1Schema(sql);
+    const clock = () => new Date("2026-10-15T12:00:00.000Z");
+    try {
+      const sharedPricingWithIds = {
+        ...pricing,
+        plans: pricing.plans.map((plan, index) => ({
+          ...plan,
+          stripePriceId: `price_hostedssr${index + 1}`,
+        })),
+      };
+      const meters = Object.fromEntries(
+        Object.entries(sharedPricingWithIds.meters)
+          .filter(([, meter]) => meter.cloudflareCostMicros !== "0")
+          .map(([name, meter]) => [
+            name,
+            {
+              unit: meter.unit,
+              rate: {
+                numeratorMicros: (BigInt(meter.cloudflareCostMicros) * 3n).toString(),
+                denominator: meter.quantity,
+              },
+            },
+          ]),
+      );
+      const compiled = compilePricingAuthoring({
+        authoringVersion: 2,
+        sharedPricing: sharedPricingWithIds,
+        planIds: { free: "free", usage: "usage" },
+        billingConfig: {
+          schemaVersion: 1,
+          revision: sharedPricingWithIds.revision,
+          effectiveAt: "2026-10-01T00:00:00.000Z",
+          currency: "USD",
+          holdTtlSeconds: 300,
+          freeIncludedMinor: 150,
+          purchaseCreditExpiry: { kind: "none" },
+          plans: Object.fromEntries(
+            sharedPricingWithIds.plans.map((plan) => [
+              plan.planId,
+              {
+                includedMinor: Number(BigInt(plan.includedMicros) / 10_000n),
+                stripePriceId: plan.stripePriceId,
+              },
+            ]),
+          ),
+          meters,
+        },
+        checkout: { minimumMinor: 50, maximumMinor: 10000 },
+      });
+      const hostedPricing = parseHostedPricing(compiled.environment.TAKOSERVER_HOSTED_PRICING);
+      const hostedBillingConfig = parseBillingConfig(
+        compiled.environment.TAKOSERVER_BILLING_CONFIG,
+      );
+      if (!hostedPricing || !hostedBillingConfig) throw new Error("hosted pricing missing");
+      const paidPlans = hostedPricing.hostedPlanTable.plans.filter(
+        (plan) => plan.tier === "subscription",
+      );
+
+      await sql.run("INSERT INTO stripe_mode_realm VALUES (1, 'test', ?)", [clock().toISOString()]);
+      await sql.run(
+        "INSERT INTO stripe_billing_account_realms VALUES (1, 'acct_hostedssr', 'test', 'hosted-ssr-test', ?)",
+        [clock().toISOString()],
+      );
+
+      let customerMetaOrg = "";
+      let expectedFinancialRealm = "";
+      let portalCalls = 0;
+      const client = createStripeBillingClient({
+        secretKey: "sk_test_hosted_ssr_c2",
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v1/account") {
+            return Response.json({ id: "acct_hostedssr", object: "account" });
+          }
+          const plan = paidPlans.find((p) => url.pathname === `/v1/prices/${p.stripePriceId}`);
+          if (plan) {
+            return Response.json({
+              id: plan.stripePriceId,
+              object: "price",
+              livemode: false,
+              active: true,
+              currency: "usd",
+              unit_amount: plan.monthlyAmountMinor,
+              type: "recurring",
+              billing_scheme: "per_unit",
+              recurring: { interval: "month", interval_count: 1, usage_type: "licensed" },
+            });
+          }
+          if (request.method === "GET" && url.pathname === "/v1/customers/cus_hosted_1") {
+            return Response.json({
+              id: "cus_hosted_1",
+              object: "customer",
+              livemode: false,
+              deleted: false,
+              metadata: {
+                organizationId: customerMetaOrg,
+                takoserverPurpose: "hosted_subscription",
+                stripeAccountId: "acct_hostedssr",
+                financialRealm: expectedFinancialRealm,
+              },
+            });
+          }
+          if (request.method === "POST" && url.pathname === "/v1/billing_portal/sessions") {
+            portalCalls += 1;
+            const form = new URLSearchParams(await request.text());
+            return Response.json({
+              id: "bps_hosted_1",
+              object: "billing_portal.session",
+              livemode: false,
+              customer: form.get("customer"),
+              return_url: form.get("return_url"),
+              url: "https://billing.stripe.com/p/session/hosted_ok",
+            });
+          }
+          return new Response("", { status: 404 });
+        },
+      });
+      const realm = await verifyHostedBillingFinancialRealm({
+        sql,
+        reader: { client },
+        expected: {
+          accountId: "acct_hostedssr",
+          mode: "test",
+          billingAuthority: "hosted-ssr-test",
+        },
+        prices: paidPlans.map((plan) => ({
+          priceId: plan.stripePriceId,
+          monthlyAmountMinor: plan.monthlyAmountMinor,
+        })),
+      });
+      expectedFinancialRealm = realm.financialRealm;
+      const hostedBilling = await createCanonicalHostedBillingComposition({
+        sql,
+        clock,
+        billingConfig: hostedBillingConfig,
+        pricing: hostedPricing,
+        client,
+        realm,
+        publicOrigin: ORIGIN,
+        webhookSecret: "whsec_hosted_ssr_c2_test",
+        warnings: { state: "unavailable", reason: "transport-not-composed" },
+      });
+
+      const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+      const pubJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+      const privJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
+      const identity = resolveIdentity({
+        operatorPublicKeyJwk: { kty: "OKP", crv: "Ed25519", x: String(pubJwk.x) },
+        operatorAudience: ORIGIN,
+        clock,
+      });
+
+      // Passing an independent billingPortal alongside hostedBilling is forbidden by buildApp (C2)
+      expect(() =>
+        buildApp({
+          sql,
+          clock,
+          objects: createMemoryObjectStore(),
+          identity: identity.verifier,
+          identityProviders: identity.providers,
+          settlement: {
+            async verify(): Promise<never> {
+              throw new Error("unused");
+            },
+          },
+          billingConfig: hostedBillingConfig,
+          hostedBilling,
+          billingPortal: createStripeBillingPortal(client),
+          publicOrigin: ORIGIN,
+          forms: [],
+          hostForms: [],
+          offerings: [],
+          v2: TEST_TAKOFORM_V2_CONFIG,
+        }),
+      ).toThrow(TypeError);
+
+      const app = buildApp({
+        sql,
+        clock,
+        objects: createMemoryObjectStore(),
+        identity: identity.verifier,
+        identityProviders: identity.providers,
+        settlement: {
+          async verify(): Promise<never> {
+            throw new Error("unused");
+          },
+        },
+        billingConfig: hostedBillingConfig,
+        hostedBilling,
+        publicOrigin: ORIGIN,
+        forms: [],
+        hostForms: [],
+        offerings: [],
+        v2: TEST_TAKOFORM_V2_CONFIG,
+      });
+
+      // Sign in via SSR
+      const signInGet = await app.fetch(
+        new Request(`${ORIGIN}/account/signin`, { headers: { host: HOST } }),
+      );
+      const csrfCookie = extractSetCookiePair(signInGet, "__Host-takoserver_signin_csrf");
+      const signInCsrf = extractFormInput(await signInGet.text(), "/account/signin", "csrf");
+      const assertion = await signOperatorAssertion({
+        privateJwk: privJwk,
+        claims: {
+          purpose: "sign-in",
+          aud: ORIGIN,
+          provider: "google",
+          subject: "hosted-owner",
+          email: "hosted@example.test",
+          displayName: "Hosted Owner",
+        },
+        nowSeconds: Math.floor(clock().getTime() / 1000),
+        lifetimeSeconds: 300,
+      });
+      const signInPost = await app.fetch(
+        formPost(
+          "/account/signin",
+          { provider: "google", assertion, returnTo: "/account", csrf: signInCsrf },
+          { cookie: csrfCookie },
+        ),
+      );
+      const cookie = extractSetCookiePair(signInPost, "takoserver_session");
+
+      const emptyAccount = await app.fetch(
+        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
+      );
+      const orgRes = await app.fetch(
+        formPost(
+          "/account/organizations",
+          {
+            name: "Hosted Org",
+            csrf: extractFormInput(await emptyAccount.text(), "/account/organizations", "csrf"),
+          },
+          { cookie },
+        ),
+      );
+      const orgId = must(
+        new URL(orgRes.headers.get("location") ?? "", ORIGIN).searchParams.get("org"),
+        "hosted orgId",
+      );
+      await sql.run(
+        "INSERT INTO stripe_billing_customers (org_id, customer_id, created_at) VALUES (?, ?, ?)",
+        [orgId, "cus_hosted_1", clock().toISOString()],
+      );
+
+      // Direct SSR checkout form is hidden in Hosted mode; POST /account/billing/checkout returns 403!
+      const hostedAccount = await app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgId)}`, {
+          headers: { host: HOST, cookie },
+        }),
+      );
+      expect(hostedAccount.status).toBe(200);
+      assertStrictSsrHeaders(hostedAccount, EXPECTED_ACCOUNT_BILLING_CSP);
+      const hostedHtml = await hostedAccount.text();
+      expect(hostedHtml).not.toContain('action="/account/billing/checkout"');
+      expect(hostedHtml).toContain("Hosted billing continuation flow");
+      expect(hostedHtml).toContain('action="/account/billing/portal"');
+
+      const directCheckout = await app.fetch(
+        formPost(
+          "/account/billing/checkout",
+          { organizationId: orgId, amountUsd: "10.00", csrf: "ignored" },
+          { cookie },
+        ),
+      );
+      expect(directCheckout.status).toBe(403);
+
+      // Hosted Billing Portal fails closed (403) when customer metadata binds a different org!
+      const portalCsrf = extractFormInput(hostedHtml, "/account/billing/portal", "csrf");
+      customerMetaOrg = "org_someone_else";
+      const wrongBindingPortal = await app.fetch(
+        formPost(
+          "/account/billing/portal",
+          { organizationId: orgId, csrf: portalCsrf },
+          { cookie },
+        ),
+      );
+      expect(wrongBindingPortal.status).toBe(403);
+      expect(portalCalls).toBe(0);
+
+      // When customer binding matches org + realm, Hosted Billing Portal succeeds (303)!
+      customerMetaOrg = orgId;
+      const okPortal = await app.fetch(
+        formPost(
+          "/account/billing/portal",
+          { organizationId: orgId, csrf: portalCsrf },
+          { cookie },
+        ),
+      );
+      expect(okPortal.status).toBe(303);
+      expect(okPortal.headers.get("location")).toBe(
+        "https://billing.stripe.com/p/session/hosted_ok",
+      );
+      expect(portalCalls).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("H1 & H2: allows top-level GET document navigations, blocks cross-site subresources/POSTs, and scopes billing CSP", async () => {
+    const f = await createOperatorFixture({ disableBilling: true });
+    try {
+      const { cookie } = await f.signInThroughSsr("nav-user");
+
+      // H2: When billing is disabled, GET /account uses strict form-action 'self'
+      const noBillingAccount = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
+      );
+      expect(noBillingAccount.status).toBe(200);
+      assertStrictSsrHeaders(noBillingAccount, EXPECTED_CSP);
+
+      // H1: Top-level GET document navigations (same-site & cross-site) succeed on /account, /account/signin, /takoform/v1/login/approve
+      for (const site of ["same-site", "cross-site"] as const) {
+        const navHeaders = {
+          host: HOST,
+          cookie,
+          "sec-fetch-site": site,
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-dest": "document",
+        };
+        expect(
+          (await f.app.fetch(new Request(`${ORIGIN}/account`, { headers: navHeaders }))).status,
+        ).toBe(200);
+        expect(
+          (
+            await f.app.fetch(
+              new Request(`${ORIGIN}/account/signin`, {
+                headers: {
+                  host: HOST,
+                  "sec-fetch-site": site,
+                  "sec-fetch-mode": "navigate",
+                  "sec-fetch-dest": "document",
+                },
+              }),
+            )
+          ).status,
+        ).toBe(200);
+        const approveNav = await f.app.fetch(
+          new Request(`${V1_ROOT}/login/approve`, { headers: navHeaders }),
+        );
+        expect(approveNav.status).toBe(200);
+        expect(approveNav.headers.get("content-security-policy")).toBe(EXPECTED_CSP);
+
+        // Cross-site/same-site non-navigation fetches (cors / no-cors / iframe / image) are rejected (403)!
+        for (const [mode, dest] of [
+          ["cors", "empty"],
+          ["no-cors", "image"],
+          ["navigate", "iframe"],
+        ] as const) {
+          const badHeaders = {
+            host: HOST,
+            cookie,
+            "sec-fetch-site": site,
+            "sec-fetch-mode": mode,
+            "sec-fetch-dest": dest,
+          };
+          expect(
+            (await f.app.fetch(new Request(`${ORIGIN}/account`, { headers: badHeaders }))).status,
+          ).toBe(403);
+          expect(
+            (await f.app.fetch(new Request(`${V1_ROOT}/login/approve`, { headers: badHeaders })))
+              .status,
+          ).toBe(403);
+        }
+
+        // Cross-site / same-site POSTs are ALWAYS rejected (403), even with navigate+document!
+        expect(
+          (
+            await f.app.fetch(
+              new Request(`${ORIGIN}/account/signout`, {
+                method: "POST",
+                headers: {
+                  host: HOST,
+                  cookie,
+                  "sec-fetch-site": site,
+                  "sec-fetch-mode": "navigate",
+                  "sec-fetch-dest": "document",
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                body: "csrf=x",
+              }),
+            )
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await f.app.fetch(
+              new Request(`${V1_ROOT}/login/approve`, {
+                method: "POST",
+                headers: {
+                  host: HOST,
+                  cookie,
+                  "sec-fetch-site": site,
+                  "sec-fetch-mode": "navigate",
+                  "sec-fetch-dest": "document",
+                  "content-type": "application/x-www-form-urlencoded",
+                },
+                body: "userCode=ABCDEF123456&csrf=x&decision=approve",
+              }),
+            )
+          ).status,
+        ).toBe(403);
+      }
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("M1 & M2: respects maxPageSize < 100, atomically revokes all sessions, and fails closed on duplicate/dual cookies", async () => {
+    const f = await createOperatorFixture({ v1Extra: { maxPageSize: 10 } });
+    try {
+      const { cookie } = await f.signInThroughSsr("page-owner");
+      const firstAccount = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
+      );
+      const orgRes = await f.app.fetch(
+        formPost(
+          "/account/organizations",
+          {
+            name: "SmallPage Org",
+            csrf: extractFormInput(await firstAccount.text(), "/account/organizations", "csrf"),
+          },
+          { cookie },
+        ),
+      );
+      const orgId = must(
+        new URL(orgRes.headers.get("location") ?? "", ORIGIN).searchParams.get("org"),
+        "orgId",
+      );
+
+      const ownerRow = (
+        await f.sql.query("SELECT owner_principal_id FROM orgs WHERE id = ?", [orgId])
+      )[0];
+      const ownerPrincipalId = String(ownerRow?.owner_principal_id ?? "");
+      expect(ownerPrincipalId).not.toBe("");
+
+      // Seed 12 active v1 login sessions (> maxPageSize of 10)
+      const tokens: string[] = [];
+      for (let i = 0; i < 12; i++) {
+        const nowIso = new Date().toISOString();
+        const rawTok = `tok_m1_${i}_${crypto.randomUUID()}`;
+        const hashBytes = new Uint8Array(
+          await crypto.subtle.digest("SHA-256", new TextEncoder().encode(rawTok)),
+        );
+        const tokenHash = Array.from(hashBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        await f.sql.run(
+          `INSERT INTO tf_v1_login_sessions (id, token_hash, principal, actor, label, client_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            `sess_m1_${i}`,
+            tokenHash,
+            `org:${orgId}`,
+            ownerPrincipalId,
+            "SmallPage Org",
+            `CLI ${i}`,
+            nowIso,
+          ],
+        );
+        tokens.push(rawTok);
+      }
+
+      // M1: GET /account succeeds even though maxPageSize is 10 (< 100!)
+      const accountPage = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgId)}`, {
+          headers: { host: HOST, cookie },
+        }),
+      );
+      expect(accountPage.status).toBe(200);
+      const html = await accountPage.text();
+      expect(html).toContain("Active Takoform v1 Login Sessions");
+
+      // M1: POST /account/sessions/revoke-all atomically revokes ALL 12 sessions in one statement
+      const revokeAllCsrf = extractFormInput(html, "/account/sessions/revoke-all", "csrf");
+      const revokeAllRes = await f.app.fetch(
+        formPost(
+          "/account/sessions/revoke-all",
+          { organizationId: orgId, csrf: revokeAllCsrf },
+          { cookie },
+        ),
+      );
+      expect(revokeAllRes.status).toBe(303);
+      const remaining = await f.sql.query(
+        "SELECT id FROM tf_v1_login_sessions WHERE principal = ? AND revoked_at IS NULL",
+        [`org:${orgId}`],
+      );
+      expect(remaining).toHaveLength(0);
+
+      // M2: Duplicate cookie names fail closed in account-ssr, requestAuthorization, and login-approval!
+      const dupCookie = `${cookie}; takoserver_session=forged`;
+      expect(
+        requestAuthorization(
+          new Request(`${ORIGIN}/v1/me`, { headers: { origin: ORIGIN, cookie: dupCookie } }),
+          undefined,
+          ORIGIN,
+        ),
+      ).toBeNull();
+      expect(
+        (
+          await f.app.fetch(
+            new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: dupCookie } }),
+          )
+        ).status,
+      ).toBe(303); // unauthenticated -> redirect to /account/signin
+      expect(
+        (
+          await f.app.fetch(
+            new Request(`${V1_ROOT}/login/approve`, { headers: { host: HOST, cookie: dupCookie } }),
+          )
+        ).status,
+      ).toBe(303); // unauthenticated -> redirect to /account/signin
+
+      // M2: Dual cookie (takoserver_session + __Host-takoserver_shared_session) fails closed in login-approval & account-ssr!
+      const dualCookie = `${cookie}; __Host-takoserver_shared_session=shared_tok`;
+      expect(
+        (
+          await f.app.fetch(
+            new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: dualCookie } }),
+          )
+        ).status,
+      ).toBe(303);
+      expect(
+        (
+          await f.app.fetch(
+            new Request(`${V1_ROOT}/login/approve`, {
+              headers: { host: HOST, cookie: dualCookie },
+            }),
+          )
+        ).status,
+      ).toBe(303);
+    } finally {
+      f.db.close();
     }
   });
 });

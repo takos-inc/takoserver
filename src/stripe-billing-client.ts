@@ -1,3 +1,4 @@
+import type { Sql } from "./ports.ts";
 import type { StripeMode } from "./stripe-mode-realm.ts";
 import {
   type BillingPortal,
@@ -212,7 +213,9 @@ function asObject(
         ? "payment_method"
         : kind === "setup_intents"
           ? "setup_intent"
-          : undefined;
+          : kind === "billing_portal/sessions"
+            ? "billing_portal.session"
+            : undefined;
   if (exactResourceType && expectedObject !== undefined && object.object !== expectedObject)
     return invalidObject();
   const expectedLivemode = mode === "live";
@@ -605,13 +608,57 @@ export function createStripeBillingClient(
 }
 
 /** Creates a validated Stripe Billing Portal capability backed by a StripeBillingClient. */
-export function createStripeBillingPortal(client: StripeBillingClient): BillingPortal {
+export function createStripeBillingPortal(
+  client: StripeBillingClient,
+  options?: {
+    readonly verifyCustomer?: (input: {
+      readonly sql: Sql;
+      readonly organizationId: string;
+      readonly customerId: string;
+    }) => Promise<void>;
+  },
+): BillingPortal {
   const portal: BillingPortal = {
-    async createSession({ customerId, returnUrl }) {
-      if (!isValidStripeCustomerId(customerId)) {
+    async createSession({ sql, organizationId, customerId, returnUrl }) {
+      if (
+        typeof organizationId !== "string" ||
+        organizationId.length === 0 ||
+        organizationId.length > 128 ||
+        !isValidStripeCustomerId(customerId)
+      ) {
         throw new StripeSettlementError("invalid_configuration");
       }
       validateBillingPortalReturnUrl(returnUrl);
+      if (options?.verifyCustomer) {
+        await options.verifyCustomer({ sql, organizationId, customerId });
+      } else {
+        let customer: StripeBillingObject | null;
+        try {
+          customer = await client.get("customers", customerId);
+        } catch {
+          throw new StripeSettlementError("unavailable");
+        }
+        if (
+          customer?.object !== "customer" ||
+          customer.id !== customerId ||
+          customer.deleted === true ||
+          ["on_behalf_of", "transfer_data", "application", "account"].some(
+            (key) => customer[key] != null,
+          )
+        ) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        if (
+          customer.metadata != null &&
+          (typeof customer.metadata !== "object" || Array.isArray(customer.metadata))
+        ) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        const meta = (customer.metadata ?? {}) as Record<string, unknown>;
+        if (meta.organizationId != null && meta.organizationId !== organizationId) {
+          throw new StripeSettlementError("wrong_organization");
+        }
+      }
       let created: StripeBillingObject;
       try {
         created = await client.post("billing_portal/sessions", {
@@ -619,6 +666,13 @@ export function createStripeBillingPortal(client: StripeBillingClient): BillingP
           idempotencyKey: `takoserver-billing-portal:${crypto.randomUUID()}`,
         });
       } catch {
+        throw new StripeSettlementError("unavailable");
+      }
+      if (
+        created.object !== "billing_portal.session" ||
+        created.customer !== customerId ||
+        created.return_url !== returnUrl
+      ) {
         throw new StripeSettlementError("unavailable");
       }
       const url = validateBillingPortalSessionUrl(created.url);

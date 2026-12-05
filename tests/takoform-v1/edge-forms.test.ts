@@ -464,7 +464,7 @@ describe("v2 backend bridge", () => {
         kind: "partial",
         code: "partial_effect",
         message: "Partial",
-        observed: { partial: true },
+        observed: { ready: false, resolvedBindings: true },
         output: {},
       },
       { kind: "unknown", code: "uncertain", message: "Uncertain" },
@@ -507,6 +507,8 @@ describe("v2 backend bridge", () => {
     expect(await invoke("update")).toEqual({
       status: "failed",
       effect: "partial",
+      observed: { ready: false, resolvedBindings: true },
+      output: {},
       error: { code: "partial_effect", message: "Partial" },
     });
     expect(await invoke("delete")).toEqual({

@@ -99,6 +99,7 @@ export interface V1WorkerCronMatch {
   readonly triggerUid: string;
   readonly scheduledMinuteMs: number;
   readonly leaseToken: string;
+  readonly leaseUntilMs: number;
   readonly attempt: number;
   readonly status: V1WorkerCronMatchStatus;
   readonly invocationId: string | null;
@@ -203,11 +204,65 @@ function projectInvocation(row: Row): V1WorkerInvocation {
   };
 }
 
+function validBoundedText(value: string, min: number, max: number): boolean {
+  return value.length >= min && value.length <= max && !value.includes("\0");
+}
+
+async function hasLiveV1EffectLease(
+  sql: Sql,
+  input: {
+    readonly operationId: string;
+    readonly leaseToken: string;
+    readonly actions: readonly ("create" | "update" | "delete")[];
+    readonly resourceUid?: string;
+    readonly principal?: string;
+    readonly generation?: number;
+  },
+): Promise<boolean> {
+  if (!input.operationId || !input.leaseToken || input.actions.length === 0) return false;
+  const actionList = input.actions.map((action) => `'${action}'`).join(", ");
+  const clauses = [
+    "op.id = ?",
+    "op.lease_token = ?",
+    "op.status = 'pending'",
+    "op.dispatch_possible = 1",
+    `op.lease_until_ms > ${DB_NOW_MS}`,
+    `op.action IN (${actionList})`,
+    "r.principal = op.principal",
+    "r.busy_operation = op.id",
+    "r.last_operation = op.id",
+    "r.generation = op.generation",
+    "r.deleted_at IS NULL",
+  ];
+  const params: SqlParam[] = [input.operationId, input.leaseToken];
+  if (input.resourceUid !== undefined) {
+    clauses.push("op.resource_uid = ?");
+    params.push(input.resourceUid);
+  }
+  if (input.principal !== undefined) {
+    clauses.push("op.principal = ?");
+    params.push(input.principal);
+  }
+  if (input.generation !== undefined) {
+    clauses.push("op.generation = ?");
+    params.push(input.generation);
+  }
+  const rows = await sql.query(
+    `SELECT 1 FROM tf_v1_operations op
+     JOIN tf_v1_resources r ON r.uid = op.resource_uid
+     WHERE ${clauses.join(" AND ")}
+     LIMIT 1`,
+    params,
+  );
+  return rows.length === 1;
+}
+
 function projectCronMatch(row: Row): V1WorkerCronMatch {
   return {
     triggerUid: String(row.trigger_uid),
     scheduledMinuteMs: Number(row.scheduled_minute_ms),
     leaseToken: String(row.lease_token),
+    leaseUntilMs: Number(row.lease_until_ms),
     attempt: Number(row.attempt),
     status: String(row.status) as V1WorkerCronMatchStatus,
     invocationId: row.invocation_id === null ? null : String(row.invocation_id),
@@ -281,10 +336,22 @@ export async function recordV1WorkerNativeEffectIntent(
     !input.principal ||
     !positiveInt(input.generation) ||
     !validV1NativeIdentity(input.nativeIdentity) ||
+    input.nativeIdentity.includes("\0") ||
     !validDigest(input.closureDigest) ||
-    !input.leaseToken ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
     !nonNegativeInt(updatedAtMs)
   ) {
+    return "conflict";
+  }
+  const hasLease = await hasLiveV1EffectLease(sql, {
+    operationId: input.operationId,
+    leaseToken: input.leaseToken,
+    actions: ["create", "update"],
+    resourceUid: input.resourceUid,
+    principal: input.principal,
+    generation: input.generation,
+  });
+  if (!hasLease) {
     return "conflict";
   }
   const existing = await readV1WorkerNativeEffect(sql, input.operationId);
@@ -316,6 +383,18 @@ export async function recordV1WorkerNativeEffectIntent(
     );
     return result.changes === 1 ? "recorded" : "conflict";
   } catch {
+    if (
+      !(await hasLiveV1EffectLease(sql, {
+        operationId: input.operationId,
+        leaseToken: input.leaseToken,
+        actions: ["create", "update"],
+        resourceUid: input.resourceUid,
+        principal: input.principal,
+        generation: input.generation,
+      }))
+    ) {
+      return "conflict";
+    }
     const after = await readV1WorkerNativeEffect(sql, input.operationId);
     if (
       after &&
@@ -343,9 +422,8 @@ export async function confirmV1WorkerNativeEffect(
   const updatedAtMs = input.updatedAtMs ?? Date.now();
   if (
     !input.operationId ||
-    !input.leaseToken ||
-    input.confirmedReceipt.length < 1 ||
-    input.confirmedReceipt.length > 512 ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
+    !validBoundedText(input.confirmedReceipt, 1, 512) ||
     !nonNegativeInt(updatedAtMs)
   ) {
     return false;
@@ -361,6 +439,12 @@ export async function confirmV1WorkerNativeEffect(
   } catch {
     return false;
   }
+  const hasLease = await hasLiveV1EffectLease(sql, {
+    operationId: input.operationId,
+    leaseToken: input.leaseToken,
+    actions: ["create", "update"],
+  });
+  if (!hasLease) return false;
   const existing = await readV1WorkerNativeEffect(sql, input.operationId);
   return existing?.state === "confirmed" && existing.confirmedReceipt === input.confirmedReceipt;
 }
@@ -406,13 +490,22 @@ export async function stageV1WorkerNativeDeletion(
   const updatedAtMs = input.updatedAtMs ?? Date.now();
   if (
     !input.operationId ||
-    input.nativeIdentity.length < 1 ||
-    input.nativeIdentity.length > 255 ||
+    !validBoundedText(input.nativeIdentity, 1, 255) ||
     !input.resourceUid ||
     !input.principal ||
-    !input.leaseToken ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
     !nonNegativeInt(updatedAtMs)
   ) {
+    return "conflict";
+  }
+  const hasLease = await hasLiveV1EffectLease(sql, {
+    operationId: input.operationId,
+    leaseToken: input.leaseToken,
+    actions: ["update", "delete"],
+    resourceUid: input.resourceUid,
+    principal: input.principal,
+  });
+  if (!hasLease) {
     return "conflict";
   }
   const existingRows = await sql.query(
@@ -459,8 +552,8 @@ export async function markV1WorkerNativeDeletionDeleted(
   const updatedAtMs = input.updatedAtMs ?? Date.now();
   if (
     !input.operationId ||
-    !input.nativeIdentity ||
-    !input.leaseToken ||
+    !validBoundedText(input.nativeIdentity, 1, 255) ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
     !nonNegativeInt(updatedAtMs)
   ) {
     return false;
@@ -476,6 +569,12 @@ export async function markV1WorkerNativeDeletionDeleted(
   } catch {
     return false;
   }
+  const hasLease = await hasLiveV1EffectLease(sql, {
+    operationId: input.operationId,
+    leaseToken: input.leaseToken,
+    actions: ["update", "delete"],
+  });
+  if (!hasLease) return false;
   const rows = await sql.query(
     `SELECT state FROM tf_v1_worker_native_deletions
      WHERE operation_id = ? AND native_identity = ? LIMIT 1`,
@@ -500,9 +599,8 @@ export async function sealV1WorkerVersionConfiguredInputs(
     !input.operationId ||
     !input.resourceUid ||
     !input.principal ||
-    !input.leaseToken ||
-    input.sealedJson.length < 2 ||
-    input.sealedJson.length > 131_072 ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
+    !validBoundedText(input.sealedJson, 2, 131_072) ||
     !nonNegativeInt(updatedAtMs)
   ) {
     return false;
@@ -552,11 +650,21 @@ export async function clearV1WorkerVersionConfiguredInputs(
   sql: Sql,
   operationId: string,
 ): Promise<boolean> {
-  const result = await sql.run(
-    "DELETE FROM tf_v1_worker_version_configured_inputs WHERE operation_id = ?",
-    [operationId],
-  );
-  return result.changes > 0;
+  try {
+    const result = await sql.run(
+      `DELETE FROM tf_v1_worker_version_configured_inputs
+       WHERE operation_id = ?
+         AND EXISTS (
+           SELECT 1 FROM tf_v1_operations op
+           WHERE op.id = tf_v1_worker_version_configured_inputs.operation_id
+             AND op.status IN ('succeeded', 'failed')
+         )`,
+      [operationId],
+    );
+    return result.changes > 0;
+  } catch {
+    return false;
+  }
 }
 
 export async function readV1WorkerInvocation(
@@ -597,20 +705,32 @@ export async function admitV1WorkerInvocation(
   },
 ): Promise<"admitted" | "already_admitted" | "conflict"> {
   if (
-    !input.invocationId ||
-    !input.custodyToken ||
+    !validBoundedText(input.invocationId, 1, 128) ||
+    !validBoundedText(input.custodyToken, 1, 128) ||
     !input.principal ||
-    !input.targetKey ||
+    !validBoundedText(input.targetKey, 1, 255) ||
     !input.workerUid ||
     !input.deploymentUid ||
     !positiveInt(input.deploymentGeneration) ||
     !input.versionUid ||
     !positiveInt(input.versionGeneration) ||
-    !input.versionOperationId ||
-    !input.nativeIdentity ||
+    !validBoundedText(input.versionOperationId, 1, 128) ||
+    !validBoundedText(input.nativeIdentity, 1, 255) ||
     !validDigest(input.closureDigest) ||
-    !input.confirmedReceipt ||
+    !validBoundedText(input.confirmedReceipt, 1, 512) ||
     !nonNegativeInt(input.leaseUntilMs)
+  ) {
+    return "conflict";
+  }
+  const effect = await readV1WorkerNativeEffect(sql, input.versionOperationId);
+  if (
+    effect?.state !== "confirmed" ||
+    effect.principal !== input.principal ||
+    effect.resourceUid !== input.versionUid ||
+    effect.generation !== input.versionGeneration ||
+    effect.nativeIdentity !== input.nativeIdentity ||
+    effect.closureDigest !== input.closureDigest ||
+    effect.confirmedReceipt !== input.confirmedReceipt
   ) {
     return "conflict";
   }
@@ -626,6 +746,7 @@ export async function admitV1WorkerInvocation(
       existing.versionOperationId === input.versionOperationId &&
       existing.nativeIdentity === input.nativeIdentity &&
       existing.closureDigest === input.closureDigest &&
+      existing.confirmedReceipt === input.confirmedReceipt &&
       existing.ingressKind === input.ingressKind
       ? "already_admitted"
       : "conflict";
@@ -675,6 +796,7 @@ export async function authorizeV1WorkerInvocationSend(
 ): Promise<boolean> {
   if (!input.invocationId || !input.custodyToken) return false;
   if (input.leaseUntilMs !== undefined && !nonNegativeInt(input.leaseUntilMs)) return false;
+  const nextLease = input.leaseUntilMs ?? null;
   try {
     const result = await sql.run(
       `UPDATE tf_v1_worker_invocations
@@ -682,8 +804,17 @@ export async function authorizeV1WorkerInvocationSend(
            lease_until_ms = COALESCE(?, lease_until_ms),
            body_state = COALESCE(?, body_state)
        WHERE invocation_id = ? AND custody_token = ? AND phase = 'admitted'
-         AND lease_until_ms > ${DB_NOW_MS}`,
-      [input.leaseUntilMs ?? null, input.bodyState ?? null, input.invocationId, input.custodyToken],
+         AND lease_until_ms > ${DB_NOW_MS}
+         AND (? IS NULL OR (? >= lease_until_ms AND ? > ${DB_NOW_MS}))`,
+      [
+        nextLease,
+        input.bodyState ?? null,
+        input.invocationId,
+        input.custodyToken,
+        nextLease,
+        nextLease,
+        nextLease,
+      ],
     );
     return result.changes === 1;
   } catch {
@@ -708,8 +839,18 @@ export async function renewV1WorkerInvocationLease(
       `UPDATE tf_v1_worker_invocations
        SET lease_until_ms = ?, body_state = COALESCE(?, body_state)
        WHERE invocation_id = ? AND custody_token = ?
-         AND phase IN ('admitted', 'send_authorized')`,
-      [input.leaseUntilMs, input.bodyState ?? null, input.invocationId, input.custodyToken],
+         AND phase IN ('admitted', 'send_authorized')
+         AND lease_until_ms > ${DB_NOW_MS}
+         AND ? >= lease_until_ms
+         AND ? > ${DB_NOW_MS}`,
+      [
+        input.leaseUntilMs,
+        input.bodyState ?? null,
+        input.invocationId,
+        input.custodyToken,
+        input.leaseUntilMs,
+        input.leaseUntilMs,
+      ],
     );
     return result.changes === 1;
   } catch {
@@ -726,7 +867,8 @@ export async function armV1WorkerInvocationSqliteDrain(
       `UPDATE tf_v1_worker_invocations
        SET sqlite_drain_state = 'pending'
        WHERE invocation_id = ? AND custody_token = ?
-         AND phase = 'send_authorized' AND sqlite_drain_state IS NULL`,
+         AND phase = 'send_authorized' AND sqlite_drain_state IS NULL
+         AND lease_until_ms > ${DB_NOW_MS}`,
       [input.invocationId, input.custodyToken],
     );
     return result.changes === 1;
@@ -742,15 +884,108 @@ export async function markV1WorkerInvocationSqliteDrained(
   try {
     const result = await sql.run(
       `UPDATE tf_v1_worker_invocations
-       SET sqlite_drain_state = 'drained'
+       SET sqlite_drain_state = 'drained',
+           phase = CASE WHEN retirement_receipt_digest IS NOT NULL THEN 'retired' ELSE phase END
        WHERE invocation_id = ? AND custody_token = ?
-         AND phase = 'send_authorized' AND sqlite_drain_state = 'pending'`,
+         AND phase = 'send_authorized' AND sqlite_drain_state = 'pending'
+         AND (lease_until_ms > ${DB_NOW_MS} OR retirement_receipt_digest IS NOT NULL)`,
       [input.invocationId, input.custodyToken],
     );
     return result.changes === 1;
   } catch {
     return false;
   }
+}
+
+/**
+ * Records a Tail retirement receipt on an active invocation.
+ * - If SQLite drain is not armed or already drained, transitions directly to `retired`.
+ * - If SQLite drain is still `pending`, records the immutable Tail receipt while keeping
+ *   `phase = 'send_authorized'` so SQLite drain confirmation can complete and atomically
+ *   transition the invocation to `retired` without circular deadlock.
+ */
+export async function recordV1WorkerInvocationTailReceipt(
+  sql: Sql,
+  input: {
+    readonly invocationId: string;
+    readonly custodyToken: string;
+    readonly retiredAtMs?: number;
+    readonly retirementReceiptDigest: `sha256:${string}`;
+    readonly bodyState?: V1WorkerInvocationBodyState;
+  },
+): Promise<{ readonly retired: boolean; readonly awaitingSqliteDrain: boolean }> {
+  const retiredAtMs = input.retiredAtMs ?? Date.now();
+  if (
+    !input.invocationId ||
+    !input.custodyToken ||
+    !nonNegativeInt(retiredAtMs) ||
+    !validDigest(input.retirementReceiptDigest)
+  ) {
+    return { retired: false, awaitingSqliteDrain: false };
+  }
+  try {
+    const direct = await sql.run(
+      `UPDATE tf_v1_worker_invocations
+       SET phase = 'retired',
+           body_state = COALESCE(?, CASE WHEN body_state IN ('closed', 'aborted') THEN body_state ELSE 'closed' END),
+           retired_at_ms = COALESCE(retired_at_ms, ?),
+           retirement_receipt_digest = COALESCE(retirement_receipt_digest, ?)
+       WHERE invocation_id = ? AND custody_token = ?
+         AND phase IN ('admitted', 'send_authorized')
+         AND (sqlite_drain_state IS NULL OR sqlite_drain_state = 'drained')
+         AND (
+           (retirement_receipt_digest IS NULL AND lease_until_ms > ${DB_NOW_MS})
+           OR retirement_receipt_digest = ?
+         )`,
+      [
+        input.bodyState ?? null,
+        retiredAtMs,
+        input.retirementReceiptDigest,
+        input.invocationId,
+        input.custodyToken,
+        input.retirementReceiptDigest,
+      ],
+    );
+    if (direct.changes === 1) {
+      return { retired: true, awaitingSqliteDrain: false };
+    }
+    const parked = await sql.run(
+      `UPDATE tf_v1_worker_invocations
+       SET body_state = COALESCE(?, CASE WHEN body_state IN ('closed', 'aborted') THEN body_state ELSE 'closed' END),
+           retired_at_ms = ?,
+           retirement_receipt_digest = ?
+       WHERE invocation_id = ? AND custody_token = ?
+         AND phase = 'send_authorized'
+         AND sqlite_drain_state = 'pending'
+         AND retirement_receipt_digest IS NULL
+         AND lease_until_ms > ${DB_NOW_MS}`,
+      [
+        input.bodyState ?? null,
+        retiredAtMs,
+        input.retirementReceiptDigest,
+        input.invocationId,
+        input.custodyToken,
+      ],
+    );
+    if (parked.changes === 1) {
+      return { retired: false, awaitingSqliteDrain: true };
+    }
+  } catch {
+    return { retired: false, awaitingSqliteDrain: false };
+  }
+  const existing = await readV1WorkerInvocation(sql, input.invocationId);
+  if (
+    existing?.custodyToken === input.custodyToken &&
+    existing.retirementReceiptDigest === input.retirementReceiptDigest
+  ) {
+    if (existing.phase === "retired") {
+      return { retired: true, awaitingSqliteDrain: false };
+    }
+    if (existing.phase === "send_authorized" && existing.sqliteDrainState === "pending") {
+      return { retired: false, awaitingSqliteDrain: true };
+    }
+  }
+  return { retired: false, awaitingSqliteDrain: false };
 }
 
 export async function retireV1WorkerInvocation(
@@ -776,17 +1011,23 @@ export async function retireV1WorkerInvocation(
     const result = await sql.run(
       `UPDATE tf_v1_worker_invocations
        SET phase = 'retired',
-           body_state = COALESCE(?, 'closed'),
-           retired_at_ms = ?,
-           retirement_receipt_digest = ?
+           body_state = COALESCE(?, CASE WHEN body_state IN ('closed', 'aborted') THEN body_state ELSE 'closed' END),
+           retired_at_ms = COALESCE(retired_at_ms, ?),
+           retirement_receipt_digest = COALESCE(retirement_receipt_digest, ?)
        WHERE invocation_id = ? AND custody_token = ?
-         AND phase IN ('admitted', 'send_authorized')`,
+         AND phase IN ('admitted', 'send_authorized')
+         AND (sqlite_drain_state IS NULL OR sqlite_drain_state = 'drained')
+         AND (
+           (retirement_receipt_digest IS NULL AND lease_until_ms > ${DB_NOW_MS})
+           OR retirement_receipt_digest = ?
+         )`,
       [
         input.bodyState ?? null,
         retiredAtMs,
         input.retirementReceiptDigest,
         input.invocationId,
         input.custodyToken,
+        input.retirementReceiptDigest,
       ],
     );
     if (result.changes === 1) return true;
@@ -818,6 +1059,9 @@ export async function fenceExpiredV1WorkerInvocations(
   } = {},
 ): Promise<number> {
   const fencedAtMs = input.fencedAtMs ?? Date.now();
+  if (!nonNegativeInt(fencedAtMs)) {
+    throw new RangeError("fencedAtMs must be a non-negative safe integer");
+  }
   const limit = Math.max(1, Math.min(MAX_DRAIN_PAGE, Math.trunc(input.limit ?? MAX_DRAIN_PAGE)));
   const clauses = ["phase IN ('admitted', 'send_authorized')", `lease_until_ms <= ${DB_NOW_MS}`];
   const params: SqlParam[] = [];
@@ -840,8 +1084,8 @@ export async function fenceExpiredV1WorkerInvocations(
   const write = await sql.run(
     `UPDATE tf_v1_worker_invocations
      SET phase = 'lease_expired_fenced',
-         body_state = 'aborted',
-         retired_at_ms = ?
+         body_state = CASE WHEN body_state = 'closed' THEN 'closed' ELSE 'aborted' END,
+         retired_at_ms = COALESCE(retired_at_ms, ?)
      WHERE invocation_id IN (
        SELECT invocation_id FROM tf_v1_worker_invocations
        WHERE ${clauses.join(" AND ")}
@@ -899,7 +1143,7 @@ export async function readV1WorkerCronMatch(
   input: { readonly triggerUid: string; readonly scheduledMinuteMs: number },
 ): Promise<V1WorkerCronMatch | null> {
   const rows = await sql.query(
-    `SELECT trigger_uid, scheduled_minute_ms, lease_token, attempt, status, invocation_id, updated_at_ms
+    `SELECT trigger_uid, scheduled_minute_ms, lease_token, lease_until_ms, attempt, status, invocation_id, updated_at_ms
      FROM tf_v1_worker_cron_matches
      WHERE trigger_uid = ? AND scheduled_minute_ms = ? LIMIT 1`,
     [input.triggerUid, input.scheduledMinuteMs],
@@ -913,26 +1157,57 @@ export async function claimV1WorkerCronMatch(
     readonly triggerUid: string;
     readonly scheduledMinuteMs: number;
     readonly leaseToken: string;
+    readonly leaseUntilMs?: number;
     readonly updatedAtMs?: number;
   },
 ): Promise<"claimed" | "already_claimed"> {
   const updatedAtMs = input.updatedAtMs ?? Date.now();
+  const leaseUntilMs = input.leaseUntilMs ?? updatedAtMs + 60_000;
   if (
     !isIdentifier(input.triggerUid) ||
     !nonNegativeInt(input.scheduledMinuteMs) ||
     input.scheduledMinuteMs % 60_000 !== 0 ||
-    !input.leaseToken ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
+    !nonNegativeInt(leaseUntilMs) ||
     !nonNegativeInt(updatedAtMs)
   ) {
     return "already_claimed";
   }
   const write = await sql.run(
     `INSERT OR IGNORE INTO tf_v1_worker_cron_matches
-       (trigger_uid, scheduled_minute_ms, lease_token, attempt, status, invocation_id, updated_at_ms)
-     VALUES (?, ?, ?, 1, 'claimed', NULL, ?)`,
-    [input.triggerUid, input.scheduledMinuteMs, input.leaseToken, updatedAtMs],
+       (trigger_uid, scheduled_minute_ms, lease_token, lease_until_ms, attempt, status, invocation_id, updated_at_ms)
+     SELECT ?, ?, ?, ?, 1, 'claimed', NULL, ?
+     WHERE ? > ${DB_NOW_MS}`,
+    [
+      input.triggerUid,
+      input.scheduledMinuteMs,
+      input.leaseToken,
+      leaseUntilMs,
+      updatedAtMs,
+      leaseUntilMs,
+    ],
   );
-  return write.changes === 1 ? "claimed" : "already_claimed";
+  if (write.changes === 1) return "claimed";
+  try {
+    const takeover = await sql.run(
+      `UPDATE tf_v1_worker_cron_matches
+       SET lease_token = ?, lease_until_ms = ?, attempt = attempt + 1, updated_at_ms = ?
+       WHERE trigger_uid = ? AND scheduled_minute_ms = ?
+         AND status = 'claimed' AND lease_until_ms <= ${DB_NOW_MS}
+         AND ? > ${DB_NOW_MS}`,
+      [
+        input.leaseToken,
+        leaseUntilMs,
+        updatedAtMs,
+        input.triggerUid,
+        input.scheduledMinuteMs,
+        leaseUntilMs,
+      ],
+    );
+    return takeover.changes === 1 ? "claimed" : "already_claimed";
+  } catch {
+    return "already_claimed";
+  }
 }
 
 export async function markV1WorkerCronMatchDispatched(
@@ -946,14 +1221,31 @@ export async function markV1WorkerCronMatchDispatched(
   },
 ): Promise<boolean> {
   const updatedAtMs = input.updatedAtMs ?? Date.now();
-  if (!input.invocationId || !input.leaseToken || !nonNegativeInt(updatedAtMs)) return false;
-  const write = await sql.run(
-    `UPDATE tf_v1_worker_cron_matches
-     SET status = 'dispatched', invocation_id = ?, updated_at_ms = ?
-     WHERE trigger_uid = ? AND scheduled_minute_ms = ? AND lease_token = ? AND status = 'claimed'`,
-    [input.invocationId, updatedAtMs, input.triggerUid, input.scheduledMinuteMs, input.leaseToken],
-  );
-  return write.changes === 1;
+  if (
+    !validBoundedText(input.invocationId, 1, 128) ||
+    !validBoundedText(input.leaseToken, 1, 255) ||
+    !nonNegativeInt(updatedAtMs)
+  ) {
+    return false;
+  }
+  try {
+    const write = await sql.run(
+      `UPDATE tf_v1_worker_cron_matches
+       SET status = 'dispatched', invocation_id = ?, updated_at_ms = ?
+       WHERE trigger_uid = ? AND scheduled_minute_ms = ? AND lease_token = ?
+         AND status = 'claimed' AND lease_until_ms > ${DB_NOW_MS}`,
+      [
+        input.invocationId,
+        updatedAtMs,
+        input.triggerUid,
+        input.scheduledMinuteMs,
+        input.leaseToken,
+      ],
+    );
+    return write.changes === 1;
+  } catch {
+    return false;
+  }
 }
 
 export async function completeV1WorkerCronMatch(
@@ -968,35 +1260,55 @@ export async function completeV1WorkerCronMatch(
   },
 ): Promise<boolean> {
   const updatedAtMs = input.updatedAtMs ?? Date.now();
-  if (!input.leaseToken || !nonNegativeInt(updatedAtMs)) return false;
-  const write = await sql.run(
-    `UPDATE tf_v1_worker_cron_matches
-     SET status = ?, invocation_id = COALESCE(?, invocation_id), updated_at_ms = ?
-     WHERE trigger_uid = ? AND scheduled_minute_ms = ? AND lease_token = ?
-       AND status IN ('claimed', 'dispatched')`,
-    [
-      input.status,
-      input.invocationId ?? null,
-      updatedAtMs,
-      input.triggerUid,
-      input.scheduledMinuteMs,
-      input.leaseToken,
-    ],
-  );
-  return write.changes === 1;
+  if (!validBoundedText(input.leaseToken, 1, 255) || !nonNegativeInt(updatedAtMs)) return false;
+  try {
+    const write = await sql.run(
+      `UPDATE tf_v1_worker_cron_matches
+       SET status = ?, invocation_id = COALESCE(?, invocation_id), updated_at_ms = ?
+       WHERE trigger_uid = ? AND scheduled_minute_ms = ? AND lease_token = ?
+         AND (status = 'dispatched' OR (status = 'claimed' AND lease_until_ms > ${DB_NOW_MS}))`,
+      [
+        input.status,
+        input.invocationId ?? null,
+        updatedAtMs,
+        input.triggerUid,
+        input.scheduledMinuteMs,
+        input.leaseToken,
+      ],
+    );
+    return write.changes === 1;
+  } catch {
+    return false;
+  }
 }
 
 export async function readV1CustomDomain(
   sql: Sql,
   resourceUid: string,
+  principal?: string,
 ): Promise<V1CustomDomainRecord | null> {
-  const rows = await sql.query(
-    `SELECT resource_uid, principal, hostname, cloudflare_hostname_id, status, ssl_status,
-            verification_records_json, active_operation_id, deleted_at_ms, updated_at_ms
-     FROM tf_v1_custom_domains WHERE resource_uid = ? LIMIT 1`,
-    [resourceUid],
-  );
+  const rows =
+    principal === undefined
+      ? await sql.query(
+          `SELECT resource_uid, principal, hostname, cloudflare_hostname_id, status, ssl_status,
+                  verification_records_json, active_operation_id, deleted_at_ms, updated_at_ms
+           FROM tf_v1_custom_domains WHERE resource_uid = ? LIMIT 1`,
+          [resourceUid],
+        )
+      : await sql.query(
+          `SELECT resource_uid, principal, hostname, cloudflare_hostname_id, status, ssl_status,
+                  verification_records_json, active_operation_id, deleted_at_ms, updated_at_ms
+           FROM tf_v1_custom_domains WHERE resource_uid = ? AND principal = ? LIMIT 1`,
+          [resourceUid, principal],
+        );
   return rows[0] ? projectCustomDomain(rows[0]) : null;
+}
+
+export async function readV1CustomDomainForPrincipal(
+  sql: Sql,
+  input: { readonly resourceUid: string; readonly principal: string },
+): Promise<V1CustomDomainRecord | null> {
+  return await readV1CustomDomain(sql, input.resourceUid, input.principal);
 }
 
 export async function readActiveV1CustomDomainByHostname(
@@ -1031,7 +1343,7 @@ export async function upsertV1CustomDomain(
   const hostname = input.hostname.trim().toLowerCase();
   const updatedAtMs = input.updatedAtMs ?? Date.now();
   const verificationRecordsJson = canonicalJson([...(input.verificationRecords ?? [])]);
-  await sql.run(
+  const write = await sql.run(
     `INSERT INTO tf_v1_custom_domains
        (resource_uid, principal, hostname, cloudflare_hostname_id, status, ssl_status,
         verification_records_json, active_operation_id, deleted_at_ms, updated_at_ms)
@@ -1059,8 +1371,13 @@ export async function upsertV1CustomDomain(
       updatedAtMs,
     ],
   );
-  const stored = await readV1CustomDomain(sql, input.resourceUid);
-  if (!stored) throw new Error("Custom domain upsert failed");
+  if (write.changes !== 1) {
+    throw new Error("Custom domain upsert conflict");
+  }
+  const stored = await readV1CustomDomain(sql, input.resourceUid, input.principal);
+  if (!stored || stored.principal !== input.principal || stored.hostname !== hostname) {
+    throw new Error("Custom domain upsert failed");
+  }
   return stored;
 }
 

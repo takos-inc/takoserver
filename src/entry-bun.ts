@@ -38,7 +38,10 @@ import {
   signOperatorAssertion,
 } from "./operator-key.ts";
 import { assertOrgBillingSchema } from "./org-billing.ts";
-import { paymentSettingsFromEnvironment } from "./payment-settings.ts";
+import {
+  paymentSettingsFromEnvironment,
+  resolveValidatedBillingReturnBase,
+} from "./payment-settings.ts";
 import { resolvePayment } from "./payment-setup.ts";
 import { createOpenAiGateway, parseOpenAiModelConfig } from "./providers/openai.ts";
 import {
@@ -162,7 +165,7 @@ import {
   resolveStandaloneProviderMode,
 } from "./standalone-provider-composition.ts";
 import { assertStripeBillingSchema } from "./stripe-billing.ts";
-import { createStripeBillingClient, createStripeBillingPortal } from "./stripe-billing-client.ts";
+import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
 import { parseTakoformV2ApplicationConfig } from "./takoform-v2/config.ts";
@@ -419,15 +422,11 @@ const canonicalHostedInputs = canonicalHostedBilling
         );
       }
       const consoleOrigin = required("TAKOSERVER_CONSOLE_ORIGIN");
-      const origin = new URL(consoleOrigin);
+      resolveValidatedBillingReturnBase({ consoleOrigin });
       const webhookSecret = required("STRIPE_WEBHOOK_SECRET").trim();
       const settings = paymentSettingsFromEnvironment(process.env);
       const publishedSettings = paymentSettingsFromEnvironment(hostedPricing.environment);
       if (
-        origin.origin !== consoleOrigin ||
-        origin.username ||
-        origin.password ||
-        !["https:", "http:"].includes(origin.protocol) ||
         !webhookSecret.startsWith("whsec_") ||
         (settings.checkoutMinimumMinor !== undefined &&
           settings.checkoutMinimumMinor !== publishedSettings.checkoutMinimumMinor) ||
@@ -1530,13 +1529,9 @@ try {
     ...(v2FormSelectionFactory && runtimeInputKeyAuthority
       ? { v2PrivateInputCustody: runtimeInputKeyAuthority.privateInputCustody }
       : {}),
-    ...(payment.checkout ? { checkout: payment.checkout } : {}),
-    ...(hostedBilling && canonicalHostedInputs
-      ? { billingPortal: createStripeBillingPortal(canonicalHostedInputs.client) }
-      : payment.billingPortal
-        ? { billingPortal: payment.billingPortal }
-        : {}),
-    ...(payment.events ? { paymentEvents: payment.events } : {}),
+    ...(!hostedBilling && payment.checkout ? { checkout: payment.checkout } : {}),
+    ...(!hostedBilling && payment.billingPortal ? { billingPortal: payment.billingPortal } : {}),
+    ...(!hostedBilling && payment.events ? { paymentEvents: payment.events } : {}),
     ...((hostedBilling || payment.events) && identityPublicKeyJwk
       ? {
           operatorPaymentsReconcile: createOperatorPaymentsReconcileVerifier({

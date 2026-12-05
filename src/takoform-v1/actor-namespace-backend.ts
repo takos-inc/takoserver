@@ -103,15 +103,15 @@ async function hasCustodyTable(sql: Sql): Promise<boolean> {
   return rows.length === 1;
 }
 
-async function recordRegisteredCustody(
+async function claimRegisteringCustody(
   sql: Sql,
   input: V1ActorNamespaceRegistrationInput,
 ): Promise<boolean> {
-  if (!(await hasCustodyTable(sql))) return true;
+  if (!(await hasCustodyTable(sql))) return false;
   const nowMs = Date.now();
   const existing = await sql.query(
-    "SELECT state FROM tf_v1_actor_namespace_custody WHERE namespace_uid = ? LIMIT 1",
-    [input.namespaceUid],
+    "SELECT state, worker_uid, class_name FROM tf_v1_actor_namespace_custody WHERE namespace_uid = ? AND principal = ? LIMIT 1",
+    [input.namespaceUid, input.principal],
   );
   try {
     if (existing.length === 0) {
@@ -119,7 +119,7 @@ async function recordRegisteredCustody(
         `INSERT INTO tf_v1_actor_namespace_custody
            (namespace_uid, principal, worker_uid, class_name, state, generation,
             operation_id, lease_token, updated_at_ms)
-         VALUES (?, ?, ?, ?, 'registered', ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, 'registering', ?, ?, ?, ?)`,
         [
           input.namespaceUid,
           input.principal,
@@ -133,10 +133,19 @@ async function recordRegisteredCustody(
       );
       return write.changes === 1;
     }
+    const row = existing[0];
+    if (
+      !row ||
+      (row.state !== "registering" && row.state !== "registered") ||
+      row.worker_uid !== input.workerUid ||
+      row.class_name !== input.className
+    ) {
+      return false;
+    }
     const write = await sql.run(
       `UPDATE tf_v1_actor_namespace_custody
-       SET state = 'registered', generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
-       WHERE namespace_uid = ? AND principal = ? AND state = 'registered'`,
+       SET generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
+       WHERE namespace_uid = ? AND principal = ? AND state IN ('registering', 'registered')`,
       [
         input.generation,
         input.operationId,
@@ -152,11 +161,40 @@ async function recordRegisteredCustody(
   }
 }
 
+async function recordRegisteredCustody(
+  sql: Sql,
+  input: V1ActorNamespaceRegistrationInput,
+): Promise<boolean> {
+  if (!(await hasCustodyTable(sql))) return false;
+  const nowMs = Date.now();
+  try {
+    const write = await sql.run(
+      `UPDATE tf_v1_actor_namespace_custody
+       SET state = 'registered', generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
+       WHERE namespace_uid = ? AND principal = ? AND worker_uid = ? AND class_name = ?
+         AND state IN ('registering', 'registered')`,
+      [
+        input.generation,
+        input.operationId,
+        input.leaseToken,
+        nowMs,
+        input.namespaceUid,
+        input.principal,
+        input.workerUid,
+        input.className,
+      ],
+    );
+    return write.changes === 1;
+  } catch {
+    return false;
+  }
+}
+
 async function recordUnregisteredCustody(
   sql: Sql,
   input: V1ActorNamespaceRegistrationInput,
 ): Promise<boolean> {
-  if (!(await hasCustodyTable(sql))) return true;
+  if (!(await hasCustodyTable(sql))) return false;
   const existing = await sql.query(
     "SELECT state FROM tf_v1_actor_namespace_custody WHERE namespace_uid = ? LIMIT 1",
     [input.namespaceUid],
@@ -166,7 +204,7 @@ async function recordUnregisteredCustody(
     const write = await sql.run(
       `UPDATE tf_v1_actor_namespace_custody
        SET state = 'unregistered', generation = ?, operation_id = ?, lease_token = ?, updated_at_ms = ?
-       WHERE namespace_uid = ? AND principal = ? AND state = 'registered'`,
+       WHERE namespace_uid = ? AND principal = ? AND state IN ('registering', 'registered')`,
       [
         input.generation,
         input.operationId,
@@ -276,6 +314,7 @@ export function createV1ActorNamespaceBackend(options: V1ActorNamespaceBackendOp
     };
 
     if (execution.action === "delete") {
+      if (!(await hasCustodyTable(sql))) return { kind: "unknown" };
       if (
         await hasLiveV1InboundReferences(sql, {
           principal: execution.principal,
@@ -309,6 +348,9 @@ export function createV1ActorNamespaceBackend(options: V1ActorNamespaceBackendOp
       { operationId: execution.operationId, leaseToken: execution.leaseToken },
     );
     if (!acceptedGraph) return { kind: "unknown" };
+    if (!(await claimRegisteringCustody(sql, registration))) {
+      return { kind: "unknown" };
+    }
 
     const registered = await runtime.register(registration);
     if (registered === "continue") return { kind: "continue" };

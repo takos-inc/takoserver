@@ -44,13 +44,14 @@ import type { PaymentEventContext, PaymentEvents } from "./payment-events.ts";
 import {
   type PaymentSettings,
   paymentSettingsFromEnvironment,
+  resolveValidatedBillingReturnBase,
   validatePaymentSettings,
 } from "./payment-settings.ts";
 import type { Clock, Sql } from "./ports.ts";
 import { parseStrictJson } from "./strict-json.ts";
 import type { SelectedSubscriptionStartEconomicR1 } from "./stripe-billing.ts";
 import { assertStripeBillingSchema, createStripeBilling } from "./stripe-billing.ts";
-import type { StripeBillingClient } from "./stripe-billing-client.ts";
+import { createStripeBillingPortal, type StripeBillingClient } from "./stripe-billing-client.ts";
 import { createStripeBillingStore, type StripeBillingStore } from "./stripe-billing-store.ts";
 import {
   assertStripeCardSetupSchema,
@@ -60,6 +61,7 @@ import {
 import {
   assertStripeCustomerCustodySchema,
   createStripeCustomerCustody,
+  verifyStripeCustomerBinding,
 } from "./stripe-customer-custody.ts";
 import { createStripeEvents } from "./stripe-events.ts";
 import {
@@ -68,6 +70,7 @@ import {
   type StripeOnDemandService,
 } from "./stripe-on-demand.ts";
 import {
+  type BillingPortal,
   checkoutSessionFunding,
   type StripeClient,
   StripeSettlementError,
@@ -294,6 +297,7 @@ export type HostedBillingComposition = HostedBillingCompositionBase &
         readonly paymentActivation: true;
         readonly settlement: FundingSettlementVerifier;
         readonly checkout: Checkout;
+        readonly billingPortal: BillingPortal;
         selectTopUpEconomicR1(input: {
           readonly organizationId: string;
           readonly reference: string;
@@ -462,7 +466,9 @@ export async function createCanonicalHostedBillingComposition(options: {
   readonly pricing: HostedPricing;
   readonly client: StripeBillingClient;
   readonly realm: HostedBillingFinancialRealm;
-  readonly consoleOrigin: string;
+  readonly consoleOrigin?: string | undefined;
+  readonly publicOrigin?: string | undefined;
+  readonly billingReturnUrl?: string | undefined;
   readonly warnings: HostedWarningDelivery;
   readonly webhookSecret: string;
   readonly settings?: PaymentSettings;
@@ -476,7 +482,13 @@ export async function createCanonicalHostedBillingComposition(options: {
   const onDemandConfiguration =
     options.onDemand === undefined ? undefined : resolveOnDemandConfiguration(options.onDemand);
   assertHostedPricingMatchesBilling(options.pricing, options.billingConfig);
-  const { sql, clock, client, realm, consoleOrigin } = options;
+  const { sql, clock, client, realm, consoleOrigin, publicOrigin, billingReturnUrl } = options;
+  if (
+    resolveValidatedBillingReturnBase({ consoleOrigin, billingReturnUrl, publicOrigin }) ===
+    undefined
+  ) {
+    throw new TypeError("Canonical Hosted billing requires a validated billing return base");
+  }
   const pricing = parseHostedPricing(options.pricing.environment.TAKOSERVER_HOSTED_PRICING);
   if (!pricing) throw new TypeError("Hosted pricing is unavailable");
   const billingConfig = parseBillingConfig(pricing.environment.TAKOSERVER_BILLING_CONFIG);
@@ -563,7 +575,9 @@ export async function createCanonicalHostedBillingComposition(options: {
     clock,
     client: createStripeTopUpClient({ sql, client, realm }),
     bounds: { minimumMinor: bounds.minimumMinor, maximumMinor: bounds.maximumMinor },
-    consoleOrigin,
+    ...(consoleOrigin !== undefined ? { consoleOrigin } : {}),
+    ...(publicOrigin !== undefined ? { publicOrigin } : {}),
+    ...(billingReturnUrl !== undefined ? { billingReturnUrl } : {}),
     async pin(organizationId) {
       return {
         customerId: await customerCustody.ensure(organizationId),
@@ -730,6 +744,31 @@ export async function createCanonicalHostedBillingComposition(options: {
           },
     postpaidEnabled: false,
   });
+  const billingPortal = createStripeBillingPortal(client, {
+    async verifyCustomer({ sql: requestSql, organizationId, customerId }) {
+      if (requestSql !== sql) {
+        throw new StripeSettlementError("unavailable");
+      }
+      try {
+        await assertHostedBillingFinancialRealmPersisted(realm, {
+          sql,
+          client,
+          billingAuthority: realm.billingAuthority,
+          prices: realmPriceProofs,
+        });
+      } catch {
+        throw new StripeSettlementError("unavailable");
+      }
+      try {
+        await verifyStripeCustomerBinding({ sql, client, realm }, organizationId, customerId);
+      } catch (error) {
+        if (error instanceof OrgTopUpError && error.code === "conflict") {
+          throw new StripeSettlementError("wrong_organization");
+        }
+        throw new StripeSettlementError("unavailable");
+      }
+    },
+  });
   const bundle = Object.freeze({
     limitPolicy,
     dispatchWarnings: local.dispatchWarnings.bind(local),
@@ -744,6 +783,7 @@ export async function createCanonicalHostedBillingComposition(options: {
     paymentActivation: true,
     settlement,
     checkout,
+    billingPortal,
     selectTopUpEconomicR1: topUpEconomicSelector,
     selectCardSetupEconomicR1: cardSetupEconomicSelector,
     async selectTopUpDisplayedTermsR1(input: {
@@ -770,7 +810,9 @@ export async function createCanonicalHostedBillingComposition(options: {
         client,
         context,
         pricing,
-        consoleOrigin,
+        ...(consoleOrigin !== undefined ? { consoleOrigin } : {}),
+        ...(publicOrigin !== undefined ? { publicOrigin } : {}),
+        ...(billingReturnUrl !== undefined ? { billingReturnUrl } : {}),
         mode: "test",
         realm,
         store,

@@ -1949,6 +1949,20 @@ export class TakoformV1Store {
       ).changes === 1
     );
   }
+  async revokeAllSessions(
+    principal: string,
+    nowIso: string,
+    options: { readonly actor?: string } = {},
+  ): Promise<number> {
+    const now = iso(nowIso);
+    const result = await this.sql.run(
+      `UPDATE tf_v1_login_sessions SET revoked_at=? WHERE principal=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)${
+        options.actor !== undefined ? " AND actor=?" : ""
+      }`,
+      options.actor !== undefined ? [now, principal, now, options.actor] : [now, principal, now],
+    );
+    return result.changes;
+  }
 
   private fundingWrite(
     tx: Mutation,

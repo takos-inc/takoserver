@@ -702,6 +702,8 @@ function backendResult(
       return {
         status: "failed",
         effect: "partial",
+        ...(result.observed !== undefined && { observed: result.observed }),
+        ...(result.output !== undefined && { output: result.output }),
         error: { code: result.code, message: result.message },
       };
   }
@@ -787,7 +789,7 @@ export function adaptV2BackendToV1(
         return { status: "succeeded", effect: "complete", ...snapshot };
       }
       if (
-        result.kind === "no_effect" &&
+        (result.kind === "no_effect" || result.kind === "partial") &&
         (result.observed !== undefined || result.output !== undefined)
       ) {
         const snapshot = validateEdgeSnapshot(

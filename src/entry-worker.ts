@@ -44,7 +44,10 @@ import {
   createOperatorSettlement,
 } from "./operator-credentials.ts";
 import { assertOrgBillingSchema } from "./org-billing.ts";
-import { paymentSettingsFromEnvironment } from "./payment-settings.ts";
+import {
+  paymentSettingsFromEnvironment,
+  resolveValidatedBillingReturnBase,
+} from "./payment-settings.ts";
 import { resolvePayment } from "./payment-setup.ts";
 import type { Clock, ObjectStore, ObjectStoreAccess, Sql } from "./ports.ts";
 import type { CloudflareProviderExecutorRpc } from "./providers/cloudflare-provider-executor-port.ts";
@@ -73,7 +76,7 @@ import {
 import { loadSigningKey } from "./signing-key.ts";
 import { createD1Sql } from "./sql-d1.ts";
 import { assertStripeBillingSchema } from "./stripe-billing.ts";
-import { createStripeBillingClient, createStripeBillingPortal } from "./stripe-billing-client.ts";
+import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
 import { createTakoformStore } from "./takoform/store.ts";
@@ -1131,7 +1134,7 @@ async function composeApp(
       );
     }
     const consoleOrigin = env.TAKOSERVER_CONSOLE_ORIGIN;
-    const origin = new URL(consoleOrigin);
+    resolveValidatedBillingReturnBase({ consoleOrigin });
     const webhookSecret = env.STRIPE_WEBHOOK_SECRET.trim();
     const settings = paymentSettingsFromEnvironment({
       TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR,
@@ -1142,10 +1145,6 @@ async function composeApp(
     });
     const publishedSettings = paymentSettingsFromEnvironment(hostedPricing.environment);
     if (
-      origin.origin !== consoleOrigin ||
-      origin.username ||
-      origin.password ||
-      !["https:", "http:"].includes(origin.protocol) ||
       !webhookSecret.startsWith("whsec_") ||
       (settings.checkoutMinimumMinor !== undefined &&
         settings.checkoutMinimumMinor !== publishedSettings.checkoutMinimumMinor) ||
@@ -1469,7 +1468,6 @@ async function composeApp(
     | "v1EnsureOperationAlarm"
     | "v1PaymentRails"
     | "v1PricingConfig"
-    | "clock"
   > = {};
   if (v1) {
     const inputs = { env, sql, objects, clock };
@@ -1483,7 +1481,6 @@ async function composeApp(
         : undefined;
       v1Ports = {
         v1,
-        clock,
         ...(backends && {
           v1Forms: backends.forms,
           v1Backends: backends.v2Backends,
@@ -1528,11 +1525,7 @@ async function composeApp(
       ...(hostedBilling ? { hostedBilling, clock } : {}),
       ...hostedBrowserBillingPorts(nativeAuthSelected, env),
       ...(!hostedBilling && checkout ? { checkout } : {}),
-      ...(hostedBilling && canonicalHostedInputs
-        ? { billingPortal: createStripeBillingPortal(canonicalHostedInputs.client) }
-        : billingPortal
-          ? { billingPortal }
-          : {}),
+      ...(!hostedBilling && billingPortal ? { billingPortal } : {}),
       ...(!hostedBilling && paymentEvents ? { paymentEvents } : {}),
       ...(operatorPaymentsReconcile ? { operatorPaymentsReconcile } : {}),
       ...dataServices,

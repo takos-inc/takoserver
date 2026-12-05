@@ -126,16 +126,20 @@ export function createV1ActorNamespaceSqlGraphReader(options: {
               worker.backend_id AS worker_backend_id
        FROM tf_v1_resources ns
        JOIN tf_v1_operations op ON op.id = ns.last_operation
-       JOIN tf_v1_resource_references edge
-         ON edge.principal = ns.principal AND edge.source_uid = ns.uid
-        AND edge.ref_set IN (${refPlaceholders})
        JOIN tf_v1_resources worker
-         ON worker.uid = edge.target_uid AND worker.principal = ns.principal
+         ON worker.uid = json_extract(ns.spec_json, '$.worker.resourceUid')
+        AND worker.principal = ns.principal
        WHERE ns.uid = ? AND ns.principal = ? AND ns.form_url = ?
          AND ns.target_key = ns.uid
-         AND worker.uid = json_extract(ns.spec_json, '$.worker.resourceUid')
+         AND EXISTS (
+           SELECT 1 FROM tf_v1_resource_references edge
+           WHERE edge.principal = ns.principal
+             AND edge.source_uid = ns.uid
+             AND edge.target_uid = worker.uid
+             AND edge.ref_set IN (${refPlaceholders})
+         )
        LIMIT 2`,
-      [...refSets, scope.namespaceUid, scope.principal, EDGE_FORM_URLS.ActorNamespace],
+      [scope.namespaceUid, scope.principal, EDGE_FORM_URLS.ActorNamespace, ...refSets],
     );
     return rows.length === 1 ? (rows[0] ?? null) : null;
   }
@@ -150,7 +154,7 @@ export function createV1ActorNamespaceSqlGraphReader(options: {
     };
     const row = await queryNamespaceWithWorker(
       exactScope,
-      heldOperation ? ["pending", "confirmed"] : ["confirmed"],
+      heldOperation ? ["pending"] : ["confirmed"],
     );
     if (!row) return null;
     if (

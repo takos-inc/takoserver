@@ -2,8 +2,9 @@ import type { PurchaseCreditExpiry } from "./billing-config.ts";
 import { MIGRATIONS } from "./db-schema.ts";
 import { canonicalDigest, canonicalJson } from "./json.ts";
 import { minorToMicros } from "./money.ts";
+import { resolveValidatedBillingReturnBase } from "./payment-settings.ts";
 import type { Clock, Row, Sql } from "./ports.ts";
-import { WALLET_FUNDING_PURPOSE } from "./stripe-settlement.ts";
+import { validateStripeCheckoutSessionUrl, WALLET_FUNDING_PURPOSE } from "./stripe-settlement.ts";
 
 const REFERENCE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const SESSION = /^cs_[A-Za-z0-9_]{1,240}$/u;
@@ -205,41 +206,15 @@ export function createOrgTopUps(options: {
   const { sql, clock, client } = options;
   const bounds = Object.freeze({ ...options.bounds });
   let returnBase: string;
-  if (options.consoleOrigin !== undefined) {
-    const origin = new URL(options.consoleOrigin);
-    if (
-      origin.origin !== options.consoleOrigin ||
-      origin.username ||
-      origin.password ||
-      !["https:", "http:"].includes(origin.protocol)
-    ) {
-      throw new TypeError("Invalid top-up configuration");
-    }
-    returnBase = `${origin.origin}/billing`;
-  } else if (options.billingReturnUrl !== undefined) {
-    const parsed = new URL(options.billingReturnUrl);
-    if (
-      parsed.username ||
-      parsed.password ||
-      parsed.search ||
-      parsed.hash ||
-      !["https:", "http:"].includes(parsed.protocol)
-    ) {
-      throw new TypeError("Invalid top-up configuration");
-    }
-    returnBase = `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
-  } else if (options.publicOrigin !== undefined) {
-    const origin = new URL(options.publicOrigin);
-    if (
-      origin.origin !== options.publicOrigin ||
-      origin.username ||
-      origin.password ||
-      !["https:", "http:"].includes(origin.protocol)
-    ) {
-      throw new TypeError("Invalid top-up configuration");
-    }
-    returnBase = `${origin.origin}/account`;
-  } else {
+  try {
+    const resolved = resolveValidatedBillingReturnBase({
+      consoleOrigin: options.consoleOrigin,
+      billingReturnUrl: options.billingReturnUrl,
+      publicOrigin: options.publicOrigin,
+    });
+    if (resolved === undefined) throw new TypeError("Invalid top-up configuration");
+    returnBase = resolved;
+  } catch {
     throw new TypeError("Invalid top-up configuration");
   }
   if (
@@ -306,14 +281,7 @@ export function createOrgTopUps(options: {
       fail("unavailable");
     if (session.url !== null) {
       try {
-        const url = new URL(session.url);
-        if (
-          url.origin !== "https://checkout.stripe.com" ||
-          !url.pathname.startsWith("/c/pay/") ||
-          url.username ||
-          url.password
-        )
-          fail("unavailable");
+        validateStripeCheckoutSessionUrl(session.url);
       } catch {
         fail("unavailable");
       }
@@ -431,6 +399,8 @@ export function createOrgTopUps(options: {
         fail("unavailable");
       }
       validPin(pin);
+      const includeOrg = new URL(returnBase).pathname === "/account";
+      const returnPrefix = includeOrg ? `org=${encodeURIComponent(organizationId)}&` : "";
       const command: TopUpCommand = {
         customerId: pin.customerId,
         accountId: pin.accountId,
@@ -444,8 +414,8 @@ export function createOrgTopUps(options: {
         amountMicros: minorToMicros(amountMinor),
         currency: "USD",
         purpose: WALLET_FUNDING_PURPOSE,
-        successUrl: `${returnBase}?checkout={CHECKOUT_SESSION_ID}`,
-        cancelUrl: `${returnBase}?checkout=cancelled`,
+        successUrl: `${returnBase}?${returnPrefix}checkout={CHECKOUT_SESSION_ID}`,
+        cancelUrl: `${returnBase}?${returnPrefix}checkout=cancelled`,
       };
       const fingerprint = await canonicalDigest(command);
       const stripeKey = `takoserver_topup_${(await canonicalDigest([organizationId, reference])).slice(7)}`;

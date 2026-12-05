@@ -1,4 +1,5 @@
 import { canonicalJson } from "./json.ts";
+import { resolveValidatedBillingReturnBase } from "./payment-settings.ts";
 import type { Clock, Row, Sql, SqlParam } from "./ports.ts";
 import {
   type StripeBillingClient,
@@ -242,13 +243,11 @@ export function createSubscriptionCustody(options: {
 }) {
   const { sql, client, clock } = options;
   const returnBase =
-    options.consoleOrigin !== undefined && options.consoleOrigin !== ""
-      ? `${options.consoleOrigin}/billing`
-      : options.billingReturnUrl !== undefined && options.billingReturnUrl !== ""
-        ? options.billingReturnUrl
-        : options.publicOrigin !== undefined && options.publicOrigin !== ""
-          ? `${options.publicOrigin}/account`
-          : "";
+    resolveValidatedBillingReturnBase({
+      consoleOrigin: options.consoleOrigin,
+      billingReturnUrl: options.billingReturnUrl,
+      publicOrigin: options.publicOrigin,
+    }) ?? "";
   const plans = new Map(options.plans.map((plan) => [plan.planId, plan] as const));
   if (plans.size !== options.plans.length || plans.size === 0) fail("invalid_plan_configuration");
   const livemode = (options.mode ?? "test") === "live";
@@ -972,6 +971,7 @@ export function createSubscriptionCustody(options: {
         return await checkoutReceipt(recorded);
       }
       // This is the only Checkout POST site. Dispatched never returns to prepared.
+      if (!returnBase) fail("subscription_checkout_unresolved");
       try {
         const form: Record<string, string> = {
           mode: "subscription",

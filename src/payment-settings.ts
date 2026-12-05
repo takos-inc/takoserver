@@ -96,3 +96,95 @@ export function validatePaymentSettings(
   }
   return settings;
 }
+
+const MAX_BILLING_RETURN_URL_LENGTH = 2048;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1";
+}
+
+function assertAllowedBillingReturnUrl(parsed: URL, label: string): void {
+  const allowedProtocol =
+    parsed.protocol === "https:" ||
+    (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname));
+  if (!allowedProtocol || parsed.username || parsed.password) {
+    throw new TypeError(`${label} must be an https URL (or loopback http URL) without credentials`);
+  }
+}
+
+function validateBareOrigin(raw: string, label: string): string {
+  if (
+    raw.length > MAX_BILLING_RETURN_URL_LENGTH ||
+    hasAsciiControlChar(raw) ||
+    raw.includes("?") ||
+    raw.includes("#")
+  ) {
+    throw new TypeError(`${label} is invalid`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new TypeError(`${label} is invalid`);
+  }
+  assertAllowedBillingReturnUrl(parsed, label);
+  if (parsed.origin !== raw || parsed.search || parsed.hash) {
+    throw new TypeError(`${label} must be a canonical bare origin`);
+  }
+  return parsed.origin;
+}
+
+function validateBillingReturnPageUrl(raw: string, label: string): string {
+  if (
+    raw.length > MAX_BILLING_RETURN_URL_LENGTH ||
+    hasAsciiControlChar(raw) ||
+    raw.includes("?") ||
+    raw.includes("#")
+  ) {
+    throw new TypeError(`${label} is invalid`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new TypeError(`${label} is invalid`);
+  }
+  assertAllowedBillingReturnUrl(parsed, label);
+  if (parsed.search || parsed.hash) {
+    throw new TypeError(`${label} must not contain a query string or fragment`);
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/u, "");
+  return `${parsed.origin}${normalizedPath}`;
+}
+
+/**
+ * Resolves and strictly validates the billing return page base URL (without
+ * query/fragment). Precedence: `consoleOrigin` -> `${origin}/billing`,
+ * `billingReturnUrl` -> canonicalized path, `publicOrigin` -> `${origin}/account`.
+ * Non-loopback `http:`, credentials, query/hash, and ASCII control characters
+ * are rejected with `TypeError`.
+ */
+export function resolveValidatedBillingReturnBase(options: {
+  readonly consoleOrigin?: string | undefined;
+  readonly billingReturnUrl?: string | undefined;
+  readonly publicOrigin?: string | undefined;
+}): string | undefined {
+  if (options.consoleOrigin !== undefined && options.consoleOrigin !== "") {
+    return `${validateBareOrigin(options.consoleOrigin, "consoleOrigin")}/billing`;
+  }
+  if (options.billingReturnUrl !== undefined && options.billingReturnUrl !== "") {
+    return validateBillingReturnPageUrl(options.billingReturnUrl, "billingReturnUrl");
+  }
+  if (options.publicOrigin !== undefined && options.publicOrigin !== "") {
+    return `${validateBareOrigin(options.publicOrigin, "publicOrigin")}/account`;
+  }
+  return undefined;
+}

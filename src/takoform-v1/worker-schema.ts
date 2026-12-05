@@ -4,9 +4,24 @@ const DB_NOW_MS =
   "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
 
 function sha256DigestCheck(column: string, nullable = false): string {
-  const valid = `(length(${column}) = 71 AND substr(${column}, 1, 7) = 'sha256:' AND substr(${column}, 8) NOT GLOB '*[^0-9a-f]*')`;
+  const valid = `(length(${column}) = 71 AND instr(${column}, char(0)) = 0 AND substr(${column}, 1, 7) = 'sha256:' AND substr(${column}, 8) NOT GLOB '*[^0-9a-f]*')`;
   return nullable ? `(${column} IS NULL OR ${valid})` : valid;
 }
+
+function boundedTextCheck(column: string, min: number, max: number, nullable = false): string {
+  const valid = `(length(${column}) BETWEEN ${min} AND ${max} AND instr(${column}, char(0)) = 0)`;
+  return nullable ? `(${column} IS NULL OR ${valid})` : valid;
+}
+
+const PARKED_INVOCATION_SQLITE_DRAIN_TRANSITION = `(
+  OLD.phase = 'send_authorized'
+  AND OLD.retirement_receipt_digest IS NOT NULL
+  AND NEW.lease_until_ms = OLD.lease_until_ms
+  AND (
+    (OLD.sqlite_drain_state = 'pending' AND NEW.sqlite_drain_state = 'drained' AND NEW.phase IN ('send_authorized', 'retired'))
+    OR (OLD.sqlite_drain_state = 'drained' AND NEW.sqlite_drain_state = 'drained' AND NEW.phase = 'retired')
+  )
+)`;
 
 function activeV1LeasePredicate(input: {
   readonly resourceUidExpr: string;
@@ -43,12 +58,12 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
     principal TEXT NOT NULL,
     generation INTEGER NOT NULL CHECK (generation >= 1),
     native_identity TEXT NOT NULL CHECK (
-      length(native_identity) BETWEEN 5 AND 255 AND substr(native_identity, 1, 4) = 'v1w-'
+      length(native_identity) BETWEEN 5 AND 255 AND instr(native_identity, char(0)) = 0 AND substr(native_identity, 1, 4) = 'v1w-'
     ),
     closure_digest TEXT NOT NULL CHECK (${sha256DigestCheck("closure_digest")}),
-    confirmed_receipt TEXT CHECK (confirmed_receipt IS NULL OR length(confirmed_receipt) BETWEEN 1 AND 512),
+    confirmed_receipt TEXT CHECK (${boundedTextCheck("confirmed_receipt", 1, 512, true)}),
     state TEXT NOT NULL CHECK (state IN ('intent', 'confirmed')),
-    lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+    lease_token TEXT NOT NULL CHECK (${boundedTextCheck("lease_token", 1, 255)}),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
     CHECK ((state = 'intent' AND confirmed_receipt IS NULL) OR (state = 'confirmed' AND confirmed_receipt IS NOT NULL)),
     FOREIGN KEY (principal, resource_uid) REFERENCES tf_v1_resources (principal, uid)
@@ -93,11 +108,11 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
 
   `CREATE TABLE IF NOT EXISTS tf_v1_worker_native_deletions (
     operation_id TEXT NOT NULL REFERENCES tf_v1_operations(id),
-    native_identity TEXT NOT NULL CHECK (length(native_identity) BETWEEN 1 AND 255),
+    native_identity TEXT NOT NULL CHECK (${boundedTextCheck("native_identity", 1, 255)}),
     resource_uid TEXT NOT NULL,
     principal TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('pending', 'deleted')),
-    lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+    lease_token TEXT NOT NULL CHECK (${boundedTextCheck("lease_token", 1, 255)}),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
     PRIMARY KEY (operation_id, native_identity),
     FOREIGN KEY (principal, resource_uid) REFERENCES tf_v1_resources (principal, uid)
@@ -128,13 +143,18 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
   BEGIN
     SELECT RAISE(ABORT, 'tf_v1_worker_native_deletion_update_fenced');
   END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_worker_native_deletions_no_delete
+  BEFORE DELETE ON tf_v1_worker_native_deletions
+  BEGIN
+    SELECT RAISE(ABORT, 'tf_v1_worker_native_deletion_immutable');
+  END`,
 
   `CREATE TABLE IF NOT EXISTS tf_v1_worker_version_configured_inputs (
     operation_id TEXT PRIMARY KEY REFERENCES tf_v1_operations(id),
     resource_uid TEXT NOT NULL,
     principal TEXT NOT NULL,
-    sealed_json TEXT NOT NULL CHECK (length(sealed_json) BETWEEN 2 AND 131072 AND json_valid(sealed_json)),
-    lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+    sealed_json TEXT NOT NULL CHECK (length(sealed_json) BETWEEN 2 AND 131072 AND instr(sealed_json, char(0)) = 0 AND json_valid(sealed_json)),
+    lease_token TEXT NOT NULL CHECK (${boundedTextCheck("lease_token", 1, 255)}),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
     FOREIGN KEY (principal, resource_uid) REFERENCES tf_v1_resources (principal, uid)
   ) STRICT`,
@@ -161,27 +181,37 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
   BEGIN
     SELECT RAISE(ABORT, 'tf_v1_worker_version_configured_inputs_update_fenced');
   END`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_worker_version_configured_inputs_fence_delete
+  BEFORE DELETE ON tf_v1_worker_version_configured_inputs
+  WHEN NOT EXISTS (
+    SELECT 1 FROM tf_v1_operations op
+    WHERE op.id = OLD.operation_id
+      AND op.status IN ('succeeded', 'failed')
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'tf_v1_worker_version_configured_inputs_active_immutable');
+  END`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_worker_version_configured_inputs_terminal_gc
   AFTER UPDATE OF status ON tf_v1_operations
-  WHEN NEW.status IN ('succeeded', 'failed', 'cancelled')
+  WHEN NEW.status IN ('succeeded', 'failed')
   BEGIN
     DELETE FROM tf_v1_worker_version_configured_inputs WHERE operation_id = NEW.id;
   END`,
 
   `CREATE TABLE IF NOT EXISTS tf_v1_worker_invocations (
-    invocation_id TEXT PRIMARY KEY CHECK (length(invocation_id) BETWEEN 1 AND 128),
-    custody_token TEXT NOT NULL CHECK (length(custody_token) BETWEEN 1 AND 128),
+    invocation_id TEXT PRIMARY KEY CHECK (${boundedTextCheck("invocation_id", 1, 128)}),
+    custody_token TEXT NOT NULL CHECK (${boundedTextCheck("custody_token", 1, 128)}),
     principal TEXT NOT NULL,
-    target_key TEXT NOT NULL CHECK (length(target_key) BETWEEN 1 AND 255),
+    target_key TEXT NOT NULL CHECK (${boundedTextCheck("target_key", 1, 255)}),
     worker_uid TEXT NOT NULL,
     deployment_uid TEXT NOT NULL,
     deployment_generation INTEGER NOT NULL CHECK (deployment_generation >= 1),
     version_uid TEXT NOT NULL,
     version_generation INTEGER NOT NULL CHECK (version_generation >= 1),
-    version_operation_id TEXT NOT NULL CHECK (length(version_operation_id) BETWEEN 1 AND 128),
-    native_identity TEXT NOT NULL CHECK (length(native_identity) BETWEEN 1 AND 255),
+    version_operation_id TEXT NOT NULL REFERENCES tf_v1_worker_native_effects(operation_id) CHECK (${boundedTextCheck("version_operation_id", 1, 128)}),
+    native_identity TEXT NOT NULL CHECK (${boundedTextCheck("native_identity", 1, 255)}),
     closure_digest TEXT NOT NULL CHECK (${sha256DigestCheck("closure_digest")}),
-    confirmed_receipt TEXT NOT NULL CHECK (length(confirmed_receipt) BETWEEN 1 AND 512),
+    confirmed_receipt TEXT NOT NULL CHECK (${boundedTextCheck("confirmed_receipt", 1, 512)}),
     ingress_kind TEXT NOT NULL CHECK (ingress_kind IN ('endpoint', 'custom_domain', 'service', 'cron', 'queue')),
     phase TEXT NOT NULL CHECK (phase IN ('admitted', 'send_authorized', 'retired', 'lease_expired_fenced')),
     lease_until_ms INTEGER NOT NULL CHECK (lease_until_ms >= 0),
@@ -189,9 +219,15 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
     sqlite_drain_state TEXT CHECK (sqlite_drain_state IS NULL OR sqlite_drain_state IN ('pending', 'drained')),
     retired_at_ms INTEGER CHECK (retired_at_ms IS NULL OR retired_at_ms >= 0),
     retirement_receipt_digest TEXT CHECK (${sha256DigestCheck("retirement_receipt_digest", true)}),
-    CHECK ((phase IN ('retired', 'lease_expired_fenced')) = (retired_at_ms IS NOT NULL)),
-    CHECK (phase <> 'retired' OR retirement_receipt_digest IS NOT NULL),
-    CHECK (phase <> 'retired' OR sqlite_drain_state IS NULL OR sqlite_drain_state = 'drained'),
+    CHECK (
+      (phase = 'retired' AND retired_at_ms IS NOT NULL AND retirement_receipt_digest IS NOT NULL AND (sqlite_drain_state IS NULL OR sqlite_drain_state = 'drained'))
+      OR (phase = 'lease_expired_fenced' AND retired_at_ms IS NOT NULL AND (retirement_receipt_digest IS NULL OR sqlite_drain_state = 'pending'))
+      OR (phase = 'send_authorized' AND (
+        (retired_at_ms IS NULL AND retirement_receipt_digest IS NULL)
+        OR (sqlite_drain_state IN ('pending', 'drained') AND retired_at_ms IS NOT NULL AND retirement_receipt_digest IS NOT NULL)
+      ))
+      OR (phase = 'admitted' AND retired_at_ms IS NULL AND retirement_receipt_digest IS NULL)
+    ),
     FOREIGN KEY (principal, worker_uid) REFERENCES tf_v1_resources (principal, uid),
     FOREIGN KEY (principal, deployment_uid) REFERENCES tf_v1_resources (principal, uid),
     FOREIGN KEY (principal, version_uid) REFERENCES tf_v1_resources (principal, uid)
@@ -214,6 +250,17 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
     OR NEW.retired_at_ms IS NOT NULL
     OR NEW.retirement_receipt_digest IS NOT NULL
     OR NEW.sqlite_drain_state IS NOT NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM tf_v1_worker_native_effects e
+      WHERE e.operation_id = NEW.version_operation_id
+        AND e.principal = NEW.principal
+        AND e.resource_uid = NEW.version_uid
+        AND e.generation = NEW.version_generation
+        AND e.native_identity = NEW.native_identity
+        AND e.closure_digest = NEW.closure_digest
+        AND e.confirmed_receipt = NEW.confirmed_receipt
+        AND e.state = 'confirmed'
+    )
   BEGIN
     SELECT RAISE(ABORT, 'tf_v1_worker_invocation_insert_invalid');
   END`,
@@ -237,6 +284,26 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
     OR (NEW.phase = 'admitted' AND OLD.phase <> 'admitted')
     OR (NEW.phase = 'send_authorized' AND OLD.phase NOT IN ('admitted', 'send_authorized'))
     OR (NEW.phase = 'lease_expired_fenced' AND OLD.lease_until_ms > ${DB_NOW_MS})
+    OR (NEW.phase = 'lease_expired_fenced' AND NEW.retirement_receipt_digest IS NOT OLD.retirement_receipt_digest)
+    OR (NEW.phase IN ('admitted', 'send_authorized') AND NEW.lease_until_ms < OLD.lease_until_ms)
+    OR (NEW.phase IN ('retired', 'lease_expired_fenced') AND NEW.lease_until_ms <> OLD.lease_until_ms)
+    OR (
+      (NEW.phase IN ('admitted', 'send_authorized') OR NEW.sqlite_drain_state IS NOT OLD.sqlite_drain_state)
+      AND NOT ${PARKED_INVOCATION_SQLITE_DRAIN_TRANSITION}
+      AND (OLD.lease_until_ms <= ${DB_NOW_MS} OR NEW.lease_until_ms <= ${DB_NOW_MS})
+    )
+    OR (NEW.phase = 'retired' AND OLD.retirement_receipt_digest IS NULL AND OLD.lease_until_ms <= ${DB_NOW_MS})
+    OR (OLD.body_state IN ('closed', 'aborted') AND NEW.body_state <> OLD.body_state)
+    OR (OLD.body_state = 'streaming' AND NEW.body_state = 'open')
+    OR (OLD.retirement_receipt_digest IS NOT NULL AND (NEW.retirement_receipt_digest IS NOT OLD.retirement_receipt_digest OR NEW.retired_at_ms IS NOT OLD.retired_at_ms))
+    OR (
+      OLD.retirement_receipt_digest IS NULL
+      AND NEW.retirement_receipt_digest IS NOT NULL
+      AND NOT (
+        NEW.phase = 'retired'
+        OR (NEW.phase = 'send_authorized' AND OLD.sqlite_drain_state = 'pending' AND NEW.sqlite_drain_state = 'pending')
+      )
+    )
     OR (OLD.sqlite_drain_state = 'pending' AND NEW.phase <> 'lease_expired_fenced' AND NEW.sqlite_drain_state NOT IN ('pending', 'drained'))
     OR (OLD.sqlite_drain_state = 'drained' AND NEW.sqlite_drain_state IS NOT 'drained')
     OR (NEW.sqlite_drain_state IS NOT NULL AND OLD.sqlite_drain_state IS NULL AND (NEW.phase <> 'send_authorized' OR NEW.sqlite_drain_state <> 'pending'))
@@ -253,7 +320,8 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS tf_v1_worker_cron_matches (
     trigger_uid TEXT NOT NULL REFERENCES tf_v1_resources(uid),
     scheduled_minute_ms INTEGER NOT NULL CHECK (scheduled_minute_ms >= 0 AND scheduled_minute_ms % 60000 = 0),
-    lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+    lease_token TEXT NOT NULL CHECK (${boundedTextCheck("lease_token", 1, 255)}),
+    lease_until_ms INTEGER NOT NULL CHECK (lease_until_ms >= 0),
     attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
     status TEXT NOT NULL CHECK (status IN ('claimed', 'dispatched', 'succeeded', 'failed')),
     invocation_id TEXT REFERENCES tf_v1_worker_invocations(invocation_id),
@@ -263,12 +331,41 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
   ) STRICT`,
   `CREATE INDEX IF NOT EXISTS tf_v1_worker_cron_matches_status
     ON tf_v1_worker_cron_matches (trigger_uid, status, scheduled_minute_ms DESC)`,
+  `CREATE TRIGGER IF NOT EXISTS tf_v1_worker_cron_matches_monotonic
+  BEFORE UPDATE ON tf_v1_worker_cron_matches
+  WHEN NEW.trigger_uid IS NOT OLD.trigger_uid
+    OR NEW.scheduled_minute_ms <> OLD.scheduled_minute_ms
+    OR OLD.status IN ('succeeded', 'failed')
+    OR (OLD.status = 'dispatched' AND NEW.status = 'claimed')
+    OR NEW.attempt < OLD.attempt
+    OR (NEW.status = 'claimed' AND (
+      OLD.status <> 'claimed'
+      OR OLD.lease_until_ms > ${DB_NOW_MS}
+      OR NEW.lease_until_ms <= ${DB_NOW_MS}
+      OR NEW.attempt <> OLD.attempt + 1
+      OR NEW.invocation_id IS NOT NULL
+    ))
+    OR (NEW.status = 'dispatched' AND (
+      OLD.status <> 'claimed'
+      OR NEW.lease_token IS NOT OLD.lease_token
+      OR OLD.lease_until_ms <= ${DB_NOW_MS}
+      OR NEW.attempt <> OLD.attempt
+    ))
+    OR (NEW.status IN ('succeeded', 'failed') AND (
+      NEW.lease_token IS NOT OLD.lease_token
+      OR NEW.attempt <> OLD.attempt
+      OR (OLD.status = 'claimed' AND OLD.lease_until_ms <= ${DB_NOW_MS})
+      OR (OLD.invocation_id IS NOT NULL AND NEW.invocation_id IS NOT OLD.invocation_id)
+    ))
+  BEGIN
+    SELECT RAISE(ABORT, 'tf_v1_worker_cron_match_transition_invalid');
+  END`,
 
   `CREATE TABLE IF NOT EXISTS tf_v1_custom_domains (
     resource_uid TEXT PRIMARY KEY,
     principal TEXT NOT NULL,
-    hostname TEXT NOT NULL CHECK (length(hostname) BETWEEN 1 AND 253 AND hostname = lower(hostname)),
-    cloudflare_hostname_id TEXT CHECK (cloudflare_hostname_id IS NULL OR length(cloudflare_hostname_id) BETWEEN 1 AND 255),
+    hostname TEXT NOT NULL CHECK (length(hostname) BETWEEN 1 AND 253 AND instr(hostname, char(0)) = 0 AND hostname = lower(hostname)),
+    cloudflare_hostname_id TEXT CHECK (${boundedTextCheck("cloudflare_hostname_id", 1, 255, true)}),
     status TEXT NOT NULL CHECK (status IN ('pending', 'active', 'pending_deletion', 'moved', 'deleted', 'failed')),
     ssl_status TEXT NOT NULL CHECK (ssl_status IN ('initializing', 'pending_validation', 'pending_issuance', 'pending_deployment', 'active', 'validation_timed_out', 'deleted', 'failed')),
     verification_records_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(verification_records_json) AND json_type(verification_records_json) = 'array'),
@@ -283,6 +380,13 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS: readonly string[] = [
     ON tf_v1_custom_domains (principal, resource_uid) WHERE deleted_at_ms IS NULL`,
   `CREATE INDEX IF NOT EXISTS tf_v1_custom_domains_cf_id
     ON tf_v1_custom_domains (cloudflare_hostname_id) WHERE cloudflare_hostname_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_resources_active_worker_deployment
+    ON tf_v1_resources (principal, json_extract(confirmed_spec_json, '$.worker.resourceUid'), uid)
+    WHERE form_url = 'https://edge.forms.takoform.com/forms/WorkerDeployment/1.0.0/'
+      AND deleted_at IS NULL
+      AND confirmed_generation IS NOT NULL
+      AND phase <> 'deleting'
+      AND json_extract(observed_json, '$.active') = 1`,
 ];
 
 export const TAKOFORM_V1_WORKERS_SCHEMA_SQL: string = `${TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS.join(";\n\n")};\n`;
@@ -290,8 +394,8 @@ export const TAKOFORM_V1_WORKERS_SCHEMA_SQL: string = `${TAKOFORM_V1_WORKERS_SCH
 /** Additive v1 Queue clock cursor, ActorNamespace custody, and DurableWorkflow custody schema (0003). */
 export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS tf_v1_queue_clock_cursors (
-    clock_key TEXT PRIMARY KEY CHECK (length(clock_key) BETWEEN 1 AND 128),
-    last_queue_id TEXT NOT NULL CHECK (length(last_queue_id) BETWEEN 0 AND 255),
+    clock_key TEXT PRIMARY KEY CHECK (${boundedTextCheck("clock_key", 1, 128)}),
+    last_queue_id TEXT NOT NULL CHECK (${boundedTextCheck("last_queue_id", 0, 255)}),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
   ) STRICT`,
 
@@ -299,11 +403,11 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
     namespace_uid TEXT PRIMARY KEY,
     principal TEXT NOT NULL,
     worker_uid TEXT NOT NULL,
-    class_name TEXT NOT NULL CHECK (length(class_name) BETWEEN 1 AND 64),
-    state TEXT NOT NULL CHECK (state IN ('registered', 'unregistered')),
+    class_name TEXT NOT NULL CHECK (${boundedTextCheck("class_name", 1, 64)}),
+    state TEXT NOT NULL CHECK (state IN ('registering', 'registered', 'unregistered')),
     generation INTEGER NOT NULL CHECK (generation >= 1),
     operation_id TEXT NOT NULL REFERENCES tf_v1_operations(id),
-    lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+    lease_token TEXT NOT NULL CHECK (${boundedTextCheck("lease_token", 1, 255)}),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
     FOREIGN KEY (principal, namespace_uid) REFERENCES tf_v1_resources (principal, uid),
     FOREIGN KEY (principal, worker_uid) REFERENCES tf_v1_resources (principal, uid)
@@ -312,10 +416,10 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
     ON tf_v1_actor_namespace_custody (principal, worker_uid, state)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS tf_v1_actor_namespace_custody_active_class
     ON tf_v1_actor_namespace_custody (principal, worker_uid, class_name)
-    WHERE state = 'registered'`,
+    WHERE state IN ('registering', 'registered')`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_actor_namespace_custody_insert_guard
   BEFORE INSERT ON tf_v1_actor_namespace_custody
-  WHEN NEW.state <> 'registered' OR NOT ${activeV1LeasePredicate({
+  WHEN NEW.state NOT IN ('registering', 'registered') OR NOT ${activeV1LeasePredicate({
     resourceUidExpr: "NEW.namespace_uid",
     actions: "'create', 'update'",
     checkGeneration: true,
@@ -325,13 +429,14 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
   END`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_actor_namespace_custody_update_guard
   BEFORE UPDATE ON tf_v1_actor_namespace_custody
-  WHEN OLD.state <> 'registered'
+  WHEN OLD.state NOT IN ('registering', 'registered')
+    OR (OLD.state = 'registered' AND NEW.state = 'registering')
     OR NEW.namespace_uid IS NOT OLD.namespace_uid
     OR NEW.principal IS NOT OLD.principal
     OR NEW.worker_uid IS NOT OLD.worker_uid
     OR NEW.class_name IS NOT OLD.class_name
     OR NEW.generation < OLD.generation
-    OR (NEW.state = 'registered' AND NOT ${activeV1LeasePredicate({
+    OR (NEW.state IN ('registering', 'registered') AND NOT ${activeV1LeasePredicate({
       resourceUidExpr: "NEW.namespace_uid",
       actions: "'create', 'update'",
       checkGeneration: true,
@@ -346,7 +451,7 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
   END`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_actor_namespace_custody_no_active_delete
   BEFORE DELETE ON tf_v1_actor_namespace_custody
-  WHEN OLD.state = 'registered'
+  WHEN OLD.state IN ('registering', 'registered')
   BEGIN
     SELECT RAISE(ABORT, 'tf_v1_actor_namespace_custody_active_immutable');
   END`,
@@ -355,11 +460,11 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
     workflow_uid TEXT PRIMARY KEY,
     principal TEXT NOT NULL,
     worker_uid TEXT NOT NULL,
-    class_name TEXT NOT NULL CHECK (length(class_name) BETWEEN 1 AND 64),
-    state TEXT NOT NULL CHECK (state IN ('registered', 'unregistered')),
+    class_name TEXT NOT NULL CHECK (${boundedTextCheck("class_name", 1, 64)}),
+    state TEXT NOT NULL CHECK (state IN ('registering', 'registered', 'unregistered')),
     generation INTEGER NOT NULL CHECK (generation >= 1),
     operation_id TEXT NOT NULL REFERENCES tf_v1_operations(id),
-    lease_token TEXT NOT NULL CHECK (length(lease_token) > 0),
+    lease_token TEXT NOT NULL CHECK (${boundedTextCheck("lease_token", 1, 255)}),
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
     FOREIGN KEY (principal, workflow_uid) REFERENCES tf_v1_resources (principal, uid),
     FOREIGN KEY (principal, worker_uid) REFERENCES tf_v1_resources (principal, uid)
@@ -368,10 +473,10 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
     ON tf_v1_workflow_custody (principal, worker_uid, state)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS tf_v1_workflow_custody_active_class
     ON tf_v1_workflow_custody (principal, worker_uid, class_name)
-    WHERE state = 'registered'`,
+    WHERE state IN ('registering', 'registered')`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_workflow_custody_insert_guard
   BEFORE INSERT ON tf_v1_workflow_custody
-  WHEN NEW.state <> 'registered' OR NOT ${activeV1LeasePredicate({
+  WHEN NEW.state NOT IN ('registering', 'registered') OR NOT ${activeV1LeasePredicate({
     resourceUidExpr: "NEW.workflow_uid",
     actions: "'create', 'update'",
     checkGeneration: true,
@@ -381,13 +486,14 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
   END`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_workflow_custody_update_guard
   BEFORE UPDATE ON tf_v1_workflow_custody
-  WHEN OLD.state <> 'registered'
+  WHEN OLD.state NOT IN ('registering', 'registered')
+    OR (OLD.state = 'registered' AND NEW.state = 'registering')
     OR NEW.workflow_uid IS NOT OLD.workflow_uid
     OR NEW.principal IS NOT OLD.principal
     OR NEW.worker_uid IS NOT OLD.worker_uid
     OR NEW.class_name IS NOT OLD.class_name
     OR NEW.generation < OLD.generation
-    OR (NEW.state = 'registered' AND NOT ${activeV1LeasePredicate({
+    OR (NEW.state IN ('registering', 'registered') AND NOT ${activeV1LeasePredicate({
       resourceUidExpr: "NEW.workflow_uid",
       actions: "'create', 'update'",
       checkGeneration: true,
@@ -402,7 +508,7 @@ export const TAKOFORM_V1_STATEFUL_SCHEMA_STATEMENTS: readonly string[] = [
   END`,
   `CREATE TRIGGER IF NOT EXISTS tf_v1_workflow_custody_no_active_delete
   BEFORE DELETE ON tf_v1_workflow_custody
-  WHEN OLD.state = 'registered'
+  WHEN OLD.state IN ('registering', 'registered')
   BEGIN
     SELECT RAISE(ABORT, 'tf_v1_workflow_custody_active_immutable');
   END`,

@@ -738,7 +738,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
           ...(await observeV1WorkerCronTrigger(
             sql,
             identity(context, targetKey),
-            context.resource.spec,
+            context.resource.confirmed?.spec ?? context.resource.spec,
             {
               clock: context.clock,
               ...(config.verifyScheduleReady
@@ -762,15 +762,21 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
         ...(config.backendId === undefined ? {} : { backendId: config.backendId }),
         ...(config.capability === undefined ? {} : { capability: config.capability }),
       });
-      register("QueueConsumer", backend, async (context) =>
-        snapshot(
-          await observeV1QueueConsumer(
-            sql,
-            { ...identity(context, targetKey), backendId: backend.id },
-            context.resource.spec,
-          ),
-        ),
-      );
+      register("QueueConsumer", backend, async (context) => {
+        try {
+          return snapshot(
+            await observeV1QueueConsumer(
+              sql,
+              { ...identity(context, targetKey), backendId: backend.id },
+              context.resource.confirmed?.spec ?? context.resource.spec,
+            ),
+          );
+        } catch {
+          throw temporarilyUnavailable({
+            detail: "QueueConsumer live state is unavailable.",
+          });
+        }
+      });
     }
   }
   if (sqliteMigrationApplication) {
@@ -813,7 +819,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
               const observed = await observeV1SQLiteMigrationApplication({
                 sql,
                 ...identity(context, targetKey),
-                spec: context.resource.spec,
+                spec: context.resource.confirmed?.spec ?? context.resource.spec,
                 readAppliedLedger: readAppliedLedger as NonNullable<typeof readAppliedLedger>,
               });
               return snapshot({
@@ -829,7 +835,14 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
                   sha256: entry.sha256,
                 })),
               });
-            } catch {
+            } catch (error) {
+              if (
+                context.resource.confirmed === null &&
+                error instanceof Error &&
+                error.message === "Verified SQLiteMigrationSet is unavailable"
+              ) {
+                return snapshot({});
+              }
               throw temporarilyUnavailable({
                 detail: "SQLiteMigrationApplication live state is unavailable.",
               });
@@ -849,7 +862,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
           ...(await observeV1ActorNamespace(
             sql,
             identity(context, targetKey),
-            context.resource.spec,
+            context.resource.confirmed?.spec ?? context.resource.spec,
             config.runtime,
           )),
         }),
@@ -866,7 +879,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
         const live = await observeV1DurableWorkflow(
           sql,
           identity(context, targetKey),
-          context.resource.spec,
+          context.resource.confirmed?.spec ?? context.resource.spec,
           config.runtime,
         );
         return snapshot({
