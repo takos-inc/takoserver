@@ -38,6 +38,52 @@ export const STRIPE_API_VERSION = "2024-06-20";
 
 /** Stripe Checkout Session ids; short enough that `stripe:<id>` fits a ledger reference. */
 const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,240}$/u;
+const STRIPE_CUSTOMER_ID = /^cus_[A-Za-z0-9_]{1,240}$/u;
+const STRIPE_BILLING_PORTAL_ORIGIN = "https://billing.stripe.com";
+
+export interface BillingPortal {
+  createSession(input: {
+    readonly customerId: string;
+    readonly returnUrl: string;
+  }): Promise<{ readonly url: string }>;
+}
+
+export function isValidStripeCustomerId(value: unknown): value is string {
+  return typeof value === "string" && STRIPE_CUSTOMER_ID.test(value);
+}
+
+export function validateBillingPortalReturnUrl(returnUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(returnUrl);
+  } catch {
+    throw new StripeSettlementError("invalid_configuration");
+  }
+  const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  if (
+    (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new StripeSettlementError("invalid_configuration");
+  }
+}
+
+export function validateBillingPortalSessionUrl(url: unknown): string {
+  if (typeof url !== "string") {
+    throw new StripeSettlementError("unavailable");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new StripeSettlementError("unavailable");
+  }
+  if (parsed.origin !== STRIPE_BILLING_PORTAL_ORIGIN || parsed.username || parsed.password) {
+    throw new StripeSettlementError("unavailable");
+  }
+  return url;
+}
 
 export type StripeSettlementErrorCode =
   | "invalid_configuration"
@@ -253,6 +299,10 @@ export interface StripeClient {
     readonly successUrl: string;
     readonly cancelUrl: string;
   }): Promise<{ readonly id: string; readonly url: string }>;
+  createBillingPortalSession(input: {
+    readonly customerId: string;
+    readonly returnUrl: string;
+  }): Promise<{ readonly url: string }>;
 }
 
 export function createStripeClient(options: StripeOptions): StripeClient {
@@ -370,6 +420,20 @@ export function createStripeClient(options: StripeOptions): StripeClient {
         throw new StripeSettlementError("unavailable");
       }
       return { id, url };
+    },
+
+    async createBillingPortalSession({ customerId, returnUrl }) {
+      if (!isValidStripeCustomerId(customerId)) {
+        throw new StripeSettlementError("invalid_configuration");
+      }
+      validateBillingPortalReturnUrl(returnUrl);
+      const created = await call("POST", "/billing_portal/sessions", {
+        customer: customerId,
+        return_url: returnUrl,
+      });
+      if (created !== null) assertStripeMode(created, mode);
+      const url = validateBillingPortalSessionUrl(created?.url);
+      return { url };
     },
   };
 }

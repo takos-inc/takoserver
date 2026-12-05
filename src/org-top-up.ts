@@ -198,16 +198,51 @@ export function createOrgTopUps(options: {
   readonly client: TopUpClient;
   readonly pin: (organizationId: string) => Promise<TopUpPin>;
   readonly bounds: OrgTopUps["bounds"];
-  readonly consoleOrigin: string;
+  readonly consoleOrigin?: string | undefined;
+  readonly publicOrigin?: string | undefined;
+  readonly billingReturnUrl?: string | undefined;
 }): OrgTopUps {
   const { sql, clock, client } = options;
   const bounds = Object.freeze({ ...options.bounds });
-  const origin = new URL(options.consoleOrigin);
+  let returnBase: string;
+  if (options.consoleOrigin !== undefined) {
+    const origin = new URL(options.consoleOrigin);
+    if (
+      origin.origin !== options.consoleOrigin ||
+      origin.username ||
+      origin.password ||
+      !["https:", "http:"].includes(origin.protocol)
+    ) {
+      throw new TypeError("Invalid top-up configuration");
+    }
+    returnBase = `${origin.origin}/billing`;
+  } else if (options.billingReturnUrl !== undefined) {
+    const parsed = new URL(options.billingReturnUrl);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      !["https:", "http:"].includes(parsed.protocol)
+    ) {
+      throw new TypeError("Invalid top-up configuration");
+    }
+    returnBase = `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+  } else if (options.publicOrigin !== undefined) {
+    const origin = new URL(options.publicOrigin);
+    if (
+      origin.origin !== options.publicOrigin ||
+      origin.username ||
+      origin.password ||
+      !["https:", "http:"].includes(origin.protocol)
+    ) {
+      throw new TypeError("Invalid top-up configuration");
+    }
+    returnBase = `${origin.origin}/account`;
+  } else {
+    throw new TypeError("Invalid top-up configuration");
+  }
   if (
-    origin.origin !== options.consoleOrigin ||
-    origin.username ||
-    origin.password ||
-    !["https:", "http:"].includes(origin.protocol) ||
     !Number.isSafeInteger(bounds.minimumMinor) ||
     bounds.minimumMinor <= 0 ||
     !Number.isSafeInteger(bounds.maximumMinor) ||
@@ -409,8 +444,8 @@ export function createOrgTopUps(options: {
         amountMicros: minorToMicros(amountMinor),
         currency: "USD",
         purpose: WALLET_FUNDING_PURPOSE,
-        successUrl: `${origin.origin}/billing?checkout={CHECKOUT_SESSION_ID}`,
-        cancelUrl: `${origin.origin}/billing?checkout=cancelled`,
+        successUrl: `${returnBase}?checkout={CHECKOUT_SESSION_ID}`,
+        cancelUrl: `${returnBase}?checkout=cancelled`,
       };
       const fingerprint = await canonicalDigest(command);
       const stripeKey = `takoserver_topup_${(await canonicalDigest([organizationId, reference])).slice(7)}`;

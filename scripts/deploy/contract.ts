@@ -1066,43 +1066,6 @@ export const DEPLOY_CONTRACT = {
       },
     },
     {
-      surface: "takoserver-console",
-      target: "cloudflare-worker:environment-selected-takoserver-console",
-      covers: [
-        "console",
-        "scripts/build-console.ts",
-        "scripts/deploy.ts",
-        "scripts/deploy/console.ts",
-        "scripts/deploy/cloudflare-state.ts",
-      ],
-      requiresScripts: ["build:console"],
-      requiresTools: ["bun", "wrangler"],
-      requiresEnv: ["CLOUDFLARE_API_TOKEN"],
-      triggers: [],
-      obligations: {
-        provenance:
-          `${exactSource} The scoped Console build runs once and the sealed link-free assets are ` +
-          "sent by one Worker upload whose configuration contains no route or domain mutation. " +
-          "Production and rehearsal upload the takoserver-console Worker served on its custom domain. " +
-          "Integration shares the account with production, so it derives its own " +
-          "takoserver-console-<label> Worker from the target's consoleOrigin, which must be exactly " +
-          "https://<that worker>.<account subdomain>.workers.dev; the production Console name, any custom " +
-          "domain, and the API Worker's name are refused before any credential or provider read.",
-        "post-conditions":
-          "Production and rehearsal: exhaustive paginated domain state must name the same pre-existing " +
-          "takoserver-console owner before and after upload. Integration reads no domain at all: the " +
-          "account's workers.dev subdomain must equal the origin's before and after upload, an existing " +
-          "Worker of that name must already carry a Console publication message (a foreign Worker is " +
-          "never adopted), and the Worker must be served on workers.dev with previews off. In every " +
-          "environment the public console.js must be byte-exact.",
-        reversal:
-          "The previous Console Worker version of the selected Worker is printed; the command never " +
-          "changes a domain owner. A first integration Console has no previous version; " +
-          "`wrangler delete --name takoserver-console-<label>` removes it and never touches the production Console.",
-        "failure-handling": routineFailure + inputContract(),
-      },
-    },
-    {
       surface: "takoserver-integration-storage-generation",
       target: "cloudflare-d1-and-r2:new-integration-generation-only",
       covers: [

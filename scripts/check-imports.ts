@@ -61,7 +61,7 @@ const LAYERS: readonly Layer[] = [
   {
     name: "takoform-v1-primitives",
     match:
-      /^src\/takoform-v1\/(?:config|types|validation|money|problem|edge-catalog|edge-cron|resource-size|summary-bounds|login-guard|schema)\.ts$/u,
+      /^src\/takoform-v1\/(?:config|types|validation|money|problem|edge-catalog|edge-cron|resource-size|summary-bounds|login-guard|schema|worker-schema|worker-native-effects)\.ts$/u,
     may: ["core", "takoform-v1-primitives"],
   },
   {
@@ -83,11 +83,13 @@ const LAYERS: readonly Layer[] = [
   },
   {
     name: "takoform-v1-native",
-    match: /^src\/takoform-v1\/native-backends\.ts$/u,
+    match:
+      /^src\/takoform-v1\/(?:native-backends|worker-publication-state|module-worker-backend|worker-cron-trigger-backend|actor-namespace-sql-graph|actor-namespace-backend|workflow-backend)\.ts$/u,
     may: [
       "core",
       "takoform-v1-primitives",
       "takoform-v1-edge",
+      "takoform-v1-native",
       "v2-contract",
       "v2-form",
       "v2-queue-manager",
@@ -696,7 +698,7 @@ const LAYERS: readonly Layer[] = [
     // The selection helper imports the shared Checkout domain port.
     name: "routes",
     match:
-      /^src\/(?:router|control|data-storage|data-ai|openapi|landing|provisioner-endpoint)\.ts$|^src\/takoform\/(?:routes|host)\.ts$|^src\/financial-hosted-browser-(?:continuation|request|rpc|selection)\.ts$|^src\/financial-hosted-(?:captured-method|owner-read)\.ts$/u,
+      /^src\/(?:account-ssr|router|control|data-storage|data-ai|openapi|landing|provisioner-endpoint)\.ts$|^src\/takoform\/(?:routes|host)\.ts$|^src\/financial-hosted-browser-(?:continuation|request|rpc|selection)\.ts$|^src\/financial-hosted-(?:captured-method|owner-read)\.ts$/u,
     may: ["core", "adapter", "domain", "routes", "v2-documentation", "takoform-v1-host"],
   },
   {

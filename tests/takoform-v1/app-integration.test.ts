@@ -370,11 +370,14 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
       Cookie: `takoserver_session=${f.ownerSession.sessionToken}`,
     };
     const anonymousGet = await f.app.fetch(new Request(verification));
-    expect(anonymousGet.status).toBe(401);
+    expect(anonymousGet.status).toBe(303);
+    expect(anonymousGet.headers.get("Location")).toBe(
+      `/account/signin?returnTo=${encodeURIComponent(`${verification.pathname}${verification.search}`)}`,
+    );
     expect(anonymousGet.headers.get("Cache-Control")).toBe("no-store");
     for (let attempt = 0; attempt < 12; attempt++) {
       const anonymousLookup = await f.app.fetch(new Request(verification));
-      expect(anonymousLookup.status).toBe(401);
+      expect(anonymousLookup.status).toBe(303);
     }
     const unauthenticated = await f.app.fetch(
       new Request(started.body.verificationUrl, {

@@ -20,7 +20,7 @@ import { inspectMoneyNativeBuildSourceTree } from "../scripts/deploy/money-nativ
 import { runOwnerGateWithTransientOutputs } from "../scripts/deploy/owner-gate-outputs.ts";
 import { createDeployProcess } from "../scripts/deploy/process.ts";
 
-const outputs = [".wrangler", "dist", "console/dist", "site/dist"] as const;
+const outputs = [".wrangler", "dist", "site/dist"] as const;
 
 async function fixture(
   action: (input: {
@@ -38,7 +38,6 @@ async function fixture(
   mkdirSync(workspace);
   const sources = {
     "src/entry.ts": "export const source = 'reviewed';\n",
-    "console/index.html": "reviewed console",
     "site/index.html": "reviewed site",
     "package.json": JSON.stringify({ scripts: { check: "bun gate.ts" } }),
     "gate.ts": `import {mkdirSync,writeFileSync} from "node:fs";
@@ -135,7 +134,7 @@ test("a gate RED stays primary while its generated outputs are retained", async 
       caught = error;
     }
     expect(caught).toBe(failure);
-    expect(inspect().files).toBe(5);
+    expect(inspect().files).toBe(4);
     expect(readdirSync(workspace)).toHaveLength(1);
   });
 });
@@ -195,12 +194,12 @@ test("replacing a pinned source parent cannot move a foreign dist directory", as
     writeFileSync(join(foreign, "dist", "keep"), "foreign bytes");
     await expect(
       runOwnerGateWithTransientOutputs(owner, workspace, async () => {
-        renameSync(join(owner, "console"), join(base, "original-console"));
-        symlinkSync(foreign, join(owner, "console"));
+        renameSync(join(owner, "site"), join(base, "original-site"));
+        symlinkSync(foreign, join(owner, "site"));
       }),
     ).rejects.toBeInstanceOf(DeployError);
     expect(readFileSync(join(foreign, "dist", "keep"), "utf8")).toBe("foreign bytes");
-    expect(lstatSync(join(owner, "console")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(owner, "site")).isSymbolicLink()).toBe(true);
     expect(readdirSync(workspace)).toHaveLength(0);
   });
 });
@@ -226,11 +225,11 @@ test("replacing a pinned parent with another real directory still refuses retent
     writeFileSync(join(foreign, "dist", "keep"), "foreign bytes");
     await expect(
       runOwnerGateWithTransientOutputs(owner, workspace, async () => {
-        renameSync(join(owner, "console"), join(base, "original-console"));
-        renameSync(foreign, join(owner, "console"));
+        renameSync(join(owner, "site"), join(base, "original-site"));
+        renameSync(foreign, join(owner, "site"));
       }),
     ).rejects.toThrow("parent directory changed");
-    expect(readFileSync(join(owner, "console", "dist", "keep"), "utf8")).toBe("foreign bytes");
+    expect(readFileSync(join(owner, "site", "dist", "keep"), "utf8")).toBe("foreign bytes");
     expect(readdirSync(workspace)).toHaveLength(0);
   });
 });

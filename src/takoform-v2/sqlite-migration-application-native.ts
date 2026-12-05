@@ -13,7 +13,9 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0,
+  SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0,
   type SQLiteMigrationApplicationFormUrl,
+  type SQLiteMigrationApplicationV1FormUrl,
 } from "./forms/sqlite-migration-application.ts";
 import type {
   SQLiteMigrationApplicationPort,
@@ -43,7 +45,8 @@ export function createSQLiteMigrationApplicationNativePort(
       if (
         formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0 &&
         formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0 &&
-        formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0
+        formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0 &&
+        formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0
       )
         return Promise.reject(new Error("SQLiteMigrationApplication Form identity is unsupported"));
       return store.withAuthorizedDatabase({
@@ -141,6 +144,13 @@ export function createSQLiteMigrationApplicationNativePort(
   };
 }
 
+/** Read the durable `_takoform_sqlite_migrations` ledger from a native SQLite handle. */
+export function readSQLiteMigrationLedger(
+  database: DatabaseSync,
+): readonly SQLiteMigrationRecord[] {
+  return readLedger(database);
+}
+
 function readLedger(database: DatabaseSync): readonly SQLiteMigrationRecord[] {
   const rows = database
     .prepare(`SELECT sequence, path, sha256, operation_id FROM ${LEDGER} ORDER BY sequence`)
@@ -172,11 +182,13 @@ function runFileAndLedger(
   entry: SQLiteMigrationEntry,
   sequence: number,
   operationId: string,
-  formUrl: SQLiteMigrationApplicationFormUrl,
+  formUrl: SQLiteMigrationApplicationFormUrl | SQLiteMigrationApplicationV1FormUrl,
 ): void {
   // One canonical token pass; provider callers keep their older conservative
-  // policy. Only the exact accepted 0.4 Form gains native introspection.
-  const introspection = formUrl === SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0;
+  // policy. The exact accepted 0.4 and 1.0 Forms gain native introspection.
+  const introspection =
+    formUrl === SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0 ||
+    formUrl === SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0;
   const statements = prepareNativeMigrationSql(
     sqlText,
     formUrl === SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0

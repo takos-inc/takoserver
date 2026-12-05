@@ -37,7 +37,7 @@ import {
 import {
   requireV2WorkflowResourceAuthority,
   type V2WorkflowResourceAuthority,
-  v2WorkflowLiveSql,
+  workflowLiveSqlForAuthority,
 } from "./workflow-v2-resource-authority.ts";
 
 export {
@@ -174,7 +174,8 @@ export function createWorkflowRuntime(options: WorkflowRuntimeOptions): Workflow
     requireV2WorkflowResourceAuthority(options.v2ResourceAuthority, options.sql);
   }
   const liveInstance = options.v2ResourceAuthority
-    ? v2WorkflowLiveSql(
+    ? workflowLiveSqlForAuthority(
+        options.v2ResourceAuthority,
         "tf_workflow_instances.tenant_id",
         "tf_workflow_instances.workflow_resource_uid",
       )

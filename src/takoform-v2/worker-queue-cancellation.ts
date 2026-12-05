@@ -1,7 +1,9 @@
 import type { Sql, SqlAccess } from "../ports.ts";
 import {
+  V1_QUEUE_CLAIM_SQL,
   V2_QUEUE_CLAIM_SQL,
   type V2QueueClaim,
+  v1QueueClaimParams,
   v2QueueClaimParams,
 } from "./forms/queue-operation-claim.ts";
 
@@ -76,17 +78,20 @@ export async function cancelV2QueueConsumerBatchesBeforeSend(
   sql: Pick<SqlAccess, "run">,
   claim: V2QueueClaim,
 ): Promise<number> {
-  await sql.run(`${REFUSE_PRE_SEND_BATCH} AND consumer_uid = ? AND ${V2_QUEUE_CLAIM_SQL}`, [
+  const claimSql = claim.ledgerMode === "v1" ? V1_QUEUE_CLAIM_SQL : V2_QUEUE_CLAIM_SQL;
+  const claimParams =
+    claim.ledgerMode === "v1" ? v1QueueClaimParams(claim) : v2QueueClaimParams(claim);
+  await sql.run(`${REFUSE_PRE_SEND_BATCH} AND consumer_uid = ? AND ${claimSql}`, [
     claim.resourceUid,
-    ...v2QueueClaimParams(claim),
+    ...claimParams,
   ]);
   const refunded = await sql.run(
     `${REFUND_PRE_SEND_LEASE}
      WHERE rowid IN (SELECT selfhost_queue_messages.rowid FROM selfhost_queue_messages
        JOIN queue_v2_batch_executions execution ON ${REFUSED_EXECUTION_LEASE}
        WHERE execution.consumer_uid = ? ORDER BY selfhost_queue_messages.rowid LIMIT 64)
-       AND ${V2_QUEUE_CLAIM_SQL}`,
-    [claim.resourceUid, ...v2QueueClaimParams(claim)],
+       AND ${claimSql}`,
+    [claim.resourceUid, ...claimParams],
   );
   return refunded.changes;
 }

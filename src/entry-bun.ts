@@ -162,7 +162,7 @@ import {
   resolveStandaloneProviderMode,
 } from "./standalone-provider-composition.ts";
 import { assertStripeBillingSchema } from "./stripe-billing.ts";
-import { createStripeBillingClient } from "./stripe-billing-client.ts";
+import { createStripeBillingClient, createStripeBillingPortal } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
 import { parseTakoformV2ApplicationConfig } from "./takoform-v2/config.ts";
@@ -1298,6 +1298,7 @@ const payment: ReturnType<typeof resolvePayment> = canonicalHostedInputs
       stripeSecretKey: process.env.STRIPE_SECRET_KEY,
       stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
       consoleOrigin: process.env.TAKOSERVER_CONSOLE_ORIGIN,
+      publicOrigin,
       settings: paymentSettingsFromEnvironment(process.env),
     });
 if (payment.settlement && !payment.checkout) {
@@ -1530,6 +1531,11 @@ try {
       ? { v2PrivateInputCustody: runtimeInputKeyAuthority.privateInputCustody }
       : {}),
     ...(payment.checkout ? { checkout: payment.checkout } : {}),
+    ...(hostedBilling && canonicalHostedInputs
+      ? { billingPortal: createStripeBillingPortal(canonicalHostedInputs.client) }
+      : payment.billingPortal
+        ? { billingPortal: payment.billingPortal }
+        : {}),
     ...(payment.events ? { paymentEvents: payment.events } : {}),
     ...((hostedBilling || payment.events) && identityPublicKeyJwk
       ? {

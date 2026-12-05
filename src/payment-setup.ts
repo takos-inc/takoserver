@@ -17,7 +17,11 @@ import {
   DEFAULT_STRIPE_WEBHOOK_TOLERANCE_SECONDS,
 } from "./stripe-events.ts";
 import { parseStripeMode, type StripeMode } from "./stripe-mode-realm.ts";
-import { createStripeClient, createStripeSettlement } from "./stripe-settlement.ts";
+import {
+  type BillingPortal,
+  createStripeClient,
+  createStripeSettlement,
+} from "./stripe-settlement.ts";
 
 /**
  * How this deployment takes money, if it takes money.
@@ -52,6 +56,10 @@ export interface PaymentSetupOptions {
   readonly stripeWebhookSecret?: string | undefined;
   /** Where a completed payment returns the person to. */
   readonly consoleOrigin?: string | undefined;
+  /** Canonical public Host origin; enables console-less `/account` return URLs when consoleOrigin is absent. */
+  readonly publicOrigin?: string | undefined;
+  /** Explicit billing return page base URL (without query/hash), taking precedence over publicOrigin when consoleOrigin is absent. */
+  readonly billingReturnUrl?: string | undefined;
   /** Operator settings; each one absent takes its documented default. */
   readonly settings?: PaymentSettings | undefined;
   readonly fetch?: (request: Request) => Promise<Response>;
@@ -60,8 +68,26 @@ export interface PaymentSetupOptions {
 export interface PaymentSetup {
   readonly settlement?: FundingSettlementVerifier;
   readonly checkout?: Checkout;
+  readonly billingPortal?: BillingPortal;
   /** Built by the composition, which owns the ledger the events credit. */
   readonly events?: (context: PaymentEventContext) => PaymentEvents;
+}
+
+function resolveBillingReturnBase(options: {
+  readonly consoleOrigin?: string | undefined;
+  readonly billingReturnUrl?: string | undefined;
+  readonly publicOrigin?: string | undefined;
+}): string | undefined {
+  if (options.consoleOrigin !== undefined && options.consoleOrigin !== "") {
+    return `${options.consoleOrigin}/billing`;
+  }
+  if (options.billingReturnUrl !== undefined && options.billingReturnUrl !== "") {
+    return options.billingReturnUrl;
+  }
+  if (options.publicOrigin !== undefined && options.publicOrigin !== "") {
+    return `${options.publicOrigin}/account`;
+  }
+  return undefined;
 }
 
 export function resolvePayment(options: PaymentSetupOptions): PaymentSetup {
@@ -89,17 +115,23 @@ export function resolvePayment(options: PaymentSetupOptions): PaymentSetup {
   };
   const client = createStripeClient(stripeOptions);
   const consoleOrigin = options.consoleOrigin;
+  const publicOrigin = options.publicOrigin;
+  const billingReturnUrl = options.billingReturnUrl;
+  const returnBase = resolveBillingReturnBase({ consoleOrigin, billingReturnUrl, publicOrigin });
   const webhookSecret = options.stripeWebhookSecret?.trim();
 
   return {
     settlement: createStripeSettlement(stripeOptions),
-    ...(consoleOrigin === undefined || consoleOrigin === ""
+    billingPortal: {
+      createSession: (input) => client.createBillingPortalSession(input),
+    },
+    ...(returnBase === undefined
       ? {}
       : options.hostedPricing
         ? options.topUps
           ? { checkout: createHostedCheckout(options.topUps) }
           : {}
-        : { checkout: createCheckout(client, consoleOrigin, settings) }),
+        : { checkout: createCheckout(client, returnBase, settings) }),
     events: (context) => {
       const hosted =
         billingClient && options.hostedPricing
@@ -109,6 +141,8 @@ export function resolvePayment(options: PaymentSetupOptions): PaymentSetup {
               pricing: options.hostedPricing,
               mode,
               consoleOrigin,
+              ...(publicOrigin !== undefined ? { publicOrigin } : {}),
+              ...(billingReturnUrl !== undefined ? { billingReturnUrl } : {}),
             })
           : undefined;
       const events = createStripeEvents(
@@ -166,7 +200,7 @@ function createHostedCheckout(topUps: OrgTopUps): Checkout {
 
 function createCheckout(
   client: ReturnType<typeof createStripeClient>,
-  consoleOrigin: string,
+  returnBase: string,
   settings: PaymentSettings,
 ): Checkout {
   return {
@@ -178,11 +212,11 @@ function createCheckout(
       const session = await client.createCheckoutSession({
         organizationId,
         amountMinor,
-        // The session id travels back in the URL, which is what the console
+        // The session id travels back in the URL, which is what the return page
         // presents as the proof. Nothing about the amount comes back with
         // it: the amount is asked of Stripe.
-        successUrl: `${consoleOrigin}/billing?checkout={CHECKOUT_SESSION_ID}`,
-        cancelUrl: `${consoleOrigin}/billing?checkout=cancelled`,
+        successUrl: `${returnBase}?checkout={CHECKOUT_SESSION_ID}`,
+        cancelUrl: `${returnBase}?checkout=cancelled`,
       });
       return { url: session.url };
     },

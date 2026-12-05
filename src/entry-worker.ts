@@ -73,7 +73,7 @@ import {
 import { loadSigningKey } from "./signing-key.ts";
 import { createD1Sql } from "./sql-d1.ts";
 import { assertStripeBillingSchema } from "./stripe-billing.ts";
-import { createStripeBillingClient } from "./stripe-billing-client.ts";
+import { createStripeBillingClient, createStripeBillingPortal } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
 import { createTakoformStore } from "./takoform/store.ts";
@@ -294,6 +294,7 @@ export function workerCredentials(
         stripeWebhookSecret:
           env.TAKOSERVER_STRIPE_WEBHOOK_ENABLED === "1" ? env.STRIPE_WEBHOOK_SECRET : undefined,
         consoleOrigin: env.TAKOSERVER_CONSOLE_ORIGIN,
+        publicOrigin: operatorAudience,
         settings: paymentSettingsFromEnvironment({
           TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR,
           TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR,
@@ -308,6 +309,7 @@ export function workerCredentials(
     identity: identity.verifier,
     identityProviders: identity.providers,
     ...(payment.checkout ? { checkout: payment.checkout } : {}),
+    ...(payment.billingPortal ? { billingPortal: payment.billingPortal } : {}),
     ...(payment.events ? { paymentEvents: payment.events } : {}),
     // The operator identity key, never a session or API key, may run the
     // reconcile pass on demand; the route exists only beside the pass.
@@ -1223,6 +1225,7 @@ async function composeApp(
     identityProviders,
     settlement,
     checkout,
+    billingPortal,
     paymentEvents,
     operatorPaymentsReconcile,
   } = workerCredentials(env, origin);
@@ -1525,6 +1528,11 @@ async function composeApp(
       ...(hostedBilling ? { hostedBilling, clock } : {}),
       ...hostedBrowserBillingPorts(nativeAuthSelected, env),
       ...(!hostedBilling && checkout ? { checkout } : {}),
+      ...(hostedBilling && canonicalHostedInputs
+        ? { billingPortal: createStripeBillingPortal(canonicalHostedInputs.client) }
+        : billingPortal
+          ? { billingPortal }
+          : {}),
       ...(!hostedBilling && paymentEvents ? { paymentEvents } : {}),
       ...(operatorPaymentsReconcile ? { operatorPaymentsReconcile } : {}),
       ...dataServices,

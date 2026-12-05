@@ -1,4 +1,4 @@
-import type { Sql } from "../../ports.ts";
+import type { JsonObject, Sql } from "../../ports.ts";
 import { createQueueCustody } from "../../queue-custody.ts";
 import { v2QueueId } from "../../queue-v2-identity.ts";
 import type { V2BackendResult, V2Execution, V2Form } from "../types.ts";
@@ -13,6 +13,7 @@ import {
   type AtLeastOnceQueueSpec,
   parseAtLeastOnceQueueSpec,
 } from "./at-least-once-queue.ts";
+import { v1QueueId } from "./at-least-once-queue-backend.ts";
 import {
   parseQueueConsumerSpec,
   QUEUE_CONSUMER_FORM_URL,
@@ -21,13 +22,23 @@ import {
   validateQueueConsumerUpdate,
 } from "./queue-consumer.ts";
 import {
+  ownsV1QueueClaim,
   ownsV2QueueClaim,
   snapshotV2QueueClaim,
+  V1_QUEUE_CLAIM_SQL,
+  V1_QUEUE_CONSUMER_FORM_URL,
+  V1_QUEUE_FORM_URL,
   V2_QUEUE_CLAIM_SQL,
+  v1QueueClaimParams,
   v2QueueClaimParams,
 } from "./queue-operation-claim.ts";
 
 export const V2_QUEUE_CONSUMER_BACKEND_ID = "selfhost-v2-queue-consumer-sql-v1";
+export const V1_QUEUE_CONSUMER_BACKEND_ID = "takoform-v1-queue-consumer-sql-v1";
+const V1_MODULE_WORKER_FORM_URL = "https://edge.forms.takoform.com/forms/ModuleWorker/1.0.0/";
+const V1_WORKER_DEPLOYMENT_FORM_URL =
+  "https://edge.forms.takoform.com/forms/WorkerDeployment/1.0.0/";
+const V1_WORKER_VERSION_FORM_URL = "https://edge.forms.takoform.com/forms/WorkerVersion/1.0.0/";
 const UNKNOWN: V2BackendResult = {
   kind: "unknown",
   code: "attachment_unconfirmed",
@@ -126,59 +137,182 @@ function policyParams(
   ];
 }
 
+async function settledV1Queue(
+  sql: Sql,
+  execution: V2Execution,
+  uid: string,
+): Promise<QueueTarget | null> {
+  const rows = await sql.query(
+    `SELECT confirmed_spec_json, observed_json FROM tf_v1_resources
+     WHERE uid = ? AND principal = ? AND form_url = ?
+       AND deleted_at IS NULL AND confirmed_generation IS NOT NULL
+       AND phase <> 'deleting'
+     LIMIT 2`,
+    [uid, execution.principal, V1_QUEUE_FORM_URL],
+  );
+  if (rows.length !== 1) return null;
+  try {
+    const row = rows[0];
+    if (!row || JSON.parse(String(row.observed_json)).queueExists !== true) return null;
+    return {
+      queueId: v1QueueId(uid),
+      spec: parseAtLeastOnceQueueSpec(JSON.parse(String(row.confirmed_spec_json))),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function hasV1ScheduledQueueWorker(
+  sql: Sql,
+  principal: string,
+  workerUid: string,
+): Promise<boolean> {
+  const workerRows = await sql.query(
+    `SELECT uid FROM tf_v1_resources
+     WHERE uid = ? AND principal = ? AND form_url = ?
+       AND deleted_at IS NULL AND confirmed_generation IS NOT NULL AND phase <> 'deleting'
+     LIMIT 2`,
+    [workerUid, principal, V1_MODULE_WORKER_FORM_URL],
+  );
+  if (workerRows.length !== 1) return false;
+  const deploymentRows = await sql.query(
+    `SELECT observed_json FROM tf_v1_resources
+     WHERE principal = ? AND form_url = ?
+       AND deleted_at IS NULL AND confirmed_generation IS NOT NULL AND phase <> 'deleting'
+       AND json_extract(confirmed_spec_json, '$.worker.resourceUid') = ?
+       AND json_extract(observed_json, '$.active') = 1
+       AND json_extract(observed_json, '$.ready') = 1
+     LIMIT 2`,
+    [principal, V1_WORKER_DEPLOYMENT_FORM_URL, workerUid],
+  );
+  if (deploymentRows.length !== 1) return false;
+  let selected: unknown;
+  try {
+    selected = JSON.parse(String(deploymentRows[0]?.observed_json)).selectedVersions;
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(selected) || selected.length === 0) return false;
+  for (const item of selected) {
+    const versionUid =
+      item && typeof item === "object" && !Array.isArray(item)
+        ? (item as Record<string, unknown>).resourceUid
+        : undefined;
+    if (typeof versionUid !== "string") return false;
+    const versionRows = await sql.query(
+      `SELECT confirmed_spec_json, observed_json FROM tf_v1_resources
+       WHERE uid = ? AND principal = ? AND form_url = ?
+         AND deleted_at IS NULL AND confirmed_generation IS NOT NULL AND phase <> 'deleting'
+       LIMIT 2`,
+      [versionUid, principal, V1_WORKER_VERSION_FORM_URL],
+    );
+    if (versionRows.length !== 1) return false;
+    try {
+      const versionSpec = JSON.parse(String(versionRows[0]?.confirmed_spec_json)) as Record<
+        string,
+        unknown
+      >;
+      const versionObserved = JSON.parse(String(versionRows[0]?.observed_json)) as Record<
+        string,
+        unknown
+      >;
+      const handlers = versionSpec.handlers;
+      if (
+        versionObserved.ready !== true ||
+        !Array.isArray(handlers) ||
+        !handlers.includes("queue")
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Unmounted internal manager; public support waits for native Queue transport. */
 export function createQueueConsumerForm(options: {
   readonly sql: Sql;
   readonly targetKey: string;
-  readonly capability: V2QueueConsumerCapability;
+  readonly capability?: V2QueueConsumerCapability;
+  readonly ledgerMode?: "v1" | "v2";
+  readonly backendId?: string;
 }): V2Form {
-  const { sql, targetKey, capability } = options;
+  const {
+    sql,
+    targetKey,
+    capability,
+    ledgerMode = "v2",
+    backendId = ledgerMode === "v1" ? V1_QUEUE_CONSUMER_BACKEND_ID : V2_QUEUE_CONSUMER_BACKEND_ID,
+  } = options;
+  const v1 = ledgerMode === "v1";
   const queueCustody = createQueueCustody({ sql });
-  if (!sql || !capability || typeof targetKey !== "string" || !targetKey)
+  if (!sql || typeof targetKey !== "string" || !targetKey || (!v1 && !capability))
     throw new TypeError("QueueConsumer SQL, target, and capability are required");
+  if (typeof backendId !== "string" || !backendId)
+    throw new TypeError("QueueConsumer backendId is required");
+  const formUrl = v1 ? V1_QUEUE_CONSUMER_FORM_URL : QUEUE_CONSUMER_FORM_URL;
+  const claimSql = v1 ? V1_QUEUE_CLAIM_SQL : V2_QUEUE_CLAIM_SQL;
+  const claimParams = v1 ? v1QueueClaimParams : v2QueueClaimParams;
+  const ownsClaim = v1 ? ownsV1QueueClaim : ownsV2QueueClaim;
+  const queueIdFor = v1 ? v1QueueId : v2QueueId;
 
   async function run(execution: V2Execution): Promise<V2BackendResult> {
     if (
-      execution.form !== QUEUE_CONSUMER_FORM_URL ||
-      execution.backendId !== V2_QUEUE_CONSUMER_BACKEND_ID ||
+      execution.form !== formUrl ||
+      execution.backendId !== backendId ||
       execution.targetKey !== targetKey
     )
       return UNKNOWN;
-    const claim = snapshotV2QueueClaim(execution);
+    const claim = snapshotV2QueueClaim(execution, ledgerMode);
     const spec = parseQueueConsumerSpec(execution.spec);
-    const queueId = v2QueueId(spec.queue.resourceUid);
-    if (!(await ownsV2QueueClaim(sql, claim))) return UNKNOWN;
+    const queueId = queueIdFor(spec.queue.resourceUid);
+    if (!(await ownsClaim(sql, claim))) return UNKNOWN;
 
     let serving: Extract<V2WorkerCurrentServingResolution, { kind: "ready" }> | null = null;
     let queue: QueueTarget | null = null;
     let dlq: QueueTarget | null = null;
     if (execution.action !== "delete") {
-      queue = await settledQueue(sql, execution, spec.queue.resourceUid);
+      queue = v1
+        ? await settledV1Queue(sql, execution, spec.queue.resourceUid)
+        : await settledQueue(sql, execution, spec.queue.resourceUid);
       dlq = spec.deadLetterQueue
-        ? await settledQueue(sql, execution, spec.deadLetterQueue.resourceUid)
+        ? v1
+          ? await settledV1Queue(sql, execution, spec.deadLetterQueue.resourceUid)
+          : await settledQueue(sql, execution, spec.deadLetterQueue.resourceUid)
         : null;
       if (!queue || (spec.deadLetterQueue && !dlq)) return UNKNOWN;
-      const result = await capability.observeCurrentServing({
-        workerUid: spec.worker.resourceUid,
-        principal: execution.principal,
-        space: execution.space,
-        targetKey: execution.targetKey,
-      });
-      if (result.kind !== "ready") return UNKNOWN;
-      const snapshot = result.snapshot;
-      if (
-        snapshot.worker.uid !== spec.worker.resourceUid ||
-        snapshot.worker.principal !== execution.principal ||
-        snapshot.worker.space !== execution.space ||
-        !snapshot.deployment ||
-        snapshot.deployment.versions.length === 0 ||
-        snapshot.deployment.versions.some((version) => !version.spec.handlers.includes("queue")) ||
-        !(await result.stillCurrent())
-      )
+      if (capability) {
+        const result = await capability.observeCurrentServing({
+          workerUid: spec.worker.resourceUid,
+          principal: execution.principal,
+          space: execution.space,
+          targetKey: execution.targetKey,
+        });
+        if (result.kind !== "ready") return UNKNOWN;
+        const snapshot = result.snapshot;
+        if (
+          snapshot.worker.uid !== spec.worker.resourceUid ||
+          snapshot.worker.principal !== execution.principal ||
+          snapshot.worker.space !== execution.space ||
+          !snapshot.deployment ||
+          snapshot.deployment.versions.length === 0 ||
+          snapshot.deployment.versions.some(
+            (version) => !version.spec.handlers.includes("queue"),
+          ) ||
+          !(await result.stillCurrent())
+        )
+          return UNKNOWN;
+        serving = result;
+      } else if (
+        !(await hasV1ScheduledQueueWorker(sql, execution.principal, spec.worker.resourceUid))
+      ) {
         return UNKNOWN;
-      serving = result;
+      }
     }
-    if (!(await ownsV2QueueClaim(sql, claim))) return UNKNOWN;
+    if (!(await ownsClaim(sql, claim))) return UNKNOWN;
 
     if (execution.action !== "create") {
       const refunded = await cancelV2QueueConsumerBatchesBeforeSend(sql, claim);
@@ -202,7 +336,7 @@ export function createQueueConsumerForm(options: {
                  AND NOT EXISTS (SELECT 1 FROM queue_v2_batch_executions execution
                    WHERE execution.consumer_uid = ?
                      AND execution.state IN ('reserved','registered','send_authorized'))
-                 AND ${V2_QUEUE_CLAIM_SQL}`,
+                 AND ${claimSql}`,
               [
                 execution.resourceUid,
                 nextGeneration,
@@ -212,7 +346,7 @@ export function createQueueConsumerForm(options: {
                 row.generation,
                 queueId,
                 execution.resourceUid,
-                ...v2QueueClaimParams(claim),
+                ...claimParams(claim),
               ],
             )
           : await sql.run(
@@ -220,17 +354,10 @@ export function createQueueConsumerForm(options: {
                  (queue_id,consumer_id,generation,state,max_retries,retry_delay_seconds,
                   dead_letter_queue_id,dead_letter_delivery_delay_seconds,dead_letter_retention_seconds)
                SELECT ?, ?, 1, 'active', ?, ?, ?, ?, ?
-               WHERE ${V2_QUEUE_CLAIM_SQL}
+               WHERE ${claimSql}
                  AND NOT EXISTS (SELECT 1 FROM queue_consumer_custody WHERE queue_id = ?)
                  AND NOT EXISTS (SELECT 1 FROM selfhost_queue_messages WHERE queue_id = ? AND lease_token IS NOT NULL)`,
-              [
-                queueId,
-                execution.resourceUid,
-                ...params,
-                ...v2QueueClaimParams(claim),
-                queueId,
-                queueId,
-              ],
+              [queueId, execution.resourceUid, ...params, ...claimParams(claim), queueId, queueId],
             );
         if (write.changes !== 1) return UNKNOWN;
       } else if (
@@ -251,8 +378,8 @@ export function createQueueConsumerForm(options: {
           const begun = await sql.run(
             `UPDATE queue_consumer_custody SET state = 'retiring', retirement_started_at_ms = ?
              WHERE queue_id = ? AND consumer_id = ? AND generation = ? AND state = 'active'
-               AND ${V2_QUEUE_CLAIM_SQL}`,
-            [Date.now(), queueId, row.consumer_id, row.generation, ...v2QueueClaimParams(claim)],
+               AND ${claimSql}`,
+            [Date.now(), queueId, row.consumer_id, row.generation, ...claimParams(claim)],
           );
           if (begun.changes !== 1) return UNKNOWN;
         }
@@ -289,7 +416,7 @@ export function createQueueConsumerForm(options: {
                  AND NOT EXISTS (SELECT 1 FROM queue_v2_batch_executions execution
                    WHERE execution.consumer_uid = ?
                      AND execution.state IN ('reserved','registered','send_authorized'))
-                 AND ${V2_QUEUE_CLAIM_SQL}`
+                 AND ${claimSql}`
             : `UPDATE queue_consumer_custody SET state = 'tombstone', retirement_started_at_ms = NULL
                WHERE queue_id = ? AND consumer_id = ? AND generation = ? AND state = 'retiring'
                  AND NOT EXISTS (SELECT 1 FROM selfhost_queue_messages
@@ -299,7 +426,7 @@ export function createQueueConsumerForm(options: {
                  AND NOT EXISTS (SELECT 1 FROM queue_v2_batch_executions execution
                    WHERE execution.consumer_uid = ?
                      AND execution.state IN ('reserved','registered','send_authorized'))
-                 AND ${V2_QUEUE_CLAIM_SQL}`,
+                 AND ${claimSql}`,
           replacement
             ? [
                 execution.resourceUid,
@@ -315,7 +442,7 @@ export function createQueueConsumerForm(options: {
                 row.consumer_id,
                 row.generation,
                 execution.resourceUid,
-                ...v2QueueClaimParams(claim),
+                ...claimParams(claim),
               ]
             : [
                 queueId,
@@ -328,18 +455,26 @@ export function createQueueConsumerForm(options: {
                 row.consumer_id,
                 row.generation,
                 execution.resourceUid,
-                ...v2QueueClaimParams(claim),
+                ...claimParams(claim),
               ],
         );
         if (write.changes !== 1) {
-          if (!(await ownsV2QueueClaim(sql, claim))) return UNKNOWN;
+          if (!(await ownsClaim(sql, claim))) return UNKNOWN;
           return { kind: "continue" };
         }
       }
     }
     const final = await currentCustody(sql, queueId);
-    if (!(await ownsV2QueueClaim(sql, claim)) || (serving && !(await serving.stillCurrent())))
+    if (!(await ownsClaim(sql, claim)) || (serving && !(await serving.stillCurrent())))
       return UNKNOWN;
+    if (
+      v1 &&
+      !capability &&
+      execution.action !== "delete" &&
+      !(await hasV1ScheduledQueueWorker(sql, execution.principal, spec.worker.resourceUid))
+    ) {
+      return UNKNOWN;
+    }
     const attached = execution.action !== "delete";
     if (
       !final ||
@@ -367,15 +502,19 @@ export function createQueueConsumerForm(options: {
     references(spec) {
       return queueConsumerReferences(parseQueueConsumerSpec(spec));
     },
-    prepareAdmission(input) {
-      return prepareV2QueueConsumerAdmission({
-        capability,
-        principal: input.principal,
-        space: input.space,
-        targetKey,
-        spec: input.spec,
-      });
-    },
+    ...(capability
+      ? {
+          prepareAdmission(input) {
+            return prepareV2QueueConsumerAdmission({
+              capability,
+              principal: input.principal,
+              space: input.space,
+              targetKey,
+              spec: input.spec,
+            });
+          },
+        }
+      : {}),
     privateInputs: {
       validateCreate(_spec, inputs) {
         emptyPrivateInputs(inputs);
@@ -384,6 +523,57 @@ export function createQueueConsumerForm(options: {
         emptyPrivateInputs(inputs);
       },
     },
-    backend: { id: V2_QUEUE_CONSUMER_BACKEND_ID, targetKey, execute: run, reconcile: run },
+    backend: { id: backendId, targetKey, execute: run, reconcile: run },
   };
+}
+
+/** Live observer for QueueConsumer/1.0.0/ on the v1 ledger. */
+export async function observeV1QueueConsumer(
+  sql: Sql,
+  identity: {
+    readonly principal: string;
+    readonly space: string;
+    readonly resourceUid: string;
+    readonly targetKey: string;
+    readonly backendId: string;
+  },
+  specInput: JsonObject,
+): Promise<{
+  readonly queueExists: boolean;
+  readonly workerExists: boolean;
+  readonly consumerAttached: boolean;
+}> {
+  if (identity.space !== identity.principal.replace(/^org:/u, "")) {
+    return { queueExists: false, workerExists: false, consumerAttached: false };
+  }
+  const spec = parseQueueConsumerSpec(specInput);
+  const [queueRows, workerRows, custody] = await Promise.all([
+    sql.query(
+      `SELECT observed_json FROM tf_v1_resources
+       WHERE uid = ? AND principal = ? AND form_url = ?
+         AND deleted_at IS NULL AND confirmed_generation IS NOT NULL
+       LIMIT 1`,
+      [spec.queue.resourceUid, identity.principal, V1_QUEUE_FORM_URL],
+    ),
+    sql.query(
+      `SELECT uid FROM tf_v1_resources
+       WHERE uid = ? AND principal = ? AND form_url = ?
+         AND deleted_at IS NULL AND confirmed_generation IS NOT NULL
+       LIMIT 1`,
+      [spec.worker.resourceUid, identity.principal, V1_MODULE_WORKER_FORM_URL],
+    ),
+    currentCustody(sql, v1QueueId(spec.queue.resourceUid)),
+  ]);
+  let queueExists = false;
+  if (queueRows.length === 1) {
+    try {
+      queueExists = JSON.parse(String(queueRows[0]?.observed_json)).queueExists === true;
+    } catch {
+      queueExists = false;
+    }
+  }
+  const workerExists = workerRows.length === 1;
+  const consumerAttached =
+    custody !== null && custody.consumer_id === identity.resourceUid && custody.state === "active";
+  return { queueExists, workerExists, consumerAttached };
 }

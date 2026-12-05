@@ -5,7 +5,6 @@
       "**",
       "!!node_modules",
       "!!dist",
-      "!!console/dist",
       "!!site/dist",
       "!!.git",
       "!!**/.desloppify",

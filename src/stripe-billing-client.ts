@@ -1,5 +1,12 @@
 import type { StripeMode } from "./stripe-mode-realm.ts";
-import { STRIPE_API_VERSION } from "./stripe-settlement.ts";
+import {
+  type BillingPortal,
+  isValidStripeCustomerId,
+  STRIPE_API_VERSION,
+  StripeSettlementError,
+  validateBillingPortalReturnUrl,
+  validateBillingPortalSessionUrl,
+} from "./stripe-settlement.ts";
 
 const STRIPE_API = "https://api.stripe.com/v1";
 const MAX_RESPONSE_BYTES = 1_048_576;
@@ -41,6 +48,7 @@ const LIST_KINDS = [
 const POST_KINDS = [
   "customers",
   "checkout/sessions",
+  "billing_portal/sessions",
   "subscriptions",
   "subscription_schedules",
   "payment_intents",
@@ -92,7 +100,9 @@ export type StripeBillingPostInput<Kind extends StripeBillingPostKind> = PostFor
     ?
         | { readonly id?: never; readonly action?: never }
         | { readonly id: string; readonly action: "cancel" }
-    : { readonly id?: string; readonly action?: "release" });
+    : Kind extends "billing_portal/sessions"
+      ? { readonly id?: never; readonly action?: never }
+      : { readonly id?: string; readonly action?: "release" });
 
 export type StripeBillingClientErrorCode =
   | "invalid_configuration"
@@ -154,6 +164,7 @@ const ID_PREFIXES: Readonly<Record<string, string>> = {
   prices: "price_",
   customers: "cus_",
   "checkout/sessions": "cs_",
+  "billing_portal/sessions": "bps_",
   events: "evt_",
   accounts: "acct_",
   payment_intents: "pi_",
@@ -567,6 +578,11 @@ export function createStripeBillingClient(
         return invalidObject();
       if (kind === "payment_intents" && input.id !== undefined && input.action !== "cancel")
         return invalidObject();
+      if (
+        kind === "billing_portal/sessions" &&
+        (input.id !== undefined || input.action !== undefined)
+      )
+        return invalidObject();
       const object = asObject(
         await request(
           "POST",
@@ -586,4 +602,28 @@ export function createStripeBillingClient(
     },
   };
   return Object.freeze(client);
+}
+
+/** Creates a validated Stripe Billing Portal capability backed by a StripeBillingClient. */
+export function createStripeBillingPortal(client: StripeBillingClient): BillingPortal {
+  const portal: BillingPortal = {
+    async createSession({ customerId, returnUrl }) {
+      if (!isValidStripeCustomerId(customerId)) {
+        throw new StripeSettlementError("invalid_configuration");
+      }
+      validateBillingPortalReturnUrl(returnUrl);
+      let created: StripeBillingObject;
+      try {
+        created = await client.post("billing_portal/sessions", {
+          form: { customer: customerId, return_url: returnUrl },
+          idempotencyKey: `takoserver-billing-portal:${crypto.randomUUID()}`,
+        });
+      } catch {
+        throw new StripeSettlementError("unavailable");
+      }
+      const url = validateBillingPortalSessionUrl(created.url);
+      return { url };
+    },
+  };
+  return Object.freeze(portal);
 }

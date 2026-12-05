@@ -113,6 +113,8 @@ export interface TakoformV1HostOptions {
   /** Serve the built-in approval page when the Host owns the verification URL. */
   readonly loginApproval?: boolean;
   readonly verificationUrl?: string;
+  /** Optional relative same-origin sign-in path for unauthenticated GET redirect (303). */
+  readonly signInPath?: string;
   /** Verified interactive human authority, including a stable sessionId for the approval screen. */
   readonly authenticateBrowser?: (request: Request) => Promise<PrincipalInfo | null>;
   readonly loginTtlSeconds?: number;
@@ -216,11 +218,14 @@ function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1E
 export function createTakoformV1AccountAccess(
   accounts: AccountAccess,
   consoleOrigin?: string,
+  publicOrigin?: string,
 ): TakoformV1PrincipalAuth {
   const actorsByRequest = new WeakMap<PrincipalInfo, Actor>();
   return {
     async authenticate(request) {
-      const actor = await accounts.authenticate(requestAuthorization(request, consoleOrigin));
+      const actor = await accounts.authenticate(
+        requestAuthorization(request, consoleOrigin, publicOrigin),
+      );
       if (!actor) return null;
       let organizationId: string;
       if (actor.kind === "api_key") {
@@ -335,7 +340,12 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     throw new TypeError("Invalid credential-free Principal");
   const callerAuth =
     options.auth ??
-    (options.accounts && createTakoformV1AccountAccess(options.accounts, options.consoleOrigin)) ??
+    (options.accounts &&
+      createTakoformV1AccountAccess(
+        options.accounts,
+        options.consoleOrigin,
+        new URL(baseUrl).origin,
+      )) ??
     (noAuth
       ? ({
           authenticate: async () => localPrincipal,
@@ -598,6 +608,7 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
           ...(clock && { clock }),
           ...(options.accounts && { accounts: options.accounts }),
           ...(options.authenticateBrowser && { authenticateBrowser: options.authenticateBrowser }),
+          ...(options.signInPath !== undefined && { signInPath: options.signInPath }),
         })
       : undefined;
   let inFlight: Promise<number> | null = null;

@@ -22,8 +22,8 @@ import {
 import {
   requireV2WorkflowResourceAuthority,
   type V2WorkflowResourceAuthority,
-  v2WorkflowLiveSql,
-  v2WorkflowReadySql,
+  workflowLiveSqlForAuthority,
+  workflowReadySqlForAuthority,
 } from "./workflow-v2-resource-authority.ts";
 
 export { WORKFLOW_MAX_DOCUMENT_BYTES, WORKFLOW_MAX_TOP_PROPERTIES } from "../workflow-data.ts";
@@ -236,12 +236,15 @@ export function createWorkflowInstances(options: WorkflowInstancesOptions): Work
   if (options.v2ResourceAuthority) {
     requireV2WorkflowResourceAuthority(options.v2ResourceAuthority, options.sql);
   }
-  const liveSql = options.v2ResourceAuthority
-    ? v2WorkflowLiveSql
+  const authority = options.v2ResourceAuthority;
+  const liveSql = authority
+    ? (tenantId: string, uid: string) => workflowLiveSqlForAuthority(authority, tenantId, uid)
     : options.workflowResourceDeletion
       ? workflowResourceLiveSql
       : () => "1 = 1";
-  const readySql = options.v2ResourceAuthority ? v2WorkflowReadySql : liveSql;
+  const readySql = authority
+    ? (tenantId: string, uid: string) => workflowReadySqlForAuthority(authority, tenantId, uid)
+    : liveSql;
   const liveInstance = liveSql(
     "tf_workflow_instances.tenant_id",
     "tf_workflow_instances.workflow_resource_uid",

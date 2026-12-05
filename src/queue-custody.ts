@@ -1,8 +1,10 @@
 import type { Sql, SqlParam, SqlStatement } from "./ports.ts";
 import { V2_QUEUE_ID_PREFIX } from "./queue-v2-identity.ts";
 import {
+  V1_QUEUE_OPERATION_CLAIM_SQL,
   V2_QUEUE_CLAIM_SQL,
   type V2QueueOperationClaim,
+  v1QueueOperationClaimParams,
   v2QueueOperationClaimParams,
 } from "./queue-v2-operation-claim.ts";
 
@@ -481,8 +483,12 @@ const V2_SOURCE_QUEUE_BATCH_GUARD = `EXISTS (
 // all message/notice writes. A false claim deliberately raises a SQLite
 // malformed-JSON error, rolling the batch back before any custody mutation.
 const V2_REAP_GUARD_SQL = `SELECT CASE WHEN ${V2_QUEUE_CLAIM_SQL} THEN 1 ELSE json_extract('{', '$') END AS authorized`;
+const V1_REAP_GUARD_SQL = `SELECT CASE WHEN ${V1_QUEUE_OPERATION_CLAIM_SQL} THEN 1 ELSE json_extract('{', '$') END AS authorized`;
 
 function v2ReapGuard(claim: V2QueueOperationClaim): SqlStatement {
+  if (claim.ledgerMode === "v1") {
+    return { sql: V1_REAP_GUARD_SQL, params: v1QueueOperationClaimParams(claim) };
+  }
   return { sql: V2_REAP_GUARD_SQL, params: v2QueueOperationClaimParams(claim) };
 }
 

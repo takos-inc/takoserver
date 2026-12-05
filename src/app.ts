@@ -1,4 +1,5 @@
 // biome-ignore assist/source/organizeImports: Load the retained Host in its original dependency initialization order.
+import { createAccountSsr } from "./account-ssr.ts";
 import type { AiGateway } from "./ai-port.ts";
 import { createAppMaintenanceTick, type TickReport } from "./app-maintenance.ts";
 import {
@@ -67,6 +68,7 @@ import {
 import { createRouter, type Router } from "./router.ts";
 import type { RuntimeInputAuthority } from "./runtime-input-preparations.ts";
 import { SHARED_AUTH_STAGING_PROFILE } from "./shared-auth-oidc-client.ts";
+import type { BillingPortal } from "./stripe-settlement.ts";
 import {
   type ArtifactReconciler,
   createTakoformArtifactReconciler,
@@ -172,6 +174,10 @@ export interface AppPorts extends RetainedHostPorts {
   readonly hostedBrowserBillingRpc?: HostedBrowserBillingRpcSupplier;
   /** Starts a payment, where this deployment can take one. */
   readonly checkout?: Checkout | undefined;
+  /** Opens Stripe Billing Portal for an organization that has a Stripe customer record. */
+  readonly billingPortal?: BillingPortal | undefined;
+  /** Optional fetch override for server-side OIDC token exchanges in `/auth/*` SSR callbacks. */
+  readonly oidcFetch?: ((request: Request) => Promise<Response>) | undefined;
   /**
    * Payments learned without the payer returning: the processor's webhook and
    * the reconcile pass. Built here because only this composition owns the
@@ -765,6 +771,7 @@ export function buildApp(ports: AppPorts): App {
       accounts,
       clock,
       publicOrigin: ports.publicOrigin,
+      signInPath: "/account/signin",
       allowLoopbackHttp: new URL(ports.publicOrigin).protocol === "http:",
       ...(ports.consoleOrigin !== undefined && { consoleOrigin: ports.consoleOrigin }),
       ...(ports.v1Forms && { forms: ports.v1Forms }),
@@ -1202,6 +1209,39 @@ export function buildApp(ports: AppPorts): App {
     clock,
     randomId,
   });
+  const activeCheckout = ports.hostedBilling?.paymentActivation
+    ? ports.hostedBilling.checkout
+    : ports.checkout;
+  const activeSettlement = ports.hostedBilling?.paymentActivation
+    ? ports.hostedBilling.settlement
+    : ports.settlement;
+  const accountSsr = createAccountSsr({
+    publicOrigin: ports.publicOrigin,
+    signingKey: ports.v1?.cursorKey ?? ports.v2.cursorSigningKey,
+    sql: ports.sql,
+    accounts,
+    identityProviders: ports.identityProviders ?? [],
+    ledger,
+    ...(orgBilling ? { orgBilling } : {}),
+    settlement: activeSettlement,
+    ...(activeCheckout ? { checkout: activeCheckout } : {}),
+    ...(paymentEvents?.creditFunding ? { creditFunding: paymentEvents.creditFunding } : {}),
+    ...(ports.hostedBilling ? { hostedBilling: true } : {}),
+    ...(ports.billingPortal ? { billingPortal: ports.billingPortal } : {}),
+    ...(takoformV1Host
+      ? {
+          takoformV1Sessions: {
+            loginEnabled: Boolean(takoformV1Host.discovery.login),
+            listLoginSessions: (principal, query) =>
+              takoformV1Host.core.listLoginSessions(principal, query),
+            revokeLoginSession: (principal, sessionId) =>
+              takoformV1Host.core.revokeLoginSession(principal, sessionId),
+          },
+        }
+      : {}),
+    clock,
+    ...(ports.oidcFetch ? { fetch: ports.oidcFetch } : {}),
+  });
   const router = createRouter({
     ...(ports.selfhostEndpointIngressFactory
       ? {
@@ -1212,6 +1252,7 @@ export function buildApp(ports: AppPorts): App {
         }
       : {}),
     control,
+    accountSsr,
     dataAi,
     ...(workerRequest === undefined ? {} : { sharedAuth: workerRequest.sharedAuth }),
     aiAvailable: ports.ai !== undefined,

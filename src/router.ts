@@ -21,6 +21,8 @@ export interface CreateRouterOptions {
   readonly control: ControlRoutes;
   /** The request-local RP owns only its existing /auth/oidc paths. */
   readonly sharedAuth?: { fetch(request: Request): Promise<Response | null> };
+  /** Zero-JS same-origin SSR account, sign-in, session, key, and billing surface. */
+  readonly accountSsr?: { fetchOrNull(request: Request): Promise<Response | null> };
   readonly dataAi?: DataAiRoutes;
   readonly aiAvailable?: boolean;
   readonly takoformV1Host?: {
@@ -58,6 +60,10 @@ export function createRouter(options: CreateRouterOptions): Router {
     if (sharedAuth) return sharedAuth;
     if (options.takoformV1Host) {
       const response = await options.takoformV1Host.fetchOrNull(request, lifetime?.wakeTakoformV1);
+      if (response) return response;
+    }
+    if (options.accountSsr) {
+      const response = await options.accountSsr.fetchOrNull(request);
       if (response) return response;
     }
     // A browser asking whether it may make the real call. Answering it is the
@@ -140,6 +146,7 @@ function dispatch(options: CreateRouterOptions, origin: string): Router {
         endpoints: {
           api: origin,
           ...(console ? { console } : {}),
+          ...(options.accountSsr ? { account: `${origin}/account` } : {}),
           openapi: `${origin}/openapi.json`,
           takoform: `${origin}/apis/forms.takoform.com/v2`,
           ...(options.takoformV1Host && {

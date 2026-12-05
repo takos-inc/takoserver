@@ -1,8 +1,14 @@
-/** Explicit credentials take precedence; cookies require the operator's exact console Origin. */
-export function requestAuthorization(request: Request, consoleOrigin?: string): string | null {
+/** Explicit credentials take precedence; cookies require the operator's exact allowed Origin. */
+export function requestAuthorization(
+  request: Request,
+  consoleOrigin?: string,
+  publicOrigin?: string,
+): string | null {
   const header = request.headers.get("authorization");
   if (header) return header;
-  if (!consoleOrigin || request.headers.get("origin") !== consoleOrigin) return null;
+  const origin = request.headers.get("origin");
+  if (origin === null) return null;
+  if (origin !== consoleOrigin && origin !== publicOrigin) return null;
   const token = cookie(request, "takoserver_session");
   return token ? `Bearer ${token}` : null;
 }

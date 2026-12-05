@@ -1,7 +1,7 @@
-import { bytesDigest } from "../../json.ts";
+import { bytesDigest, canonicalJson } from "../../json.ts";
 import type { Clock, JsonObject, Sql } from "../../ports.ts";
 import { TakoformV2Error, type V2BackendResult, type V2Execution, type V2Form } from "../types.ts";
-import type { SqlArtifactCustody } from "./artifact-custody.ts";
+import { type SqlArtifactCustody, V1_ARTIFACT_FORMS } from "./artifact-custody.ts";
 import { isValidArtifactPath } from "./artifact-validation.ts";
 import { SQLITE_DATABASE_FORM_URL } from "./sqlite-database.ts";
 import {
@@ -10,7 +10,9 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0,
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0,
+  SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0,
   type SQLiteMigrationApplicationFormUrl,
+  type SQLiteMigrationApplicationV1FormUrl,
   SQLiteMigrationApplicationValidationError,
   sqliteMigrationApplicationReferences,
   validateSQLiteMigrationApplicationUpdate,
@@ -25,12 +27,18 @@ import type {
   SQLiteMigrationSession,
 } from "./sqlite-migration-application-port.ts";
 import {
+  parseSQLiteMigrationManifest,
   SQLITE_MIGRATION_SET_LIMITS,
   type SQLiteMigrationManifest,
 } from "./sqlite-migration-set.ts";
 
 export const SQLITE_MIGRATION_APPLICATION_BACKEND_ID =
   "selfhost-v2-sqlite-migration-application-native-v1";
+export const V1_SQLITE_MIGRATION_APPLICATION_BACKEND_ID =
+  "takoform-v1-sqlite-migration-application-native-v1";
+const V1_SQLITE_DATABASE_FORM_URL = "https://edge.forms.takoform.com/forms/SQLiteDatabase/1.0.0/";
+const DB_NOW_MS =
+  "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
 type MigrationRunResult = SQLiteMigrationApplicationResult;
 
 export function createSQLiteMigrationApplicationForm(options: {
@@ -40,11 +48,21 @@ export function createSQLiteMigrationApplicationForm(options: {
     Partial<Pick<SqlArtifactCustody<SQLiteMigrationManifest>, "openAcceptedUnverified">>;
   readonly targetKey: string;
   readonly now?: Clock;
+  readonly ledgerMode?: "v1" | "v2";
+  readonly backendId?: string;
   /** Exact code-selected contract; retained 0.2 identities are never relabelled. */
-  readonly formUrl?: SQLiteMigrationApplicationFormUrl;
+  readonly formUrl?: SQLiteMigrationApplicationFormUrl | SQLiteMigrationApplicationV1FormUrl;
 }): V2Form {
   if (!options.targetKey || !options.migrationPort || !options.custody) {
     throw new TypeError("SQLiteMigrationApplication backend is incomplete");
+  }
+  const ledgerMode = options.ledgerMode ?? "v2";
+  const v1 = ledgerMode === "v1";
+  const backendId =
+    options.backendId ??
+    (v1 ? V1_SQLITE_MIGRATION_APPLICATION_BACKEND_ID : SQLITE_MIGRATION_APPLICATION_BACKEND_ID);
+  if (typeof backendId !== "string" || !backendId) {
+    throw new TypeError("SQLiteMigrationApplication backendId is required");
   }
   const batchPort =
     "applyAuthorizedMigration" in options.migrationPort ? options.migrationPort : undefined;
@@ -52,17 +70,79 @@ export function createSQLiteMigrationApplicationForm(options: {
   if (batchPort && !openAccepted)
     throw new TypeError("SQLite remote migration requires bounded accepted artifact custody");
   const now = options.now ?? (() => new Date());
-  const formUrl = options.formUrl ?? SQLITE_MIGRATION_APPLICATION_FORM_URL;
+  const formUrl =
+    options.formUrl ??
+    (v1 ? SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0 : SQLITE_MIGRATION_APPLICATION_FORM_URL);
   if (
-    formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0 &&
-    formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0 &&
-    formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0
+    v1
+      ? formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0
+      : formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0 &&
+        formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0 &&
+        formUrl !== SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0
   )
     throw new TypeError("SQLiteMigrationApplication Form identity is unsupported");
 
   async function stillAuthorized(input: V2Execution, databaseUid: string): Promise<boolean> {
     const nowMs = now().getTime();
     if (!Number.isSafeInteger(nowMs)) return false;
+    if (v1) {
+      if (input.space !== input.principal.replace(/^org:/u, "")) return false;
+      const backendResourceId = JSON.stringify(["v2", input.backendId, input.targetKey]);
+      const row = (
+        await options.sql.query(
+          `SELECT op.id, op.accepted_spec_json FROM tf_v1_operations op
+           JOIN tf_v1_resources consumer ON consumer.uid = op.resource_uid
+           JOIN tf_v1_resource_references active_ref
+             ON active_ref.source_uid = consumer.uid
+            AND active_ref.principal = consumer.principal
+            AND active_ref.target_uid = ?
+            AND active_ref.ref_set IN ('confirmed', 'pending')
+            AND (active_ref.ref_set = 'pending' OR consumer.confirmed_spec_json = op.accepted_spec_json)
+           JOIN tf_v1_resources target
+             ON target.uid = active_ref.target_uid AND target.principal = consumer.principal
+           WHERE op.id = ? AND op.lease_token = ?
+             AND op.lease_until_ms > ? AND op.lease_until_ms > ${DB_NOW_MS}
+             AND op.status = 'pending' AND op.dispatch_possible = 1
+             AND op.action IN ('create', 'update') AND op.action = ?
+             AND op.resource_uid = ? AND op.principal = ? AND op.generation = ?
+             AND op.backend_key = ?
+             AND consumer.principal = op.principal AND consumer.form_url = ?
+             AND consumer.name = ? AND consumer.backend_id = ?
+             AND consumer.target_key = consumer.uid
+             AND consumer.busy_operation = op.id AND consumer.last_operation = op.id
+             AND consumer.generation = op.generation AND consumer.deleted_at IS NULL
+             AND consumer.phase = 'pending' AND consumer.spec_json = op.accepted_spec_json
+             AND target.form_url = ? AND target.deleted_at IS NULL
+             AND target.busy_operation IS NULL AND target.phase = 'idle'
+             AND target.confirmed_generation = target.generation
+             AND target.confirmed_spec_json = target.spec_json`,
+          [
+            databaseUid,
+            input.operationId,
+            input.leaseToken,
+            nowMs,
+            input.action,
+            input.resourceUid,
+            input.principal,
+            input.generation,
+            input.backendKey,
+            input.form,
+            input.name,
+            backendResourceId,
+            V1_SQLITE_DATABASE_FORM_URL,
+          ],
+        )
+      )[0];
+      if (row?.id !== input.operationId || typeof row.accepted_spec_json !== "string") return false;
+      try {
+        return (
+          canonicalJson(JSON.parse(row.accepted_spec_json) as JsonObject) ===
+          canonicalJson(input.spec)
+        );
+      } catch {
+        return false;
+      }
+    }
     const row = (
       await options.sql.query(
         `SELECT op.id FROM tf_v2_operations op
@@ -113,7 +193,11 @@ export function createSQLiteMigrationApplicationForm(options: {
   }
 
   async function apply(input: V2Execution): Promise<V2BackendResult> {
-    if (input.form !== formUrl || input.targetKey !== options.targetKey) {
+    if (
+      input.form !== formUrl ||
+      input.targetKey !== options.targetKey ||
+      (v1 && input.backendId !== backendId)
+    ) {
       return { kind: "unknown", code: "backend_unavailable", message: "Backend identity changed" };
     }
     if (input.action === "delete") {
@@ -261,17 +345,146 @@ export function createSQLiteMigrationApplicationForm(options: {
       }
     },
     references(spec) {
+      if (v1) {
+        const parsed = parseSQLiteMigrationApplicationSpec(spec);
+        return [
+          {
+            resourceUid: parsed.database.resourceUid,
+            formUrl: V1_SQLITE_DATABASE_FORM_URL,
+            readiness: "observed",
+          },
+          {
+            resourceUid: parsed.migrationSet.resourceUid,
+            formUrl: V1_ARTIFACT_FORMS.SQLiteMigrationSet.url,
+            readiness: "observed",
+          },
+        ];
+      }
       return sqliteMigrationApplicationReferences(
         parseSQLiteMigrationApplicationSpec(spec),
-        formUrl,
+        formUrl as SQLiteMigrationApplicationFormUrl,
       );
     },
     backend: {
-      id: SQLITE_MIGRATION_APPLICATION_BACKEND_ID,
+      id: backendId,
       targetKey: options.targetKey,
       execute: apply,
       reconcile: apply,
     },
+  };
+}
+
+export interface V1SQLiteMigrationApplicationObserverInput {
+  readonly sql: Sql;
+  readonly principal: string;
+  readonly space: string;
+  readonly resourceUid: string;
+  readonly targetKey: string;
+  readonly spec: JsonObject;
+  /** Read the live applied migration entries from the target database, or null if absent. */
+  readonly readAppliedLedger: (input: {
+    readonly principal: string;
+    readonly space: string;
+    readonly databaseUid: string;
+    readonly targetKey: string;
+  }) => Promise<readonly SQLiteMigrationEntry[] | null>;
+}
+
+/** Live observer for SQLiteMigrationApplication/1.0.0/ on the v1 ledger. */
+export async function observeV1SQLiteMigrationApplication(
+  input: V1SQLiteMigrationApplicationObserverInput,
+): Promise<{
+  readonly databaseUid: string;
+  readonly migrationSetUid: string;
+  readonly ready: boolean;
+  readonly appliedEntries: readonly SQLiteMigrationEntry[];
+  readonly targetEntries: readonly SQLiteMigrationEntry[];
+}> {
+  if (input.space !== input.principal.replace(/^org:/u, "")) {
+    throw new Error("SQLiteMigrationApplication space mismatch");
+  }
+  const spec = parseSQLiteMigrationApplicationSpec(input.spec);
+  const databaseUid = spec.database.resourceUid;
+  const migrationSetUid = spec.migrationSet.resourceUid;
+  const rows = await input.sql.query(
+    `SELECT owner.manifest_sha256, owner.manifest_bytes
+     FROM tf_v1_resources r
+     JOIN tf_v1_artifact_owners owner ON owner.resource_uid = r.uid
+     WHERE r.uid = ? AND r.principal = ? AND r.form_url = ?
+       AND r.deleted_at IS NULL AND r.confirmed_generation IS NOT NULL
+       AND owner.form_url = r.form_url AND owner.state = 'verified'
+     LIMIT 1`,
+    [migrationSetUid, input.principal, V1_ARTIFACT_FORMS.SQLiteMigrationSet.url],
+  );
+  const row = rows[0];
+  if (!row) {
+    throw new Error("Verified SQLiteMigrationSet is unavailable");
+  }
+  const rawManifest = row.manifest_bytes;
+  let manifestBytes: Uint8Array;
+  if (rawManifest instanceof Uint8Array) {
+    manifestBytes = new Uint8Array(rawManifest);
+  } else if (rawManifest instanceof ArrayBuffer) {
+    manifestBytes = new Uint8Array(rawManifest.slice(0));
+  } else if (Array.isArray(rawManifest)) {
+    const bytes = new Uint8Array(rawManifest.length);
+    for (let index = 0; index < rawManifest.length; index += 1) {
+      const byte: unknown = rawManifest[index];
+      if (typeof byte !== "number" || !Number.isInteger(byte) || byte < 0 || byte > 255) {
+        throw new Error("Invalid SQLiteMigrationSet manifest bytes");
+      }
+      bytes[index] = byte;
+    }
+    manifestBytes = bytes;
+  } else {
+    throw new Error("Invalid SQLiteMigrationSet manifest bytes");
+  }
+  if ((await bytesDigest(manifestBytes)) !== `sha256:${String(row.manifest_sha256)}`) {
+    throw new Error("SQLiteMigrationSet manifest digest mismatch");
+  }
+  const manifest = parseSQLiteMigrationManifest(manifestBytes);
+  const targetEntries: SQLiteMigrationEntry[] = manifest.files.map((file) => ({
+    path: file.path,
+    sha256: file.sha256,
+  }));
+  if (targetEntries.length === 0) {
+    throw new Error("SQLiteMigrationSet manifest contains no files");
+  }
+  const liveLedger = await input.readAppliedLedger({
+    principal: input.principal,
+    space: input.space,
+    databaseUid,
+    targetKey: input.targetKey,
+  });
+  const appliedEntries: SQLiteMigrationEntry[] = [];
+  if (liveLedger !== null) {
+    if (!Array.isArray(liveLedger) || liveLedger.length > 512) {
+      throw new Error("Invalid applied SQLite migration ledger");
+    }
+    for (const entry of liveLedger) {
+      if (
+        typeof entry?.path !== "string" ||
+        !isValidArtifactPath(entry.path) ||
+        typeof entry.sha256 !== "string" ||
+        !/^[0-9a-f]{64}$/u.test(entry.sha256)
+      ) {
+        throw new Error("Invalid applied SQLite migration entry");
+      }
+      appliedEntries.push({ path: entry.path, sha256: entry.sha256 });
+    }
+  }
+  const ready =
+    appliedEntries.length === targetEntries.length &&
+    appliedEntries.every(
+      (entry, index) =>
+        entry.path === targetEntries[index]?.path && entry.sha256 === targetEntries[index]?.sha256,
+    );
+  return {
+    databaseUid,
+    migrationSetUid,
+    ready,
+    appliedEntries,
+    targetEntries,
   };
 }
 

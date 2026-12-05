@@ -69,7 +69,6 @@ const SURFACES = [
   ["takoserver-integration-organization-bootstrap", ["irreversible", "authority"]],
   ["takoserver-integration-e2e-credentials", ["authority"]],
   ["takoserver-site", []],
-  ["takoserver-console", []],
   ["takoserver-integration-storage-generation", ["irreversible", "authority"]],
   ["takoserver-production-d1-fresh-init", ["irreversible", "authority"]],
   ["takoserver-integration-storage-disposal", ["irreversible", "authority"]],

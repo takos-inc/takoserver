@@ -205,7 +205,9 @@ export function createSubscriptionCustody(options: {
   readonly mode?: StripeMode;
   readonly client: StripeBillingClient;
   readonly clock: Clock;
-  readonly consoleOrigin: string;
+  readonly consoleOrigin?: string | undefined;
+  readonly publicOrigin?: string | undefined;
+  readonly billingReturnUrl?: string | undefined;
   readonly plans: readonly {
     readonly planId: string;
     readonly stripePriceId: string;
@@ -239,6 +241,14 @@ export function createSubscriptionCustody(options: {
   >;
 }) {
   const { sql, client, clock } = options;
+  const returnBase =
+    options.consoleOrigin !== undefined && options.consoleOrigin !== ""
+      ? `${options.consoleOrigin}/billing`
+      : options.billingReturnUrl !== undefined && options.billingReturnUrl !== ""
+        ? options.billingReturnUrl
+        : options.publicOrigin !== undefined && options.publicOrigin !== ""
+          ? `${options.publicOrigin}/account`
+          : "";
   const plans = new Map(options.plans.map((plan) => [plan.planId, plan] as const));
   if (plans.size !== options.plans.length || plans.size === 0) fail("invalid_plan_configuration");
   const livemode = (options.mode ?? "test") === "live";
@@ -968,8 +978,8 @@ export function createSubscriptionCustody(options: {
           client_reference_id: intent.id,
           "line_items[0][price]": intent.priceId,
           "line_items[0][quantity]": "1",
-          success_url: `${options.consoleOrigin}/billing?subscription={CHECKOUT_SESSION_ID}`,
-          cancel_url: `${options.consoleOrigin}/billing?subscription=cancelled`,
+          success_url: `${returnBase}?subscription={CHECKOUT_SESSION_ID}`,
+          cancel_url: `${returnBase}?subscription=cancelled`,
         };
         if (intent.customerId) form.customer = intent.customerId;
         for (const [key, value] of Object.entries({

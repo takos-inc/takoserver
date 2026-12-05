@@ -20,6 +20,8 @@ export interface TakoformV1LoginApprovalOptions {
   /** Operator browser authority. It must return a verified human actor and recoverable Principal. */
   readonly authenticateBrowser?: (request: Request) => Promise<PrincipalInfo | null>;
   readonly accounts?: BrowserAccounts;
+  /** Optional relative same-origin sign-in path for unauthenticated GET redirect (303). */
+  readonly signInPath?: string;
 }
 
 const headers = {
@@ -74,9 +76,29 @@ const jsonMedia = /^application\/json(?:\s*;\s*charset=utf-8)?$/iu;
 const fields = new Set(["userCode", "organizationId", "csrf", "decision"]);
 const maxBodyBytes = 4096;
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /** A same-origin browser screen for explicit device-code confirmation. */
 export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOptions) {
   const approvalUrl = new URL(`${options.baseUrl}/login/approve`);
+  const signInPath = options.signInPath;
+  if (
+    signInPath !== undefined &&
+    (!signInPath.startsWith("/") ||
+      signInPath.startsWith("//") ||
+      signInPath.includes("\\") ||
+      signInPath.includes("?") ||
+      signInPath.includes("#") ||
+      hasControlChar(signInPath))
+  ) {
+    throw new TypeError("Invalid login approval signInPath");
+  }
   const now = () => options.clock?.().getTime() ?? Date.now();
   const accountAuth = async (request: Request): Promise<Actor | null> => {
     const cookie = cookieSession(request);
@@ -206,8 +228,18 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       : null;
     const actor = !options.authenticateBrowser ? await accountAuth(request) : null;
     const sessionBinding = await sessionBindingFor(request, actor, browserPrincipal);
-    if (!sessionBinding)
+    if (!sessionBinding) {
+      if (request.method === "GET" && signInPath !== undefined) {
+        return new Response(null, {
+          status: 303,
+          headers: {
+            ...headers,
+            Location: `${signInPath}?returnTo=${encodeURIComponent(`${url.pathname}${url.search}`)}`,
+          },
+        });
+      }
       return page("Sign in required", "<p>Sign in to the Host and return to this page.</p>", 401);
+    }
     if (request.method === "GET") {
       const code = url.searchParams.get("userCode")?.trim().toUpperCase() ?? "";
       const selectedOrg = url.searchParams.get("organizationId") ?? "";

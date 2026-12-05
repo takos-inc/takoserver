@@ -1,7 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { API_KEY_SCOPES, type ApiKeyScope } from "../src/auth.ts";
-import { runConsole } from "./deploy/console.ts";
 import { DEPLOY_CONTRACT } from "./deploy/contract.ts";
 import {
   type D1SnapshotRestoreDeclaration,
@@ -1745,8 +1744,6 @@ async function dispatch(invocation: Invocation): Promise<Record<string, unknown>
       );
     case "takoserver-site":
       return await runStaticSite(invocation, { accountId: target.accountId });
-    case "takoserver-console":
-      return await runConsole(invocation, target);
     case "takoserver-d1-schema-rehearsal-baseline":
       return await runD1SchemaRehearsalBaseline(invocation, target);
     case "takoserver-d1-schema-0058-rehearsal":

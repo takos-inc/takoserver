@@ -10,7 +10,6 @@ coverage/
 .wrangler/
 .deploy/
 .wrangler-realized.jsonc
-console/dist/
 site/dist/
 
 # Local code health tooling

@@ -257,6 +257,8 @@ export function createStripeBilling(options: {
   readonly pricing: HostedPricing;
   readonly mode?: StripeMode;
   readonly consoleOrigin?: string | undefined;
+  readonly publicOrigin?: string | undefined;
+  readonly billingReturnUrl?: string | undefined;
   readonly realm?: HostedBillingFinancialRealm;
   readonly ensureCustomer?: (organizationId: string) => Promise<string>;
   readonly topUpCommandForSession?: OrgTopUps["commandForSession"];
@@ -575,7 +577,11 @@ export function createStripeBilling(options: {
     sql,
     client,
     clock,
-    consoleOrigin: options.consoleOrigin ?? "",
+    consoleOrigin: options.consoleOrigin,
+    ...(options.publicOrigin !== undefined ? { publicOrigin: options.publicOrigin } : {}),
+    ...(options.billingReturnUrl !== undefined
+      ? { billingReturnUrl: options.billingReturnUrl }
+      : {}),
     plans: paidPlans,
     pricingRevision: billing.revision,
     effectiveAt: billing.effectiveAt,
@@ -1504,7 +1510,8 @@ export function createStripeBilling(options: {
     async begin(input) {
       await ready();
       await exists(input.organizationId);
-      if (!options.consoleOrigin) throw new StripeBillingError("not_found", 404);
+      if (!options.consoleOrigin && !options.billingReturnUrl && !options.publicOrigin)
+        throw new StripeBillingError("not_found", 404);
       try {
         return await custody.begin(input.organizationId, input.reference, input.planKey);
       } catch (error) {

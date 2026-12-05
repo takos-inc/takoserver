@@ -13,11 +13,15 @@ export const SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0 =
   "https://edge.forms.takoform.com/forms/SQLiteMigrationApplication/0.3.0/" as const;
 export const SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0 =
   "https://edge.forms.takoform.com/forms/SQLiteMigrationApplication/0.4.0/" as const;
+export const SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0 =
+  "https://edge.forms.takoform.com/forms/SQLiteMigrationApplication/1.0.0/" as const;
 export const SQLITE_MIGRATION_APPLICATION_FORM_URL = SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0;
 export type SQLiteMigrationApplicationFormUrl =
   | typeof SQLITE_MIGRATION_APPLICATION_FORM_URL_0_2_0
   | typeof SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0
   | typeof SQLITE_MIGRATION_APPLICATION_FORM_URL_0_4_0;
+export type SQLiteMigrationApplicationV1FormUrl =
+  typeof SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0;
 
 const RESOURCE_UID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 

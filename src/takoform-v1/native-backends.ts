@@ -1,4 +1,5 @@
 import type { Clock, JsonObject, Sql } from "../ports.ts";
+import type { SqlArtifactCustody } from "../takoform-v2/forms/artifact-custody.ts";
 import type { V2ArtifactSource } from "../takoform-v2/forms/artifact-source.ts";
 import {
   createAtLeastOnceQueueForm,
@@ -19,24 +20,68 @@ import {
   type ObjectBucketIdentity,
   type ObjectBucketStore,
 } from "../takoform-v2/forms/object-bucket-backend.ts";
+import {
+  createQueueConsumerForm,
+  observeV1QueueConsumer,
+} from "../takoform-v2/forms/queue-consumer-backend.ts";
 import { SQLITE_DATABASE_FORM_URL } from "../takoform-v2/forms/sqlite-database.ts";
 import { createSQLiteDatabaseForm } from "../takoform-v2/forms/sqlite-database-backend.ts";
-import { createSQLiteMigrationSetHost } from "../takoform-v2/forms/sqlite-migration-set-backend.ts";
+import {
+  createSQLiteMigrationApplicationForm,
+  observeV1SQLiteMigrationApplication,
+  type V1SQLiteMigrationApplicationObserverInput,
+} from "../takoform-v2/forms/sqlite-migration-application-backend.ts";
+import type {
+  SQLiteMigrationApplicationBatchPort,
+  SQLiteMigrationApplicationPort,
+} from "../takoform-v2/forms/sqlite-migration-application-port.ts";
+import type { SQLiteMigrationManifest } from "../takoform-v2/forms/sqlite-migration-set.ts";
+import {
+  createSQLiteMigrationSetCustody,
+  createSQLiteMigrationSetHost,
+} from "../takoform-v2/forms/sqlite-migration-set-backend.ts";
 import type {
   SQLiteDatabaseNativePort,
   SQLiteDatabasePresence,
 } from "../takoform-v2/forms/sqlite-native-store-port.ts";
 import { createStaticAssetBundleHost } from "../takoform-v2/forms/static-asset-bundle-backend.ts";
-import { createWorkerBundleHost } from "../takoform-v2/forms/worker-bundle-backend.ts";
+import {
+  createWorkerBundleHost,
+  WORKER_BUNDLE_BACKEND_ID,
+} from "../takoform-v2/forms/worker-bundle-backend.ts";
+import { MODULE_WORKER_LIFECYCLE_BACKEND_ID } from "../takoform-v2/module-worker-lifecycle-backend.ts";
 import type { V2Backend, V2BackendResult, V2Execution } from "../takoform-v2/types.ts";
+import type { V2QueueConsumerCapability } from "../takoform-v2/worker-queue-admission.ts";
+import {
+  createV1ActorNamespaceBackend,
+  observeV1ActorNamespace,
+  type V1ActorNamespaceBackendOptions,
+  type V1ActorNamespaceRuntimePort,
+} from "./actor-namespace-backend.ts";
 import { EDGE_FORM_URLS, type EdgeFormKind } from "./edge-catalog.ts";
 import {
   edgeBackendSpace,
   listEdgeFormDefinitions,
   normalizeEdgeContainerSpec,
 } from "./edge-forms.ts";
+import {
+  createV1ModuleWorkerBackend,
+  observeV1ModuleWorker,
+  type V1ModuleWorkerBackendOptions,
+} from "./module-worker-backend.ts";
 import { temporarilyUnavailable } from "./problem.ts";
 import type { TakoformV1FormBackend, TakoformV1ObservationContext } from "./types.ts";
+import {
+  createV1WorkerCronTriggerBackend,
+  observeV1WorkerCronTrigger,
+  type V1WorkerCronTriggerBackendOptions,
+} from "./worker-cron-trigger-backend.ts";
+import {
+  createV1DurableWorkflowBackend,
+  observeV1DurableWorkflow,
+  type V1WorkflowBackendOptions,
+  type V1WorkflowRuntimePort,
+} from "./workflow-backend.ts";
 
 export {
   applyTakoformV1EdgeKvCustodySchema,
@@ -44,6 +89,26 @@ export {
   TAKOFORM_V1_EDGE_KV_CUSTODY_SCHEMA,
 } from "../takoform-v2/edge-kv-native-custody.ts";
 export { applyTakoformV1ArtifactCustodySchema } from "../takoform-v2/forms/artifact-custody.ts";
+export {
+  observeV1AtLeastOnceQueue,
+  V1_QUEUE_BACKEND_ID,
+  v1QueueId,
+} from "../takoform-v2/forms/at-least-once-queue-backend.ts";
+export {
+  createQueueConsumerForm,
+  observeV1QueueConsumer,
+  V1_QUEUE_CONSUMER_BACKEND_ID,
+} from "../takoform-v2/forms/queue-consumer-backend.ts";
+export {
+  SQLITE_MIGRATION_APPLICATION_FORM_URL_1_0_0,
+  type SQLiteMigrationApplicationV1FormUrl,
+} from "../takoform-v2/forms/sqlite-migration-application.ts";
+export {
+  createSQLiteMigrationApplicationForm,
+  observeV1SQLiteMigrationApplication,
+  V1_SQLITE_MIGRATION_APPLICATION_BACKEND_ID,
+  type V1SQLiteMigrationApplicationObserverInput,
+} from "../takoform-v2/forms/sqlite-migration-application-backend.ts";
 
 export type TakoformV1NativeIdentity = Pick<
   V2Execution,
@@ -117,6 +182,20 @@ export interface TakoformV1ContainerOptions {
   };
 }
 
+export interface TakoformV1CustomBackendOption {
+  readonly backend: V2Backend;
+  readonly observe: TakoformV1FormBackend["observe"];
+}
+
+export interface TakoformV1SQLiteMigrationApplicationOptions {
+  readonly migrationPort: SQLiteMigrationApplicationPort | SQLiteMigrationApplicationBatchPort;
+  readonly readAppliedLedger?: V1SQLiteMigrationApplicationObserverInput["readAppliedLedger"];
+  readonly observe?: TakoformV1FormBackend["observe"];
+  readonly custody?: Pick<SqlArtifactCustody<SQLiteMigrationManifest>, "readVerified"> &
+    Partial<Pick<SqlArtifactCustody<SQLiteMigrationManifest>, "openAcceptedUnverified">>;
+  readonly backendId?: string;
+}
+
 export interface TakoformV1NativeBackendOptions {
   readonly sql: Sql;
   /** Stable operator-assigned identity for these durable targets. Change it when switching targets. */
@@ -137,6 +216,36 @@ export interface TakoformV1NativeBackendOptions {
   readonly queue?: TakoformV1QueueStore;
   readonly queueSql?: true | { readonly backendId?: string };
   readonly container?: TakoformV1ContainerOptions;
+  readonly moduleWorker?:
+    | true
+    | Omit<V1ModuleWorkerBackendOptions, "sql" | "targetKey">
+    | TakoformV1CustomBackendOption;
+  readonly workerVersion?: TakoformV1CustomBackendOption;
+  readonly workerDeployment?: TakoformV1CustomBackendOption;
+  readonly workerEndpoint?: TakoformV1CustomBackendOption;
+  readonly workerCustomDomain?: TakoformV1CustomBackendOption;
+  readonly workerCronTrigger?:
+    | true
+    | Omit<V1WorkerCronTriggerBackendOptions, "sql" | "targetKey" | "clock">
+    | TakoformV1CustomBackendOption;
+  readonly queueConsumer?:
+    | true
+    | {
+        readonly backendId?: string;
+        readonly capability?: V2QueueConsumerCapability;
+      }
+    | TakoformV1CustomBackendOption;
+  readonly sqliteMigrationApplication?:
+    | TakoformV1SQLiteMigrationApplicationOptions
+    | TakoformV1CustomBackendOption;
+  readonly actorNamespace?:
+    | V1ActorNamespaceRuntimePort
+    | Omit<V1ActorNamespaceBackendOptions, "sql" | "targetKey">
+    | TakoformV1CustomBackendOption;
+  readonly durableWorkflow?:
+    | V1WorkflowRuntimePort
+    | Omit<V1WorkflowBackendOptions, "sql" | "targetKey">
+    | TakoformV1CustomBackendOption;
 }
 
 type Observer = TakoformV1FormBackend["observe"];
@@ -299,6 +408,42 @@ function containerBackend(options: TakoformV1ContainerOptions, targetKey: string
   return { backend, observe };
 }
 
+function isCustomBackendOption(value: unknown): value is TakoformV1CustomBackendOption {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "backend" in value &&
+    "observe" in value &&
+    typeof (value as TakoformV1CustomBackendOption).backend === "object" &&
+    (value as TakoformV1CustomBackendOption).backend !== null
+  );
+}
+
+function assertCustomBackend(
+  kind: EdgeFormKind,
+  option: TakoformV1CustomBackendOption,
+  targetKey: string,
+): void {
+  if (
+    typeof option.backend?.id !== "string" ||
+    !option.backend.id.trim() ||
+    typeof option.backend.execute !== "function" ||
+    typeof option.backend.reconcile !== "function" ||
+    typeof option.observe !== "function"
+  ) {
+    throw new TypeError(`${kind} custom backend requires execute, reconcile, and observe`);
+  }
+  if (option.backend.targetKey !== targetKey) {
+    throw new TypeError(`${kind} backend targetKey differs`);
+  }
+  if (
+    option.backend.id === MODULE_WORKER_LIFECYCLE_BACKEND_ID ||
+    option.backend.id === WORKER_BUNDLE_BACKEND_ID
+  ) {
+    throw new TypeError(`${kind} v1 backend cannot reuse v2 backend ID ${option.backend.id}`);
+  }
+}
+
 /** Spread this selection into createTakoformV1Host. Apply the v1 Host schema first.
  * When supplying an artifact source, also await applyTakoformV1ArtifactCustodySchema(sql)
  * during initialization. Native KV custody requires applyTakoformV1EdgeKvCustodySchema(sql).
@@ -317,6 +462,16 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
     queue,
     queueSql,
     container,
+    moduleWorker,
+    workerVersion,
+    workerDeployment,
+    workerEndpoint,
+    workerCustomDomain,
+    workerCronTrigger,
+    queueConsumer,
+    sqliteMigrationApplication,
+    actorNamespace,
+    durableWorkflow,
   } = options;
   if (typeof targetKey !== "string" || !targetKey.trim())
     throw new TypeError("targetKey is required");
@@ -334,7 +489,12 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
       return observe(context);
     };
   }
+  function registerCustom(kind: EdgeFormKind, option: TakoformV1CustomBackendOption) {
+    assertCustomBackend(kind, option, targetKey);
+    register(kind, option.backend, option.observe);
+  }
 
+  let migrationSetCustody: SqlArtifactCustody<SQLiteMigrationManifest> | undefined;
   if (artifactSource) {
     const custodyOptions = {
       sql,
@@ -348,6 +508,7 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
       StaticAssetBundle: createStaticAssetBundleHost(custodyOptions),
       SQLiteMigrationSet: createSQLiteMigrationSetHost(custodyOptions),
     };
+    migrationSetCustody = hosts.SQLiteMigrationSet.custody;
     for (const kind of ["WorkerBundle", "StaticAssetBundle", "SQLiteMigrationSet"] as const) {
       const { form, custody } = hosts[kind];
       register(
@@ -539,6 +700,181 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
   if (container) {
     const managed = containerBackend(container, targetKey);
     register("Container", managed.backend, (context) => managed.observe(context.resource.uid));
+  }
+  if (moduleWorker) {
+    if (isCustomBackendOption(moduleWorker)) {
+      registerCustom("ModuleWorker", moduleWorker);
+    } else {
+      const config = moduleWorker === true ? {} : moduleWorker;
+      const backend = createV1ModuleWorkerBackend({ sql, targetKey, ...config });
+      register("ModuleWorker", backend, async (context) =>
+        snapshot({
+          ...(await observeV1ModuleWorker(sql, identity(context, targetKey), {
+            ...(config.inspectActiveDeployment
+              ? { inspectActiveDeployment: config.inspectActiveDeployment }
+              : {}),
+          })),
+        }),
+      );
+    }
+  }
+  if (workerVersion) registerCustom("WorkerVersion", workerVersion);
+  if (workerDeployment) registerCustom("WorkerDeployment", workerDeployment);
+  if (workerEndpoint) registerCustom("WorkerEndpoint", workerEndpoint);
+  if (workerCustomDomain) registerCustom("WorkerCustomDomain", workerCustomDomain);
+  if (workerCronTrigger) {
+    if (isCustomBackendOption(workerCronTrigger)) {
+      registerCustom("WorkerCronTrigger", workerCronTrigger);
+    } else {
+      const config = workerCronTrigger === true ? {} : workerCronTrigger;
+      const backend = createV1WorkerCronTriggerBackend({
+        sql,
+        targetKey,
+        ...(options.clock ? { clock: options.clock } : {}),
+        ...config,
+      });
+      register("WorkerCronTrigger", backend, async (context) =>
+        snapshot({
+          ...(await observeV1WorkerCronTrigger(
+            sql,
+            identity(context, targetKey),
+            context.resource.spec,
+            {
+              clock: context.clock,
+              ...(config.verifyScheduleReady
+                ? { verifyScheduleReady: config.verifyScheduleReady }
+                : {}),
+            },
+          )),
+        }),
+      );
+    }
+  }
+  if (queueConsumer) {
+    if (isCustomBackendOption(queueConsumer)) {
+      registerCustom("QueueConsumer", queueConsumer);
+    } else {
+      const config = queueConsumer === true ? {} : queueConsumer;
+      const { backend } = createQueueConsumerForm({
+        sql,
+        targetKey,
+        ledgerMode: "v1",
+        ...(config.backendId === undefined ? {} : { backendId: config.backendId }),
+        ...(config.capability === undefined ? {} : { capability: config.capability }),
+      });
+      register("QueueConsumer", backend, async (context) =>
+        snapshot(
+          await observeV1QueueConsumer(
+            sql,
+            { ...identity(context, targetKey), backendId: backend.id },
+            context.resource.spec,
+          ),
+        ),
+      );
+    }
+  }
+  if (sqliteMigrationApplication) {
+    if (isCustomBackendOption(sqliteMigrationApplication)) {
+      registerCustom("SQLiteMigrationApplication", sqliteMigrationApplication);
+    } else {
+      const readAppliedLedger = sqliteMigrationApplication.readAppliedLedger;
+      const customObserve = sqliteMigrationApplication.observe;
+      if (!readAppliedLedger && !customObserve) {
+        throw new TypeError("SQLiteMigrationApplication requires readAppliedLedger or observe");
+      }
+      const custody =
+        sqliteMigrationApplication.custody ??
+        migrationSetCustody ??
+        createSQLiteMigrationSetCustody({
+          sql,
+          ledgerMode: "v1",
+          ...(options.clock ? { now: options.clock } : {}),
+          source: {
+            read: () => Promise.reject(new Error("Read-only SQLiteMigrationSet custody")),
+          },
+        });
+      const { backend } = createSQLiteMigrationApplicationForm({
+        sql,
+        targetKey,
+        ledgerMode: "v1",
+        migrationPort: sqliteMigrationApplication.migrationPort,
+        custody,
+        ...(options.clock ? { now: options.clock } : {}),
+        ...(sqliteMigrationApplication.backendId === undefined
+          ? {}
+          : { backendId: sqliteMigrationApplication.backendId }),
+      });
+      register(
+        "SQLiteMigrationApplication",
+        backend,
+        customObserve ??
+          (async (context) => {
+            try {
+              const observed = await observeV1SQLiteMigrationApplication({
+                sql,
+                ...identity(context, targetKey),
+                spec: context.resource.spec,
+                readAppliedLedger: readAppliedLedger as NonNullable<typeof readAppliedLedger>,
+              });
+              return snapshot({
+                databaseUid: observed.databaseUid,
+                migrationSetUid: observed.migrationSetUid,
+                ready: observed.ready,
+                appliedEntries: observed.appliedEntries.map((entry) => ({
+                  path: entry.path,
+                  sha256: entry.sha256,
+                })),
+                targetEntries: observed.targetEntries.map((entry) => ({
+                  path: entry.path,
+                  sha256: entry.sha256,
+                })),
+              });
+            } catch {
+              throw temporarilyUnavailable({
+                detail: "SQLiteMigrationApplication live state is unavailable.",
+              });
+            }
+          }),
+      );
+    }
+  }
+  if (actorNamespace) {
+    if (isCustomBackendOption(actorNamespace)) {
+      registerCustom("ActorNamespace", actorNamespace);
+    } else {
+      const config = "runtime" in actorNamespace ? actorNamespace : { runtime: actorNamespace };
+      const backend = createV1ActorNamespaceBackend({ sql, targetKey, ...config });
+      register("ActorNamespace", backend, async (context) =>
+        snapshot({
+          ...(await observeV1ActorNamespace(
+            sql,
+            identity(context, targetKey),
+            context.resource.spec,
+            config.runtime,
+          )),
+        }),
+      );
+    }
+  }
+  if (durableWorkflow) {
+    if (isCustomBackendOption(durableWorkflow)) {
+      registerCustom("DurableWorkflow", durableWorkflow);
+    } else {
+      const config = "runtime" in durableWorkflow ? durableWorkflow : { runtime: durableWorkflow };
+      const backend = createV1DurableWorkflowBackend({ sql, targetKey, ...config });
+      register("DurableWorkflow", backend, async (context) => {
+        const live = await observeV1DurableWorkflow(
+          sql,
+          identity(context, targetKey),
+          context.resource.spec,
+          config.runtime,
+        );
+        return snapshot({
+          ready: live.ready,
+          instanceCounts: { ...live.instanceCounts },
+        });
+      });
+    }
   }
 
   return {

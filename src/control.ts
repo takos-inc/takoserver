@@ -354,7 +354,7 @@ export function createControlRoutes(options: CreateControlRoutesOptions): Contro
       hasNamedCookie(request, "__Host-takoserver_shared_session")
     )
       throw new AuthError("unauthenticated");
-    return requestAuthorization(request, consoleOrigin);
+    return requestAuthorization(request, consoleOrigin, publicOrigin);
   };
 
   const requestActor = async (request: Request): Promise<Actor | null> => {
@@ -1060,7 +1060,8 @@ export function createControlRoutes(options: CreateControlRoutesOptions): Contro
           ? {}
           : { sessionTtlSeconds: integer(body.sessionTtlSeconds) }),
       });
-      if (consoleOrigin && request.headers.get("origin") === consoleOrigin) {
+      const requestOrigin = request.headers.get("origin");
+      if ((consoleOrigin && requestOrigin === consoleOrigin) || requestOrigin === publicOrigin) {
         const headers = new Headers();
         headers.append("set-cookie", sessionCookie(sessionToken, secureCookies));
         // A successful browser switch to the local session clears only the

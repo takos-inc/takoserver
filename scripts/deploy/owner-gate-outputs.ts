@@ -10,7 +10,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DeployError, preflightError } from "./errors.ts";
 
-const OUTPUTS = [".wrangler", "dist", "console/dist", "site/dist"] as const;
+const OUTPUTS = [".wrangler", "dist", "site/dist"] as const;
 
 function metadata(path: string): BigIntStats | null {
   try {
@@ -76,9 +76,7 @@ export async function runOwnerGateWithTransientOutputs(
   if (local === "" || (!isAbsolute(local) && local !== ".." && !local.startsWith(`..${sep}`)))
     throw preflightError("owner gate workspace must be outside its source tree");
   const parents = new Map(
-    [ownerRoot, join(ownerRoot, "console"), join(ownerRoot, "site")].map(
-      (path) => [path, directory(path)] as const,
-    ),
+    [ownerRoot, join(ownerRoot, "site")].map((path) => [path, directory(path)] as const),
   );
   for (const name of OUTPUTS) {
     if (metadata(join(ownerRoot, name)) !== null)
