@@ -29,7 +29,7 @@ const headers = {
   "Content-Type": "text/html; charset=utf-8",
   "X-Frame-Options": "DENY",
   "Content-Security-Policy":
-    "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   // Keeps the exact same-origin Origin on browser form POSTs while stripping Referer cross-origin.
   "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",

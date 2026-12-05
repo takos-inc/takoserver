@@ -38,9 +38,9 @@ const V1_ROOT = `${ORIGIN}/takoform/v1`;
 const V1_CURSOR_KEY = Buffer.alloc(32, 0x42).toString("base64url");
 
 const EXPECTED_CSP =
-  "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const EXPECTED_ACCOUNT_BILLING_CSP =
-  "default-src 'none'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
 
 const parsedBillingConfig = parseBillingConfig(
   JSON.stringify({
