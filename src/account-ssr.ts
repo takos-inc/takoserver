@@ -197,7 +197,7 @@ function htmlResponse(
   headers.set("Content-Type", "text/html; charset=utf-8");
   for (const cookie of extraCookies) headers.append("Set-Cookie", cookie);
   return new Response(
-    `<!doctype html><html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><title>${escapeHtml(title)} | Takoserver</title></head><body><header><nav aria-label="Takoserver"><a href="/">Takoserver</a> · <a href="/account">Account</a> · <a href="/#quickstart">Quickstart</a> · <a href="/#policy">Pricing &amp; Policy</a></nav></header><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`,
     { status, headers },
   );
 }
@@ -658,7 +658,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         : OPERATOR_PROVIDER_IDS;
 
     const encodedReturnTo = encodeURIComponent(returnTo);
-    const parts: string[] = [];
+    const parts: string[] = [
+      `<p>Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy all 18 Edge Forms 1.0.0 with OpenTofu/Terraform (<code>registry.terraform.io/tako0614/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`,
+    ];
     if (optionsInput.errorMessage) {
       parts.push(`<p role="alert"><strong>${escapeHtml(optionsInput.errorMessage)}</strong></p>`);
     }
@@ -770,7 +772,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const signoutCsrf = await csrfFor(session.sessionBinding, "signout", "");
     const createOrgCsrf = await csrfFor(session.sessionBinding, "organizations.create", "");
 
-    const sections: string[] = [];
+    const sections: string[] = [
+      `<p>Same-origin zero-JS account surface for Takoform v1 (<code>takoform.com/v1</code>). Manage resources with OpenTofu/Terraform (<code>registry.terraform.io/tako0614/takoform</code>) or <code>/takoform/v1</code>; review live pricing, refund policy, and exit protection under <a href="/#policy">Pricing &amp; Policy</a>.</p>`,
+    ];
     for (const banner of banners) {
       sections.push(`<p role="status"><strong>${escapeHtml(banner)}</strong></p>`);
     }

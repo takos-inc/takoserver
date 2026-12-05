@@ -144,7 +144,7 @@ function dispatch(options: CreateRouterOptions, origin: string): Router {
     if (handled) return handled;
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response(landingPage(console, origin), {
+      return new Response(landingPage(console, origin, options.takoformV1Host?.basePath), {
         headers: { "content-type": "text/html; charset=utf-8" },
       });
     }
@@ -200,6 +200,15 @@ function httpsOrigin(value: string): string {
   return url.origin;
 }
 
-function landingPage(consoleOrigin: string | null, hostOrigin: string): string {
-  return landingHtml({ consoleOrigin, apiOrigin: null, hostOrigin });
+function landingPage(
+  consoleOrigin: string | null,
+  hostOrigin: string,
+  v1BasePath?: string,
+): string {
+  return landingHtml({
+    consoleOrigin,
+    apiOrigin: null,
+    hostOrigin,
+    ...(v1BasePath !== undefined && { v1BasePath }),
+  });
 }

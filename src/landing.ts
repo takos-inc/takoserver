@@ -1,336 +1,415 @@
 /**
  * The page Takoserver shows a person who arrives without an application.
  *
- * One page, rendered in two places: the API answers it at its own root, and the
- * apex serves it as files. Writing it twice would produce two descriptions of
- * one product, and they would disagree within a month.
+ * One page, rendered in two places: the Host answers it at its own root (`/`),
+ * and the apex (`takoserver.com`) serves it as static files. Writing it twice
+ * would produce two descriptions of one product, and they would drift.
  *
- * The page tells the product's own story: a cloud you run yourself, and what
- * you deploy to it with Takoform. Installing it is the main path; the console
- * and the API are how you look after what you deployed.
+ * Takoserver implements Takoform v1 (`takoform.com/v1`) and runs all 18 Edge
+ * Forms 1.0.0 with an active Settlement Profile. The separate Console SPA is
+ * retired: account sign-in, organizations, USD wallet funding, API keys, and
+ * CLI Direct Login sessions live on the same-origin zero-JS SSR surface at
+ * `/account/signin` and `/account`.
  */
 
 export interface LandingOptions {
-  /** Where the console is, if this deployment has one. */
-  readonly consoleOrigin: string | null;
-  /** Prefix for the API links. Null when the page is served by the API. */
+  /**
+   * Retained for backward compatibility with legacy callers. The separate
+   * Console SPA is retired; account and billing live at `/account` and
+   * `/account/signin`.
+   */
+  readonly consoleOrigin?: string | null;
+  /** Prefix for API and account links. Null when the page is served by the Host directly. */
   readonly apiOrigin: string | null;
-  /** Static locale for the page body; the API root defaults to English. */
+  /** Static locale for the page body; the Host root defaults to English. */
   readonly locale?: "en" | "ja";
   /**
-   * The Host's public origin, when a Host serves the page. Host API v2 answers
-   * only there, so the page names it rather than the origin it was read from.
+   * The Host's public origin, when a Host serves the page directly at `/`.
+   * Takoform v1 answers there, so the page names it rather than `location.origin`.
    */
   readonly hostOrigin?: string;
+  /** Optional Takoform v1 base path on this Host (defaults to `/takoform/v1`). */
+  readonly v1BasePath?: string;
+  /**
+   * Whether to emit public-site static assets (canonical URL, hreflang, webfont).
+   * Defaults to `options.apiOrigin !== null`.
+   */
+  readonly siteAssets?: boolean;
 }
 
 const REPOSITORY = "https://github.com/tako0614/takoserver";
 const README_EN = `${REPOSITORY}/blob/main/README.md`;
 const README_JA = `${REPOSITORY}/blob/main/README.ja.md`;
+const LICENSE_URL = `${REPOSITORY}/blob/main/LICENSE`;
+const SECURITY_POLICY = `${REPOSITORY}/blob/main/SECURITY.md`;
 const GUIDE = `${REPOSITORY}/blob/main/docs/self-host-operations.md`;
 const INSTALL_GUIDE = `${GUIDE}#first-install-and-first-use`;
-const DEPLOY_STEPS = `${GUIDE}#6-seed-held-artifacts`;
 const DOCKER_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-docker.md`;
-const CONSOLE_SETUP = `${GUIDE}#the-console-optional`;
-const SHIP_STEPS = `${GUIDE}#10-ship-a-new-version`;
-const WORKER_STEPS = `${GUIDE}#8-create-and-serve-a-worker`;
-const SQLITE_STEPS = `${GUIDE}#11-bind-a-sqlite-database`;
-const DATA_STEPS = `${GUIDE}#12-bind-kv-a-bucket-and-a-queue`;
 const MONITORING = `${GUIDE}#monitoring`;
 const BACKUP = `${GUIDE}#cold-snapshot`;
 const UPDATE = `${GUIDE}#update-and-code-rollback`;
 const SECURITY_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-security.md`;
-const V2_REFERENCE = `${REPOSITORY}/blob/main/docs/takoform-v2.md`;
 const PREREQUISITES = `${GUIDE}#1-prerequisites`;
-/** The release that attaches the pinned workerd; 1.0.0, marked Latest, has none. */
+/** The release that attaches the pinned workerd for self-hosted Linux machines. */
 const WORKERD_RELEASE = `${REPOSITORY}/releases/tag/v2.0.0-rc.1`;
 const TAKOFORM = "https://takoform.com";
-const TAKOFORM_V2_SPEC = "https://takoform.com/spec/host-api/v2/";
+const EDGE_FORMS = "https://edge.forms.takoform.com";
+const PROVIDER_REGISTRY = "https://registry.terraform.io/providers/tako0614/takoform";
 const TAKOSUMI = "https://takosumi.com";
 
 const landingMessages = {
   en: {
     description:
-      "Takoserver is an open-source cloud you host yourself. Deploy Workers and their SQLite, KV, object storage and queues to your own machine from Takoform definitions.",
+      "Takoserver is an open-source edge cloud implementing Takoform v1 (takoform.com/v1) with all 18 Edge Forms 1.0.0. Deploy with OpenTofu/Terraform, CLI Direct Login, or HTTP/JSON, and manage your account and USD wallet at /account.",
     skip: "Skip to content",
     navPrimary: "Primary",
     navFooter: "Resources and links",
     navForms: "Forms",
-    navStart: "Self-host",
-    navDeploy: "Deploy",
-    navAfter: "Operate",
-    lead: "Deploy Takoform.\nRun your own cloud.",
-    lede: "Takoserver is an open-source cloud that runs on your own Linux machine. Deploy Workers and their SQLite, KV, object storage and queues from Takoform definitions, and operate them yourself.",
-    install: "Read the install guide",
+    navQuickstart: "Quickstart",
+    navAccount: "Account",
+    navPolicy: "Pricing & Policy",
+    navSelfHost: "Self-host",
+    navSignIn: "Sign in",
+    lead: "Deploy Takoform v1.\nEdge cloud without lock-in.",
+    lede: "Takoserver implements the Takoform v1 protocol (takoform.com/v1) and runs all 18 Edge Forms 1.0.0 — Workers, SQLite, KV, object storage, queues, actors, workflows, and containers. Deploy with OpenTofu or Terraform, CLI Direct Login, or plain HTTP/JSON, and manage your account and USD wallet at /account.",
+    heroSignIn: "Sign in / Account",
+    heroQuickstart: "Quickstart",
     source: "Source code",
-    preview: "Resources in the Takoserver Console · public sample data",
-    previewAlt:
-      "The Takoserver Console's Resources page: a Worker named hello with its version, deployment and endpoint all Ready, its WorkerBundle, and a SQLite database, in public sample data",
-    formsTitle: "What you can deploy",
+    stripProtocolLabel: "Protocol",
+    stripDiscoveryLabel: "Discovery",
+    stripFormsLabel: "Edge Forms (18/18)",
+    stripOfferingsLabel: "Offerings & Pricing",
+    stripAccountLabel: "Account SSR (Zero-JS)",
+    hereTitle: "This is a Takoserver Host",
+    hereBody:
+      "This Host speaks Takoform v1 (takoform.com/v1). Sign in at /account/signin to create an organization, fund your USD wallet, manage API keys, and approve CLI Direct Login sessions — or point OpenTofu, Terraform, or curl at this Host:",
+    hereSignIn: "Sign in (/account/signin)",
+    hereAccount: "Open account (/account)",
+    formsTitle: "All 18 Edge Forms 1.0.0",
     formsBody:
-      "Takoform describes each kind of resource, such as a Worker, a database or a queue, as a Form: a definition its publisher serves at a versioned URL, so the resource means the same on every Host that supports it. Takoserver runs these Forms.",
-    formsNeeds:
-      "Artifacts need only Bun and a short block in the Host's settings. Everything else needs the Worker runtime of step 2 below, and publishing at a hostname also needs step 3. A running Host answers, for each Form URL, whether it serves that Form.",
-    takoform: "About Takoform",
-    takoformSpec: "Host API v2 spec",
-    artifactsTitle: "Artifacts",
-    artifactsBody: "Worker code, static files and SQL migrations, pinned by URL and SHA-256.",
-    workersTitle: "Workers and HTTPS",
+      "Takoform v1 (takoform.com/v1) defines each resource kind as an immutable Form published at an exact versioned URL under edge.forms.takoform.com. Every conforming Host runs the same contract, so your infrastructure definitions stay portable.",
+    formsLaunchNote:
+      "All 18 Edge Forms 1.0.0 are available together at launch. Inspect live capabilities and schemas at GET /.well-known/takoform and GET /takoform/v1/forms.",
+    takoform: "Takoform v1 specification",
+    edgeFormsLink: "Edge Forms 1.0.0 catalog",
+    discoveryLink: "Host discovery (/.well-known/takoform)",
+    formsCatalogLink: "Live Forms (/takoform/v1/forms)",
+    artifactsTitle: "Artifacts (3)",
+    artifactsBody:
+      "Worker code bundles, static asset bundles, and SQLite migration sets, pinned by HTTPS URL and SHA-256.",
+    workersTitle: "Workers and HTTPS (6)",
     workersBody:
-      "Create a Worker, cut versions, choose which one serves, run it on a schedule and publish it at its own HTTPS hostname.",
-    dataTitle: "Data",
+      "Module Workers, immutable versions, weighted deployments, managed HTTPS endpoints, custom domains, and UTC cron triggers.",
+    dataTitle: "Data (4)",
     dataBody:
-      "SQLite databases, KV namespaces and object buckets that a Worker reaches through bindings.",
-    asyncTitle: "Queues, actors and workflows",
+      "SQLite databases with applied migration sets, Edge KV namespaces, and object buckets bound into your Workers.",
+    asyncTitle: "Queues, actors, workflows and containers (5)",
     asyncBody:
-      "At-least-once queues and their consumers, actors that keep state, and durable workflows.",
-    hostTitle: "Run your own Host",
-    hostStep1:
-      "Use a Linux x86-64 machine with Bun. Check out a reviewed commit of main, which the install guide describes, and install its locked dependencies.",
-    hostStep2:
-      "Add the Worker runtime: the pinned workerd attached to the 2.0.0-rc.1 pre-release, checked against its SHA256SUMS, and the Workflow execution guard, a small Go program built from the same checkout. That workerd needs glibc 2.38 or newer, such as Ubuntu 24.04.",
-    hostStep3:
-      "Give it HTTPS. For Workers, get a wildcard DNS name and certificate, such as *.apps.example.com; a wildcard certificate is issued through a DNS challenge, which needs your DNS provider's API. The Host serves Workers on port 443 itself, so put the API behind a front end such as Caddy on another port, such as 8443.",
-    hostStep4:
-      "Write its settings and start it. Three are always required; the Worker runtime and HTTPS add their own (step 3 of the install guide), and a partial Worker setup offers no Worker Forms. Without an identity provider, the first boot prints a single-use operator sign-in assertion.",
-    hostNote:
-      "Without the Worker runtime and port 443, the Host still keeps artifacts and serves the API, sign-in, organizations and keys. To try that much quickly, use Docker.",
-    releases: "Takoserver 2.0.0-rc.1 (pre-release)",
+      "At-least-once queues and consumers, stateful actors, durable workflows, and OCI containers.",
+    quickstartTitle: "Quickstart",
+    quickstartBody:
+      "Start with the OpenTofu / Terraform provider registry.terraform.io/tako0614/takoform, authenticate any terminal via Takoform v1 Direct Login, or send standard HTTP/JSON requests directly to /takoform/v1.",
+    tofuTitle: "OpenTofu / Terraform (Primary client)",
+    tofuBody:
+      "Pin registry.terraform.io/tako0614/takoform and point it at your Host origin. Takoform v1 uses Principal as the single tenant boundary (no Space parameter required), and maps all 18 Edge Forms 1.0.0 to typed HCL resources.",
+    tofuStep1:
+      "Sign in at /account/signin, create an organization, and fund your shared USD organization wallet at /account (or use free/included offerings where available).",
+    tofuStep2:
+      "Obtain a bearer token via CLI Direct Login (POST /takoform/v1/login) or an organization API key, and export it as TAKOFORM_TOKEN.",
+    tofuStep3:
+      "Run tofu init and tofu apply (or terraform init and terraform apply) to plan, reconcile, and manage state cleanly.",
+    tofuCmdLabel: "Initialize and apply:",
+    providerLink: "OpenTofu / Terraform Registry",
+    cliHttpTitle: "CLI Direct Login & raw HTTP/JSON",
+    cliLoginLabel:
+      "Start a terminal login without OAuth client registration via POST /takoform/v1/login, approve the code in your browser at /takoform/v1/login/approve, then poll for the bearer token:",
+    httpCreateLabel:
+      "Create any Edge Form 1.0.0 resource with standard JSON and a plain ASCII Idempotency-Key header:",
+    httpUpdateLabel:
+      "Update mutable resources safely with Expected-Generation (unchanged specs return 204 No Content with zero charge):",
+    accountTitle: "Account, wallet and billing",
+    accountIntro:
+      "Takoserver retires the separate Console SPA. All human account, organization, wallet funding, and session approvals run on a same-origin, zero-JavaScript server-rendered surface at /account/signin and /account.",
+    accountSurfaceTitle: "Same-origin SSR account (/account)",
+    accountSurfaceBody:
+      "Sign in at /account/signin with Takos ID, Google, or an operator assertion under strict Content-Security-Policy and zero client-side JavaScript. From /account you can create or switch organizations, revoke legacy organization API keys, and inspect or revoke active Takoform v1 CLI Direct Login sessions (including one-click revoke-all).",
+    accountSignInAction: "Sign in at /account/signin",
+    accountOpenAction: "Manage account at /account",
+    billingSurfaceTitle: "USD organization wallet & Stripe settlement",
+    billingSurfaceBody:
+      "Takoserver runs the active Takoform v1 Settlement Profile. Fund your organization's shared USD wallet via Stripe Checkout directly from /account, and manage payment methods, billing details, and invoices in Stripe Billing Portal. Standing allowances meter usage in exact decimals (DecimalAmount) with fail-closed $0 hold release on failed operations.",
+    offeringsAction: "Live Offerings (/takoform/v1/offerings)",
+    policyTitle: "Pricing, terms and transparency",
+    policyIntro:
+      "Commercial terms, live unit prices, tax handling, refund rules, and exit protections are published openly and exposed machine-readably through Takoform v1 Discovery and Offerings.",
+    pricingTitle: "Pricing & Offerings",
+    pricingBody:
+      "Live prices, billingPrecision, free/included tiers, and accepted payment methods (org-wallet, stripe-checkout) are published as immutable Offering revisions at GET /takoform/v1/offerings and GET /takoform/v1/offerings/{id}/revisions/{revision}.",
+    pricingLink: "Inspect GET /takoform/v1/offerings",
+    billingPolicyTitle: "Billing, Tax & Refund Policy",
+    billingPolicyBody:
+      "Every Offering declares its taxMode (exclusive or inclusive) and every payment rail discloses its refundPolicy (full, minus_rail_fee, credit_only, or none) before you commit funds. Inspect current charges and receipts via GET /takoform/v1/billing/summary and /account. Exit protection: resources bound to a closed or exhausted allowance receive a visible exitDeadline grace window so you can switch billing, export data, or DELETE for free.",
+    billingPolicyLink: "Manage wallet & Stripe Portal (/account)",
+    termsTitle: "Terms of Service",
+    termsBody:
+      "The active Terms URL (termsUrl) is advertised in GET /.well-known/takoform alongside settlement limits and exit grace windows. Takoserver's Host software is open source under AGPL-3.0-or-later.",
+    termsDiscoveryLink: "Read termsUrl in /.well-known/takoform",
+    licenseLink: "AGPL-3.0-or-later License",
+    privacyTitle: "Privacy & Credential Boundaries",
+    privacyBody:
+      "Takoserver stores only minimal account identity metadata (provider subject, email, display name, organization ownership). The /account and /account/signin pages ship zero third-party scripts or trackers. Takoserver is Host-owned supply, never BYOC — it never asks for your cloud-account credentials, and ephemeral privateInputs are sealed at rest.",
+    securityPolicyLink: "Security policy",
+    selfHostTitle: "Self-host on your own Linux machine",
+    selfHostIntro:
+      "Prefer to operate your own capacity? Run the same open-source Takoserver Host on Linux x86-64 (Ubuntu 24.04 / glibc 2.38+ with Bun, pinned workerd, and Go) or evaluate locally with Docker.",
+    selfHostStep1:
+      "Clone the repository, check out a reviewed commit of main, and install locked dependencies with Bun.",
+    selfHostStep2:
+      "Configure TAKOSERVER_PUBLIC_ORIGIN, TAKOSERVER_TAKOFORM_V1_CONFIG, and TAKOSERVER_TAKOFORM_V1_CURSOR_KEY, then start src/entry-bun.ts (add pinned workerd from the v2.0.0-rc.1 release and the Go workflow guard for full Worker execution).",
+    selfHostStep3:
+      "Monitor readiness via GET /_takoserver/health/ready, back up with cold snapshots, and roll forward or back by switching checkouts.",
+    selfHostNote:
+      "Self-hosted operators own their hardware, domains, and identity configuration. No hosted account or external control plane is required.",
+    install: "Self-host install guide",
     overview: "Overview (README)",
     prerequisites: "Prerequisites",
     docker: "Try it in Docker",
     security: "Self-host security",
-    deployTitle: "Deploy one Worker",
-    deployBody:
-      "Five Resources, created in this order with curl over Host API v2. Each create is accepted as an Operation that you poll until it succeeds. $V2, $F, $ORG and $KEY come from step 5 of the install guide, and step 8 runs the whole chain with a small create function. No released Takoform client speaks Host API v2 yet, so today you deploy with requests like these or in the console.",
-    endpointBaseLabel: "Host API v2 base and Form URL prefix:",
-    createLabel:
-      "Each create is one POST. Sent again with the same idempotency-key within 24 hours, it returns the same Operation instead of a second Worker.",
-    workerStep: "is the Worker itself. Its versions, deployment and endpoint refer to it.",
-    bundleStep:
-      "names worker.js by the URL and SHA-256 of a manifest that lists it. Publish the manifest and its files over public HTTPS and the Host fetches them, or seed them onto the Host with scripts/selfhost-artifact.ts, which prints both values.",
-    versionStep: "pairs that bundle with its fetch handler.",
-    deploymentStep: "chooses which version serves: here one version, weight 10000.",
-    endpointStep: "publishes the Worker at an HTTPS hostname.",
-    resultLabel: "Then request it, with the UID the Endpoint's create returned in $ENDPOINT:",
-    deployMore: "Steps 6 to 9 in the guide",
-    afterTitle: "After you deploy",
-    consoleTitle: "Use the console",
-    consoleBody:
-      "The console can also create these Resources in the browser. Choose a Form and it fills in the smallest spec this Host accepts; you can pick each Resource it refers to by name, and nothing is sent until you choose Create. It shows each Worker with the address it is served at and whether it is Ready. It is a static app built from this repository and served on its own origin next to the API.",
-    consoleSetup: "Set up the console (install guide, step 5)",
-    consoleHost: "Open this Host's console",
-    hereTitle: "This is a Takoserver Host",
-    hereBody:
-      "People with an organization on this Host manage its Workers and data in the console, or over Host API v2 at this address:",
-    hereNoConsole: "This Host serves no console yet.",
-    shipTitle: "Ship a new version",
-    shipBody:
-      "Code never changes in place. Create the new code and a version for it, then point the Deployment at that version; the Endpoint keeps its address. In the console, once the new version is Ready, choose “Serve this version” on its page; it prepares this update, which is sent when you choose Update. To go back, serve the earlier version again the same way.",
-    shipBundle:
-      "holds the new worker.js, by the URL and SHA-256 of its manifest. Published over public HTTPS from another machine, it needs no restart; seeded onto the Host, it needs a restart, which stops every Worker until the Host is back.",
-    shipVersion: "pairs the new WorkerBundle with its fetch handler.",
-    shipDeploy:
-      "is updated to serve hello-version-v2 at weight 10000. The update names the generation it read, so a change made in between is not overwritten.",
-    shipMore: "Step 10 of the install guide",
-    step6: "Step 6 of the install guide",
-    step8: "Step 8 of the install guide",
-    sqliteStep: "SQLite: step 11 of the install guide",
-    dataStep: "KV and buckets: step 12 of the install guide",
-    queueStep: "Queues: step 12 of the install guide",
-    keepTitle: "Keep it running",
-    keepBody:
-      "Poll the Host's readiness probe, GET /_takoserver/health/ready on its own port: 503, or no answer, means it cannot serve; degraded: true means it still serves but something needs you: a Worker that is not ready, work waiting too long, or a background job that keeps failing. To back up, stop the Host and copy its whole data root and /etc/takoserver, which holds its cursor key and the config that grants its seeded code. To update, check out a newer reviewed commit beside the running one and switch to it, keeping the previous checkout and a backup.",
+    releases: "Pinned workerd (v2.0.0-rc.1)",
     monitoring: "Monitoring",
     backup: "Cold snapshot",
-    update: "Update",
-    reference: "Host API v2 reference",
+    update: "Update & rollback",
     ecosystemTitle: "How it fits with Takoform and Takosumi",
     ecosystemIntro:
-      "Takoserver runs on capacity the Host operator owns, and works on its own without other products.",
-    ecoTakoformTitle: "Takoform",
+      "Takoserver runs on capacity the Host operator owns and works independently without other products.",
+    ecoTakoformTitle: "Takoform v1 & Edge Forms 1.0.0",
     ecoTakoformBody:
-      "Defines the portable Forms and Host API v2 contract. Takoserver implements that contract so your resource definitions stay portable.",
+      "Defines the portable Takoform v1 Core, Direct Login, Settlement Profile, and all 18 Edge Forms 1.0.0. Takoserver implements these frozen contracts so workloads remain portable across Hosts.",
     ecoHostTitle: "Host-owned supply, not BYOC",
     ecoHostBody:
-      "As the operator, you provide the Linux machine and runtime. Organizations manage Resources with API keys or the console — Takoserver never takes tenant cloud-account credentials.",
+      "The Host operator provides compute, storage, and runtime capacity. Organizations manage resources via OpenTofu/Terraform or /takoform/v1 and billing at /account — Takoserver never takes tenant cloud-account credentials.",
     ecoTakosumiTitle: "Takosumi (optional, separate)",
     ecoTakosumiBody:
       "A separate OpenTofu control plane for installing apps and managing your own cloud accounts (BYOC). You do not need Takosumi to run or use Takoserver.",
     takosumi: "About Takosumi",
     openapi: "OpenAPI description",
-    discovery: "Takoform Host discovery",
+    discovery: "Takoform v1 discovery",
+    formsLink: "Forms catalog",
+    offeringsLink: "Offerings",
+    accountLink: "Account",
+    signInLink: "Sign in",
+    policyLink: "Pricing & Policy",
     product: "Product discovery",
   },
   ja: {
     description:
-      "Takoserverは、自分でホストするオープンソースのクラウドです。WorkerとそのSQLite・KV・オブジェクトストレージ・キューを、Takoformの定義から自分のマシンへデプロイできます。",
+      "Takoserverは、Takoform v1（takoform.com/v1）と全18種のEdge Forms 1.0.0を実装するオープンソースのエッジクラウドです。OpenTofu・Terraform、CLI Direct Login、HTTP/JSONでデプロイでき、アカウントとUSDウォレットは /account から管理できます。",
     skip: "本文へ移動",
     navPrimary: "セクション移動",
     navFooter: "関連リンク",
     navForms: "対応Form",
-    navStart: "導入",
-    navDeploy: "デプロイ",
-    navAfter: "運用",
-    lead: "Takoformを、\n自分のクラウドへ。",
-    lede: "Takoserverは、自分のLinuxマシンで動かすオープンソースのクラウドです。WorkerとそのSQLite・KV・オブジェクトストレージ・キューを、Takoformの定義からデプロイして運用できます。",
-    install: "導入手順を読む（英語）",
+    navQuickstart: "クイックスタート",
+    navAccount: "アカウント",
+    navPolicy: "料金・ポリシー",
+    navSelfHost: "セルフホスト",
+    navSignIn: "サインイン",
+    lead: "Takoform v1で動かす、\nロックインのないエッジクラウド。",
+    lede: "TakoserverはTakoform v1プロトコル（takoform.com/v1）を実装し、全18種のEdge Forms 1.0.0（Worker・SQLite・KV・オブジェクトストレージ・キュー・Actor・Workflow・Container）を実行するクラウドHostです。OpenTofu・Terraform、CLI Direct Login、または標準のHTTP/JSONからデプロイでき、アカウントとUSDウォレットは同一オリジンの /account で管理できます。",
+    heroSignIn: "サインイン / アカウント",
+    heroQuickstart: "クイックスタート",
     source: "ソースコード",
-    preview: "Takoserver Consoleのリソース一覧（公開用サンプルデータ）",
-    previewAlt:
-      "Takoserver Consoleのリソース一覧。helloというWorkerとその版・配信・公開先が稼働中で、WorkerBundleとSQLiteデータベースも並んでいます（公開用サンプルデータ）",
-    formsTitle: "デプロイできるもの",
+    stripProtocolLabel: "プロトコル",
+    stripDiscoveryLabel: "ディスカバリー",
+    stripFormsLabel: "Edge Forms（18/18）",
+    stripOfferingsLabel: "料金・Offering",
+    stripAccountLabel: "アカウント SSR（ゼロJS）",
+    hereTitle: "ここはTakoserverのHostです",
+    hereBody:
+      "このHostはTakoform v1（takoform.com/v1）に対応しています。/account/signin からサインインして組織作成・USDウォレット入金・APIキー管理・CLI Direct Login承認を行うか、OpenTofu・Terraform・curlを次のアドレスへ向けてください。",
+    hereSignIn: "サインイン（/account/signin）",
+    hereAccount: "アカウント管理（/account）",
+    formsTitle: "対応する全18種のEdge Forms 1.0.0",
     formsBody:
-      "Takoformでは、Worker・データベース・キューといったリソースの種類ごとの定義をFormと呼び、公開元がバージョン付きのURLで公開します。対応するHostであれば、どこでも同じ意味のリソースになります。Takoserverは次のFormを動かせます。",
-    formsNeeds:
-      "成果物は、Bunと設定への短い記述の追加だけで使えます。それ以外には下の手順2のWorker実行環境が必要で、ホスト名で公開するには手順3も必要です。動いているHostには、Form URLごとに対応しているかを問い合わせられます。",
-    takoform: "Takoformについて",
-    takoformSpec: "Host API v2 仕様",
-    artifactsTitle: "成果物",
+      "Takoform v1（takoform.com/v1）では、各リソース種別を edge.forms.takoform.com 上の不変なバージョン付きURL（Form）として定義します。仕様準拠のHostなら同じ定義がそのまま動くため、特定の事業者に縛られません。",
+    formsLaunchNote:
+      "公開時点で全18種のEdge Forms 1.0.0に同時対応しています。稼働中Hostの対応状況とスキーマは GET /.well-known/takoform と GET /takoform/v1/forms から確認できます。",
+    takoform: "Takoform v1 仕様",
+    edgeFormsLink: "Edge Forms 1.0.0 カタログ",
+    discoveryLink: "Hostディスカバリー（/.well-known/takoform）",
+    formsCatalogLink: "稼働中のForm一覧（/takoform/v1/forms）",
+    artifactsTitle: "成果物（3種）",
     artifactsBody:
-      "Workerのコード・静的ファイル・SQLのマイグレーションを、URLとSHA-256で固定して保持します。",
-    workersTitle: "Workerと公開",
+      "Workerコード・静的ファイル・SQLiteマイグレーションを、HTTPS URLとSHA-256で固定して保持します。",
+    workersTitle: "WorkerとHTTPS公開（6種）",
     workersBody:
-      "Workerを作り、版を作り、配信する版を決め、定期実行し、専用のHTTPSホスト名で公開します。",
-    dataTitle: "データ",
-    dataBody: "WorkerがBindingで使うSQLiteデータベース、KV、オブジェクトストレージです。",
-    asyncTitle: "キュー・Actor・Workflow",
-    asyncBody: "少なくとも一度届くキューとその受信、状態を持つActor、永続するWorkflowです。",
-    hostTitle: "自分のHostを動かす",
-    hostStep1:
-      "Linux x86-64のマシンとBunを用意します。導入手順書が説明しているmainから、レビュー済みのコミットを取り出し、ロックファイルで固定された依存関係をインストールします。",
-    hostStep2:
-      "Workerの実行環境を加えます。プレリリース2.0.0-rc.1に添付された固定版のworkerdをSHA256SUMSで確認して置き、Workflow execution guard（同じチェックアウトからGoでビルドする小さなプログラム）を用意します。このworkerdには、Ubuntu 24.04などglibc 2.38以降の環境が必要です。",
-    hostStep3:
-      "HTTPSを用意します。Worker用に、*.apps.example.comのようなワイルドカードのDNS名と証明書を用意します。ワイルドカード証明書はDNSチャレンジで発行するため、DNSプロバイダーのAPIが必要です。443番はHost自身がWorkerの配信に使うので、APIはCaddyなどのフロントエンドの背後に、8443番など別のポートで置きます。",
-    hostStep4:
-      "設定を書いて起動します。常に必要な設定は3つで、Worker実行環境とHTTPSにはそれぞれ追加の設定があります（導入手順書の手順3）。Worker実行環境の設定が一部でも欠けると、Worker関連のFormは提供されません。IDプロバイダーが未設定なら、初回起動時に、一度だけ使える運営者のサインイン用アサーションが表示されます。",
-    hostNote:
-      "Worker実行環境と443番がなくても、Hostは成果物を保持し、API・サインイン・組織・APIキーを提供します。そこまでを手早く試すならDockerを使えます。",
-    releases: "Takoserver 2.0.0-rc.1（プレリリース）",
+      "ModuleWorker、不変な版管理、重み付きデプロイ、HTTPSエンドポイント、独自ドメイン、UTC定期実行に対応します。",
+    dataTitle: "データ（4種）",
+    dataBody:
+      "マイグレーション適用付きのSQLiteデータベース、Edge KV、オブジェクトストレージをWorkerのBindingとして接続します。",
+    asyncTitle: "キュー・Actor・Workflow・Container（5種）",
+    asyncBody:
+      "少なくとも一度届くキューとそのコンシューマー、状態を持つActor、永続するWorkflow、OCIコンテナを実行します。",
+    quickstartTitle: "クイックスタート",
+    quickstartBody:
+      "標準クライアントのOpenTofu / Terraformプロバイダー（registry.terraform.io/tako0614/takoform）、端末向けCLI Direct Login、または /takoform/v1 への標準HTTP/JSONリクエストからすぐに利用できます。",
+    tofuTitle: "OpenTofu / Terraform（推奨クライアント）",
+    tofuBody:
+      "registry.terraform.io/tako0614/takoform を指定し、Hostオリジンを設定します。Takoform v1はPrincipalを単一のテナント境界とするためSpace指定は不要で、全18種のEdge Forms 1.0.0を型付きHCLリソースとして扱えます。",
+    tofuStep1:
+      "/account/signin でサインインして組織を作成し、/account から共有USD組織ウォレットへ入金します（無料・付属のOfferingがある場合はそのまま利用できます）。",
+    tofuStep2:
+      "CLI Direct Login（POST /takoform/v1/login）または組織APIキーでBearerトークンを取得し、環境変数 TAKOFORM_TOKEN に設定します。",
+    tofuStep3:
+      "tofu init と tofu apply（または terraform init / terraform apply）を実行して計画・適用・状態管理を行います。",
+    tofuCmdLabel: "初期化と適用：",
+    providerLink: "OpenTofu / Terraform レジストリ",
+    cliHttpTitle: "CLI Direct Login と HTTP/JSON 直接呼び出し",
+    cliLoginLabel:
+      "OAuthクライアント登録なしで POST /takoform/v1/login から端末ログインを開始し、ブラウザーで /takoform/v1/login/approve を承認したあとポーリングしてトークンを取得します。",
+    httpCreateLabel:
+      "標準JSONとプレーンASCIIの Idempotency-Key ヘッダーだけで、Edge Forms 1.0.0 のリソースを作成できます。",
+    httpUpdateLabel:
+      "変更可能なリソースの更新には Expected-Generation を指定します（実質変更がない場合は 204 No Content を返し課金しません）。",
+    accountTitle: "アカウント・ウォレット・課金",
+    accountIntro:
+      "Takoserverは別オリジンのConsole SPAを廃止しました。サインイン・組織管理・USDウォレット入金・CLIセッション承認はすべて、同一オリジンのゼロJavaScript SSR画面（/account/signin・/account）で完結します。",
+    accountSurfaceTitle: "同一オリジン SSR アカウント（/account）",
+    accountSurfaceBody:
+      "/account/signin は厳格なCSPとゼロJavaScriptで動作し、Takos ID・Google・運営者アサーションでサインインできます。/account では組織の作成と切替、既存組織APIキーの失効、稼働中のTakoform v1 CLI Direct Loginセッションの確認・個別失効・一括失効を行えます。",
+    accountSignInAction: "/account/signin でサインイン",
+    accountOpenAction: "/account を開く",
+    billingSurfaceTitle: "USD組織ウォレットとStripe決済",
+    billingSurfaceBody:
+      "TakoserverはTakoform v1 Settlement Profileを有効化しています。/account からStripe Checkoutで組織の共有USDウォレットへ入金し、Stripe Billing Portalで支払い方法や請求情報を管理できます。Standing Allowanceは厳密な10進金額（DecimalAmount）で計量し、操作失敗時のホールドは0ドルで自動解放されます。",
+    offeringsAction: "公開Offering一覧（/takoform/v1/offerings）",
+    policyTitle: "料金・規約・透明性",
+    policyIntro:
+      "単価・税区分・返金方針・終了時のデータ保護などすべての商用条件を事前公開し、Takoform v1のDiscoveryおよびOfferingsから機械可読に検証できます。",
+    pricingTitle: "料金とOfferings",
+    pricingBody:
+      "最新の単価、billingPrecision、無料・付属枠、利用可能な決済手段（org-wallet・stripe-checkout）は、GET /takoform/v1/offerings および不変リビジョン GET /takoform/v1/offerings/{id}/revisions/{revision} で公開されます。",
+    pricingLink: "GET /takoform/v1/offerings を確認",
+    billingPolicyTitle: "課金・税区分・返金ポリシー",
+    billingPolicyBody:
+      "各Offeringは入金前に taxMode（exclusive または inclusive）を明示し、各決済手段は refundPolicy（full / minus_rail_fee / credit_only / none）を事前開示します。当月の利用額と領収書は GET /takoform/v1/billing/summary と /account で確認できます。終了保護（Exit protection）：Allowanceが終了または残高不足になっても即削除せず、可視な exitDeadline 猶予期間中に課金切替・データエクスポート・無料DELETEを行えます。",
+    billingPolicyLink: "ウォレット・Stripe Portal管理（/account）",
+    termsTitle: "利用規約",
+    termsBody:
+      "有効な利用規約URL（termsUrl）は、決済制限や終了猶予期間とともに GET /.well-known/takoform で公開されます。TakoserverのHostソフトウェア本体はAGPL-3.0-or-laterのオープンソースです。",
+    termsDiscoveryLink: "/.well-known/takoform で termsUrl を確認",
+    licenseLink: "AGPL-3.0-or-later ライセンス",
+    privacyTitle: "プライバシーと資格情報の境界",
+    privacyBody:
+      "アカウント管理に保持するのは最小限の本人属性（プロバイダーsubject・メール・表示名・組織所有関係）のみです。/account および /account/signin にサードパーティの計測スクリプトは一切ありません。Takoserverは運用者が環境を所有するモデル（非BYOC）であり、利用者のクラウド資格情報を受け取らず、一時的な privateInputs は保存時に暗号化封緘されます。",
+    securityPolicyLink: "セキュリティポリシー（英語）",
+    selfHostTitle: "自分のLinuxマシンでセルフホスト",
+    selfHostIntro:
+      "自前のサーバーで動かしたい場合も、同じオープンソースのTakoserver HostをLinux x86-64（Ubuntu 24.04などglibc 2.38以降・Bun・固定版workerd・Go）で構築でき、Dockerでのローカル試用にも対応します。",
+    selfHostStep1:
+      "リポジトリをクローンし、レビュー済みのmainコミットをチェックアウトしてBunでロック済み依存関係をインストールします。",
+    selfHostStep2:
+      "TAKOSERVER_PUBLIC_ORIGIN・TAKOSERVER_TAKOFORM_V1_CONFIG・TAKOSERVER_TAKOFORM_V1_CURSOR_KEY を設定して src/entry-bun.ts を起動します（完全なWorker実行には v2.0.0-rc.1 の固定版workerdとGo製Workflowガードを追加します）。",
+    selfHostStep3:
+      "準備状態は GET /_takoserver/health/ready で監視し、コールドスナップショットでバックアップ、別チェックアウトへの切替で更新・ロールバックできます。",
+    selfHostNote:
+      "セルフホスト運用者は自身のマシン・ドメイン・ID設定を完全に所有でき、外部の管理基盤やホスティングアカウントは不要です。",
+    install: "セルフホスト導入手順（英語）",
     overview: "日本語ガイド（README.ja.md）",
     prerequisites: "前提条件（英語）",
     docker: "Dockerで試す（英語）",
     security: "セルフホストのセキュリティ（英語）",
-    deployTitle: "Workerを1つデプロイする",
-    deployBody:
-      "5つのリソースを、この順にcurlとHost API v2で作成します。作成はOperationとして受け付けられ、成功するまで状態を確認します。$V2・$F・$ORG・$KEYは導入手順書の手順5で用意します。手順書では、小さなcreate関数でこの流れ全体を実行します。Host API v2に対応したTakoformのクライアントはまだリリースされていないため、現在はこのようなリクエストかコンソールでデプロイします。",
-    endpointBaseLabel: "Host API v2のエンドポイントとForm URLのプレフィックス：",
-    createLabel:
-      "作成は1回のPOSTです。24時間以内に同じidempotency-keyで送り直すと、2つ目のWorkerは作らず同じOperationを返します。",
-    workerStep: "Workerそのものです。版・配信・公開先はこれを参照します。",
-    bundleStep:
-      "worker.jsを、それを列挙したmanifestのURLとSHA-256で指定します。manifestとファイルを公開HTTPSに置けばHostが取得します。scripts/selfhost-artifact.tsでHostに保持させることもでき、このコマンドが両方の値を出力します。",
-    versionStep: "そのWorkerBundleとfetchハンドラーを組み合わせた版です。",
-    deploymentStep: "どの版を配信するかを決めます。ここでは1つの版を重み10000で配信します。",
-    endpointStep: "WorkerをHTTPSのホスト名で公開します。",
-    resultLabel: "公開したら、Endpointの作成で返ったUIDを$ENDPOINTに入れてリクエストします。",
-    deployMore: "手順書（英語）の手順6〜9",
-    afterTitle: "デプロイしたあと",
-    consoleTitle: "コンソールを使う",
-    consoleBody:
-      "コンソールでも、同じリソースをブラウザーから作成できます。Formを選ぶとこのHostが受け付ける最小の設定が入り、設定が参照するリソースは名前で選べます。「作成する」を押すまで、何も送信されません。各Workerの公開先と稼働中かどうかも表示されます。コンソールはこのリポジトリからビルドする静的アプリで、APIと並ぶ別のオリジンで配信します。",
-    consoleSetup: "コンソールを用意する（英語の導入手順書の手順5）",
-    consoleHost: "このHostのコンソールを開く",
-    hereTitle: "ここはTakoserverのHostです",
-    hereBody:
-      "このHostに組織を持つ人は、そのWorkerとデータを、コンソールか次のアドレスのHost API v2で管理します。",
-    hereNoConsole: "このHostにはまだコンソールがありません。",
-    shipTitle: "新しい版を出す",
-    shipBody:
-      "動いているコードは書き換えられません。新しいコードと版を作り、Deploymentをその版に切り替えます。Endpointの公開先はそのままです。コンソールでは、新しい版が稼働中になったら、そのページで「この版を配信する」を押すとこの更新が用意され、「更新する」を押すと送信されます。元に戻すときは、前の版を同じ方法で配信します。",
-    shipBundle:
-      "新しいworker.jsを、そのmanifestのURLとSHA-256で指定します。別のマシンの公開HTTPSに置けば再起動は不要です。Hostに保持させる場合は再起動が必要で、その間はすべてのWorkerが止まります。",
-    shipVersion: "新しいWorkerBundleとfetchハンドラーを組み合わせた版です。",
-    shipDeploy:
-      "hello-version-v2を重み10000で配信するよう更新します。更新は読み取った世代を指定するので、その間に入った別の変更を上書きしません。",
-    shipMore: "手順書（英語）の手順10",
-    step6: "手順書（英語）の手順6",
-    step8: "手順書（英語）の手順8",
-    sqliteStep: "SQLite：手順書（英語）の手順11",
-    dataStep: "KV・バケット：手順書（英語）の手順12",
-    queueStep: "キュー：手順書（英語）の手順12",
-    keepTitle: "動かし続ける",
-    keepBody:
-      "準備状態は、Host自身のポートで GET /_takoserver/health/ready を定期的に確認します。503か応答がなければサービスを提供できず、degraded: true ならサービスは続いていますが、準備できていないWorker、長く待っている作業、失敗が続くバックグラウンド処理など、対応が必要なものがあります。バックアップするには、Hostを停止して、データルート全体と /etc/takoserver（カーソルキーと、保持させたコードを許可する設定があります）をコピーします。更新するには、レビュー済みの新しいコミットを今のチェックアウトの横に用意して切り替えます。前のチェックアウトとバックアップは残しておきます。",
+    releases: "固定版 workerd（v2.0.0-rc.1）",
     monitoring: "監視（英語）",
     backup: "コールドスナップショット（英語）",
-    update: "更新（英語）",
-    reference: "Host API v2 リファレンス（英語）",
+    update: "更新とロールバック（英語）",
     ecosystemTitle: "Takoform・Takosumiとの関係",
     ecosystemIntro:
       "Takoserverはホスト運用者が所有する環境で動き、他製品なしでも単独で利用できます。",
-    ecoTakoformTitle: "Takoform",
+    ecoTakoformTitle: "Takoform v1 と Edge Forms 1.0.0",
     ecoTakoformBody:
-      "ポータブルなFormとHost API v2の仕様を定義します。Takoserverはこの仕様を実装しており、定義を特定の事業者に縛りません。",
+      "ポータブルなTakoform v1 Core・Direct Login・Settlement Profileと全18種のEdge Forms 1.0.0を定義します。Takoserverはこの仕様を実装しており、定義を特定の事業者に縛りません。",
     ecoHostTitle: "運用者が所有する環境（BYOCではありません）",
     ecoHostBody:
-      "Linuxマシンと実行環境を用意するのはホスト運用者です。組織はAPIキーやコンソールでリソースを管理し、利用者のクラウドアカウント資格情報は受け取りません。",
+      "計算資源と実行環境を用意するのはホスト運用者です。組織はOpenTofu・Terraformや /takoform/v1 でリソースを管理し /account で課金を管理するため、利用者のクラウドアカウント資格情報は受け取りません。",
     ecoTakosumiTitle: "Takosumi（別の任意製品）",
     ecoTakosumiBody:
       "アプリ導入や自身のクラウドアカウント連携（BYOC）を扱う別のOpenTofu管理基盤です。Takoserverの構築・利用にTakosumiは不要です。",
     takosumi: "Takosumiについて",
     openapi: "OpenAPI仕様",
-    discovery: "Takoform Hostディスカバリー",
+    discovery: "Takoform v1 ディスカバリー",
+    formsLink: "Form一覧",
+    offeringsLink: "料金・Offerings",
+    accountLink: "アカウント",
+    signInLink: "サインイン",
+    policyLink: "料金・ポリシー",
     product: "製品ディスカバリー",
   },
 } as const;
 
-/** The Forms a Bun self-host can compose, and what each group needs (docs/takoform-v2.md). */
+/** All 18 Edge Forms 1.0.0 supported at launch, grouped by capability. */
 const FORM_GROUPS = [
   {
     title: "artifactsTitle",
     body: "artifactsBody",
-    forms: ["WorkerBundle 0.2.0", "StaticAssetBundle 0.2.0", "SQLiteMigrationSet 0.4.0"],
-    steps: [[DEPLOY_STEPS, "step6"]],
+    forms: ["WorkerBundle 1.0.0", "StaticAssetBundle 1.0.0", "SQLiteMigrationSet 1.0.0"],
   },
   {
     title: "workersTitle",
     body: "workersBody",
     forms: [
-      "ModuleWorker 0.3.0",
-      "WorkerVersion 0.5.0",
-      "WorkerDeployment 0.4.0",
-      "WorkerCronTrigger 0.3.0",
-      "WorkerEndpoint 0.3.0",
+      "ModuleWorker 1.0.0",
+      "WorkerVersion 1.0.0",
+      "WorkerDeployment 1.0.0",
+      "WorkerEndpoint 1.0.0",
+      "WorkerCustomDomain 1.0.0",
+      "WorkerCronTrigger 1.0.0",
     ],
-    steps: [[WORKER_STEPS, "step8"]],
   },
   {
     title: "dataTitle",
     body: "dataBody",
     forms: [
-      "SQLiteDatabase 0.2.0",
-      "SQLiteMigrationApplication 0.4.0",
-      "EdgeKVNamespace 0.2.0",
-      "ObjectBucket 0.2.0",
-    ],
-    steps: [
-      [SQLITE_STEPS, "sqliteStep"],
-      [DATA_STEPS, "dataStep"],
+      "SQLiteDatabase 1.0.0",
+      "SQLiteMigrationApplication 1.0.0",
+      "EdgeKVNamespace 1.0.0",
+      "ObjectBucket 1.0.0",
     ],
   },
   {
     title: "asyncTitle",
     body: "asyncBody",
     forms: [
-      "AtLeastOnceQueue 0.2.0",
-      "QueueConsumer 0.3.0",
-      "ActorNamespace 0.3.0",
-      "DurableWorkflow 0.3.0",
+      "AtLeastOnceQueue 1.0.0",
+      "QueueConsumer 1.0.0",
+      "ActorNamespace 1.0.0",
+      "DurableWorkflow 1.0.0",
+      "Container 1.0.0",
     ],
-    steps: [[DATA_STEPS, "queueStep"]],
   },
 ] as const;
 
-/** The Worker chain of the install guide, in the order it is created. */
-const DEPLOY_CHAIN = [
-  ["ModuleWorker 0.3.0", "hello", "workerStep"],
-  ["WorkerBundle 0.2.0", "hello-bundle-v1", "bundleStep"],
-  ["WorkerVersion 0.5.0", "hello-version-v1", "versionStep"],
-  ["WorkerDeployment 0.4.0", "hello-deployment", "deploymentStep"],
-  ["WorkerEndpoint 0.3.0", "hello-endpoint", "endpointStep"],
-] as const;
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/gu, (character) => {
+    switch (character) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      default:
+        return "&#39;";
+    }
+  });
+}
+
+function normalizeV1BasePath(value: string | undefined): string {
+  if (!value || value === "/") return "/takoform/v1";
+  const trimmed = value.endsWith("/") ? value.slice(0, -1) : value;
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
 
 /** The product mark — the pixel tako, drawn once so the page can place it
  *  at any scale without duplicating 46 rects. */
@@ -343,9 +422,9 @@ const FAVICON_HREF = `data:image/svg+xml,${encodeURIComponent(
 )}`;
 
 /*
- * The product site's neutral surfaces: white and a near-black dark scheme
- * that follows the device, with the Console's restrained red as the only
- * accent. Content sits in a 1160px column; the real Console is the image.
+ * Neutral light/dark surfaces with Takoserver's restrained red as the sole
+ * accent. Content sits in a 1160px column with zero external scripts or
+ * third-party assets.
  */
 const pageStyles = `
 :root {
@@ -381,12 +460,12 @@ a { color: inherit; }
 .top-link { display: inline-flex; align-items: center; min-height: 44px; font-size: 13px; color: var(--ink-2); text-decoration: none; white-space: nowrap; }
 .top-link:hover { color: var(--ink-1); }
 
-.hero { padding: 72px 0 48px; text-align: center; }
+.hero { padding: 72px 0 40px; text-align: center; }
 .hero-title { display: flex; align-items: center; justify-content: center; gap: 20px; }
 .hero-title svg { width: 56px; height: 56px; }
 h1 { margin: 0; font-family: var(--display); font-size: clamp(42px, 5.5vw, 68px); font-weight: 500; line-height: 1.15; letter-spacing: -0.055em; overflow-wrap: anywhere; min-width: 0; }
 .lead { margin: 24px auto 0; font-size: clamp(20px, 2.2vw, 26px); font-weight: 500; line-height: 1.55; color: var(--ink-1); white-space: pre-line; text-wrap: balance; word-break: auto-phrase; }
-.lede { margin: 18px auto 0; max-width: 40em; color: var(--ink-2); font-size: 15px; line-height: 1.9; }
+.lede { margin: 18px auto 0; max-width: 44em; color: var(--ink-2); font-size: 15px; line-height: 1.9; }
 .actions { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 32px; flex-wrap: wrap; }
 .pill { display: inline-flex; align-items: center; justify-content: center; gap: 12px; min-height: 48px; padding: 12px 24px; border-radius: 999px; font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: opacity 120ms ease-out, border-color 120ms ease-out; }
 .pill.external::after { content: "\\2197"; }
@@ -395,44 +474,42 @@ h1 { margin: 0; font-family: var(--display); font-size: clamp(42px, 5.5vw, 68px)
 .pill:active { opacity: 0.72; }
 @media (hover: hover) { .pill.primary:hover { opacity: 0.86; } .pill.secondary:hover { border-color: var(--ink-3); } }
 
-.here { margin: 40px auto 0; max-width: 760px; padding: 28px 32px; text-align: left; background: var(--surface-2); border: 1px solid var(--line-1); border-radius: 18px; }
+.here { margin: 40px auto 0; max-width: 780px; padding: 28px 32px; text-align: left; background: var(--surface-2); border: 1px solid var(--line-1); border-radius: 18px; }
 .here h2 { font-size: clamp(22px, 2.4vw, 28px); }
 .here p { margin: 12px 0 0; color: var(--ink-2); font-size: 15px; }
 .here .address { overflow-wrap: break-word; color: var(--ink-1); }
 .here .actions { margin-top: 20px; }
 
-.preview { margin: 64px 0 0; }
-.frame { padding: 12px; background: var(--surface-2); border: 1px solid var(--line-1); border-radius: 22px; box-shadow: 0 24px 64px -40px var(--shadow); }
-.frame picture { display: block; overflow: hidden; border: 1px solid var(--line-1); border-radius: 12px; }
-.frame img { display: block; width: 100%; height: auto; }
-.preview figcaption { margin-top: 16px; color: var(--ink-3); font-size: 12px; text-align: center; word-break: auto-phrase; }
+.protocol-strip { margin: 48px auto 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; text-align: left; }
+.protocol-card { padding: 16px 18px; background: var(--surface-2); border: 1px solid var(--line-1); border-radius: 14px; min-width: 0; }
+.protocol-card span { display: block; font-size: 12px; color: var(--ink-3); }
+.protocol-card code, .protocol-card a { display: inline-block; margin-top: 6px; font: 500 13px/1.5 var(--mono); overflow-wrap: anywhere; text-decoration: none; }
+.protocol-card a:hover { text-decoration: underline; text-underline-offset: 4px; }
 
-section.block { padding: 96px 0 0; scroll-margin-top: 24px; }
+section.block { padding: 88px 0 0; scroll-margin-top: 24px; }
 h2 { margin: 0; font-family: var(--display); font-size: clamp(28px, 3.2vw, 40px); font-weight: 500; line-height: 1.3; letter-spacing: -0.045em; text-wrap: balance; word-break: auto-phrase; }
-.intro { margin: 16px 0 0; max-width: 44em; color: var(--ink-2); font-size: 15px; }
+.intro { margin: 16px 0 0; max-width: 46em; color: var(--ink-2); font-size: 15px; }
 h3 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.02em; }
 
 .forms { margin: 40px 0 0; padding: 0; border-top: 1px solid var(--line-1); }
 .forms > div { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.6fr); gap: 16px 48px; padding: 28px 0; border-bottom: 1px solid var(--line-1); }
 .forms dt { margin: 0; }
 .forms dt p { margin: 8px 0 0; color: var(--ink-2); font-size: 14px; max-width: 28em; }
-.forms dt .more { margin-top: 12px; }
 .forms dd { margin: 0; display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
 .forms code { max-width: 100%; padding: 4px 10px; border: 1px solid var(--line-1); border-radius: 999px; background: var(--surface-2); font: 13px/1.6 var(--mono); white-space: nowrap; overflow-wrap: anywhere; }
 
 .deploy { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 48px; margin-top: 40px; align-items: start; }
-.chain { margin: 0; padding: 0; list-style: none; counter-reset: step; }
-.chain li { counter-increment: step; display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 0 12px; padding: 16px 0; border-top: 1px solid var(--line-1); }
+.deploy > div { min-width: 0; padding-top: 24px; border-top: 1px solid var(--line-1); }
+.deploy p { margin: 12px 0 0; color: var(--ink-2); font-size: 14px; }
+.chain { margin: 16px 0 0; padding: 0; list-style: none; counter-reset: step; }
+.chain li { counter-increment: step; display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 0 12px; padding: 14px 0; border-top: 1px solid var(--line-1); }
 .chain li:last-child { border-bottom: 1px solid var(--line-1); }
 .chain li::before { content: counter(step); grid-row: 1 / span 2; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 999px; background: var(--surface-3); color: var(--ink-2); font: 500 13px/1 var(--mono); }
-.chain strong { font: 600 14px/1.6 var(--mono); letter-spacing: 0; }
-.chain strong span { color: var(--ink-3); font-weight: 400; white-space: nowrap; }
-.chain p { margin: 2px 0 0; color: var(--ink-2); font-size: 14px; }
-.code { display: grid; gap: 16px; min-width: 0; }
+.chain p { margin: 0; color: var(--ink-2); font-size: 14px; }
+.code { display: grid; gap: 16px; min-width: 0; margin-top: 16px; }
 .code p { margin: 0; color: var(--ink-2); font-size: 14px; }
 pre { margin: 0; padding: 16px 20px; border: 1px solid var(--line-1); border-radius: 14px; background: var(--surface-2); color: var(--ink-1); font: 13px/1.7 var(--mono); letter-spacing: 0; overflow-x: auto; }
 pre .file { display: block; margin-bottom: 8px; color: var(--ink-3); }
-pre .out { color: var(--accent); }
 .more { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 24px 0 0; }
 .more a { display: inline-flex; align-items: center; min-height: 36px; font-size: 14px; font-weight: 500; line-height: 1.5; text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 4px; white-space: normal; }
 .more a:hover { text-decoration-color: var(--ink-1); }
@@ -454,21 +531,22 @@ pre .out { color: var(--accent); }
 .after { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 48px; margin-top: 40px; }
 .after > div { min-width: 0; padding-top: 24px; border-top: 1px solid var(--line-1); }
 .after p { margin: 12px 0 0; color: var(--ink-2); font-size: 15px; }
-.after .chips code { font-size: 12px; border-radius: 8px; }
-.after pre { margin-top: 16px; }
-.after .chain { margin-top: 16px; }
-.after .chain p { margin: 2px 0 0; font-size: 14px; }
 .actions.start { justify-content: flex-start; }
 .after .actions { margin-top: 20px; }
-.after .keep { margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--line-1); }
+
+.policy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px 48px; margin-top: 40px; }
+.policy > article { min-width: 0; padding-top: 24px; border-top: 1px solid var(--line-1); scroll-margin-top: 24px; }
+.policy p { margin: 10px 0 0; color: var(--ink-2); font-size: 14px; }
+.policy .more { margin-top: 14px; }
+
 .fit { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; margin-top: 32px; }
 .fit > div { min-width: 0; padding-top: 20px; border-top: 1px solid var(--line-1); }
 .fit p { margin: 10px 0 0; color: var(--ink-2); font-size: 14px; }
 .fit .more { margin-top: 14px; }
 
-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-top: 120px; padding: 24px 0 32px; border-top: 1px solid var(--line-1); color: var(--ink-3); font-size: 13px; }
+footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-top: 112px; padding: 24px 0 32px; border-top: 1px solid var(--line-1); color: var(--ink-3); font-size: 13px; }
 .footer-brand { color: var(--ink-1); font-weight: 550; }
-.footer-links { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.footer-links { display: flex; flex-wrap: wrap; gap: 4px 20px; }
 .footer-links a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; white-space: nowrap; }
 .footer-links a:hover { color: var(--ink-1); }
 
@@ -479,10 +557,8 @@ footer { display: flex; align-items: center; justify-content: space-between; fle
 .error p { margin: 12px 0 0; color: var(--ink-2); }
 .error .pill { margin-top: 28px; }
 
-@media (min-width: 761px) and (max-width: 1100px) { .preview .frame { max-width: 848px; margin-inline: auto; } }
-/* Below desktop width the code beside each list would scroll sideways, so the columns stack. */
 @media (max-width: 1216px) { .deploy, .host, .after { grid-template-columns: minmax(0, 1fr); gap: 24px; } }
-@media (max-width: 960px) { .fit { grid-template-columns: minmax(0, 1fr); gap: 24px; } }
+@media (max-width: 960px) { .protocol-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fit, .policy { grid-template-columns: minmax(0, 1fr); gap: 24px; } }
 @media (max-width: 760px) {
   .shell { width: calc(100% - 32px); }
   .top { min-height: 72px; gap: 4px 16px; }
@@ -496,13 +572,9 @@ footer { display: flex; align-items: center; justify-content: space-between; fle
   .lead { font-size: 19px; margin-top: 20px; }
   .actions { margin-top: 28px; gap: 8px; }
   .pill { min-height: 44px; max-width: 100%; padding: 10px 18px; font-size: 13px; white-space: normal; text-align: center; }
-  .preview { margin-top: 40px; }
-  .frame { padding: 6px; border-radius: 16px; }
-  .frame picture { border-radius: 10px; }
-  /* The 390px phone capture plus padding and two 1px borders: never enlarged. */
-  .preview .frame { max-width: 406px; margin-inline: auto; }
+  .protocol-strip { grid-template-columns: minmax(0, 1fr); margin-top: 32px; }
   section.block { padding-top: 64px; }
-  .forms > div, .deploy, .after, .host { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+  .forms > div, .deploy, .after, .host, .policy { grid-template-columns: minmax(0, 1fr); gap: 24px; }
   .more a { min-height: 44px; }
   .steps > li > pre, .steps > li > .chips { grid-column: 1 / -1; }
   footer { margin-top: 80px; }
@@ -514,88 +586,56 @@ footer { display: flex; align-items: center; justify-content: space-between; fle
 export function landingHtml(options: LandingOptions): string {
   const locale = options.locale ?? "en";
   const copy = landingMessages[locale];
-  const base = options.apiOrigin ?? options.hostOrigin ?? "";
+  const siteAssets = options.siteAssets ?? options.apiOrigin !== null;
+  const v1BasePath = normalizeV1BasePath(options.v1BasePath);
+  const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
+  const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
+  const safeV1BasePath = escapeHtml(v1BasePath);
+
+  const base = safeApiOrigin ?? safeHostOrigin ?? "";
+  // Direct same-origin links on a Host root, or prefixed with apiOrigin on the static apex site.
+  const accountBase = safeApiOrigin ?? "";
+  const accountHref = `${accountBase}/account`;
+  const signInHref = `${accountBase}/account/signin`;
+
   // A Host's own root is that Host's page: a shared link names the Host, and
   // search leaves it out rather than list a copy of takoserver.com's page.
-  const pageUrl = options.hostOrigin
-    ? `${options.hostOrigin}/`
+  const pageUrl = safeHostOrigin
+    ? `${safeHostOrigin}/`
     : `https://takoserver.com/${locale === "ja" ? "ja/" : ""}`;
-  // A Host names its own public origin; without one, the page fills in the
-  // origin it was read from.
-  const hostAddress = options.hostOrigin ?? "<span data-origin>$HOST</span>";
-  // The public site ships its font and the Console screenshots as files; the
-  // API answering its own root stays a single self-contained response.
-  const siteAssets = options.apiOrigin !== null;
-  // Commands target the reader's own Host. On the public site that is $HOST;
-  // the API's own root fills in the origin it was read from.
-  // On the public site the request uses the guide's $V2; a Host's own root
-  // page fills in the origin it was read from.
-  const deployV2Base = siteAssets
-    ? "$HOST/apis/forms.takoform.com/v2"
-    : `${hostAddress}/apis/forms.takoform.com/v2`;
-  const shipTarget = siteAssets
-    ? "$V2/resources"
-    : `${hostAddress}/apis/forms.takoform.com/v2/resources`;
+
+  // Code snippets name the concrete origin when known, or fill location.origin on a bare Host root.
+  const hostAddress = safeHostOrigin ?? "<span data-origin>$HOST</span>";
+  const endpointOrigin = siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : hostAddress;
+  const v1Root = `${endpointOrigin}${safeV1BasePath}`;
+
   const brandHref = siteAssets && locale === "ja" ? "/ja/" : "/";
   const overviewHref = locale === "ja" ? README_JA : README_EN;
   const text = (key: keyof typeof copy, tag = "span", attributes = "") =>
     `<${tag}${attributes} data-i18n="${key}">${copy[key]}</${tag}>`;
-  const screen = (shape: "desktop" | "tablet" | "mobile", theme: "light" | "dark") =>
-    `/screens/console-${shape}-${theme}-{lang}.webp`;
-  const localized = (template: string) => template.replace("{lang}", locale);
-  const preview = siteAssets
-    ? `<figure class="preview">
-<div class="frame"><picture>
-<source media="(max-width: 760px) and (prefers-color-scheme: dark)" srcset="${localized(screen("mobile", "dark"))}" data-locale-srcset="${screen("mobile", "dark")}" width="780" height="1560">
-<source media="(max-width: 760px)" srcset="${localized(screen("mobile", "light"))}" data-locale-srcset="${screen("mobile", "light")}" width="780" height="1560">
-<source media="(max-width: 1100px) and (prefers-color-scheme: dark)" srcset="${localized(screen("tablet", "dark"))}" data-locale-srcset="${screen("tablet", "dark")}" width="1640" height="1480">
-<source media="(max-width: 1100px)" srcset="${localized(screen("tablet", "light"))}" data-locale-srcset="${screen("tablet", "light")}" width="1640" height="1480">
-<source media="(prefers-color-scheme: dark)" srcset="${localized(screen("desktop", "dark"))}" data-locale-srcset="${screen("desktop", "dark")}" width="2400" height="1500">
-<img src="${localized(screen("desktop", "light"))}" data-locale-src="${screen("desktop", "light")}" width="2400" height="1500" alt="${copy.previewAlt}" data-i18n-alt="previewAlt" fetchpriority="high">
-</picture></div>
-<figcaption data-i18n="preview">${copy.preview}</figcaption>
-</figure>`
-    : "";
+
   const formGroups = FORM_GROUPS.map(
     (group) =>
-      `<div><dt>${text(group.title, "h3")}${text(group.body, "p")}<p class="more">${group.steps
-        .map(([href, key]) => `<a href="${href}" data-i18n="${key}">${copy[key]}</a>`)
-        .join("")}</p></dt><dd>${group.forms
+      `<div><dt>${text(group.title, "h3")}${text(group.body, "p")}</dt><dd>${group.forms
         .map((form) => `<code>${form}</code>`)
         .join("")}</dd></div>`,
   ).join("\n");
-  const chain = DEPLOY_CHAIN.map(
-    ([kind, name, step]) =>
-      `<li><strong>${kind} <span>${name}</span></strong>${text(step, "p")}</li>`,
-  ).join("\n");
-  // The API's own root links its own console. The public site's console is
-  // takoserver.com's Host, so it is named as that, never as the reader's.
-  // Only a Host's own root links its console; the public site describes the
-  // reader's own Host, never takoserver.com's.
-  // A Host's own root first says where the reader is and how to manage it;
-  // the public site has no such place to point at.
+
   const here = siteAssets
     ? ""
     : `<section class="here" aria-labelledby="here-title">
 ${text("hereTitle", "h2", ' id="here-title"')}
 ${text("hereBody", "p")}
-<p class="address"><code>${hostAddress}/<wbr>apis/<wbr>forms.takoform.com/<wbr>v2</code></p>
-${
-  options.consoleOrigin
-    ? `<div class="actions start"><a class="pill primary external" href="${options.consoleOrigin}" data-i18n="consoleHost">${copy.consoleHost}</a></div>`
-    : `${text("hereNoConsole", "p")}<p class="more"><a href="${CONSOLE_SETUP}" data-i18n="consoleSetup">${copy.consoleSetup}</a></p>`
-}
-<p class="more"><a href="${base}/.well-known/takoform/v2" data-i18n="discovery">${copy.discovery}</a><a href="${base}/openapi.json" data-i18n="openapi">${copy.openapi}</a></p>
+<p class="address"><code>${hostAddress}${safeV1BasePath}</code></p>
+<div class="actions start"><a class="pill primary" href="${signInHref}" data-i18n="hereSignIn">${copy.hereSignIn}</a><a class="pill secondary" href="${accountHref}" data-i18n="hereAccount">${copy.hereAccount}</a></div>
+<p class="more"><a href="${base}/.well-known/takoform" data-i18n="discovery">${copy.discovery}</a><a href="${base}${safeV1BasePath}/forms" data-i18n="formsLink">${copy.formsLink}</a><a href="${base}${safeV1BasePath}/offerings" data-i18n="offeringsLink">${copy.offeringsLink}</a><a href="${base}/openapi.json" data-i18n="openapi">${copy.openapi}</a></p>
 </section>`;
-  const consoleAction =
-    options.consoleOrigin && !siteAssets
-      ? `<div class="actions start"><a class="pill secondary external" href="${options.consoleOrigin}" data-i18n="consoleHost">${copy.consoleHost}</a></div>`
-      : "";
+
   const locales = `<link rel="alternate" hreflang="en" href="https://takoserver.com/en/">
 <link rel="alternate" hreflang="ja" href="https://takoserver.com/ja/">
 <link rel="alternate" hreflang="x-default" href="https://takoserver.com/">`;
-  // At the public root a Japanese browser goes to /ja/ before anything loads,
-  // so the page and its screenshot are fetched once, in the right language.
+
+  // At the public root a Japanese browser goes to /ja/ before the body renders.
   const rootLanguage = siteAssets
     ? `<script>if(location.pathname==="/"&&(navigator.languages??[navigator.language]).map(l=>String(l).toLowerCase().split("-")[0]).find(l=>l==="ja"||l==="en")==="ja")location.replace("/ja/")</script>`
     : "";
@@ -637,9 +677,11 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 <a class="brand" href="${brandHref}" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
 <nav class="top-nav" aria-label="${copy.navPrimary}" data-i18n-aria-label="navPrimary">
 <a class="top-link" href="#forms" data-i18n="navForms">${copy.navForms}</a>
-<a class="top-link" href="#start" data-i18n="navStart">${copy.navStart}</a>
-<a class="top-link" href="#deploy" data-i18n="navDeploy">${copy.navDeploy}</a>
-<a class="top-link" href="#after" data-i18n="navAfter">${copy.navAfter}</a>
+<a class="top-link" href="#quickstart" data-i18n="navQuickstart">${copy.navQuickstart}</a>
+<a class="top-link" href="#account" data-i18n="navAccount">${copy.navAccount}</a>
+<a class="top-link" href="#policy" data-i18n="navPolicy">${copy.navPolicy}</a>
+<a class="top-link" href="#self-host" data-i18n="navSelfHost">${copy.navSelfHost}</a>
+<a class="top-link" href="${signInHref}" data-i18n="navSignIn">${copy.navSignIn}</a>
 <a class="top-link" href="${REPOSITORY}">GitHub</a>
 </nav>
 </header>
@@ -649,96 +691,157 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 ${here}
 ${text("lead", "p", ' class="lead"')}
 ${text("lede", "p", ' class="lede"')}
-<div class="actions"><a class="pill primary external" href="${INSTALL_GUIDE}" data-i18n="install">${copy.install}</a><a class="pill secondary external" href="${REPOSITORY}" data-i18n="source">${copy.source}</a></div>
-${preview}
+<div class="actions"><a class="pill primary" href="${signInHref}" data-i18n="heroSignIn">${copy.heroSignIn}</a><a class="pill secondary" href="#quickstart" data-i18n="heroQuickstart">${copy.heroQuickstart}</a><a class="pill secondary external" href="${REPOSITORY}" data-i18n="source">${copy.source}</a></div>
+<div class="protocol-strip">
+<div class="protocol-card">${text("stripProtocolLabel")}<code>takoform.com/v1</code></div>
+<div class="protocol-card">${text("stripDiscoveryLabel")}<a href="${base}/.well-known/takoform">GET /.well-known/takoform</a></div>
+<div class="protocol-card">${text("stripFormsLabel")}<a href="${base}${safeV1BasePath}/forms">GET ${safeV1BasePath}/forms</a></div>
+<div class="protocol-card">${text("stripOfferingsLabel")}<a href="${base}${safeV1BasePath}/offerings">GET ${safeV1BasePath}/offerings</a></div>
+<div class="protocol-card">${text("stripAccountLabel")}<a href="${accountHref}">/account</a> · <a href="${signInHref}">/account/signin</a></div>
+</div>
 </section>
 
 <section class="block" id="forms" aria-labelledby="forms-title">
 ${text("formsTitle", "h2", ' id="forms-title"')}
 ${text("formsBody", "p", ' class="intro"')}
-${text("formsNeeds", "p", ' class="intro"')}
+${text("formsLaunchNote", "p", ' class="intro"')}
 <dl class="forms">
 ${formGroups}
 </dl>
-<p class="more"><a href="${TAKOFORM}" data-i18n="takoform">${copy.takoform}</a><a href="${TAKOFORM_V2_SPEC}" data-i18n="takoformSpec">${copy.takoformSpec}</a></p>
+<p class="more"><a href="${TAKOFORM}" data-i18n="takoform">${copy.takoform}</a><a href="${EDGE_FORMS}" data-i18n="edgeFormsLink">${copy.edgeFormsLink}</a><a href="${base}/.well-known/takoform" data-i18n="discoveryLink">${copy.discoveryLink}</a><a href="${base}${safeV1BasePath}/forms" data-i18n="formsCatalogLink">${copy.formsCatalogLink}</a></p>
 </section>
 
+<section class="block" id="quickstart" aria-labelledby="quickstart-title">
+${text("quickstartTitle", "h2", ' id="quickstart-title"')}
+${text("quickstartBody", "p", ' class="intro"')}
+<div class="deploy">
+<div>
+${text("tofuTitle", "h3")}
+${text("tofuBody", "p")}
+<ol class="chain">
+<li>${text("tofuStep1", "p")}</li>
+<li>${text("tofuStep2", "p")}</li>
+<li>${text("tofuStep3", "p")}</li>
+</ol>
+<div class="code">
+<pre tabindex="0"><span class="file">main.tf</span>terraform {
+  required_providers {
+    takoform = {
+      source = "registry.terraform.io/tako0614/takoform"
+    }
+  }
+}
 
-<section class="block" id="start" aria-labelledby="start-title">
-${text("hostTitle", "h2", ' id="start-title"')}
+provider "takoform" {
+  endpoint = "${endpointOrigin}"
+  # Set TAKOFORM_TOKEN or token_file (keep tokens out of HCL)
+}
+
+resource "takoform_module_worker" "hello" {
+  name = "hello"
+}
+
+resource "takoform_edge_kv_namespace" "cache" {
+  name = "hello-cache"
+}</pre>
+${text("tofuCmdLabel", "p")}
+<pre tabindex="0">export TAKOFORM_TOKEN="&lt;bearer token&gt;"
+tofu init
+tofu apply</pre>
+</div>
+<p class="more"><a href="${PROVIDER_REGISTRY}" data-i18n="providerLink">${copy.providerLink}</a><a href="${signInHref}" data-i18n="accountSignInAction">${copy.accountSignInAction}</a></p>
+</div>
+<div>
+${text("cliHttpTitle", "h3")}
+<div class="code">
+${text("cliLoginLabel", "p")}
+<pre tabindex="0">curl -sS ${endpointOrigin}/.well-known/takoform
+
+curl -sS -X POST ${v1Root}/login \\
+  -H "Content-Type: application/json" \\
+  -d '{"clientName":"my-cli"}'
+# Open verificationUrl, sign in at /account/signin, approve,
+# then poll POST ${v1Root}/login/&lt;id&gt;/poll</pre>
+${text("httpCreateLabel", "p")}
+<pre tabindex="0">curl -sS -X POST ${v1Root}/resources \\
+  -H "Authorization: Bearer $TAKOFORM_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -H "Idempotency-Key: create-hello-worker-001" \\
+  -d '{"form":"${EDGE_FORMS}/forms/ModuleWorker/1.0.0/","name":"hello","spec":{}}'</pre>
+${text("httpUpdateLabel", "p")}
+<pre tabindex="0">curl -sS -X PUT "${v1Root}/resources/$DEPLOYMENT_UID" \\
+  -H "Authorization: Bearer $TAKOFORM_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -H "Idempotency-Key: deploy-hello-v2-001" \\
+  -H "Expected-Generation: 1" \\
+  -d '{"spec":{"worker":{"resourceUid":"&lt;worker UID&gt;"},"versions":[{"workerVersion":{"resourceUid":"&lt;version UID&gt;"},"weight":10000}]}}'</pre>
+</div>
+</div>
+</div>
+</section>
+
+<section class="block" id="account" aria-labelledby="account-title">
+${text("accountTitle", "h2", ' id="account-title"')}
+${text("accountIntro", "p", ' class="intro"')}
+<div class="after">
+<div>
+${text("accountSurfaceTitle", "h3")}
+${text("accountSurfaceBody", "p")}
+<div class="actions start"><a class="pill primary" href="${signInHref}" data-i18n="accountSignInAction">${copy.accountSignInAction}</a><a class="pill secondary" href="${accountHref}" data-i18n="accountOpenAction">${copy.accountOpenAction}</a></div>
+</div>
+<div>
+${text("billingSurfaceTitle", "h3")}
+${text("billingSurfaceBody", "p")}
+<p class="more"><a href="${base}${safeV1BasePath}/offerings" data-i18n="offeringsAction">${copy.offeringsAction}</a><a href="${accountHref}" data-i18n="accountOpenAction">${copy.accountOpenAction}</a></p>
+</div>
+</div>
+</section>
+
+<section class="block" id="policy" aria-labelledby="policy-title">
+${text("policyTitle", "h2", ' id="policy-title"')}
+${text("policyIntro", "p", ' class="intro"')}
+<div class="policy">
+<article id="pricing">
+${text("pricingTitle", "h3")}
+${text("pricingBody", "p")}
+<p class="more"><a href="${base}${safeV1BasePath}/offerings" data-i18n="pricingLink">${copy.pricingLink}</a></p>
+</article>
+<article id="billing-policy">
+${text("billingPolicyTitle", "h3")}
+${text("billingPolicyBody", "p")}
+<p class="more"><a href="${accountHref}" data-i18n="billingPolicyLink">${copy.billingPolicyLink}</a></p>
+</article>
+<article id="terms">
+${text("termsTitle", "h3")}
+${text("termsBody", "p")}
+<p class="more"><a href="${base}/.well-known/takoform" data-i18n="termsDiscoveryLink">${copy.termsDiscoveryLink}</a><a href="${LICENSE_URL}" data-i18n="licenseLink">${copy.licenseLink}</a></p>
+</article>
+<article id="privacy">
+${text("privacyTitle", "h3")}
+${text("privacyBody", "p")}
+<p class="more"><a href="${SECURITY_POLICY}" data-i18n="securityPolicyLink">${copy.securityPolicyLink}</a><a href="${SECURITY_GUIDE}" data-i18n="security">${copy.security}</a></p>
+</article>
+</div>
+</section>
+
+<section class="block" id="self-host" aria-labelledby="self-host-title">
+${text("selfHostTitle", "h2", ' id="self-host-title"')}
+${text("selfHostIntro", "p", ' class="intro"')}
 <div class="host">
 <ol class="steps">
-<li>${text("hostStep1", "p")}<pre tabindex="0">git clone ${REPOSITORY}
+<li>${text("selfHostStep1", "p")}<pre tabindex="0">git clone ${REPOSITORY}
 cd takoserver
 COMMIT=$(git rev-parse origin/main)
 git checkout --detach "$COMMIT"
 bun install --frozen-lockfile</pre></li>
-<li>${text("hostStep2", "p")}<p class="more"><a href="${WORKERD_RELEASE}" data-i18n="releases">${copy.releases}</a></p></li>
-<li>${text("hostStep3", "p")}</li>
-<li>${text("hostStep4", "p")}<span class="chips"><code>TAKOSERVER_PUBLIC_ORIGIN</code><code>TAKOSERVER_TAKOFORM_V2_CONFIG</code><code>TAKOSERVER_TAKOFORM_V2_CURSOR_KEY</code></span><pre tabindex="0">bun --no-env-file src/entry-bun.ts</pre></li>
+<li>${text("selfHostStep2", "p")}<span class="chips"><code>TAKOSERVER_PUBLIC_ORIGIN</code><code>TAKOSERVER_TAKOFORM_V1_CONFIG</code><code>TAKOSERVER_TAKOFORM_V1_CURSOR_KEY</code></span><pre tabindex="0">bun --no-env-file src/entry-bun.ts</pre><p class="more"><a href="${WORKERD_RELEASE}" data-i18n="releases">${copy.releases}</a></p></li>
+<li>${text("selfHostStep3", "p")}<p class="more"><a href="${MONITORING}" data-i18n="monitoring">${copy.monitoring}</a><a href="${BACKUP}" data-i18n="backup">${copy.backup}</a><a href="${UPDATE}" data-i18n="update">${copy.update}</a></p></li>
 </ol>
 <aside>
-${text("hostNote", "p", ' class="note"')}
+${text("selfHostNote", "p", ' class="note"')}
 <div class="actions start"><a class="pill primary external" href="${INSTALL_GUIDE}" data-i18n="install">${copy.install}</a></div>
 <p class="more"><a href="${overviewHref}" data-locale-href-en="${README_EN}" data-locale-href-ja="${README_JA}" data-i18n="overview">${copy.overview}</a><a href="${PREREQUISITES}" data-i18n="prerequisites">${copy.prerequisites}</a><a href="${DOCKER_GUIDE}" data-i18n="docker">${copy.docker}</a><a href="${SECURITY_GUIDE}" data-i18n="security">${copy.security}</a></p>
 </aside>
-</div>
-</section>
-
-<section class="block" id="deploy" aria-labelledby="deploy-title">
-${text("deployTitle", "h2", ' id="deploy-title"')}
-${text("deployBody", "p", ' class="intro"')}
-<div class="deploy">
-<ol class="chain">
-${chain}
-</ol>
-<div class="code">
-${text("endpointBaseLabel", "p")}
-<pre tabindex="0">V2=${deployV2Base}
-F=https://edge.forms.takoform.com/forms</pre>
-${text("createLabel", "p")}
-<pre tabindex="0">jq -n --arg form "$F/ModuleWorker/0.3.0/" --arg space "$ORG" \\
-  '{$form, $space, name: "hello", spec: {}}' |
-curl -sS "$V2/resources" --data @- \\
-  -H "authorization: Bearer $KEY" \\
-  -H "content-type: application/json" \\
-  -H "idempotency-key: takoserver-first-use-hello"</pre>
-<pre tabindex="0"><span class="file">worker.js</span>export default {
-  fetch() { return new Response("hello from takoserver\\n"); },
-};</pre>
-${text("resultLabel", "p")}
-<pre tabindex="0">NAME=$(curl -sS "$V2/resources/$ENDPOINT" \\
-  -H "authorization: Bearer $KEY" | jq -r .output.hostname)
-curl -sS "https://$NAME/"
-<span class="out">hello from takoserver</span></pre>
-</div>
-</div>
-<p class="more"><a href="${DEPLOY_STEPS}" data-i18n="deployMore">${copy.deployMore}</a></p>
-</section>
-
-<section class="block" id="after" aria-labelledby="after-title">
-${text("afterTitle", "h2", ' id="after-title"')}
-<div class="after">
-<div>${text("consoleTitle", "h3")}${text("consoleBody", "p")}${consoleAction}
-<p class="more"><a href="${CONSOLE_SETUP}" data-i18n="consoleSetup">${copy.consoleSetup}</a></p>
-<div class="keep">${text("keepTitle", "h3")}${text("keepBody", "p")}
-<p class="more"><a href="${MONITORING}" data-i18n="monitoring">${copy.monitoring}</a><a href="${BACKUP}" data-i18n="backup">${copy.backup}</a><a href="${UPDATE}" data-i18n="update">${copy.update}</a></p></div></div>
-<div>${text("shipTitle", "h3")}${text("shipBody", "p")}
-<ol class="chain">
-<li><strong>WorkerBundle 0.2.0 <span>hello-bundle-v2</span></strong>${text("shipBundle", "p")}</li>
-<li><strong>WorkerVersion 0.5.0 <span>hello-version-v2</span></strong>${text("shipVersion", "p")}</li>
-<li><strong>WorkerDeployment 0.4.0 <span>hello-deployment</span></strong>${text("shipDeploy", "p")}</li>
-</ol>
-<pre tabindex="0">PUT ${shipTarget}/&lt;Deployment UID&gt;
-idempotency-key: &lt;a new key&gt;
-takoform-expected-generation: &lt;the generation it read&gt;
-
-{"spec": {
-  "worker": {"resourceUid": "&lt;hello UID&gt;"},
-  "versions": [{
-    "workerVersion": {"resourceUid": "&lt;hello-version-v2 UID&gt;"},
-    "weight": 10000}]}}</pre>
-<p class="more"><a href="${SHIP_STEPS}" data-i18n="shipMore">${copy.shipMore}</a><a href="${V2_REFERENCE}" data-i18n="reference">${copy.reference}</a></p></div>
 </div>
 </section>
 
@@ -746,7 +849,7 @@ takoform-expected-generation: &lt;the generation it read&gt;
 ${text("ecosystemTitle", "h2", ' id="ecosystem-title"')}
 ${text("ecosystemIntro", "p", ' class="intro"')}
 <div class="fit">
-<div>${text("ecoTakoformTitle", "h3")}${text("ecoTakoformBody", "p")}<p class="more"><a href="${TAKOFORM}" data-i18n="takoform">${copy.takoform}</a><a href="${TAKOFORM_V2_SPEC}" data-i18n="takoformSpec">${copy.takoformSpec}</a></p></div>
+<div>${text("ecoTakoformTitle", "h3")}${text("ecoTakoformBody", "p")}<p class="more"><a href="${TAKOFORM}" data-i18n="takoform">${copy.takoform}</a><a href="${EDGE_FORMS}" data-i18n="edgeFormsLink">${copy.edgeFormsLink}</a></p></div>
 <div>${text("ecoHostTitle", "h3")}${text("ecoHostBody", "p")}<p class="more"><a href="${SECURITY_GUIDE}" data-i18n="security">${copy.security}</a></p></div>
 <div>${text("ecoTakosumiTitle", "h3")}${text("ecoTakosumiBody", "p")}<p class="more"><a href="${TAKOSUMI}" data-i18n="takosumi">${copy.takosumi}</a></p></div>
 </div>
@@ -755,10 +858,16 @@ ${text("ecosystemIntro", "p", ' class="intro"')}
 <footer>
 <span class="footer-brand">takoserver</span>
 <nav class="footer-links" aria-label="${copy.navFooter}" data-i18n-aria-label="navFooter">
+<a href="${base}/.well-known/takoform" data-i18n="discovery">${copy.discovery}</a>
+<a href="${base}${safeV1BasePath}/forms" data-i18n="formsLink">${copy.formsLink}</a>
+<a href="${base}${safeV1BasePath}/offerings" data-i18n="offeringsLink">${copy.offeringsLink}</a>
+<a href="${accountHref}" data-i18n="accountLink">${copy.accountLink}</a>
+<a href="${signInHref}" data-i18n="signInLink">${copy.signInLink}</a>
+<a href="#policy" data-i18n="policyLink">${copy.policyLink}</a>
 <a href="${base}/openapi.json" data-i18n="openapi">${copy.openapi}</a>
-<a href="${base}/.well-known/takoform/v2" data-i18n="discovery">${copy.discovery}</a>
 <a href="${base}/.well-known/takoserver" data-i18n="product">${copy.product}</a>
 <a href="${TAKOFORM}">Takoform</a>
+<a href="${EDGE_FORMS}">Edge Forms</a>
 <a href="${TAKOSUMI}">Takosumi</a>
 <a href="${REPOSITORY}" data-i18n="source">${copy.source}</a>
 </nav>
@@ -767,7 +876,7 @@ ${text("ecosystemIntro", "p", ' class="intro"')}
 <script>
 const messages=${JSON.stringify(landingMessages)};
 const pathLocale=location.pathname.split("/")[1];
-const setLocale=(locale)=>{const lang=locale==="ja"?"ja":"en";document.documentElement.lang=lang;for(const selector of['meta[name="description"]','meta[property="og:description"]','meta[name="twitter:description"]'])document.querySelector(selector).content=messages[lang].description;for(const node of document.querySelectorAll("[data-i18n]"))node.textContent=messages[lang][node.dataset.i18n];for(const node of document.querySelectorAll("[data-i18n-alt]"))node.alt=messages[lang][node.dataset.i18nAlt];for(const node of document.querySelectorAll("[data-i18n-aria-label]"))node.setAttribute("aria-label",messages[lang][node.dataset.i18nAriaLabel]);for(const node of document.querySelectorAll("[data-locale-srcset]"))node.srcset=node.dataset.localeSrcset.replace("{lang}",lang);for(const node of document.querySelectorAll("[data-locale-src]"))node.src=node.dataset.localeSrc.replace("{lang}",lang);for(const node of document.querySelectorAll("[data-locale-href-en]"))node.href=lang==="ja"?node.dataset.localeHrefJa:node.dataset.localeHrefEn};
+const setLocale=(locale)=>{const lang=locale==="ja"?"ja":"en";document.documentElement.lang=lang;for(const selector of['meta[name="description"]','meta[property="og:description"]','meta[name="twitter:description"]'])document.querySelector(selector).content=messages[lang].description;for(const node of document.querySelectorAll("[data-i18n]"))node.textContent=messages[lang][node.dataset.i18n];for(const node of document.querySelectorAll("[data-i18n-aria-label]"))node.setAttribute("aria-label",messages[lang][node.dataset.i18nAriaLabel]);for(const node of document.querySelectorAll("[data-locale-href-en]"))node.href=lang==="ja"?node.dataset.localeHrefJa:node.dataset.localeHrefEn};
 const browserLocale=(navigator.languages??[navigator.language]).map(language=>String(language).toLowerCase().split("-")[0]).find(language=>language==="ja"||language==="en")??"en";
 setLocale(pathLocale==="ja"||pathLocale==="en"?pathLocale:browserLocale);
 ${siteAssets ? "" : 'for(const node of document.querySelectorAll("[data-origin]"))node.textContent=location.origin;'}

@@ -2628,4 +2628,50 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       httpDb.close();
     }
   });
+
+  test("serves refreshed Takoform v1 landing at / and clean top navigation back to / on /account/signin and /account under strict zero-JS CSP", async () => {
+    const f = await createOperatorFixture();
+    try {
+      const rootResponse = await f.app.fetch(
+        new Request(`${ORIGIN}/`, { headers: { host: HOST } }),
+      );
+      expect(rootResponse.status).toBe(200);
+      const rootHtml = await rootResponse.text();
+      expect(rootHtml).toContain("takoform.com/v1");
+      expect(rootHtml).toContain("registry.terraform.io/tako0614/takoform");
+      expect(rootHtml).toContain('href="/account/signin"');
+      expect(rootHtml).toContain('href="/account"');
+      expect(rootHtml).not.toContain("Host API v2");
+      expect(rootHtml).not.toContain("Use the console");
+
+      const signInResponse = await f.app.fetch(
+        new Request(`${ORIGIN}/account/signin`, { headers: { host: HOST } }),
+      );
+      expect(signInResponse.status).toBe(200);
+      assertStrictSsrHeaders(signInResponse, EXPECTED_CSP);
+      const signInHtml = await signInResponse.text();
+      expect(signInHtml).toContain('<nav aria-label="Takoserver"><a href="/">Takoserver</a>');
+      expect(signInHtml).toContain('href="/#policy"');
+      expect(signInHtml).toContain("takoform.com/v1");
+      expect(signInHtml).toContain("registry.terraform.io/tako0614/takoform");
+      expect(signInHtml).not.toContain("<script");
+      expect(signInHtml).not.toContain("<style");
+
+      const { cookie: sessionCookie } = await f.signInThroughSsr("nav-user");
+      const accountResponse = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: sessionCookie } }),
+      );
+      expect(accountResponse.status).toBe(200);
+      assertStrictSsrHeaders(accountResponse, EXPECTED_ACCOUNT_BILLING_CSP);
+      const accountHtml = await accountResponse.text();
+      expect(accountHtml).toContain('<nav aria-label="Takoserver"><a href="/">Takoserver</a>');
+      expect(accountHtml).toContain('href="/#policy"');
+      expect(accountHtml).toContain("takoform.com/v1");
+      expect(accountHtml).toContain("registry.terraform.io/tako0614/takoform");
+      expect(accountHtml).not.toContain("<script");
+      expect(accountHtml).not.toContain("<style");
+    } finally {
+      f.db.close();
+    }
+  });
 });
