@@ -629,13 +629,10 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     const [pending] = await options.sql.query(
       "SELECT lease_until_ms FROM tf_v1_operations WHERE status='pending' ORDER BY lease_until_ms LIMIT 1",
     );
+    if (!pending) return;
     const time = now();
-    if (!pending) {
-      await scheduleAlarm(time + OPERATION_IDLE_SWEEP_MS);
-    } else {
-      const due = pending.lease_until_ms;
-      await scheduleAlarm(typeof due === "number" ? Math.max(time, due) : time);
-    }
+    const due = pending.lease_until_ms;
+    await scheduleAlarm(typeof due === "number" ? Math.max(time, due) : time);
   };
   const drainAndArm = async (operationLimit: number) => {
     // Bound each durable delivery. The next due row drives the following alarm,
@@ -649,14 +646,16 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       drainAndArm(operationLimit),
       settlement?.reconcilePendingAllowances(),
     ]);
-    if (operations.status === "rejected" || allowances.status === "rejected")
+    const [gc] = await Promise.allSettled([store.gcExpiredState(now(), 256)]);
+    const failures = [operations, allowances, gc].flatMap((result) =>
+      result?.status === "rejected" ? [result.reason] : [],
+    );
+    if (failures.length > 0)
       throw new AggregateError(
-        [operations, allowances].flatMap((result) =>
-          result.status === "rejected" ? [result.reason] : [],
-        ),
-        "Takoform v1 operation or allowance reconciliation failed",
+        failures,
+        "Takoform v1 operation, allowance reconciliation, or GC failed",
       );
-    return operations.value;
+    return operations.status === "fulfilled" ? operations.value : 0;
   };
   let pendingWake = false;
   let pump: Promise<void> | null = null;

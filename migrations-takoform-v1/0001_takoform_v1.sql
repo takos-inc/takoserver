@@ -358,7 +358,7 @@ CREATE TABLE IF NOT EXISTS tf_v1_receipts (
     total_scaled TEXT NOT NULL CHECK (length(total_scaled) BETWEEN 1 AND 34
     AND instr(total_scaled, char(0)) = 0 AND total_scaled NOT GLOB '*[^0-9]*'
     AND (total_scaled = '0' OR substr(total_scaled, 1, 1) <> '0')),
-    tax_mode TEXT NOT NULL CHECK (tax_mode IN ('exclusive', 'inclusive', 'none')),
+    tax_mode TEXT NOT NULL CHECK (tax_mode IN ('exclusive', 'inclusive')),
     receipt_url TEXT,
     issued_at TEXT NOT NULL,
     CHECK ((CAST(substr(subtotal_scaled, 1, max(0, length(subtotal_scaled) - 17)) AS INTEGER) + CAST(substr(tax_scaled, 1, max(0, length(tax_scaled) - 17)) AS INTEGER) + (CAST(substr(subtotal_scaled, -17) AS INTEGER) + CAST(substr(tax_scaled, -17) AS INTEGER)) / 100000000000000000,
@@ -385,6 +385,34 @@ CREATE TABLE IF NOT EXISTS tf_v1_close_invoice_reservations (
     allowance_id TEXT PRIMARY KEY REFERENCES tf_v1_allowances(id),
     issued_at TEXT NOT NULL, amount_scaled TEXT NOT NULL
   ) STRICT;
+
+CREATE INDEX IF NOT EXISTS tf_v1_resources_live_form_global
+    ON tf_v1_resources (form_url, uid)
+    WHERE deleted_at IS NULL AND confirmed_generation IS NOT NULL AND phase <> 'deleting';
+
+CREATE INDEX IF NOT EXISTS tf_v1_idempotency_target
+    ON tf_v1_idempotency (principal, response_kind, target_id);
+
+CREATE INDEX IF NOT EXISTS tf_v1_allowances_open_updated
+    ON tf_v1_allowances (state, updated_at, id)
+    WHERE state <> 'closed';
+
+CREATE INDEX IF NOT EXISTS tf_v1_usage_records_principal_created
+    ON tf_v1_usage_records (principal, created_at);
+
+CREATE INDEX IF NOT EXISTS tf_v1_login_sessions_created
+    ON tf_v1_login_sessions (principal, created_at, id);
+
+CREATE INDEX IF NOT EXISTS tf_v1_idempotency_retain
+    ON tf_v1_idempotency (retain_until_ms);
+
+CREATE INDEX IF NOT EXISTS tf_v1_operations_terminal_retain
+    ON tf_v1_operations (retain_until_ms, id)
+    WHERE status IN ('succeeded', 'failed');
+
+CREATE INDEX IF NOT EXISTS tf_v1_operations_pending_updated
+    ON tf_v1_operations (updated_at, id)
+    WHERE status = 'pending';
 
 WITH seed AS MATERIALIZED (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM tf_v1_invoice_months WHERE principal='' AND asset='' AND month='')), invoices AS (
     SELECT principal, asset, substr(issued_at,1,7) AS month,

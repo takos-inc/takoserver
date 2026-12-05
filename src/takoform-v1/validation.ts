@@ -42,10 +42,11 @@ function rawUrl(value: unknown, maxBytes?: number): ParsedRawUrl | null {
   const [, scheme, authority, path, query, fragment] = match;
   if (!scheme || !authority || path === undefined || authority.includes("@")) return null;
   // URL would canonicalize these; inspect authority and path before constructing it.
-  const authorityMatch = /^(\[[^\]]+\]|[^:]+)(?::([0-9]+))?$/u.exec(authority);
+  const authorityMatch = /^(\[[^\]]+\]|[^:]+)(?::([1-9][0-9]{0,4}))?$/u.exec(authority);
   if (!authorityMatch?.[1]) return null;
   const host = authorityMatch[1];
   const port = authorityMatch[2] ?? null;
+  if (port !== null && Number(port) > 65535) return null;
   if (path && !path.startsWith("/")) return null;
   if (!validPathSegments(path)) return null;
   let url: URL;
@@ -77,7 +78,10 @@ function validPathSegments(path: string): boolean {
 
 function isDnsName(host: string): boolean {
   if (host.length > 253 || host.endsWith(".")) return false;
-  return host.split(".").every((label) => label.length <= 63 && DNS_LABEL.test(label));
+  const labels = host.split(".");
+  const last = labels[labels.length - 1];
+  if (!last || /^(?:[0-9]+|0x[0-9a-f]+)$/iu.test(last)) return false;
+  return labels.every((label) => label.length <= 63 && DNS_LABEL.test(label));
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -111,10 +115,8 @@ export function isSafeBrowserUrl(
   const parsed = rawUrl(value, MAX_URL_BYTES);
   if (!parsed) return false;
   return (
-    parsed.scheme.toLowerCase() === "https" ||
-    (parsed.scheme.toLowerCase() === "http" &&
-      options.allowLoopbackHttp === true &&
-      isLoopbackHost(parsed.host))
+    parsed.scheme === "https" ||
+    (parsed.scheme === "http" && options.allowLoopbackHttp === true && isLoopbackHost(parsed.host))
   );
 }
 
@@ -122,7 +124,7 @@ export function parseBaseUrl(
   value: unknown,
   options: { readonly allowLoopbackHttp?: boolean } = {},
 ): URL | null {
-  const parsed = rawUrl(value);
+  const parsed = rawUrl(value, MAX_URL_BYTES);
   if (!parsed || parsed.hasQuery || parsed.hasFragment || parsed.path.endsWith("/")) {
     return null;
   }
@@ -344,10 +346,17 @@ export async function decodeCursor(
   )
     return null;
   const encodedBytes = hexBytes(encoded);
+  if (
+    encodedBytes.byteLength >= 3 &&
+    encodedBytes[0] === 0xef &&
+    encodedBytes[1] === 0xbb &&
+    encodedBytes[2] === 0xbf
+  )
+    return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(encodedBytes),
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(encodedBytes),
     );
   } catch {
     return null;

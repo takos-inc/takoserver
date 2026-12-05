@@ -409,7 +409,7 @@ test("a timed-out artifact claim terminates under its SQL fence without another 
   expect(await host.runNext()).toMatchObject({
     status: "failed",
     effect: "unknown",
-    error: { code: "operation_timeout" },
+    error: { code: "execution_failed" },
   });
   expect(reads).toBe(1);
   expect(

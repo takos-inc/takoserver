@@ -6,6 +6,7 @@ import {
   V1_ARTIFACT_FORMS,
 } from "./artifact-custody.ts";
 import {
+  isValidWorkerBundleFileBytes,
   parseWorkerBundleManifest,
   parseWorkerBundleSpec,
   projectWorkerBundleVerified,
@@ -33,6 +34,8 @@ export function createWorkerBundleCustody(options: SqlArtifactCustodyOptions): W
     parseManifest: parseWorkerBundleManifest,
     validatePayload: validateWorkerBundlePayload,
     projectVerified: projectWorkerBundleVerified,
+    validateFile: async (bytes, _sha256, file) =>
+      isValidWorkerBundleFileBytes(file.mediaType, bytes),
     invalidArtifact: () => new WorkerBundleValidationError("invalid_artifact"),
     invalidManifest: () => new WorkerBundleValidationError("invalid_manifest"),
     failureNoun: "Bundle",

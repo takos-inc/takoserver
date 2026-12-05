@@ -194,7 +194,7 @@ test("approval lookup authenticates first and scopes its durable budget to the b
   const lookup = (token: string | null, userCode: string) =>
     approval.fetchOrNull(
       new Request(`${baseUrl}/login/approve?userCode=${userCode}&organizationId=org-owner`, {
-        headers: token ? { Cookie: `takoserver_session=${token}` } : {},
+        headers: token ? { Cookie: `__Host-takoserver_session=${token}` } : {},
       }),
     );
   const anonymousGet = await lookup(null, challenge.userCode);
@@ -254,7 +254,7 @@ test("approval page sets Referrer-Policy: same-origin and accepts Origin: null o
       {
         headers: {
           Host: new URL(baseUrl).host,
-          Cookie: "takoserver_session=session-browser",
+          Cookie: "__Host-takoserver_session=session-browser",
         },
       },
     ),
@@ -284,7 +284,7 @@ test("approval page sets Referrer-Policy: same-origin and accepts Origin: null o
         method: "POST",
         headers: {
           Host: new URL(baseUrl).host,
-          Cookie: "takoserver_session=session-browser",
+          Cookie: "__Host-takoserver_session=session-browser",
           "Content-Type": "application/x-www-form-urlencoded",
           ...extraHeaders,
         },
@@ -301,7 +301,7 @@ test("approval page sets Referrer-Policy: same-origin and accepts Origin: null o
       method: "POST",
       headers: {
         Host: new URL(baseUrl).host,
-        Cookie: "takoserver_session=session-browser",
+        Cookie: "__Host-takoserver_session=session-browser",
         Origin: "null",
         "Sec-Fetch-Site": "same-origin",
         "Content-Type": "application/json",
@@ -322,7 +322,7 @@ test("approval page sets Referrer-Policy: same-origin and accepts Origin: null o
       method: "POST",
       headers: {
         Host: new URL(baseUrl).host,
-        Cookie: "takoserver_session=session-browser",
+        Cookie: "__Host-takoserver_session=session-browser",
         Origin: "null",
         "Sec-Fetch-Site": "same-origin",
         "Content-Type": "application/x-www-form-urlencoded",

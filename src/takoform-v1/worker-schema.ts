@@ -704,6 +704,32 @@ END`,
 
 export const TAKOFORM_V1_CUSTODY_SCHEMA_SQL: string = `${TAKOFORM_V1_CUSTODY_SCHEMA_STATEMENTS.join(";\n\n")};\n`;
 
+/** Additive hot-path and GC indexes for Takoform v1 (0005). */
+export const TAKOFORM_V1_INDEXES_SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE INDEX IF NOT EXISTS tf_v1_resources_live_form_global
+    ON tf_v1_resources (form_url, uid)
+    WHERE deleted_at IS NULL AND confirmed_generation IS NOT NULL AND phase <> 'deleting'`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_idempotency_target
+    ON tf_v1_idempotency (principal, response_kind, target_id)`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_allowances_open_updated
+    ON tf_v1_allowances (state, updated_at, id)
+    WHERE state <> 'closed'`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_usage_records_principal_created
+    ON tf_v1_usage_records (principal, created_at)`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_login_sessions_created
+    ON tf_v1_login_sessions (principal, created_at, id)`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_idempotency_retain
+    ON tf_v1_idempotency (retain_until_ms)`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_operations_terminal_retain
+    ON tf_v1_operations (retain_until_ms, id)
+    WHERE status IN ('succeeded', 'failed')`,
+  `CREATE INDEX IF NOT EXISTS tf_v1_operations_pending_updated
+    ON tf_v1_operations (updated_at, id)
+    WHERE status = 'pending'`,
+];
+
+export const TAKOFORM_V1_INDEXES_SCHEMA_SQL: string = `${TAKOFORM_V1_INDEXES_SCHEMA_STATEMENTS.join(";\n\n")};\n`;
+
 /** Apply the additive v1 Workers custody schema (0002) after applyTakoformV1Schema(sql). */
 export async function applyTakoformV1WorkersSchema(sql: Sql): Promise<void> {
   await sql.batch(TAKOFORM_V1_WORKERS_SCHEMA_STATEMENTS.map((statement) => ({ sql: statement })));
@@ -717,4 +743,9 @@ export async function applyTakoformV1StatefulSchema(sql: Sql): Promise<void> {
 /** Apply the additive v1 Artifact + EdgeKV custody schema (0004) after applyTakoformV1Schema(sql). */
 export async function applyTakoformV1CustodySchema(sql: Sql): Promise<void> {
   await sql.batch(TAKOFORM_V1_CUSTODY_SCHEMA_STATEMENTS.map((statement) => ({ sql: statement })));
+}
+
+/** Apply the additive v1 hot-path and GC indexes (0005) after applyTakoformV1Schema(sql). */
+export async function applyTakoformV1IndexesSchema(sql: Sql): Promise<void> {
+  await sql.batch(TAKOFORM_V1_INDEXES_SCHEMA_STATEMENTS.map((statement) => ({ sql: statement })));
 }

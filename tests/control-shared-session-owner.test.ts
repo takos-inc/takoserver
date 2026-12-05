@@ -254,7 +254,7 @@ describe("same-request shared RP admission in Owner HTTP", () => {
     expect(
       (
         await f.fetch(path, {
-          cookie: `takoserver_session=${f.signed.sessionToken}`,
+          cookie: `__Host-takoserver_session=${f.signed.sessionToken}`,
           origin: SESSION_TEST_CONSOLE,
         })
       ).status,
@@ -435,7 +435,7 @@ describe("same-request shared RP admission in Owner HTTP", () => {
     expect((await browser.json()).principal.id).toBe(f.signed.principal.id);
     const cookies = browser.headers.getSetCookie();
     expect(cookies).toHaveLength(2);
-    expect(cookie(browser, "takoserver_session")).toStartWith("takoserver_session=");
+    expect(cookie(browser, "__Host-takoserver_session")).toStartWith("__Host-takoserver_session=");
     expect(cookies).toContain(
       `${SHARED_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
     );
@@ -503,7 +503,7 @@ describe("same-request shared RP admission in Owner HTTP", () => {
     });
     expect(logout.status).toBe(204);
     expect(logout.headers.getSetCookie()).toEqual([
-      "takoserver_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
+      "__Host-takoserver_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure",
       `${SHARED_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
     ]);
     expect(await f.accounts.authenticate(`Bearer ${f.signed.sessionToken}`)).toBeNull();

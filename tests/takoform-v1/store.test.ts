@@ -2200,7 +2200,7 @@ test("deployment admission serializes the Worker slot, selected Version and entr
         targetUids: ["worker"],
       }),
     ),
-    "dependency-conflict",
+    "resource-busy",
   );
 });
 

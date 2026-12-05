@@ -22,7 +22,7 @@ async function setup() {
       kind: "invoice",
       id,
       asset,
-      taxMode: "none",
+      taxMode: "exclusive",
       issuedAt: date,
       url: null,
       subtotal: amount,
@@ -68,7 +68,7 @@ test("schema upgrade includes existing invoices with exact limb carries and each
     (id,principal,asset,kind,issued_at,subtotal_scaled,tax_scaled,total_scaled,tax_mode)
     VALUES ('exclusive','p','USD','invoice',?,?,'1',?,'exclusive'),
     ('inclusive','p','USD','invoice',?,?,'9',?,'inclusive'),
-    ('deposit','p','USD','funding',?,?,'0',?,'none')`,
+    ('deposit','p','USD','funding',?,?,'0',?,'exclusive')`,
     [
       start,
       first.toString(),

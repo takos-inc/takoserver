@@ -305,7 +305,11 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       readonly fileSizes: readonly number[];
     }) => Promise<{ readonly observed: object; readonly output: object }>;
     /** Additional Form-specific byte rule, after raw digest verification. */
-    readonly validateFile?: (bytes: Uint8Array, sha256: string) => Promise<boolean>;
+    readonly validateFile?: (
+      bytes: Uint8Array,
+      sha256: string,
+      file: M["files"][number],
+    ) => Promise<boolean>;
     readonly invalidArtifact: () => Error;
     readonly invalidManifest: () => Error;
     readonly failureNoun: string;
@@ -316,6 +320,8 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
   const v1 = options.ledgerMode === "v1";
   const tables = v1 ? V1_TABLES : TABLES[options.layout];
   const progressTable = v1 ? "tf_v1_artifact_progress" : "tf_v2_artifact_progress";
+  class ArtifactUnavailableError extends Error {}
+  class ArtifactTooLargeError extends Error {}
 
   async function owner(uid: string, db: Sql = sql): Promise<OwnerRow | null> {
     return ((await db.query(`SELECT * FROM ${tables.owners} WHERE resource_uid = ?`, [uid]))[0] ??
@@ -323,15 +329,24 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
   }
 
   async function acquire(input: V2Execution, url: string, sha256: string, maxBytes: number) {
-    const supplied = await source.read({
-      principal: input.principal,
-      space: input.space,
-      url,
-      sha256,
-      maxBytes,
-    });
-    if (!(supplied instanceof Uint8Array) || supplied.byteLength > maxBytes) {
-      throw options.invalidArtifact();
+    let supplied: Uint8Array | null;
+    try {
+      supplied = await source.read({
+        principal: input.principal,
+        space: input.space,
+        url,
+        sha256,
+        maxBytes,
+      });
+    } catch (error) {
+      if (error instanceof SqlError) throw error;
+      throw new ArtifactUnavailableError();
+    }
+    if (!(supplied instanceof Uint8Array)) {
+      throw new ArtifactUnavailableError();
+    }
+    if (supplied.byteLength > maxBytes) {
+      throw new ArtifactTooLargeError();
     }
     // The source may own a mutable buffer. Clone before crossing the digest await.
     const bytes = new Uint8Array(supplied);
@@ -339,16 +354,20 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     return bytes;
   }
 
-  async function validFile(bytes: Uint8Array, sha256: string): Promise<boolean> {
+  async function validFile(
+    bytes: Uint8Array,
+    sha256: string,
+    file: M["files"][number],
+  ): Promise<boolean> {
     if (bytes.byteLength > options.limits.fileBytes) return false;
     if ((await bytesDigest(bytes)) !== `sha256:${sha256}`) return false;
-    return (await options.validateFile?.(bytes, sha256)) ?? true;
+    return (await options.validateFile?.(bytes, sha256, file)) ?? true;
   }
 
   async function heldFile(
     uid: string,
     fileIndex: number,
-    expectedSha256: string,
+    file: M["files"][number],
     expectedSize?: number,
     db: Sql = sql,
   ) {
@@ -395,7 +414,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         offset += part.byteLength;
       }
     }
-    return (await validFile(bytes, expectedSha256)) ? bytes : null;
+    return (await validFile(bytes, file.sha256, file)) ? bytes : null;
   }
 
   async function chunkPrefix(
@@ -523,7 +542,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       const bytes: Uint8Array<ArrayBufferLike> | null = await heldFile(
         input.resourceUid,
         index,
-        file.sha256,
+        file,
       );
       if (bytes && bytes.byteLength > remainingBytes) throw options.invalidArtifact();
       if (!bytes) throw options.invalidArtifact();
@@ -671,13 +690,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         );
         const required = Math.max(1, Math.ceil(checkpoint.current_file_bytes / CHUNK_BYTES));
         if (count === required) {
-          bytes = await heldFile(
-            input.resourceUid,
-            index,
-            file.sha256,
-            checkpoint.current_file_bytes,
-            db,
-          );
+          bytes = await heldFile(input.resourceUid, index, file, checkpoint.current_file_bytes, db);
           if (!bytes) throw options.invalidArtifact();
         }
       } else if (current.state === "verified") {
@@ -685,7 +698,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         bytes = await heldFile(
           input.resourceUid,
           index,
-          file.sha256,
+          file,
           Number.isSafeInteger(recordedSize) &&
             recordedSize !== undefined &&
             recordedSize >= 0 &&
@@ -707,7 +720,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
           file.sha256,
           Math.min(options.limits.fileBytes, remaining),
         );
-        if (!(await validFile(sourceBytes, file.sha256))) throw options.invalidArtifact();
+        if (!(await validFile(sourceBytes, file.sha256, file))) throw options.invalidArtifact();
         if (checkpoint.current_file_bytes === null) {
           checkpoint = await beginFile(input, checkpoint, file.sha256, sourceBytes.byteLength, db);
         } else if (checkpoint.current_file_bytes !== sourceBytes.byteLength) {
@@ -720,7 +733,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
           chunkWrites += 1;
         }
         if (nextChunk < required) return { kind: "continue" };
-        bytes = await heldFile(input.resourceUid, index, file.sha256, sourceBytes.byteLength, db);
+        bytes = await heldFile(input.resourceUid, index, file, sourceBytes.byteLength, db);
         if (!bytes || !sameBytes(bytes, sourceBytes)) throw options.invalidArtifact();
       }
       checkpoint = await finishFile(input, checkpoint, db);
@@ -1355,7 +1368,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         bytes.set(part, offset);
         offset += part.byteLength;
       }
-      if (!(await validFile(bytes, file.sha256))) return false;
+      if (!(await validFile(bytes, file.sha256, file))) return false;
       fileSizes.push(fileSize);
       fileIndex += 1;
       nextChunk = 0;
@@ -1455,17 +1468,39 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       if (error instanceof SqlError) throw error;
       const stage = await owner(input.resourceUid);
       // The terminal failed settlement atomically removes unverified stage rows.
-      return stage?.state === "verified"
-        ? {
-            kind: "partial",
-            code: "artifact_incomplete",
-            message: `${options.failureNoun} bytes could not be verified`,
-          }
-        : {
+      if (stage?.state === "verified") {
+        return {
+          kind: "partial",
+          code: v1 ? "artifact_invalid" : "artifact_incomplete",
+          message: `${options.failureNoun} bytes could not be verified`,
+        };
+      }
+      if (v1) {
+        if (error instanceof ArtifactUnavailableError) {
+          return {
             kind: "no_effect",
             code: "artifact_unavailable",
             message: `${options.failureNoun} bytes could not be acquired`,
           };
+        }
+        if (error instanceof ArtifactTooLargeError) {
+          return {
+            kind: "no_effect",
+            code: "artifact_too_large",
+            message: `${options.failureNoun} exceeds the maximum allowed size`,
+          };
+        }
+        return {
+          kind: "no_effect",
+          code: "artifact_invalid",
+          message: `${options.failureNoun} failed validation`,
+        };
+      }
+      return {
+        kind: "no_effect",
+        code: "artifact_unavailable",
+        message: `${options.failureNoun} bytes could not be acquired`,
+      };
     }
   }
 

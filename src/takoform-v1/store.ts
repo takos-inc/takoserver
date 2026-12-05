@@ -164,6 +164,8 @@ export interface OperationFailure extends Completion {
   requiresUndispatched?: boolean;
   /** Keep an unconfirmed Resource's accepted inputs available for repair. */
   preserveUnconfirmedInputs?: boolean;
+  /** Expiry timestamp preserved on unconfirmed staged inputs when kept for repair. */
+  stagedExpiresAtMs?: number;
   effect: Effect;
   nextPhase: "idle" | "error";
   errorCode: string;
@@ -183,7 +185,7 @@ interface Filter {
   value: string | undefined;
   op?: ">=" | "<";
 }
-export type ReceiptInput = ReceiptSummary & { taxMode: Offering["taxMode"] | "none" };
+export type ReceiptInput = ReceiptSummary & { taxMode: Offering["taxMode"] };
 interface FundingInput {
   principal: string;
   allowanceId: string;
@@ -937,6 +939,20 @@ export class TakoformV1Store {
     spec: JsonObject,
     deleting: boolean,
   ) {
+    const formRange = (url: string): readonly [string, string] => {
+      const prefix = url.slice(0, -"1.0.0/".length);
+      return [prefix, `${prefix.slice(0, -1)}0`];
+    };
+    const inRange = (range: readonly [string, string]) => form >= range[0] && form < range[1];
+    const deploymentRange = formRange(EDGE_FORM_URLS.WorkerDeployment);
+    const endpointRange = formRange(EDGE_FORM_URLS.WorkerEndpoint);
+    const domainRange = formRange(EDGE_FORM_URLS.WorkerCustomDomain);
+    const cronRange = formRange(EDGE_FORM_URLS.WorkerCronTrigger);
+    const queueConsumerRange = formRange(EDGE_FORM_URLS.QueueConsumer);
+    const actorRange = formRange(EDGE_FORM_URLS.ActorNamespace);
+    const workflowRange = formRange(EDGE_FORM_URLS.DurableWorkflow);
+    const versionRange = formRange(EDGE_FORM_URLS.WorkerVersion);
+
     const handlerFor = new Map<string, string>([
       [EDGE_FORM_URLS.WorkerEndpoint, "fetch"],
       [EDGE_FORM_URLS.WorkerCustomDomain, "fetch"],
@@ -944,25 +960,263 @@ export class TakoformV1Store {
       [EDGE_FORM_URLS.QueueConsumer, "queue"],
     ]);
     const handler = handlerFor.get(form);
-    const deployments = EDGE_FORM_URLS.WorkerDeployment.slice(0, -"1.0.0/".length);
-    const isDeployment = form.startsWith(deployments);
-    if (!isDeployment && (!handler || deleting)) return;
+    const isDeployment = inRange(deploymentRange);
+    const isEndpoint = inRange(endpointRange);
+    const isDomain = inRange(domainRange);
+    const isCron = inRange(cronRange);
+    const isQueueConsumer = inRange(queueConsumerRange);
+    const isActor = inRange(actorRange);
+    const isWorkflow = inRange(workflowRange);
+    const isStatefulClass = isActor || isWorkflow;
+    if (!isDeployment && ((!handler && !isStatefulClass) || deleting)) return;
     const worker = ownGet(ownGet(spec, "worker"), "resourceUid");
     if (typeof worker !== "string") throw invalidSpec();
     const reverse = `FROM tf_v1_resource_references e JOIN tf_v1_resources r ON r.uid=e.source_uid AND r.principal=e.principal
       WHERE e.principal=? AND e.target_uid=? AND r.deleted_at IS NULL`;
+
+    // Host-wide cross-Principal hostname exclusivity for WorkerCustomDomain (opaque conflict).
+    if (isDomain && !deleting) {
+      const hostname = ownGet(spec, "hostname");
+      if (typeof hostname !== "string") throw invalidSpec();
+      const hostLower = hostname.toLowerCase();
+      if (
+        await tx.one(
+          `SELECT 1 AS conflict FROM tf_v1_resources r
+          WHERE r.form_url>=? AND r.form_url<? AND r.deleted_at IS NULL AND r.uid<>?
+            AND (
+              (r.confirmed_spec_json IS NOT NULL AND lower(json_extract(r.confirmed_spec_json,'$.hostname'))=?)
+              OR (
+                (r.busy_operation IS NOT NULL OR EXISTS (
+                  SELECT 1 FROM tf_v1_resource_references e
+                  WHERE e.principal=r.principal AND e.source_uid=r.uid AND e.ref_set IN ('pending','unresolved')
+                ))
+                AND lower(json_extract(r.spec_json,'$.hostname'))=?
+              )
+            )
+          LIMIT 1`,
+          domainRange[0],
+          domainRange[1],
+          uid,
+          hostLower,
+          hostLower,
+        )
+      )
+        throw dependencyConflict();
+    }
+
+    // WorkerEndpoint: at most one live endpoint per ModuleWorker.
+    if (isEndpoint && !deleting) {
+      if (
+        await tx.one(
+          `SELECT 1 AS conflict ${reverse} AND r.uid<>? AND r.form_url>=? AND r.form_url<? LIMIT 1`,
+          principal,
+          worker,
+          uid,
+          endpointRange[0],
+          endpointRange[1],
+        )
+      )
+        throw dependencyConflict();
+    }
+
+    // WorkerCronTrigger: unique (worker, cron) among live triggers.
+    if (isCron && !deleting) {
+      const cron = ownGet(spec, "cron");
+      if (typeof cron !== "string") throw invalidSpec();
+      if (
+        await tx.one(
+          `SELECT 1 AS conflict ${reverse} AND r.uid<>? AND r.form_url>=? AND r.form_url<?
+            AND (
+              (r.confirmed_spec_json IS NOT NULL AND json_extract(r.confirmed_spec_json,'$.cron')=?)
+              OR (
+                (r.busy_operation IS NOT NULL OR e.ref_set IN ('pending','unresolved'))
+                AND json_extract(r.spec_json,'$.cron')=?
+              )
+            )
+          LIMIT 1`,
+          principal,
+          worker,
+          uid,
+          cronRange[0],
+          cronRange[1],
+          cron,
+          cron,
+        )
+      )
+        throw dependencyConflict();
+    }
+
+    // QueueConsumer: max 1 live consumer per AtLeastOnceQueue + multi-hop DLQ cycle rejection.
+    if (isQueueConsumer && !deleting) {
+      const queueUid = ownGet(ownGet(spec, "queue"), "resourceUid");
+      if (typeof queueUid !== "string") throw invalidSpec();
+      if (
+        await tx.one(
+          `SELECT 1 AS conflict FROM tf_v1_resource_references e
+          JOIN tf_v1_resources r ON r.uid=e.source_uid AND r.principal=e.principal
+          WHERE e.principal=? AND e.target_uid=? AND r.deleted_at IS NULL
+            AND r.uid<>? AND r.form_url>=? AND r.form_url<?
+            AND (
+              (r.confirmed_spec_json IS NOT NULL AND json_extract(r.confirmed_spec_json,'$.queue.resourceUid')=?)
+              OR (
+                (r.busy_operation IS NOT NULL OR e.ref_set IN ('pending','unresolved'))
+                AND json_extract(r.spec_json,'$.queue.resourceUid')=?
+              )
+            )
+          LIMIT 1`,
+          principal,
+          queueUid,
+          uid,
+          queueConsumerRange[0],
+          queueConsumerRange[1],
+          queueUid,
+          queueUid,
+        )
+      )
+        throw dependencyConflict();
+      const dlqUid = ownGet(ownGet(spec, "deadLetterQueue"), "resourceUid");
+      if (typeof dlqUid === "string") {
+        if (dlqUid === queueUid) throw dependencyConflict();
+        if (
+          await tx.one(
+            `WITH RECURSIVE dlq_edges(src,dst) AS (
+              SELECT json_extract(r.confirmed_spec_json,'$.queue.resourceUid'),
+                     json_extract(r.confirmed_spec_json,'$.deadLetterQueue.resourceUid')
+              FROM tf_v1_resources r
+              WHERE r.principal=? AND r.deleted_at IS NULL AND r.uid<>?
+                AND r.form_url>=? AND r.form_url<?
+                AND r.confirmed_spec_json IS NOT NULL
+                AND json_type(r.confirmed_spec_json,'$.deadLetterQueue.resourceUid')='text'
+              UNION
+              SELECT json_extract(r.spec_json,'$.queue.resourceUid'),
+                     json_extract(r.spec_json,'$.deadLetterQueue.resourceUid')
+              FROM tf_v1_resources r
+              WHERE r.principal=? AND r.deleted_at IS NULL AND r.uid<>?
+                AND r.form_url>=? AND r.form_url<?
+                AND json_type(r.spec_json,'$.deadLetterQueue.resourceUid')='text'
+                AND (
+                  r.busy_operation IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM tf_v1_resource_references e
+                    WHERE e.principal=r.principal AND e.source_uid=r.uid AND e.ref_set IN ('pending','unresolved')
+                  )
+                )
+            ), walk(node) AS (
+              SELECT ?
+              UNION
+              SELECT e.dst FROM walk w JOIN dlq_edges e ON e.src=w.node
+            )
+            SELECT 1 AS cycle FROM walk WHERE node=? LIMIT 1`,
+            principal,
+            uid,
+            queueConsumerRange[0],
+            queueConsumerRange[1],
+            principal,
+            uid,
+            queueConsumerRange[0],
+            queueConsumerRange[1],
+            dlqUid,
+            queueUid,
+          )
+        )
+          throw dependencyConflict();
+      }
+    }
+
+    // ActorNamespace & DurableWorkflow: unique (worker, className) per Form.
+    let statefulClassName: string | null = null;
+    if (isStatefulClass && !deleting) {
+      const className = ownGet(spec, "className");
+      if (typeof className !== "string") throw invalidSpec();
+      statefulClassName = className;
+      const selfRange = isActor ? actorRange : workflowRange;
+      if (
+        await tx.one(
+          `SELECT 1 AS conflict ${reverse} AND r.uid<>? AND r.form_url>=? AND r.form_url<?
+            AND (
+              (r.confirmed_spec_json IS NOT NULL AND json_extract(r.confirmed_spec_json,'$.className')=?)
+              OR (
+                (r.busy_operation IS NOT NULL OR e.ref_set IN ('pending','unresolved'))
+                AND json_extract(r.spec_json,'$.className')=?
+              )
+            )
+          LIMIT 1`,
+          principal,
+          worker,
+          uid,
+          selfRange[0],
+          selfRange[1],
+          className,
+          className,
+        )
+      )
+        throw dependencyConflict();
+    }
+
     const other = await tx.one(
       `SELECT r.uid,r.phase,r.busy_operation,r.confirmed_spec_json,r.observed_json ${reverse}
-      AND r.uid<>? AND substr(r.form_url,1,length(?))=? LIMIT 1`,
+      AND r.uid<>? AND r.form_url>=? AND r.form_url<? LIMIT 1`,
       principal,
       worker,
       uid,
-      deployments,
-      deployments,
+      deploymentRange[0],
+      deploymentRange[1],
     );
     if (isDeployment && other && !deleting) throw dependencyConflict();
+
+    // ActorNamespace & DurableWorkflow may be created before any WorkerDeployment exists.
+    // When a live WorkerDeployment already exists, check its busy state and class ABI.
+    if (isStatefulClass) {
+      if (!other) return;
+      if (other.busy_operation !== null)
+        throw resourceBusy({ operationId: str(other, "busy_operation") });
+      if (
+        other.confirmed_spec_json === null ||
+        ownGet(json(other, "observed_json"), "active") !== true ||
+        ownGet(json(other, "observed_json"), "ready") !== true
+      )
+        throw dependencyConflict();
+      const deploymentSelection = ownGet(json(other, "confirmed_spec_json"), "versions");
+      if (!Array.isArray(deploymentSelection) || deploymentSelection.length === 0)
+        throw dependencyConflict();
+      const versions = deploymentSelection.map((v) =>
+        ownGet(ownGet(v, "workerVersion"), "resourceUid"),
+      );
+      if (
+        await tx.one(
+          `SELECT 1 AS invalid FROM json_each(?) selected WHERE NOT EXISTS (
+            SELECT 1 FROM tf_v1_resources v WHERE v.principal=? AND v.uid=selected.value AND v.form_url=?
+            AND v.deleted_at IS NULL AND v.phase<>'deleting' AND v.confirmed_generation IS NOT NULL
+            AND json_extract(v.confirmed_spec_json,'$.worker.resourceUid')=?
+            AND json_extract(v.observed_json,'$.ready')=1
+            AND json_type(v.confirmed_spec_json,'$.bundle.resourceUid')='text'
+          ) LIMIT 1`,
+          JSON.stringify(versions),
+          principal,
+          EDGE_FORM_URLS.WorkerVersion,
+          worker,
+        )
+      )
+        throw dependencyConflict();
+      if (statefulClassName) {
+        const bundleRow = await tx.one(
+          `SELECT json_group_array(DISTINCT json_extract(v.confirmed_spec_json,'$.bundle.resourceUid')) AS bundles
+           FROM tf_v1_resources v
+           WHERE v.principal=? AND v.uid IN (SELECT value FROM json_each(?))
+             AND v.form_url=? AND v.deleted_at IS NULL
+             AND json_type(v.confirmed_spec_json,'$.bundle.resourceUid')='text'`,
+          principal,
+          JSON.stringify(versions),
+          EDGE_FORM_URLS.WorkerVersion,
+        );
+        const bundles = bundleRow ? json<string[]>(bundleRow, "bundles") : [];
+        await this.checkVerifiedBundlesExportClasses(bundles, [statefulClassName]);
+      }
+      return;
+    }
+
     let selection: unknown;
     const handlers = new Set<string>();
+    let requiredClasses: string[] = [];
     if (isDeployment) {
       // During DELETE no pending or live route may depend on this allocation.
       const attached = await tx.one(
@@ -989,11 +1243,63 @@ export class TakoformV1Store {
           throw dependencyConflict();
         return;
       }
+      // Inbound serviceBindings from live WorkerVersions require fetch or assets.
+      if (
+        await tx.one(
+          `SELECT 1 AS bound ${reverse} AND r.form_url>=? AND r.form_url<?
+            AND (
+              (r.confirmed_spec_json IS NOT NULL AND EXISTS (
+                SELECT 1 FROM json_each(r.confirmed_spec_json,'$.serviceBindings') sb
+                WHERE json_extract(sb.value,'$.resource.resourceUid')=?
+              ))
+              OR (
+                (r.busy_operation IS NOT NULL OR e.ref_set IN ('pending','unresolved'))
+                AND EXISTS (
+                  SELECT 1 FROM json_each(r.spec_json,'$.serviceBindings') sb
+                  WHERE json_extract(sb.value,'$.resource.resourceUid')=?
+                )
+              )
+            )
+          LIMIT 1`,
+          principal,
+          worker,
+          versionRange[0],
+          versionRange[1],
+          worker,
+          worker,
+        )
+      )
+        handlers.add("fetch");
+      const classRow = await tx.one(
+        `SELECT json_group_array(DISTINCT cn) AS classes FROM (
+          SELECT json_extract(r.confirmed_spec_json,'$.className') AS cn
+          ${reverse} AND ((r.form_url>=? AND r.form_url<?) OR (r.form_url>=? AND r.form_url<?))
+            AND r.confirmed_spec_json IS NOT NULL
+          UNION
+          SELECT json_extract(r.spec_json,'$.className') AS cn
+          ${reverse} AND ((r.form_url>=? AND r.form_url<?) OR (r.form_url>=? AND r.form_url<?))
+            AND (r.busy_operation IS NOT NULL OR e.ref_set IN ('pending','unresolved'))
+        ) WHERE cn IS NOT NULL`,
+        principal,
+        worker,
+        actorRange[0],
+        actorRange[1],
+        workflowRange[0],
+        workflowRange[1],
+        principal,
+        worker,
+        actorRange[0],
+        actorRange[1],
+        workflowRange[0],
+        workflowRange[1],
+      );
+      requiredClasses = classRow ? json<string[]>(classRow, "classes") : [];
       selection = ownGet(spec, "versions");
     } else {
+      if (other && other.busy_operation !== null)
+        throw resourceBusy({ operationId: str(other, "busy_operation") });
       if (
         !other ||
-        other.busy_operation !== null ||
         other.confirmed_spec_json === null ||
         ownGet(json(other, "observed_json"), "active") !== true ||
         ownGet(json(other, "observed_json"), "ready") !== true
@@ -1004,6 +1310,10 @@ export class TakoformV1Store {
     }
     if (!Array.isArray(selection) || selection.length === 0) throw invalidSpec();
     const versions = selection.map((v) => ownGet(ownGet(v, "workerVersion"), "resourceUid"));
+    const bundleClause =
+      requiredClasses.length > 0
+        ? "AND json_type(v.confirmed_spec_json,'$.bundle.resourceUid')='text'"
+        : "";
     // Test the whole selection in one snapshot, including low-weight versions.
     if (
       await tx.one(
@@ -1011,6 +1321,7 @@ export class TakoformV1Store {
       SELECT 1 FROM tf_v1_resources v WHERE v.principal=? AND v.uid=selected.value AND v.form_url=?
       AND v.deleted_at IS NULL AND v.phase<>'deleting' AND v.confirmed_generation IS NOT NULL
       AND json_extract(v.confirmed_spec_json,'$.worker.resourceUid')=? AND json_extract(v.observed_json,'$.ready')=1
+      ${bundleClause}
       AND NOT EXISTS(SELECT 1 FROM json_each(?) h WHERE NOT EXISTS(
         SELECT 1 FROM json_each(v.confirmed_spec_json,'$.handlers') enabled WHERE enabled.value=h.value)
         AND (h.value<>'fetch' OR json_type(v.confirmed_spec_json,'$.assets') IS NULL))
@@ -1023,6 +1334,85 @@ export class TakoformV1Store {
       )
     )
       throw dependencyConflict();
+    if (requiredClasses.length > 0) {
+      const bundleRow = await tx.one(
+        `SELECT json_group_array(DISTINCT json_extract(v.confirmed_spec_json,'$.bundle.resourceUid')) AS bundles
+         FROM tf_v1_resources v
+         WHERE v.principal=? AND v.uid IN (SELECT value FROM json_each(?))
+           AND v.form_url=? AND v.deleted_at IS NULL
+           AND json_type(v.confirmed_spec_json,'$.bundle.resourceUid')='text'`,
+        principal,
+        JSON.stringify(versions),
+        EDGE_FORM_URLS.WorkerVersion,
+      );
+      const bundles = bundleRow ? json<string[]>(bundleRow, "bundles") : [];
+      await this.checkVerifiedBundlesExportClasses(bundles, requiredClasses);
+    }
+  }
+  private async checkVerifiedBundlesExportClasses(
+    bundleUids: readonly string[],
+    classNames: readonly string[],
+  ) {
+    if (!bundleUids.length || !classNames.length) return;
+    const hasOwners = await this.first(
+      "SELECT 1 AS ok FROM sqlite_schema WHERE type='table' AND name='tf_v1_artifact_owners' LIMIT 1",
+    );
+    if (!hasOwners) return;
+    for (const bundleUid of bundleUids) {
+      const owner = await this.first(
+        `SELECT manifest_bytes FROM tf_v1_artifact_owners
+         WHERE resource_uid=? AND form_url=? AND state='verified' LIMIT 1`,
+        bundleUid,
+        EDGE_FORM_URLS.WorkerBundle,
+      );
+      if (!owner) continue;
+      const manifestRaw = toBytes(owner.manifest_bytes);
+      if (!manifestRaw) continue;
+      let manifest: { entrypoint?: unknown; files?: unknown };
+      try {
+        manifest = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(manifestRaw),
+        ) as {
+          entrypoint?: unknown;
+          files?: unknown;
+        };
+      } catch {
+        continue;
+      }
+      if (typeof manifest.entrypoint !== "string" || !Array.isArray(manifest.files)) continue;
+      const entryIndex = manifest.files.findIndex(
+        (file) =>
+          typeof file === "object" && file !== null && ownGet(file, "path") === manifest.entrypoint,
+      );
+      if (entryIndex < 0) continue;
+      const chunkRows = await this.sql.query(
+        `SELECT bytes FROM tf_v1_artifact_chunks
+         WHERE resource_uid=? AND file_index=? ORDER BY chunk_index`,
+        [bundleUid, entryIndex],
+      );
+      if (!chunkRows.length) continue;
+      const parts: Uint8Array[] = [];
+      let total = 0;
+      for (const row of chunkRows) {
+        const part = toBytes(row.bytes);
+        if (!part) continue;
+        parts.push(part);
+        total += part.byteLength;
+      }
+      const joined = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        joined.set(part, offset);
+        offset += part.byteLength;
+      }
+      let source: string;
+      try {
+        source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(joined);
+      } catch {
+        continue;
+      }
+      if (!moduleExportsAllNames(source, classNames)) throw dependencyConflict();
+    }
   }
   private async privateCipher(principal: string, uid: string, iv: Uint8Array<ArrayBuffer>) {
     if (!this.sealKey)
@@ -1060,14 +1450,29 @@ export class TakoformV1Store {
     const clear = await crypto.subtle.decrypt(algorithm, key, bytes(ciphertext));
     return JSON.parse(new TextDecoder().decode(clear));
   }
-  async getPrivateInputs(principal: string, resourceUid: string, slot: "confirmed" | "staged") {
+  async getPrivateInputs(
+    principal: string,
+    resourceUid: string,
+    slot: "confirmed" | "staged",
+    options?: { readonly nowMs?: number; readonly ttlMs?: number },
+  ) {
     const r = await this.first(
-      "SELECT sealed_json FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot=?",
+      "SELECT sealed_json,expires_at_ms,updated_at FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot=?",
       principal,
       resourceUid,
       slot,
     );
-    return r && this.unseal(principal, resourceUid, str(r, "sealed_json"));
+    if (!r) return null;
+    if (slot === "staged" && options?.nowMs !== undefined) {
+      const expiresAt =
+        typeof r.expires_at_ms === "number"
+          ? r.expires_at_ms
+          : options.ttlMs !== undefined
+            ? Date.parse(str(r, "updated_at")) + options.ttlMs
+            : Number.POSITIVE_INFINITY;
+      if (expiresAt <= options.nowMs) return null;
+    }
+    return this.unseal(principal, resourceUid, str(r, "sealed_json"));
   }
   async deleteStagedPrivateInputs(principal: string, resourceUid: string) {
     return (
@@ -1371,7 +1776,12 @@ export class TakoformV1Store {
     );
   }
   /** workerLeaseToken must be fresh for each claim, including recovery claims. */
-  async claimNextPendingOperation(nowMs: number, leaseMs: number, workerLeaseToken: string) {
+  async claimNextPendingOperation(
+    nowMs: number,
+    leaseMs: number,
+    workerLeaseToken: string,
+    excludeIds?: readonly string[],
+  ) {
     if (
       !workerLeaseToken ||
       !Number.isSafeInteger(leaseMs) ||
@@ -1381,9 +1791,16 @@ export class TakoformV1Store {
       throw invalidRequest();
     // The candidate selection, claim and all recovery inputs share a single snapshot.
     const available = `(lease_token IS NULL OR lease_until_ms IS NULL OR lease_until_ms<=${this.leaseNowSql})`;
-    const candidate = `SELECT id FROM tf_v1_operations WHERE status='pending' AND ${available} ORDER BY created_at COLLATE BINARY,id COLLATE BINARY LIMIT 1`;
+    const excluded =
+      excludeIds && excludeIds.length > 0 ? " AND id NOT IN (SELECT value FROM json_each(?))" : "";
+    const candidate = `SELECT id FROM tf_v1_operations WHERE status='pending' AND ${available}${excluded} ORDER BY updated_at COLLATE BINARY,id COLLATE BINARY LIMIT 1`;
+    const candidateParams: SqlParam[] =
+      excludeIds && excludeIds.length > 0 ? [nowMs, JSON.stringify(excludeIds)] : [nowMs];
     const claim = await this.atomic(async (tx) => {
-      const op = await tx.one(`SELECT * FROM tf_v1_operations WHERE id=(${candidate})`, nowMs);
+      const op = await tx.one(
+        `SELECT * FROM tf_v1_operations WHERE id=(${candidate})`,
+        ...candidateParams,
+      );
       if (!op) return null;
       const principal = str(op, "principal"),
         uid = str(op, "resource_uid"),
@@ -1702,24 +2119,38 @@ export class TakoformV1Store {
           );
         }
       }
-      if (
-        (success && action !== "delete") ||
-        (failure?.preserveUnconfirmedInputs && ownerRow.confirmed_generation === null)
-      )
+      if (success && action !== "delete") {
         tx.add(
-          `INSERT INTO tf_v1_private_inputs (resource_uid,principal,slot,operation_id,sealed_json,updated_at)
-          SELECT resource_uid,principal,'confirmed',NULL,sealed_json,? FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND operation_id=? AND slot='staged'
-          ON CONFLICT(resource_uid,slot) DO UPDATE SET sealed_json=excluded.sealed_json,updated_at=excluded.updated_at`,
+          `INSERT INTO tf_v1_private_inputs (resource_uid,principal,slot,operation_id,sealed_json,expires_at_ms,updated_at)
+          SELECT resource_uid,principal,'confirmed',NULL,sealed_json,NULL,? FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND operation_id=? AND slot='staged'
+          ON CONFLICT(resource_uid,slot) DO UPDATE SET sealed_json=excluded.sealed_json,expires_at_ms=NULL,updated_at=excluded.updated_at`,
           now,
           principal,
           uid,
           p.opId,
         );
-      tx.add(
-        "DELETE FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot='staged'",
-        principal,
-        uid,
-      );
+        tx.add(
+          "DELETE FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot='staged'",
+          principal,
+          uid,
+        );
+      } else if (failure?.preserveUnconfirmedInputs && ownerRow.confirmed_generation === null) {
+        tx.add(
+          `UPDATE tf_v1_private_inputs
+          SET expires_at_ms=coalesce(expires_at_ms,?)
+          WHERE principal=? AND resource_uid=? AND operation_id=? AND slot='staged'`,
+          failure.stagedExpiresAtMs ?? null,
+          principal,
+          uid,
+          p.opId,
+        );
+      } else {
+        tx.add(
+          "DELETE FROM tf_v1_private_inputs WHERE principal=? AND resource_uid=? AND slot='staged'",
+          principal,
+          uid,
+        );
+      }
       if (action !== "delete" || !success) this.extendBoundGrace(tx, principal, now, { uid });
       completeReplay(tx, principal, "operation", p.opId, 200, until);
       return true;
@@ -1998,8 +2429,7 @@ export class TakoformV1Store {
     const subtotal = parseDecimalAmount(r.subtotal),
       tax = parseDecimalAmount(r.taxAmount),
       total = parseDecimalAmount(r.total);
-    if (addDecimal(subtotal, tax) !== total || (r.taxMode === "none" && tax !== 0n))
-      throw invalidSpec();
+    if (addDecimal(subtotal, tax) !== total) throw invalidSpec();
     if (r.kind === "invoice")
       appendInvoiceBound(
         tx,
@@ -2100,7 +2530,7 @@ export class TakoformV1Store {
     if (
       limits.maxAmount !== undefined &&
       amount > 0n &&
-      scaled(a, "max_amount_scaled") + amount > parseDecimalAmount(limits.maxAmount)
+      balance(a).available + amount > parseDecimalAmount(limits.maxAmount)
     )
       throw invalidSpec();
     if (
@@ -3039,6 +3469,201 @@ export class TakoformV1Store {
       latestReceipts: latest.rows.map(projectReceipt),
     };
   }
+  /** Bounded garbage collection for expired replay, rate-limit, terminal operations, and custody rows. */
+  async gcExpiredState(
+    nowMs: number,
+    limit = 256,
+  ): Promise<{
+    readonly idempotency: number;
+    readonly approvalJournal: number;
+    readonly operations: number;
+    readonly cronMatches: number;
+    readonly invocations: number;
+  }> {
+    if (!Number.isSafeInteger(nowMs)) throw invalidRequest();
+    const batchLimit = Math.max(1, Math.min(256, Math.trunc(limit)));
+    const optionalTables = [
+      "tf_v1_worker_native_effects",
+      "tf_v1_worker_native_deletions",
+      "tf_v1_worker_version_configured_inputs",
+      "tf_v1_custom_domains",
+      "tf_v1_actor_namespace_custody",
+      "tf_v1_workflow_custody",
+      "tf_v1_artifact_progress",
+      "tf_v1_edge_kv_native_custody",
+      "tf_v1_worker_cron_matches",
+      "tf_v1_worker_invocations",
+    ] as const;
+    const present = new Set(
+      (
+        await this.sql.query(
+          `SELECT name FROM sqlite_schema WHERE type='table' AND name IN (${optionalTables.map(() => "?").join(",")})`,
+          [...optionalTables],
+        )
+      ).map((row) => String(row.name)),
+    );
+
+    // 1. Expired non-in-flight idempotency registrations.
+    const idem = await this.sql.run(
+      `DELETE FROM tf_v1_idempotency
+       WHERE rowid IN (
+         SELECT i.rowid FROM tf_v1_idempotency i
+         WHERE i.retain_until_ms<=? AND NOT ${inFlight}
+         ORDER BY i.retain_until_ms,i.rowid
+         LIMIT ?
+       )`,
+      [nowMs, batchLimit],
+    );
+
+    // 2. Expired login-approval rate-limit windows in tf_v1_payment_rail_journal.
+    const approvalCutoff = nowMs - 120_000;
+    const approval = await this.sql.run(
+      `DELETE FROM tf_v1_payment_rail_journal
+       WHERE key IN (
+         SELECT key FROM tf_v1_payment_rail_journal
+         WHERE key>='approval:' AND key<'approval;'
+           AND CAST(json_extract(value_json,'$.windowStart') AS INTEGER)<?
+         ORDER BY key
+         LIMIT ?
+       )`,
+      [approvalCutoff, batchLimit],
+    );
+
+    // 3. Expired terminal operations with no remaining live/FK references.
+    const opExclusions: string[] = [
+      "NOT EXISTS (SELECT 1 FROM tf_v1_resources r WHERE r.principal=o.principal AND r.uid=o.resource_uid AND r.busy_operation=o.id)",
+      "NOT EXISTS (SELECT 1 FROM tf_v1_idempotency i WHERE i.principal=o.principal AND i.response_kind='operation' AND i.target_id=o.id)",
+      "NOT EXISTS (SELECT 1 FROM tf_v1_private_inputs p WHERE p.operation_id=o.id)",
+    ];
+    if (present.has("tf_v1_worker_native_effects"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_worker_native_effects t WHERE t.operation_id=o.id)",
+      );
+    if (present.has("tf_v1_worker_native_deletions"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_worker_native_deletions t WHERE t.operation_id=o.id)",
+      );
+    if (present.has("tf_v1_worker_version_configured_inputs"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_worker_version_configured_inputs t WHERE t.operation_id=o.id)",
+      );
+    if (present.has("tf_v1_custom_domains"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_custom_domains t WHERE t.active_operation_id=o.id)",
+      );
+    if (present.has("tf_v1_actor_namespace_custody"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_actor_namespace_custody t WHERE t.operation_id=o.id)",
+      );
+    if (present.has("tf_v1_workflow_custody"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_workflow_custody t WHERE t.operation_id=o.id)",
+      );
+    if (present.has("tf_v1_artifact_progress"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_artifact_progress t WHERE t.operation_id=o.id)",
+      );
+    if (present.has("tf_v1_edge_kv_native_custody"))
+      opExclusions.push(
+        "NOT EXISTS (SELECT 1 FROM tf_v1_edge_kv_native_custody t WHERE t.operation_id=o.id OR t.source_operation_id=o.id)",
+      );
+    const ops = await this.sql.run(
+      `DELETE FROM tf_v1_operations
+       WHERE id IN (
+         SELECT o.id FROM tf_v1_operations o
+         WHERE o.status IN ('succeeded','failed') AND o.retain_until_ms<=?
+           AND ${opExclusions.join(" AND ")}
+         ORDER BY o.retain_until_ms,o.id
+         LIMIT ?
+       )`,
+      [nowMs, batchLimit],
+    );
+
+    // 4. Old terminal cron matches (> 7d) before invocation GC so freed invocation FKs can be reaped.
+    let cronMatches = 0;
+    if (present.has("tf_v1_worker_cron_matches")) {
+      const cronCutoff = nowMs - 7 * 86_400_000;
+      const result = await this.sql.run(
+        `DELETE FROM tf_v1_worker_cron_matches
+         WHERE rowid IN (
+           SELECT rowid FROM tf_v1_worker_cron_matches
+           WHERE status IN ('succeeded','failed') AND updated_at_ms<?
+           ORDER BY updated_at_ms,rowid
+           LIMIT ?
+         )`,
+        [cronCutoff, batchLimit],
+      );
+      cronMatches = result.changes;
+    }
+
+    // 5. Old retired/fenced worker invocations (> 24h), respecting active-delete trigger & cron FK.
+    let invocations = 0;
+    if (present.has("tf_v1_worker_invocations")) {
+      const invCutoff = nowMs - 86_400_000;
+      const cronGuard = present.has("tf_v1_worker_cron_matches")
+        ? "AND NOT EXISTS (SELECT 1 FROM tf_v1_worker_cron_matches m WHERE m.invocation_id=i.invocation_id)"
+        : "";
+      const result = await this.sql.run(
+        `DELETE FROM tf_v1_worker_invocations
+         WHERE invocation_id IN (
+           SELECT i.invocation_id FROM tf_v1_worker_invocations i
+           WHERE i.phase IN ('retired','lease_expired_fenced')
+             AND i.retired_at_ms IS NOT NULL AND i.retired_at_ms<?
+             ${cronGuard}
+           ORDER BY i.retired_at_ms,i.invocation_id
+           LIMIT ?
+         )`,
+        [invCutoff, batchLimit],
+      );
+      invocations = result.changes;
+    }
+
+    return {
+      idempotency: idem.changes,
+      approvalJournal: approval.changes,
+      operations: ops.changes,
+      cronMatches,
+      invocations,
+    };
+  }
+}
+function toBytes(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (Array.isArray(value)) {
+    const out = new Uint8Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      const byte: unknown = value[i];
+      if (typeof byte !== "number" || !Number.isInteger(byte) || byte < 0 || byte > 255)
+        return null;
+      out[i] = byte;
+    }
+    return out;
+  }
+  return null;
+}
+function moduleExportsAllNames(source: string, names: readonly string[]): boolean {
+  const stripped = source.replace(/\/\*[\s\S]*?\*\//gu, " ").replace(/\/\/[^\n]*/gu, " ");
+  // Conservative: wildcard re-exports may satisfy names from another file in the bundle.
+  if (/\bexport\s*\*\s*(?:as\s+[A-Za-z_$][A-Za-z0-9_$]*\s+)?from\b/u.test(stripped)) return true;
+  const exported = new Set<string>();
+  const decl =
+    /\bexport\s+(?:default\s+)?(?:abstract\s+)?(?:(?:async\s+)?function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gu;
+  for (const match of stripped.matchAll(decl)) {
+    if (match[1]) exported.add(match[1]);
+  }
+  const braces = /\bexport\s*\{([^}]*)\}/gu;
+  for (const match of stripped.matchAll(braces)) {
+    const body = match[1] ?? "";
+    for (const part of body.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const asMatch = /\bas\s+([A-Za-z_$][A-Za-z0-9_$]*)$/u.exec(trimmed);
+      if (asMatch?.[1]) exported.add(asMatch[1]);
+      else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(trimmed)) exported.add(trimmed);
+    }
+  }
+  return names.every((name) => exported.has(name));
 }
 interface StopInterval {
   start: string;

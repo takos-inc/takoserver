@@ -91,7 +91,7 @@ test("an expired unsent operation fails without dispatch, a dispatched operation
   expect(await core.runNext()).toMatchObject({
     status: "failed",
     effect: "none",
-    error: { code: "operation_timeout" },
+    error: { code: "execution_failed" },
   });
   expect(dispatches).toBe(0);
   const { operation } = await create("sent");
@@ -111,7 +111,7 @@ test("an expired unsent operation fails without dispatch, a dispatched operation
   expect(await core.runNext()).toMatchObject({
     status: "failed",
     effect: "unknown",
-    error: { code: "operation_timeout" },
+    error: { code: "execution_failed" },
   });
   expect(dispatches).toBe(1);
 });

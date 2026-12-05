@@ -132,7 +132,7 @@ describe("URL validation before WHATWG normalization", () => {
     expect(isSafeBrowserUrl(`${origin}/docs/#login`)).toBe(true);
     expect(isSafeBrowserUrl(`${origin}/docs?go=/a/../b#/%2e`)).toBe(true);
     expect(isSafeBrowserUrl("https://127.0.0.1:443/info")).toBe(true);
-    expect(isSafeBrowserUrl("HTTPS://FORM.example/#help")).toBe(true);
+    expect(isSafeBrowserUrl("HTTPS://FORM.example/#help")).toBe(false);
     expect(isSafeBrowserUrl(`${origin}/.. `)).toBe(false);
     for (const value of [
       undefined,
@@ -154,7 +154,9 @@ describe("URL validation before WHATWG normalization", () => {
 
   test("base URLs preserve root prefixes and reject explicit defaults or removable syntax", () => {
     expect(parseBaseUrl(origin)?.origin).toBe(origin);
-    expect(parseBaseUrl(`${origin}/${"x".repeat(2048)}`)?.pathname.length).toBe(2049);
+    expect(parseBaseUrl(`${origin}/${"x".repeat(2048)}`)).toBeNull();
+    const maxBase = `${origin}/${"x".repeat(2048 - origin.length - 1)}`;
+    expect(parseBaseUrl(maxBase)?.pathname.length).toBe(2048 - origin.length);
     expect(parseBaseUrl(`${origin}:8443/host/v1`)?.pathname).toBe("/host/v1");
     for (const value of [
       null,

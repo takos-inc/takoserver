@@ -543,7 +543,7 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
     verification.searchParams.set("organizationId", f.organization.id);
     const browserHeaders = {
       Host: verification.host,
-      Cookie: `takoserver_session=${f.ownerSession.sessionToken}`,
+      Cookie: `__Host-takoserver_session=${f.ownerSession.sessionToken}`,
     };
     const anonymousGet = await f.app.fetch(new Request(verification));
     expect(anonymousGet.status).toBe(303);
@@ -613,7 +613,7 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
       new Request(verification, {
         headers: {
           Host: verification.host,
-          Cookie: `takoserver_session=${f.ownerSecondSession.sessionToken}`,
+          Cookie: `__Host-takoserver_session=${f.ownerSecondSession.sessionToken}`,
         },
       }),
     );
@@ -649,7 +649,7 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
         method: "POST",
         headers: {
           Host: verification.host,
-          Cookie: `takoserver_session=${f.ownerSecondSession.sessionToken}`,
+          Cookie: `__Host-takoserver_session=${f.ownerSecondSession.sessionToken}`,
           Origin: ORIGIN,
           "Content-Type": "application/x-www-form-urlencoded",
         },
@@ -659,7 +659,7 @@ test("Direct Login requires a same-origin human confirmation and revokes the iss
     expect(crossSession.status).toBe(403);
     const secondSessionCookie = {
       Host: verification.host,
-      Cookie: `takoserver_session=${f.ownerSecondSession.sessionToken}`,
+      Cookie: `__Host-takoserver_session=${f.ownerSecondSession.sessionToken}`,
     };
     for (let attempt = 0; attempt < 8; attempt++) {
       const lookup = await f.app.fetch(

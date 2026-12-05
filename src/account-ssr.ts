@@ -13,6 +13,7 @@ import type { OrgBilling } from "./org-billing.ts";
 import type { Checkout } from "./payment-checkout-port.ts";
 import type { PaymentEvents } from "./payment-events.ts";
 import type { Clock, Sql } from "./ports.ts";
+import { HTTP_SESSION_COOKIE, sessionCookieName } from "./request-authorization.ts";
 import { readBoundedRequestBody } from "./request-body.ts";
 import {
   type BillingPortal,
@@ -78,9 +79,9 @@ export interface AccountSsrHandler {
 }
 
 const STRICT_CSP =
-  "default-src 'none'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const ACCOUNT_BILLING_CSP =
-  "default-src 'none'; img-src 'self'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
@@ -98,7 +99,6 @@ const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,240}$/u;
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_ORIGIN = "https://accounts.google.com";
 
-const SESSION_COOKIE = "takoserver_session";
 const SHARED_SESSION_COOKIE = "__Host-takoserver_shared_session";
 const SIGNIN_CSRF_COOKIE_BASE = "takoserver_signin_csrf";
 const TAKOS_ID_OIDC_COOKIE_BASE = "takoserver_oidc_takos_id";
@@ -154,6 +154,17 @@ export function sanitizeReturnTo(value: string | null | undefined, publicOrigin:
   if (!resolved.pathname.startsWith("/") || resolved.pathname.startsWith("//")) {
     return "/account";
   }
+  const path = resolved.pathname;
+  if (
+    path === "/account/signin" ||
+    path.startsWith("/account/signin/") ||
+    path === "/account/signout" ||
+    path.startsWith("/account/signout/") ||
+    path === "/auth" ||
+    path.startsWith("/auth/")
+  ) {
+    return "/account";
+  }
   return `${resolved.pathname}${resolved.search}`;
 }
 
@@ -186,7 +197,7 @@ function htmlResponse(
   headers.set("Content-Type", "text/html; charset=utf-8");
   for (const cookie of extraCookies) headers.append("Set-Cookie", cookie);
   return new Response(
-    `<!doctype html><html lang="en"><meta charset="utf-8"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
+    `<!doctype html><html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
     { status, headers },
   );
 }
@@ -235,7 +246,7 @@ function cookieValue(request: Request, name: string): string | null {
 
 function sessionCookieHeader(token: string, secure: boolean): string {
   return [
-    `${SESSION_COOKIE}=${token}`,
+    `${sessionCookieName(secure)}=${token}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
@@ -248,7 +259,7 @@ function sessionCookieHeader(token: string, secure: boolean): string {
 
 function clearSessionCookieHeader(secure: boolean): string {
   return [
-    `${SESSION_COOKIE}=`,
+    `${sessionCookieName(secure)}=`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
@@ -464,6 +475,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   const publicUrl = new URL(options.publicOrigin);
   const publicOrigin = publicUrl.origin;
   const secureCookies = publicUrl.protocol === "https:";
+  const sessionCookie = sessionCookieName(secureCookies);
   const signinCsrfCookie = secureCookies
     ? `__Host-${SIGNIN_CSRF_COOKIE_BASE}`
     : SIGNIN_CSRF_COOKIE_BASE;
@@ -519,7 +531,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     if (!bytes) return null;
     try {
       const parsed = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
       ) as unknown;
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
       return parsed as T;
@@ -545,10 +557,13 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     readonly sessionToken: string;
     readonly sessionBinding: string;
   } | null> {
-    if (hasCookie(request, SESSION_COOKIE) && hasCookie(request, SHARED_SESSION_COOKIE)) {
+    const hasLocal =
+      hasCookie(request, sessionCookie) ||
+      (secureCookies && hasCookie(request, HTTP_SESSION_COOKIE));
+    if (hasLocal && hasCookie(request, SHARED_SESSION_COOKIE)) {
       return null;
     }
-    const token = cookieValue(request, SESSION_COOKIE);
+    const token = cookieValue(request, sessionCookie);
     if (!token) return null;
     const actor = await options.accounts.authenticate(`Bearer ${token}`);
     if (actor?.kind !== "session") return null;
@@ -782,9 +797,18 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
             .join("")}</select></label> <button type="submit">Select</button></form>`
         : `<p>You do not own any organizations yet.</p>`;
 
+    const rawReturnTo = url.searchParams.get("returnTo");
+    const safeReturnTo =
+      rawReturnTo !== null ? sanitizeReturnTo(rawReturnTo, publicOrigin) : "/account";
+    const returnToInput =
+      safeReturnTo !== "/account"
+        ? `<input type="hidden" name="returnTo" value="${escapeHtml(safeReturnTo)}">`
+        : "";
+
     const createOrgForm =
       `<form method="post" action="/account/organizations">` +
       `<input type="hidden" name="csrf" value="${escapeHtml(createOrgCsrf)}">` +
+      returnToInput +
       `<label>New organization name <input name="name" type="text" required maxlength="128"></label> ` +
       `<button type="submit">Create organization</button>` +
       `</form>`;
@@ -1060,7 +1084,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
     const session = await authenticateBrowserSession(request);
     if (!session) return htmlResponse("Sign in required", "<p>Sign in to continue.</p>", 401);
-    const params = await parseFormBody(request, new Set(["name", "csrf"]));
+    const params = await parseFormBody(request, new Set(["name", "csrf", "returnTo"]));
     if (!params) return htmlResponse("Invalid request", "<p>Malformed form submission.</p>", 400);
     const csrf = formField(params, "csrf");
     const expected = await csrfFor(session.sessionBinding, "organizations.create", "");
@@ -1075,7 +1099,18 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         400,
       );
     }
+    const rawReturnTo = formField(params, "returnTo");
     const org = await options.accounts.createOrganization({ actor: session.actor, name });
+    if (rawReturnTo !== null) {
+      const target = sanitizeReturnTo(rawReturnTo, publicOrigin);
+      if (target !== "/account") {
+        const targetUrl = new URL(target, publicOrigin);
+        if (targetUrl.pathname.endsWith("/login/approve")) {
+          targetUrl.searchParams.set("organizationId", org.id);
+        }
+        return redirectResponse(`${targetUrl.pathname}${targetUrl.search}`);
+      }
+    }
     return redirectResponse(`/account?org=${encodeURIComponent(org.id)}&notice=org_created`);
   }
 
@@ -1238,11 +1273,37 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         400,
       );
     }
-    const started = await options.checkout.begin({
-      organizationId: org.id,
-      amountMinor,
-      ...(options.checkout.referenceRequired ? { reference: `topup_${randomHex(16)}` } : {}),
-    });
+    let started: Awaited<ReturnType<Checkout["begin"]>>;
+    try {
+      started = await options.checkout.begin({
+        organizationId: org.id,
+        amountMinor,
+        ...(options.checkout.referenceRequired ? { reference: `topup_${randomHex(16)}` } : {}),
+      });
+    } catch (error) {
+      if (error instanceof StripeSettlementError) {
+        if (error.code === "wrong_organization") {
+          return htmlResponse("Forbidden", "<p>Organization access denied.</p>", 403);
+        }
+        if (
+          error.code === "unavailable" ||
+          error.code === "wrong_mode" ||
+          error.code === "invalid_configuration"
+        ) {
+          return htmlResponse(
+            "Billing unavailable",
+            "<p>Stripe Checkout is temporarily unavailable.</p>",
+            503,
+          );
+        }
+        return htmlResponse(
+          "Checkout unavailable",
+          "<p>Could not start Stripe Checkout for this request.</p>",
+          400,
+        );
+      }
+      throw error;
+    }
     let safeCheckoutUrl: string;
     try {
       safeCheckoutUrl = validateStripeCheckoutSessionUrl(started.url);
@@ -1519,7 +1580,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     let idToken = "";
     try {
       const parsed = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(tokenBytes),
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(tokenBytes),
       ) as { readonly id_token?: unknown };
       if (typeof parsed.id_token === "string") idToken = parsed.id_token;
     } catch {
@@ -1558,6 +1619,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const provider = googleProvider();
     if (!provider) {
       return htmlResponse("Not found", "<p>Google sign-in is not configured.</p>", 404);
+    }
+    if (!secureCookies) {
+      return htmlResponse("HTTPS required", "<p>Google sign-in requires HTTPS.</p>", 400);
     }
     const returnTo = sanitizeReturnTo(url.searchParams.get("returnTo"), publicOrigin);
     const state = randomBase64Url(24);
@@ -1600,6 +1664,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const provider = googleProvider();
     if (!provider) {
       return htmlResponse("Not found", "<p>Google sign-in is not configured.</p>", 404);
+    }
+    if (!secureCookies) {
+      return htmlResponse("HTTPS required", "<p>Google sign-in requires HTTPS.</p>", 400);
     }
     const clearCookie = transientCookieHeader(googleOidcCookie, "", {
       path: transientCookiePath,

@@ -118,7 +118,7 @@ describe("browser console session", () => {
     );
     expect(signedIn.headers.get("access-control-allow-credentials")).toBe("true");
     const cookie = signedIn.headers.get("set-cookie") ?? "";
-    expect(cookie).toContain("takoserver_session=");
+    expect(cookie).toContain("__Host-takoserver_session=");
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("Secure");
     expect(await signedIn.json()).not.toHaveProperty("sessionToken");

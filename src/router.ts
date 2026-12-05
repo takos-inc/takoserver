@@ -54,6 +54,18 @@ export function createRouter(options: CreateRouterOptions): Router {
   return async (request, lifetime) => {
     const endpoint = await options.containerEndpointIngress?.(request);
     if (endpoint) return endpoint;
+    if (request.method === "GET" || request.method === "HEAD") {
+      try {
+        if (new URL(request.url).pathname === "/favicon.ico") {
+          return new Response(null, {
+            status: 204,
+            headers: { "Cache-Control": "public, max-age=86400" },
+          });
+        }
+      } catch {
+        // Malformed request URLs fall through to normal error handling.
+      }
+    }
     // The RP owns its host-cookie CORS and preflight. General bearer-API CORS
     // must neither bypass that admission nor rewrite its credentialed reply.
     const sharedAuth = await options.sharedAuth?.fetch(request);

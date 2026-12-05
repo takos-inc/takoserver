@@ -328,6 +328,7 @@ test("0004 custody migration matches canonical artifact + EdgeKV DDL, and raw SQ
     "0002_takoform_v1_workers.sql",
     "0003_takoform_v1_stateful.sql",
     "0004_takoform_v1_custody.sql",
+    "0005_takoform_v1_indexes.sql",
   ]);
   for (const name of v1MigrationFiles) {
     executeSqliteMigrationStatements(db, readFileSync(new URL(name, v1MigrationsDir), "utf8"));
@@ -2123,21 +2124,20 @@ test("H3 & H6: ActorNamespace UPDATE succeeds without duplicate reference rows; 
     actorOp.resourceUid,
   );
 
-  // H6: Duplicate (principal, worker_uid, class_name) fails BEFORE calling runtime.register!
+  // H6 + Round-3 H5: Duplicate (principal, worker_uid, class_name) fails synchronously at acceptance BEFORE calling runtime.register!
   const callsBeforeDup = registerCalls;
-  const { operation: dupOp } = await fixture.host.core.createResource(
-    owner,
-    {
-      form: forms.ActorNamespace,
-      name: "rooms-dup",
-      spec: { worker: { resourceUid: workerOp.resourceUid }, className: "RoomV1" },
-    },
-    key(),
-  );
-  const settledDup = await fixture.host.runNext();
-  expect(settledDup?.status).not.toBe("succeeded");
+  await expect(
+    fixture.host.core.createResource(
+      owner,
+      {
+        form: forms.ActorNamespace,
+        name: "rooms-dup",
+        spec: { worker: { resourceUid: workerOp.resourceUid }, className: "RoomV1" },
+      },
+      key(),
+    ),
+  ).rejects.toMatchObject({ status: 409, problemName: "dependency-conflict" });
   expect(registerCalls).toBe(callsBeforeDup);
-  void dupOp;
 
   // H6: Missing custody tables fail CLOSED (never call runtime.register!)
   using dbNoCustody = migratedDatabase(100);

@@ -308,7 +308,7 @@ async function cookieOrganization(
   const setCookie = session.headers.get("set-cookie");
   expect(setCookie).toContain("HttpOnly");
   const cookie = setCookie?.split(";")[0] ?? "";
-  expect(cookie.startsWith("takoserver_session=")).toBe(true);
+  expect(cookie.startsWith("__Host-takoserver_session=")).toBe(true);
   const created = await app.fetch(
     request(
       BACKEND_ORIGIN,
@@ -322,7 +322,7 @@ async function cookieOrganization(
   );
   expect(created.status).toBe(201);
   const { organization } = await created.json();
-  return { cookie, organization, token: cookie.slice("takoserver_session=".length) };
+  return { cookie, organization, token: cookie.slice("__Host-takoserver_session=".length) };
 }
 
 describe("console cookie authentication through the composed v2 Host", () => {

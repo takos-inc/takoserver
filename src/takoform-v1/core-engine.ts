@@ -68,10 +68,32 @@ type Secrets = Readonly<Record<string, string>>;
 type OperationResponse = { status: 200 | 202; operation: Operation };
 type MutationResponse = OperationResponse | { status: 204 };
 const MAX_OPERATION_PASSES = 16;
+const CORE_ERROR_CODES = new Set(["execution_failed", "private_inputs_expired"]);
 const PENDING_EXECUTION_ERROR = {
   code: "execution_failed",
   message: "The execution result is pending.",
 };
+function safeFailureError(
+  code: string,
+  form: TakoformV1EdgeFormSpec | undefined,
+  expiredUnknown: boolean,
+): { code: string; message: string } {
+  if (expiredUnknown) {
+    return {
+      code: "execution_failed",
+      message: "The timed-out operation was fenced at the target.",
+    };
+  }
+  const declared = CORE_ERROR_CODES.has(code) || (form?.errorCodes?.includes(code) ?? false);
+  const safeCode = declared ? code : "execution_failed";
+  if (safeCode === "private_inputs_expired") {
+    return { code: safeCode, message: "Private inputs expired or are unavailable." };
+  }
+  if (safeCode === "backend_unavailable") {
+    return { code: safeCode, message: "The backend is unavailable." };
+  }
+  return { code: safeCode, message: "The execution target reported failure." };
+}
 export interface CoreMutationOptions {
   idempotencyKey: string;
   requestFingerprint?: RequestFingerprint;
@@ -464,6 +486,7 @@ export class TakoformV1CoreEngine {
         observation.observed,
         observation.output,
         await this.store.getPrivateInputs(p.principal, uid, "confirmed"),
+        await this.store.getPrivateInputs(p.principal, uid, "staged"),
       );
     } catch {
       throw temporarilyUnavailable({ retryAfter: 1 });
@@ -538,16 +561,26 @@ export class TakoformV1CoreEngine {
   ) {
     const enabled = (this.options.privateInputs ?? false) && form.privateInputs;
     if (inputs !== undefined && !enabled) throw invalidSpec();
+    const confirmed = resource?.confirmed !== null && resource?.confirmed !== undefined;
+    const ttlMs = 1000 * (this.options.privateInputsTtlSeconds ?? 900);
     const previous =
       resource && form.privateInputs
-        ? ((await this.store.getPrivateInputs(p.principal, resource.uid, "confirmed")) ?? {})
+        ? ((await this.store.getPrivateInputs(
+            p.principal,
+            resource.uid,
+            confirmed ? "confirmed" : "staged",
+            confirmed ? undefined : { nowMs: this.now(), ttlMs },
+          )) ?? {})
         : {};
     // Form validators may inspect cleartext. Their diagnostic strings are never forwarded.
     try {
       if (resource && form.validateUpdatePrivateInputs) {
-        form.validateUpdatePrivateInputs(spec, previous, inputs);
+        form.validateUpdatePrivateInputs(spec, previous, inputs, { confirmed });
         const inherited =
-          inputs === undefined ? form.inheritedPrivateInputs?.(spec, previous) : undefined;
+          inputs === undefined
+            ? (form.inheritedPrivateInputs?.(spec, previous) ??
+              (!confirmed && Object.keys(previous).length > 0 ? previous : undefined))
+            : undefined;
         if (!enabled && Object.keys(inherited ?? inputs ?? previous).length) throw invalidSpec();
         return inputs ?? inherited;
       }
@@ -1126,10 +1159,15 @@ export class TakoformV1CoreEngine {
       2,
     );
   }
-  async runNextOperation(): Promise<Operation | null> {
+  async runNextOperation(excludeIds?: readonly string[]): Promise<Operation | null> {
     const now = this.now(),
       leaseToken = crypto.randomUUID();
-    const claim = await this.store.claimNextPendingOperation(now, this.leaseMs, leaseToken);
+    const claim = await this.store.claimNextPendingOperation(
+      now,
+      this.leaseMs,
+      leaseToken,
+      excludeIds,
+    );
     if (!claim) return null;
     const { operation, resource: stored, stagedPrivateInputs, confirmedPrivateInputs } = claim;
     const { error: _previousError, ...operationWithoutError } = operation;
@@ -1174,7 +1212,9 @@ export class TakoformV1CoreEngine {
         // An older accepted subset update or a lost derived stage can have an omitted-input fingerprint.
         try {
           const previous = confirmedPrivateInputs ?? {};
-          form.validateUpdatePrivateInputs(resource.spec, previous);
+          form.validateUpdatePrivateInputs(resource.spec, previous, undefined, {
+            confirmed: resource.confirmed !== null,
+          });
           missingStage = form.inheritedPrivateInputs?.(resource.spec, previous) !== undefined;
         } catch {
           missingStage = true;
@@ -1183,17 +1223,20 @@ export class TakoformV1CoreEngine {
     }
     let result: TakoformV1BackendResult;
     let releaseCooperativeClaim = false;
+    let preDispatchFailure = false;
     const dispatchTime = this.now();
     const renewalDeadline =
       timeout === undefined ? Number.POSITIVE_INFINITY : started + 1000 * timeout;
     let expired = dispatchTime >= renewalDeadline;
     if (!claim.dispatchPossible && expired) {
+      preDispatchFailure = true;
       result = {
         status: "failed",
         effect: "none",
-        error: { code: "operation_timeout", message: "Operation timed out before dispatch." },
+        error: { code: "execution_failed", message: "Operation timed out before dispatch." },
       };
     } else if (!claim.dispatchPossible && (missingStage || (staged && expiresAt <= dispatchTime))) {
+      preDispatchFailure = true;
       result = {
         status: "failed",
         effect: "none",
@@ -1340,18 +1383,11 @@ export class TakoformV1CoreEngine {
             effect: result.effect,
             ...(result.observed !== undefined && { observed: result.observed }),
             ...(result.output !== undefined && { output: result.output }),
-            error:
-              expired && result.effect === "unknown"
-                ? {
-                    code: "operation_timeout",
-                    message: "The timed-out operation was fenced at the target.",
-                  }
-                : result.error.code === "backend_unavailable" && result.effect === "none"
-                  ? {
-                      code: "backend_unavailable",
-                      message: "The backend is unavailable.",
-                    }
-                  : { code: "execution_failed", message: "The execution target reported failure." },
+            error: safeFailureError(
+              result.error.code,
+              form,
+              expired && result.effect === "unknown",
+            ),
           };
         else if (result.status === "pending" && result.error)
           result = {
@@ -1401,10 +1437,8 @@ export class TakoformV1CoreEngine {
         ...common,
         preserveUnconfirmedInputs:
           Boolean(staged) && result.error.code !== "private_inputs_expired" && finishMs < expiresAt,
-        requiresUndispatched:
-          !claim.dispatchPossible &&
-          (result.error.code === "operation_timeout" ||
-            result.error.code === "private_inputs_expired"),
+        stagedExpiresAtMs: expiresAt,
+        requiresUndispatched: preDispatchFailure,
         effect: result.effect,
         nextPhase: "error",
         errorCode: result.error.code,
@@ -1441,13 +1475,16 @@ export class TakoformV1CoreEngine {
   async drainPendingOperations(limit = 100): Promise<number> {
     if (!positive(limit)) throw invalidRequest();
     let count = 0;
+    const yielded: string[] = [];
     while (count < limit) {
-      const operation = await this.runNextOperation();
+      const operation = await this.runNextOperation(yielded.length ? yielded : undefined);
       if (!operation) break;
       count++;
-      // A cooperative release is eligible for the next wake. Claiming it
-      // again here would spend another pass budget in this same drain.
-      if (operation.status === "pending" && operation.effect === "partial") break;
+      // A cooperative release is eligible for the next wake. Exclude it from
+      // this drain so one multi-pass operation cannot starve other tenants.
+      if (operation.status === "pending" && operation.effect === "partial") {
+        yielded.push(operation.id);
+      }
     }
     return count;
   }

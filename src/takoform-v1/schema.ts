@@ -1,5 +1,6 @@
 import type { Sql } from "../ports.ts";
 import { invoiceSummaryBackfill, invoiceSummaryTables } from "./summary-bounds.ts";
+import { TAKOFORM_V1_INDEXES_SCHEMA_STATEMENTS } from "./worker-schema.ts";
 
 // SQLite length(TEXT) stops at U+0000. Mask literal backslashes and escaped NULs
 // in JSON before counting, so an opaque clientReference can contain either.
@@ -349,7 +350,7 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     ${amount("subtotal_scaled")},
     ${amount("tax_scaled")},
     ${amount("total_scaled")},
-    tax_mode TEXT NOT NULL CHECK (tax_mode IN ('exclusive', 'inclusive', 'none')),
+    tax_mode TEXT NOT NULL CHECK (tax_mode IN ('exclusive', 'inclusive')),
     receipt_url TEXT,
     issued_at TEXT NOT NULL,
     ${compareSum("subtotal_scaled", "tax_scaled", "=", "total_scaled")},
@@ -362,6 +363,7 @@ export const TAKOFORM_V1_SCHEMA_STATEMENTS: readonly string[] = [
     updated_at TEXT NOT NULL
   ) STRICT`,
   ...invoiceSummaryTables,
+  ...TAKOFORM_V1_INDEXES_SCHEMA_STATEMENTS,
 ];
 
 // This SQL initializes new databases. Use applyTakoformV1Schema on existing

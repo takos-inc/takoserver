@@ -47,6 +47,7 @@ export interface TakoformV1EdgeFormSpec extends TakoformV1FormDefinition {
     nextSpec: JsonObject,
     previous: Readonly<Record<string, string>>,
     inputs?: Readonly<Record<string, string>>,
+    options?: { readonly confirmed?: boolean },
   ): void;
   /** Materialize an encrypted replacement when omission removes confirmed secret names. */
   inheritedPrivateInputs?(
@@ -127,8 +128,13 @@ function dnsName(input: unknown): string {
   const raw = matches(input, /^[A-Za-z0-9.-]+$/, "Expected an ASCII DNS hostname.");
   const name = raw.toLowerCase().replace(/\.$/, "");
   const labels = name.split(".");
+  const last = labels[labels.length - 1];
   requireSpec(
-    name.length <= 253 && labels.length > 1 && labels.every((part) => label.test(part)),
+    name.length <= 253 &&
+      labels.length > 1 &&
+      labels.every((part) => label.test(part)) &&
+      last !== undefined &&
+      !/^(?:[0-9]+|0x[0-9a-f]+)$/iu.test(last),
     "Invalid DNS hostname.",
   );
   // The URL parser also recognizes abbreviated, octal, and hexadecimal IPv4.
@@ -138,7 +144,10 @@ function dnsName(input: unknown): string {
   } catch {
     throw invalidSpec({ detail: "Invalid DNS hostname." });
   }
-  requireSpec(!/^\d+\.\d+\.\d+\.\d+$/.test(host), "An IP literal is not a DNS hostname.");
+  requireSpec(
+    host === name && !/^\d+\.\d+\.\d+\.\d+$/.test(host),
+    "An IP literal is not a DNS hostname.",
+  );
   return name;
 }
 
@@ -188,9 +197,9 @@ function imageRef(value: unknown): string {
       !match[1].endsWith(".") &&
       (!match[2] || Number(match[2]) <= 65535) &&
       match[3].split("/").every((part) => /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(part)),
-    "Expected a digest-pinned OCI image with an explicit public registry.",
+    "Expected a digest-pinned OCI image with an explicit registry.",
   );
-  publicFetchHost(match[1]);
+  if (match[1] !== "localhost") dnsName(match[1]);
   return image;
 }
 
@@ -527,7 +536,7 @@ function rules(kind: EdgeFormKind): ReferenceRule[] {
       return [attachedWorker];
     case "WorkerEndpoint":
     case "WorkerCustomDomain":
-      return [rule("worker", "ModuleWorker", true, false)];
+      return [attachedWorker];
     case "QueueConsumer":
       return [
         rule("queue", "AtLeastOnceQueue", true, true),
@@ -543,7 +552,7 @@ function rules(kind: EdgeFormKind): ReferenceRule[] {
       return [attachedWorker, rule("versions[].workerVersion", "WorkerVersion", false, false)];
     case "WorkerVersion":
       return [
-        rule("worker", "ModuleWorker", true, false),
+        attachedWorker,
         rule("bundle", "WorkerBundle", true, false),
         rule("assets.bundle", "StaticAssetBundle", true, false),
         ...Object.entries(bindingTargets).map(([key, target]) =>
@@ -601,6 +610,128 @@ function immutablePart(kind: EdgeFormKind, s: JsonObject): JsonValue {
   }
 }
 
+const EDGE_FORM_ERROR_CODES: Readonly<Record<EdgeFormKind, readonly string[]>> = Object.freeze({
+  ActorNamespace: Object.freeze([
+    "dependency_conflict",
+    "class_abi_mismatch",
+    "retirement_failed",
+    "cleanup_failed",
+    "backend_unavailable",
+  ]),
+  AtLeastOnceQueue: Object.freeze(["dependency_conflict", "backend_unavailable", "cleanup_failed"]),
+  Container: Object.freeze([
+    "dependency_conflict",
+    "image_unavailable",
+    "image_invalid",
+    "image_too_large",
+    "secret_unavailable",
+    "startup_failed",
+    "health_failed",
+    "cleanup_failed",
+  ]),
+  DurableWorkflow: Object.freeze([
+    "dependency_conflict",
+    "class_abi_mismatch",
+    "retirement_failed",
+    "cleanup_failed",
+    "backend_unavailable",
+  ]),
+  EdgeKVNamespace: Object.freeze(["dependency_conflict", "backend_unavailable", "cleanup_failed"]),
+  ModuleWorker: Object.freeze(["dependency_conflict", "retirement_failed", "backend_unavailable"]),
+  ObjectBucket: Object.freeze([
+    "dependency_conflict",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  QueueConsumer: Object.freeze([
+    "dependency_conflict",
+    "handler_mismatch",
+    "dlq_cycle",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  SQLiteDatabase: Object.freeze(["dependency_conflict", "backend_unavailable", "cleanup_failed"]),
+  SQLiteMigrationApplication: Object.freeze([
+    "artifact_invalid",
+    "migration_history_conflict",
+    "migration_sql_error",
+    "database_busy",
+    "backend_unavailable",
+  ]),
+  SQLiteMigrationSet: Object.freeze([
+    "dependency_conflict",
+    "artifact_unavailable",
+    "artifact_invalid",
+    "artifact_too_large",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  StaticAssetBundle: Object.freeze([
+    "dependency_conflict",
+    "artifact_unavailable",
+    "artifact_invalid",
+    "artifact_too_large",
+    "backend_unavailable",
+  ]),
+  WorkerBundle: Object.freeze([
+    "dependency_conflict",
+    "artifact_unavailable",
+    "artifact_invalid",
+    "artifact_too_large",
+    "backend_unavailable",
+  ]),
+  WorkerCronTrigger: Object.freeze([
+    "dependency_conflict",
+    "handler_mismatch",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  WorkerCustomDomain: Object.freeze([
+    "dependency_conflict",
+    "handler_mismatch",
+    "dns_verification_failed",
+    "tls_unavailable",
+    "route_unavailable",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  WorkerDeployment: Object.freeze([
+    "dependency_conflict",
+    "single_active_conflict",
+    "version_not_ready",
+    "handler_mismatch",
+    "class_abi_mismatch",
+    "binding_unavailable",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  WorkerEndpoint: Object.freeze([
+    "dependency_conflict",
+    "handler_mismatch",
+    "tls_unavailable",
+    "route_unavailable",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+  WorkerVersion: Object.freeze([
+    "dependency_conflict",
+    "bundle_invalid",
+    "export_mismatch",
+    "asset_invalid",
+    "binding_unavailable",
+    "secret_unavailable",
+    "retirement_failed",
+    "backend_unavailable",
+    "cleanup_failed",
+  ]),
+});
+
 function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
   const references = Object.freeze(rules(kind));
   const secrets = kind === "WorkerVersion" || kind === "Container";
@@ -610,6 +741,7 @@ function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
     privateInputs: secrets,
     interfaces: Object.freeze([]),
     references,
+    errorCodes: EDGE_FORM_ERROR_CODES[kind],
     normalizeSpec: (spec: JsonObject) => normalize(kind, spec),
     validateUpdate(previous: JsonObject, next: JsonObject) {
       const before = immutablePart(kind, normalize(kind, previous)),
@@ -632,7 +764,9 @@ function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
             next: JsonObject,
             previous: Readonly<Record<string, string>>,
             inputs?: Readonly<Record<string, string>>,
+            options?: { readonly confirmed?: boolean },
           ) {
+            const confirmed = options?.confirmed !== false;
             const names = sensitiveNames(next);
             if (inputs === undefined) {
               requireSpec(
@@ -642,7 +776,7 @@ function definition(kind: EdgeFormKind): TakoformV1EdgeFormSpec {
               return;
             }
             privateInputs(next, inputs);
-            if (kind === "WorkerVersion") {
+            if (kind === "WorkerVersion" && (confirmed || Object.keys(previous).length > 0)) {
               requireSpec(
                 names.every(
                   (k) => Object.hasOwn(previous, k) && ownGet(previous, k) === ownGet(inputs, k),
@@ -780,7 +914,7 @@ export function adaptV2BackendToV1(
         status: "failed",
         effect: "unknown",
         fenced: true,
-        error: { code: "operation_timeout", message: "Artifact operation timed out." },
+        error: { code: "execution_failed", message: "Artifact operation timed out." },
       };
     try {
       const result = await backend[method](input);
@@ -1312,14 +1446,12 @@ export function createSimulatedEdgeBackend(
       } else {
         const previous = secrets.get(resource.uid);
         if (!previous && names.length && (!supplied || kind === "WorkerVersion"))
-          return simFailure(
-            "private_inputs_unavailable",
-            "The staged private inputs are unavailable.",
-          );
+          return simFailure("private_inputs_expired", "The staged private inputs are unavailable.");
         def.validateUpdatePrivateInputs?.(
           spec,
           previous ?? {},
           supplied ? ctx.privateInputs : undefined,
+          { confirmed: resource.confirmed !== null },
         );
         nextSecrets = supplied
           ? { ...ctx.privateInputs }

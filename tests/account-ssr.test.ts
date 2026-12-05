@@ -38,9 +38,9 @@ const V1_ROOT = `${ORIGIN}/takoform/v1`;
 const V1_CURSOR_KEY = Buffer.alloc(32, 0x42).toString("base64url");
 
 const EXPECTED_CSP =
-  "default-src 'none'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const EXPECTED_ACCOUNT_BILLING_CSP =
-  "default-src 'none'; img-src 'self'; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
 
 const parsedBillingConfig = parseBillingConfig(
   JSON.stringify({
@@ -270,7 +270,7 @@ async function createOperatorFixture(
     );
     expect(postRes.status).toBe(303);
     assertStrictSsrHeaders(postRes);
-    const cookie = extractSetCookiePair(postRes, "takoserver_session");
+    const cookie = extractSetCookiePair(postRes, "__Host-takoserver_session");
     return { cookie, redirectLocation: postRes.headers.get("location") ?? "" };
   };
 
@@ -462,7 +462,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       };
 
       // 7. Create a legacy org API key via /v1/organizations/:id/api-keys
-      const sessionToken = cookie.slice("takoserver_session=".length);
+      const sessionToken = cookie.slice("__Host-takoserver_session=".length);
       const createdKeyRes = await f.app.fetch(
         new Request(`${ORIGIN}/v1/organizations/${orgId}/api-keys`, {
           method: "POST",
@@ -588,7 +588,9 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(signoutRes.headers.get("location")).toBe("/account/signin");
       const clearedCookies = signoutRes.headers.getSetCookie();
       expect(
-        clearedCookies.some((c) => c.startsWith("takoserver_session=;") && c.includes("Max-Age=0")),
+        clearedCookies.some(
+          (c) => c.startsWith("__Host-takoserver_session=;") && c.includes("Max-Age=0"),
+        ),
       ).toBe(true);
       expect(
         clearedCookies.some(
@@ -1043,7 +1045,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       );
       expect(computedChallenge).toBe(challenge);
 
-      const sessionCookie = extractSetCookiePair(callback, "takoserver_session");
+      const sessionCookie = extractSetCookiePair(callback, "__Host-takoserver_session");
       const account = await app.fetch(
         new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: sessionCookie } }),
       );
@@ -1248,7 +1250,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(ok.status).toBe(303);
       assertStrictSsrHeaders(ok);
       expect(ok.headers.get("location")).toBe("/account");
-      const sessionCookie = extractSetCookiePair(ok, "takoserver_session");
+      const sessionCookie = extractSetCookiePair(ok, "__Host-takoserver_session");
 
       const account = await app.fetch(
         new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: sessionCookie } }),
@@ -1306,7 +1308,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         "INSERT INTO stripe_billing_customers (org_id, customer_id, created_at) VALUES (?, ?, ?)",
         [victimOrgId, "cus_victim_01", new Date().toISOString()],
       );
-      const victimToken = openRedir.cookie.slice("takoserver_session=".length);
+      const victimToken = openRedir.cookie.slice("__Host-takoserver_session=".length);
       const victimKeyRes = await f.app.fetch(
         new Request(`${ORIGIN}/v1/organizations/${victimOrgId}/api-keys`, {
           method: "POST",
@@ -1432,7 +1434,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
     }
   });
 
-  test("same-origin POST /v1/sessions sets takoserver_session cookie even without consoleOrigin", async () => {
+  test("same-origin POST /v1/sessions sets __Host-takoserver_session cookie even without consoleOrigin", async () => {
     const f = await createOperatorFixture();
     try {
       const assertion = await f.signAssertion("same-origin-user");
@@ -1449,8 +1451,8 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       );
       expect(res.status).toBe(200);
       expect(await res.json()).not.toHaveProperty("sessionToken");
-      const cookie = extractSetCookiePair(res, "takoserver_session");
-      expect(cookie).toStartWith("takoserver_session=");
+      const cookie = extractSetCookiePair(res, "__Host-takoserver_session");
+      expect(cookie).toStartWith("__Host-takoserver_session=");
 
       const me = await f.app.fetch(
         new Request(`${ORIGIN}/v1/me`, { headers: { origin: ORIGIN, cookie } }),
@@ -1895,7 +1897,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
           { cookie: csrfCookie },
         ),
       );
-      const cookie = extractSetCookiePair(signInPost, "takoserver_session");
+      const cookie = extractSetCookiePair(signInPost, "__Host-takoserver_session");
 
       const emptyAccount = await app.fetch(
         new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
@@ -2162,7 +2164,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(remaining).toHaveLength(0);
 
       // M2: Duplicate cookie names fail closed in account-ssr, requestAuthorization, and login-approval!
-      const dupCookie = `${cookie}; takoserver_session=forged`;
+      const dupCookie = `${cookie}; __Host-takoserver_session=forged`;
       expect(
         requestAuthorization(
           new Request(`${ORIGIN}/v1/me`, { headers: { origin: ORIGIN, cookie: dupCookie } }),
@@ -2284,7 +2286,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       );
       expect(signInPost.status).toBe(303);
       assertStrictSsrHeaders(signInPost);
-      const sessionCookie = extractSetCookiePair(signInPost, "takoserver_session");
+      const sessionCookie = extractSetCookiePair(signInPost, "__Host-takoserver_session");
 
       // GET with Origin: "null" stays rejected (read guard does not accept literal "null")
       const getNullOrigin = await f.app.fetch(
@@ -2347,6 +2349,283 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       assertStrictSsrHeaders(createdOrg);
     } finally {
       f.db.close();
+    }
+  });
+
+  test("Round-3 [H7, H8, M3, M4, L1]: __Host- session cookie on HTTPS vs bare on HTTP, 0-org returnTo round-trip, favicon/CSP, checkout StripeSettlementError, auth returnTo rejection, and Google OIDC non-HTTPS fail-closed", async () => {
+    // [M4] sanitizeReturnTo rejects auth-entry paths to prevent redirect loops
+    for (const authPath of [
+      "/account/signin",
+      "/account/signin?returnTo=%2Faccount",
+      "/account/signout",
+      "/auth",
+      "/auth/google/login",
+      "/auth/takos-id/callback?code=1",
+    ]) {
+      expect(sanitizeReturnTo(authPath, ORIGIN)).toBe("/account");
+    }
+
+    const f = await createOperatorFixture();
+    try {
+      // [M3] /favicon.ico fast-paths to 204 with Cache-Control on GET & HEAD
+      for (const method of ["GET", "HEAD"] as const) {
+        const fav = await f.app.fetch(new Request(`${ORIGIN}/favicon.ico`, { method }));
+        expect(fav.status).toBe(204);
+        expect(fav.headers.get("cache-control")).toBe("public, max-age=86400");
+      }
+
+      // [H7] HTTPS sign-in sets __Host-takoserver_session (Path=/, Secure, HttpOnly, SameSite=Lax, no Domain)
+      //      and ignores bare takoserver_session on HTTPS
+      const signInGet = await f.app.fetch(
+        new Request(`${ORIGIN}/account/signin`, { headers: { host: HOST } }),
+      );
+      const signInHtml = await signInGet.text();
+      expect(signInHtml).toContain('<link rel="icon" href="data:,">');
+      const csrfCookie = extractSetCookiePair(signInGet, "__Host-takoserver_signin_csrf");
+      const signInCsrf = extractFormInput(signInHtml, "/account/signin", "csrf");
+      const assertion = await f.signAssertion("zero-org-user");
+      const signInPost = await f.app.fetch(
+        formPost(
+          "/account/signin",
+          { provider: "google", assertion, returnTo: "/account", csrf: signInCsrf },
+          { cookie: csrfCookie },
+        ),
+      );
+      expect(signInPost.status).toBe(303);
+      const rawSessionSetCookie = must(
+        signInPost.headers.getSetCookie().find((c) => c.startsWith("__Host-takoserver_session=")),
+        "__Host-takoserver_session",
+      );
+      expect(rawSessionSetCookie).toContain("Path=/");
+      expect(rawSessionSetCookie).toContain("Secure");
+      expect(rawSessionSetCookie).toContain("HttpOnly");
+      expect(rawSessionSetCookie).toContain("SameSite=Lax");
+      expect(rawSessionSetCookie).not.toContain("Domain=");
+      const sessionCookie = rawSessionSetCookie.split(";", 1)[0] ?? "";
+      const bareCookie = sessionCookie.replace("__Host-takoserver_session=", "takoserver_session=");
+      const rejectedBareOnHttps = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: bareCookie } }),
+      );
+      expect(rejectedBareOnHttps.status).toBe(303);
+
+      // [H8] 0-org user visiting /takoform/v1/login/approve without userCode sees link to /account?returnTo=... (no bare organizationId text input)
+      const approveNoCode = await f.app.fetch(
+        new Request(`${V1_ROOT}/login/approve`, { headers: { host: HOST, cookie: sessionCookie } }),
+      );
+      expect(approveNoCode.status).toBe(200);
+      expect(approveNoCode.headers.get("content-security-policy")).toContain(
+        "img-src 'self' data:",
+      );
+      const noCodeHtml = await approveNoCode.text();
+      expect(noCodeHtml).toContain('<link rel="icon" href="data:,">');
+      expect(noCodeHtml).toContain(
+        `href="/account?returnTo=${encodeURIComponent("/takoform/v1/login/approve")}"`,
+      );
+      expect(noCodeHtml).not.toContain('name="organizationId"');
+
+      // [H8] Full 0-org round-trip: /takoform/v1/login/approve?userCode=CODE -> 403 link -> /account?returnTo=... -> POST /account/organizations -> redirects back with organizationId!
+      const startRes = await f.app.fetch(
+        new Request(`${V1_ROOT}/login`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ clientName: "Round-3 CLI" }),
+        }),
+      );
+      expect(startRes.status).toBe(202);
+      const started = (await startRes.json()) as { userCode: string };
+      expect(started.userCode).toBeString();
+      const approvePath = `/takoform/v1/login/approve?userCode=${started.userCode}`;
+      const noOrgApprove = await f.app.fetch(
+        new Request(`${ORIGIN}${approvePath}`, { headers: { host: HOST, cookie: sessionCookie } }),
+      );
+      expect(noOrgApprove.status).toBe(403);
+      const noOrgHtml = await noOrgApprove.text();
+      const expectedAccountLink = `/account?returnTo=${encodeURIComponent(approvePath)}`;
+      expect(noOrgHtml).toContain(`href="${expectedAccountLink}"`);
+
+      const accountWithReturnTo = await f.app.fetch(
+        new Request(`${ORIGIN}${expectedAccountLink}`, {
+          headers: { host: HOST, cookie: sessionCookie },
+        }),
+      );
+      expect(accountWithReturnTo.status).toBe(200);
+      const accountHtml = await accountWithReturnTo.text();
+      expect(accountHtml).toContain('<link rel="icon" href="data:,">');
+      expect(extractFormInput(accountHtml, "/account/organizations", "returnTo")).toBe(approvePath);
+      const createOrgCsrf = extractFormInput(accountHtml, "/account/organizations", "csrf");
+
+      const createdOrgRes = await f.app.fetch(
+        formPost(
+          "/account/organizations",
+          { name: "Round-3 Org", csrf: createOrgCsrf, returnTo: approvePath },
+          { cookie: sessionCookie },
+        ),
+      );
+      expect(createdOrgRes.status).toBe(303);
+      const backLoc = createdOrgRes.headers.get("location") ?? "";
+      const backUrl = new URL(backLoc, ORIGIN);
+      expect(backUrl.pathname).toBe("/takoform/v1/login/approve");
+      expect(backUrl.searchParams.get("userCode")).toBe(started.userCode);
+      const createdOrgId = must(backUrl.searchParams.get("organizationId"), "organizationId");
+      expect(createdOrgId).toStartWith("org_");
+
+      // [M4] checkout.begin() throwing StripeSettlementError is mapped cleanly (503, not unhandled crash)
+      const failFix = await createOperatorFixture({
+        stripeFetch: async () => new Response("upstream down", { status: 500 }),
+      });
+      try {
+        const { cookie: sc1 } = await failFix.signInThroughSsr("stripe-err-user", "/account");
+        const a1 = await failFix.app.fetch(
+          new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: sc1 } }),
+        );
+        const oc1 = extractFormInput(await a1.text(), "/account/organizations", "csrf");
+        const org1Res = await failFix.app.fetch(
+          formPost("/account/organizations", { name: "Err Org", csrf: oc1 }, { cookie: sc1 }),
+        );
+        const org1Id = must(
+          new URL(org1Res.headers.get("location") ?? "", ORIGIN).searchParams.get("org"),
+          "org1Id",
+        );
+        const a2 = await failFix.app.fetch(
+          new Request(`${ORIGIN}/account?org=${encodeURIComponent(org1Id)}`, {
+            headers: { host: HOST, cookie: sc1 },
+          }),
+        );
+        const cc1 = extractFormInput(await a2.text(), "/account/billing/checkout", "csrf");
+        const checkoutErrRes = await failFix.app.fetch(
+          formPost(
+            "/account/billing/checkout",
+            { organizationId: org1Id, amountUsd: "10.00", csrf: cc1 },
+            { cookie: sc1 },
+          ),
+        );
+        expect(checkoutErrRes.status).toBe(503);
+        expect(await checkoutErrRes.text()).toContain("Stripe Checkout is temporarily unavailable");
+      } finally {
+        failFix.db.close();
+      }
+    } finally {
+      f.db.close();
+    }
+
+    // [H7 & L1] Non-HTTPS local HTTP origin emits bare takoserver_session AND fails closed on Google OIDC!
+    const httpDb = migratedDatabase();
+    const httpSql = createSqliteSql(httpDb);
+    await applyTakoformV1Schema(httpSql);
+    try {
+      const httpOrigin = "http://127.0.0.1:8787";
+      const httpHost = new URL(httpOrigin).host;
+      const clock = () => new Date();
+      const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+      const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+      const privateJwk = JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey));
+      const resolved = resolveIdentity({
+        operatorPublicKeyJwk: { kty: "OKP", crv: "Ed25519", x: String(publicJwk.x) },
+        operatorAudience: httpOrigin,
+        clock,
+      });
+      const google = createGoogleIdentity({ clientId: "google-local-test-client" });
+      const httpApp = buildApp({
+        sql: httpSql,
+        objects: createMemoryObjectStore(),
+        publicOrigin: httpOrigin,
+        settlement: {
+          async verify(): Promise<never> {
+            throw new Error("not configured");
+          },
+        },
+        identity: {
+          verify: async (input) =>
+            input.provider === "google" && input.method === "oidc"
+              ? google.verify(input)
+              : resolved.verifier.verify(input),
+        },
+        identityProviders: [
+          ...resolved.providers,
+          {
+            id: "google",
+            displayName: "Google",
+            method: "oidc",
+            clientId: "google-local-test-client",
+          },
+        ],
+        v1: must(
+          parseTakoformV1ApplicationConfig(
+            JSON.stringify({ enableSettlement: false, publicForms: true }),
+            { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY },
+          ),
+          "http v1 config",
+        ),
+        forms: [],
+        bindings: [],
+        hostForms: [],
+        hostBindings: [],
+        providers: [],
+        offerings: [],
+      });
+
+      // [L1] Google OIDC on non-HTTPS fails closed (400, no Set-Cookie, no redirect)
+      const googleHttp = await httpApp.fetch(
+        new Request(`${httpOrigin}/auth/google/login`, { headers: { host: httpHost } }),
+      );
+      expect(googleHttp.status).toBe(400);
+      expect(googleHttp.headers.getSetCookie()).toEqual([]);
+      expect(googleHttp.headers.get("location")).toBeNull();
+      expect(await googleHttp.text()).toContain("HTTPS");
+
+      // [H7] Local HTTP sign-in emits bare takoserver_session (without Secure) and authenticates with it
+      const gHttp = await httpApp.fetch(
+        new Request(`${httpOrigin}/account/signin`, { headers: { host: httpHost } }),
+      );
+      const csrfHttpCookie = extractSetCookiePair(gHttp, "takoserver_signin_csrf");
+      const csrfHttp = extractFormInput(await gHttp.text(), "/account/signin", "csrf");
+      const assHttp = await signOperatorAssertion({
+        privateJwk,
+        claims: {
+          purpose: "sign-in",
+          aud: httpOrigin,
+          provider: "google",
+          subject: "local-http-user",
+          email: "local@example.test",
+          displayName: "Local Dev",
+        },
+        nowSeconds: Math.floor(clock().getTime() / 1000),
+        lifetimeSeconds: 300,
+      });
+      const pHttp = await httpApp.fetch(
+        new Request(`${httpOrigin}/account/signin`, {
+          method: "POST",
+          headers: {
+            host: httpHost,
+            origin: httpOrigin,
+            cookie: csrfHttpCookie,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            provider: "google",
+            assertion: assHttp,
+            returnTo: "/account",
+            csrf: csrfHttp,
+          }).toString(),
+        }),
+      );
+      expect(pHttp.status).toBe(303);
+      const rawHttpSession = must(
+        pHttp.headers.getSetCookie().find((c) => c.startsWith("takoserver_session=")),
+        "takoserver_session",
+      );
+      expect(rawHttpSession).not.toContain("Secure");
+      expect(rawHttpSession).toContain("HttpOnly");
+      const httpSessionPair = rawHttpSession.split(";", 1)[0] ?? "";
+      const acctHttp = await httpApp.fetch(
+        new Request(`${httpOrigin}/account`, {
+          headers: { host: httpHost, cookie: httpSessionPair },
+        }),
+      );
+      expect(acctHttp.status).toBe(200);
+      expect(await acctHttp.text()).toContain("local@example.test");
+    } finally {
+      httpDb.close();
     }
   });
 });

@@ -1,5 +1,6 @@
 import { type Accounts, type Actor, AuthError } from "../auth.ts";
 import type { Clock, Sql } from "../ports.ts";
+import { HTTP_SESSION_COOKIE, sessionCookieName } from "../request-authorization.ts";
 import { readBoundedRequestBody } from "../request-body.ts";
 import { parseStrictJson } from "../strict-json.ts";
 import type { TakoformV1CoreEngine } from "./core-engine.ts";
@@ -29,7 +30,7 @@ const headers = {
   "Content-Type": "text/html; charset=utf-8",
   "X-Frame-Options": "DENY",
   "Content-Security-Policy":
-    "default-src 'none'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   // Keeps the exact same-origin Origin on browser form POSTs while stripping Referer cross-origin.
   "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
@@ -54,12 +55,11 @@ function escapeHtml(value: string): string {
 
 function page(title: string, body: string, status = 200): Response {
   return new Response(
-    `<!doctype html><html lang="en"><meta charset="utf-8"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
+    `<!doctype html><html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
     { status, headers },
   );
 }
 
-const SESSION_COOKIE = "takoserver_session";
 const SHARED_SESSION_COOKIE = "__Host-takoserver_shared_session";
 
 function hasCookie(request: Request, name: string): boolean {
@@ -73,8 +73,10 @@ function hasCookie(request: Request, name: string): boolean {
   return false;
 }
 
-function cookieSession(request: Request): string | null {
-  if (hasCookie(request, SESSION_COOKIE) && hasCookie(request, SHARED_SESSION_COOKIE)) {
+function cookieSession(request: Request, sessionCookie: string, secure: boolean): string | null {
+  const hasLocal =
+    hasCookie(request, sessionCookie) || (secure && hasCookie(request, HTTP_SESSION_COOKIE));
+  if (hasLocal && hasCookie(request, SHARED_SESSION_COOKIE)) {
     return null;
   }
   let found: string | null = null;
@@ -85,7 +87,7 @@ function cookieSession(request: Request): string | null {
     const eq = trimmed.indexOf("=");
     if (eq <= 0) continue;
     const name = trimmed.slice(0, eq);
-    if (name !== SESSION_COOKIE) continue;
+    if (name !== sessionCookie) continue;
     count += 1;
     if (count > 1) return null;
     const value = trimmed.slice(eq + 1);
@@ -115,6 +117,8 @@ function hasControlChar(value: string): boolean {
 /** A same-origin browser screen for explicit device-code confirmation. */
 export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOptions) {
   const approvalUrl = new URL(`${options.baseUrl}/login/approve`);
+  const secureCookies = approvalUrl.protocol === "https:";
+  const sessionCookie = sessionCookieName(secureCookies);
   const signInPath = options.signInPath;
   if (
     signInPath !== undefined &&
@@ -129,7 +133,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
   }
   const now = () => options.clock?.().getTime() ?? Date.now();
   const accountAuth = async (request: Request): Promise<Actor | null> => {
-    const cookie = cookieSession(request);
+    const cookie = cookieSession(request, sessionCookie, secureCookies);
     const authorization =
       request.headers.get("authorization") ?? (cookie ? `Bearer ${cookie}` : null);
     if (!authorization || !options.accounts) return null;
@@ -153,7 +157,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       );
     }
     if (!actor) return null;
-    const cookie = cookieSession(request);
+    const cookie = cookieSession(request, sessionCookie, secureCookies);
     const authorization =
       request.headers.get("authorization") ?? (cookie ? `Bearer ${cookie}` : null);
     if (!authorization) return null;
@@ -283,6 +287,8 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
               (organization) => organization.ownerPrincipalId === actor.principalId,
             )
           : [];
+      const currentPath = `${url.pathname}${url.search}`;
+      const accountCreateHref = `/account?returnTo=${encodeURIComponent(currentPath)}`;
       const organizationInput = options.authenticateBrowser
         ? ""
         : organizations.length
@@ -294,6 +300,17 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
               .join("")}</select></label>`
           : `<label>Organization ID <input name="organizationId" value="${escapeHtml(selectedOrg)}"></label>`;
       if (!code) {
+        if (
+          actor &&
+          options.accounts?.organizations &&
+          organizations.length === 0 &&
+          signInPath !== undefined
+        ) {
+          return page(
+            "Approve device login",
+            `<p>You do not own an organization yet. <a href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to enter your device code.</p>`,
+          );
+        }
         return page(
           "Approve device login",
           `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><label>Code from your device <input name="userCode" value="${escapeHtml(code)}" required></label>${organizationInput}<button type="submit">Continue</button></form>`,
@@ -312,7 +329,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
         if (actor && organizations.length === 0 && !selectedOrg && signInPath !== undefined) {
           return page(
             "Select an organization you own to continue.",
-            '<p>You do not own an organization yet. <a href="/account">Create an organization in your account</a>, then return to this page to approve your device login.</p>',
+            `<p>You do not own an organization yet. <a href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to approve your device login.</p>`,
             403,
           );
         }
@@ -348,7 +365,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
           params.append(key, value);
         }
       } else {
-        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body);
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
         params = new URLSearchParams(text);
       }
     } catch {

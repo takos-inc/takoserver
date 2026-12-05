@@ -235,7 +235,7 @@ describe("registered Edge Forms", () => {
     expect(byPath.get("worker")).toMatchObject({
       allowedForms: [EDGE_FORM_URLS.ModuleWorker],
       immutable: true,
-      mutatesTarget: false,
+      mutatesTarget: true,
     });
     expect(byPath.get("bundle")).toMatchObject({
       allowedForms: [EDGE_FORM_URLS.WorkerBundle],
@@ -327,7 +327,7 @@ describe("registered Edge Forms", () => {
     expect(domain[0]).toMatchObject({
       allowedForms: [EDGE_FORM_URLS.ModuleWorker],
       immutable: true,
-      mutatesTarget: false,
+      mutatesTarget: true,
     });
     expect(definition("Container").extractReferences(validSpecs.Container)).toEqual([]);
   });
@@ -390,17 +390,40 @@ describe("registered Edge Forms", () => {
     );
   });
 
-  test("rejects SSRF-capable Container origins while allowing public digest-pinned registries", () => {
+  test("validates Container image syntax including localhost while keeping artifact SSRF checks strict", () => {
     const container = definition("Container");
     expect(container.normalizeSpec(validSpecs.Container).image).toBe(validSpecs.Container.image);
-    for (const image of [
+    for (const validLocal of [
       `localhost/acme/app@sha256:${digest}`,
+      `localhost:5000/acme/app@sha256:${digest}`,
+    ]) {
+      expect(container.normalizeSpec({ ...validSpecs.Container, image: validLocal }).image).toBe(
+        validLocal,
+      );
+    }
+    for (const image of [
       `127.0.0.1/acme/app@sha256:${digest}`,
       `10.0.0.1/acme/app@sha256:${digest}`,
-      `registry.internal/acme/app@sha256:${digest}`,
+      `myregistry/acme/app@sha256:${digest}`,
+      `registry.0x7f/acme/app@sha256:${digest}`,
+      `registry.123/acme/app@sha256:${digest}`,
+      `localhost:0/acme/app@sha256:${digest}`,
+      `localhost:05000/acme/app@sha256:${digest}`,
       `user@registry.example.invalid/acme/app@sha256:${digest}`,
     ]) {
       expectInvalidSpec(() => container.normalizeSpec({ ...validSpecs.Container, image }));
+    }
+    for (const badArtifactUrl of [
+      "https://localhost/manifest.json",
+      "https://registry.internal/manifest.json",
+      "https://bad.0x7f/manifest.json",
+      "https://bad.123/manifest.json",
+    ]) {
+      expectInvalidSpec(() =>
+        definition("WorkerBundle").normalizeSpec({
+          artifact: { url: badArtifactUrl, sha256: digest },
+        }),
+      );
     }
     expectInvalidSpec(() =>
       definition("WorkerCustomDomain").normalizeSpec({

@@ -657,7 +657,8 @@ export class TakoformV1SettlementEngine {
       if (
         !rail.support.supportsTopUp ||
         amount <= 0n ||
-        parseDecimalAmount(a.maxAmount) + amount > parseDecimalAmount(rail.support.maxAmount) ||
+        parseDecimalAmount(a.availableAmount) + amount >
+          parseDecimalAmount(rail.support.maxAmount) ||
         parseDecimalAmount(a.maxAmount) + amount > MAX_ALLOWANCE_SCALED
       )
         throw invalidSpec();
@@ -852,7 +853,7 @@ export class TakoformV1SettlementEngine {
         taxAmount: "0",
         total: amount,
         url: result.receiptUrl,
-        taxMode: "none",
+        taxMode: this.options.taxMode,
       };
       await this.store.confirmFundingAttemptAtomic({
         ...completion,
@@ -924,7 +925,8 @@ export class TakoformV1SettlementEngine {
           sql: `SELECT CASE WHEN EXISTS (SELECT 1 FROM tf_v1_allowances a
         WHERE principal=? AND id=? AND ((state IN ('active','exhausted') AND expires_at=?) OR
         (state='exhausted' AND stopped_at=? AND NOT EXISTS (SELECT 1 FROM tf_v1_resource_billing b
-        JOIN tf_v1_resources r ON r.uid=b.resource_uid WHERE b.allowance_id=a.id AND r.deleted_at IS NULL
+        JOIN tf_v1_resources r ON r.uid=b.resource_uid AND r.principal=b.principal
+        WHERE b.principal=a.principal AND b.allowance_id=a.id AND r.deleted_at IS NULL
         AND r.confirmed_generation IS NOT NULL AND b.exit_deadline>?)))) THEN 1 ELSE json('expiry changed') END`,
           params: [p.principal, a.id, expiry, a.stoppedAt, expiry],
         },
@@ -976,7 +978,8 @@ export class TakoformV1SettlementEngine {
       `SELECT a.id FROM tf_v1_allowances a WHERE a.principal=? AND
        ((a.state IN ('active','exhausted') AND a.expires_at<=?) OR
        (a.state='exhausted' AND NOT EXISTS (SELECT 1 FROM tf_v1_resource_billing b
-        JOIN tf_v1_resources r ON r.uid=b.resource_uid WHERE b.allowance_id=a.id
+        JOIN tf_v1_resources r ON r.uid=b.resource_uid AND r.principal=b.principal
+        WHERE b.principal=a.principal AND b.allowance_id=a.id
         AND r.deleted_at IS NULL AND r.confirmed_generation IS NOT NULL AND b.exit_deadline>?)))
         ORDER BY a.id LIMIT 3`,
       [p.principal, now, now],
@@ -1247,8 +1250,9 @@ export class TakoformV1SettlementEngine {
                SELECT 1 FROM tf_v1_allowance_fundings f
                WHERE f.allowance_id=a.id AND f.status='pending'
              ) OR (a.state='exhausted' AND NOT EXISTS (
-               SELECT 1 FROM tf_v1_resource_billing b JOIN tf_v1_resources r ON r.uid=b.resource_uid
-               WHERE b.allowance_id=a.id AND r.deleted_at IS NULL
+               SELECT 1 FROM tf_v1_resource_billing b
+               JOIN tf_v1_resources r ON r.uid=b.resource_uid AND r.principal=b.principal
+               WHERE b.principal=a.principal AND b.allowance_id=a.id AND r.deleted_at IS NULL
                  AND r.confirmed_generation IS NOT NULL AND b.exit_deadline>?
              ))
            ))

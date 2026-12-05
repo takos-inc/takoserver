@@ -128,6 +128,9 @@ function fqdn(value: unknown, label = hostLabel): value is string {
 
 function endpointHost(value: unknown): boolean {
   if (!fqdn(value)) return false;
+  const labels = value.split(".");
+  const last = labels[labels.length - 1];
+  if (!last || /^(?:[0-9]+|0x[0-9a-f]+)$/iu.test(last)) return false;
   try {
     const host = new URL(`https://${value}/`).hostname;
     return host === value && !/^\d+\.\d+\.\d+\.\d+$/u.test(host);
@@ -320,7 +323,7 @@ function output(resource: SnapshotResource, value: JsonObject, action: SnapshotA
   if (resource.form !== forms.WorkerCustomDomain && resource.form !== forms.WorkerEndpoint)
     return closed(value);
   if (
-    resource.form === forms.WorkerEndpoint &&
+    (resource.form === forms.WorkerEndpoint || resource.form === forms.WorkerCustomDomain) &&
     action === "observe" &&
     !resource.confirmed &&
     closed(resource.output) &&

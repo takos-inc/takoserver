@@ -28,6 +28,30 @@ function creditFundingRef(kind: "escrow" | "stripe", idempotencyKey: string): st
   return `takoform-v1:${kind}-credit:${idempotencyKey}`;
 }
 
+function prefixExclusiveUpperBound(prefix: string): string | null {
+  const scalars = Array.from(prefix);
+  for (let i = scalars.length - 1; i >= 0; i -= 1) {
+    const cp = scalars[i]?.codePointAt(0);
+    if (cp === undefined) continue;
+    if (cp < 0x10ffff) {
+      // UTF-8 byte order matches Unicode scalar order, skipping UTF-16 surrogates U+D800..U+DFFF.
+      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return scalars.slice(0, i).join("") + String.fromCodePoint(next);
+    }
+  }
+  return null;
+}
+
+function prefixClause(prefix: string): {
+  readonly sql: string;
+  readonly params: readonly string[];
+} {
+  if (!prefix) return { sql: "1=1", params: [] };
+  const upper = prefixExclusiveUpperBound(prefix);
+  if (upper === null) return { sql: "key >= ?", params: [prefix] };
+  return { sql: "key >= ? AND key < ?", params: [prefix, upper] };
+}
+
 /** The v1 schema must be applied before a journal is used. */
 export function createSqlPaymentRailJournal(
   sql: Sql,
@@ -62,22 +86,24 @@ export function createSqlPaymentRailJournal(
       );
     },
     async list(prefix) {
+      const range = prefixClause(prefix);
       const rows = await sql.query(
-        "SELECT key, value_json FROM tf_v1_payment_rail_journal WHERE substr(key, 1, length(?)) = ? ORDER BY key COLLATE BINARY",
-        [prefix, prefix],
+        `SELECT key, value_json FROM tf_v1_payment_rail_journal WHERE ${range.sql} ORDER BY key COLLATE BINARY`,
+        [...range.params],
       );
       return rows.map(parseRow);
     },
     async unresolvedEscrow(prefix, limit) {
+      const range = prefixClause(prefix);
       const rows = await sql.query(
         `SELECT key, value_json FROM tf_v1_payment_rail_journal
-         WHERE substr(key, 1, length(?)) = ?
+         WHERE ${range.sql}
            AND json_extract(value_json, '$.mode') = 'escrow'
            AND json_extract(value_json, '$.kind') IN ('open', 'fund')
            AND json_type(value_json, '$.terminalDetail') IS NULL
            AND json_type(value_json, '$.capturedMicros') IS NULL
          ORDER BY key COLLATE BINARY LIMIT ?`,
-        [prefix, prefix, limit],
+        [...range.params, limit],
       );
       return rows.map(parseRow);
     },
@@ -94,6 +120,7 @@ export function createSqlPaymentRailJournal(
       );
     },
     async summarizeEscrow(prefix, summaryKey) {
+      const range = prefixClause(prefix);
       // Recompute and persist in one statement. Concurrent close attempts
       // cannot overwrite a newer snapshot with an older application result.
       // Split each safe integer into limbs before SUM to avoid normal wallet
@@ -110,7 +137,7 @@ export function createSqlPaymentRailJournal(
                   SUM(CAST(json_extract(value_json, '$.capturedMicros') AS INTEGER) / 1000000) AS high,
                   SUM(CAST(json_extract(value_json, '$.capturedMicros') AS INTEGER) % 1000000) AS low
            FROM tf_v1_payment_rail_journal
-           WHERE substr(key, 1, length(?)) = ?
+           WHERE ${range.sql}
              AND json_extract(value_json, '$.mode') = 'escrow'
              AND json_extract(value_json, '$.kind') IN ('open', 'fund')
              AND json_type(value_json, '$.terminalDetail') IS NULL
@@ -125,7 +152,7 @@ export function createSqlPaymentRailJournal(
          FROM totals WHERE 1
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
          RETURNING value_json`,
-        [prefix, prefix, summaryKey, clock().toISOString()],
+        [...range.params, summaryKey, clock().toISOString()],
       );
       const raw = rows[0]?.value_json;
       if (typeof raw !== "string") throw new TypeError("Missing escrow summary");
@@ -144,14 +171,15 @@ export function createSqlPaymentRailJournal(
       return { depositsMicros, unresolvedCount };
     },
     async listWalletHolds(prefix) {
+      const range = prefixClause(prefix);
       const rows = await sql.query(
         `SELECT key, value_json FROM tf_v1_payment_rail_journal
-         WHERE substr(key, 1, length(?)) = ?
+         WHERE ${range.sql}
            AND json_extract(value_json, '$.kind') IN ('open', 'fund')
            AND json_type(value_json, '$.terminalDetail') IS NULL
            AND COALESCE(json_extract(value_json, '$.mode'), 'hold') <> 'escrow'
          ORDER BY key COLLATE BINARY`,
-        [prefix, prefix],
+        [...range.params],
       );
       return rows.map(parseRow);
     },

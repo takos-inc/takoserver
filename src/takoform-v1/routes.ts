@@ -335,9 +335,11 @@ async function readBody(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    throw invalidRequest();
   try {
     const value: JsonValue = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
     );
     if (!isPlainObject(value)) throw invalidRequest();
     return value;
@@ -430,14 +432,20 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
           request.headers.get("Access-Control-Request-Method")
         ) {
           if (!allowed.has(origin)) throw new TakoformV1Error({ problemName: "forbidden" });
+          const allowHeaders = [
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "Expected-Generation",
+            ...(options.settlement ? ["Payment-Credential"] : []),
+            ...(options.accountSessionAuth ? ["Takoform-Organization"] : []),
+          ].join(", ");
           const headers = new Headers({
             "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
             "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": options.accountSessionAuth
-              ? "Authorization, Content-Type, Idempotency-Key, Expected-Generation, Takoform-Organization"
-              : "Authorization, Content-Type, Idempotency-Key, Expected-Generation",
+            "Access-Control-Allow-Headers": allowHeaders,
             "Access-Control-Expose-Headers": "Retry-After",
             Vary: "Origin",
           });

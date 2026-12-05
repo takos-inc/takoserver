@@ -135,6 +135,7 @@ export function parseStaticAssetBundleManifest(bytes: Uint8Array): StaticAssetBu
       typeof file.sha256 !== "string" ||
       !SHA256.test(file.sha256) ||
       typeof file.mediaType !== "string" ||
+      file.mediaType.length > 255 ||
       !MEDIA_TYPE.test(file.mediaType) ||
       paths.has(file.path)
     ) {

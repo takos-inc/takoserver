@@ -184,7 +184,7 @@ test("the next scheduled alarm reconciles pending work after the accepting Host 
   now += 25;
   deadline = Number.POSITIVE_INFINITY;
   expect(await cold.alarm()).toBe(1);
-  expect(deadline).toBe(now + 60_000);
+  expect(deadline).toBe(Number.POSITIVE_INFINITY);
   expect(await cold.core.getOperation(principal, operation.id)).toMatchObject({
     status: "succeeded",
   });

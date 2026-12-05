@@ -439,6 +439,8 @@ export interface TakoformV1ReferenceDecl {
 /** Local Form registration. This does not mint a portable Form identity. */
 export interface TakoformV1FormDefinition extends FormSupport {
   readonly references: readonly TakoformV1ReferenceDecl[];
+  /** Form-declared closed operation error.code allowlist preserved across the backend boundary. */
+  readonly errorCodes?: readonly string[];
   normalizeSpec(spec: JsonObject): JsonObject;
   validatePrivateInputs?(spec: JsonObject, inputs: Readonly<Record<string, string>>): void;
 }

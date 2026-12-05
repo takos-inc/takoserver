@@ -70,7 +70,11 @@ import {
   type PaymentEvents,
 } from "./payment-events.ts";
 import type { Clock } from "./ports.ts";
-import { requestAuthorization } from "./request-authorization.ts";
+import {
+  HTTP_SESSION_COOKIE,
+  requestAuthorization,
+  sessionCookieName,
+} from "./request-authorization.ts";
 import { MAX_JSON_REQUEST_BODY_BYTES, readBoundedRequestBody } from "./request-body.ts";
 import { type Reseller, ResellerError } from "./reseller.ts";
 import type { ResourceDeploymentStore } from "./resource-deployments.ts";
@@ -345,12 +349,16 @@ export function createControlRoutes(options: CreateControlRoutesOptions): Contro
     (request.headers.get("cookie") ?? "")
       .split(";")
       .some((part) => part.trim().split("=", 1)[0] === name);
+  const localSessionCookie = sessionCookieName(secureCookies);
+  const hasLocalSessionCookie = (request: Request): boolean =>
+    hasNamedCookie(request, localSessionCookie) ||
+    (secureCookies && hasNamedCookie(request, HTTP_SESSION_COOKIE));
   const authorization = (request: Request): string | null => {
     if (request.headers.has("authorization")) return request.headers.get("authorization");
     // Two automatic session modes cannot silently select either principal.
     // A named cookie counts even when its value is empty or malformed.
     if (
-      hasNamedCookie(request, "takoserver_session") &&
+      hasLocalSessionCookie(request) &&
       hasNamedCookie(request, "__Host-takoserver_shared_session")
     )
       throw new AuthError("unauthenticated");
@@ -360,13 +368,13 @@ export function createControlRoutes(options: CreateControlRoutesOptions): Contro
   const requestActor = async (request: Request): Promise<Actor | null> => {
     const credential = authorization(request);
     const actor = await accounts.authenticate(credential);
-    // An explicit header (including an empty one), or a named legacy cookie
+    // An explicit header (including an empty one), or a named legacy/local cookie
     // (including an empty first value), has already chosen its authority.
     if (
       actor ||
       credential !== null ||
       request.headers.has("authorization") ||
-      hasNamedCookie(request, "takoserver_session")
+      hasLocalSessionCookie(request)
     )
       return actor;
     if (!sharedAuthenticate || !consoleOrigin || request.headers.get("origin") !== consoleOrigin)
@@ -2540,7 +2548,7 @@ function classify(error: unknown): { code: string; status: number } {
 
 function sessionCookie(token: string, secure: boolean): string {
   return [
-    `takoserver_session=${token}`,
+    `${sessionCookieName(secure)}=${token}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
@@ -2553,7 +2561,7 @@ function sessionCookie(token: string, secure: boolean): string {
 
 function clearSessionCookie(secure: boolean): string {
   return [
-    "takoserver_session=",
+    `${sessionCookieName(secure)}=`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",

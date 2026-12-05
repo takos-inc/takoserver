@@ -1,3 +1,19 @@
+export const HTTPS_SESSION_COOKIE = "__Host-takoserver_session";
+export const HTTP_SESSION_COOKIE = "takoserver_session";
+
+/** HTTPS origins pin the browser session cookie with `__Host-`; non-HTTPS local dev uses the bare name. */
+export function sessionCookieName(secure: boolean): string {
+  return secure ? HTTPS_SESSION_COOKIE : HTTP_SESSION_COOKIE;
+}
+
+function isSecureOrigin(value: string): boolean {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return true;
+  }
+}
+
 /** Explicit credentials take precedence; cookies require the operator's exact allowed Origin. */
 export function requestAuthorization(
   request: Request,
@@ -9,7 +25,7 @@ export function requestAuthorization(
   const origin = request.headers.get("origin");
   if (origin === null) return null;
   if (origin !== consoleOrigin && origin !== publicOrigin) return null;
-  const token = cookie(request, "takoserver_session");
+  const token = cookie(request, sessionCookieName(isSecureOrigin(publicOrigin ?? request.url)));
   return token ? `Bearer ${token}` : null;
 }
 

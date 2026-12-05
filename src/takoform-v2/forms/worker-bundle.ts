@@ -167,6 +167,20 @@ export function parseWorkerBundleManifest(bytes: Uint8Array): WorkerBundleManife
   return { entrypoint: manifest.entrypoint, files };
 }
 
+/** Text payloads (`application/javascript+module`, `text/plain`) must be valid UTF-8 without BOM. */
+export function isValidWorkerBundleFileBytes(mediaType: string, bytes: Uint8Array): boolean {
+  if (mediaType !== "application/javascript+module" && mediaType !== "text/plain") return true;
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return false;
+  }
+  try {
+    new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validate exact artifact bytes and produce the only allowed observed/output
  * projection. This never fetches URLs or executes Worker code.
@@ -204,6 +218,7 @@ export async function validateWorkerBundlePayload(input: {
     if (!file || !bytes) throw invalid("invalid_artifact");
     const digest = bareSha256Digest(await bytesDigest(bytes));
     if (digest !== file.sha256) throw invalid("invalid_artifact");
+    if (!isValidWorkerBundleFileBytes(file.mediaType, bytes)) throw invalid("invalid_artifact");
   }
 
   return await projectWorkerBundleVerified({

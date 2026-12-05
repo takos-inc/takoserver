@@ -4,9 +4,11 @@ const MAX_NESTING_DEPTH = 128;
 
 export function parseStrictJson(bytes: Uint8Array, maxBytes: number): unknown {
   if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) throw new StrictJsonError();
+  if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+    throw new StrictJsonError();
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw new StrictJsonError();
   }

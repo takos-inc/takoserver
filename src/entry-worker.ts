@@ -49,7 +49,7 @@ import {
   resolveValidatedBillingReturnBase,
 } from "./payment-settings.ts";
 import { resolvePayment } from "./payment-setup.ts";
-import type { Clock, ObjectStore, ObjectStoreAccess, Sql } from "./ports.ts";
+import type { Clock, ObjectStore, ObjectStoreAccess, Sql, SqlStatement } from "./ports.ts";
 import type { CloudflareProviderExecutorRpc } from "./providers/cloudflare-provider-executor-port.ts";
 import type { CloudflareWorkersAiBinding } from "./providers/cloudflare-workers-ai.ts";
 import { embeddedPublicFormImplementationIdentity } from "./public-form-implementation-build.ts";
@@ -74,7 +74,7 @@ import {
   readFinancialActionConsentR1RequestCaptures,
 } from "./shared-financial-retained-r1.ts";
 import { loadSigningKey } from "./signing-key.ts";
-import { createD1Sql } from "./sql-d1.ts";
+import { createD1Sql, type D1DatabaseLike } from "./sql-d1.ts";
 import { assertStripeBillingSchema } from "./stripe-billing.ts";
 import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
@@ -1025,6 +1025,108 @@ export function hostedBrowserBillingPorts(
   return binding === undefined ? {} : { hostedBrowserBillingRpc: binding };
 }
 
+type D1SessionCapable = D1DatabaseLike & {
+  withSession?(constraintOrBookmark?: string): D1DatabaseLike;
+};
+
+/** Pin v1 Host reads and OCC write batches to D1 Primary when Sessions API is available. */
+function createPrimaryD1Sql(database: D1DatabaseLike): Sql {
+  const capable = database as D1SessionCapable;
+  const target =
+    typeof capable.withSession === "function" ? capable.withSession("first-primary") : database;
+  return createD1Sql(target);
+}
+
+const ZERO_ROW_PROBE_SQL = /^\s*SELECT\b[\s\S]*\bLIMIT\s+0\s*;?\s*$/iu;
+
+/**
+ * Records read-only zero-row schema probes during a cold v1 startup and
+ * short-circuits only those verified probes during warm per-request backend
+ * composition. Once startup ends, every call delegates directly to `sql`.
+ */
+function createStartupProbeSql(
+  sql: Sql,
+  verifiedProbes: Set<string>,
+  replayVerified: boolean,
+): { readonly sql: Sql; endStartup(): void } {
+  let startup = true;
+  const isZeroRowProbe = (statement: SqlStatement): boolean =>
+    (statement.params === undefined || statement.params.length === 0) &&
+    ZERO_ROW_PROBE_SQL.test(statement.sql);
+  return {
+    endStartup() {
+      startup = false;
+    },
+    sql: {
+      async query(statement, params) {
+        if (
+          replayVerified &&
+          startup &&
+          isZeroRowProbe({ sql: statement, ...(params && { params }) }) &&
+          verifiedProbes.has(statement)
+        ) {
+          return [];
+        }
+        const rows = await sql.query(statement, params);
+        if (startup && (!params || params.length === 0) && ZERO_ROW_PROBE_SQL.test(statement)) {
+          verifiedProbes.add(statement);
+        }
+        return rows;
+      },
+      run(statement, params) {
+        return sql.run(statement, params);
+      },
+      async batch(statements) {
+        if (
+          replayVerified &&
+          startup &&
+          statements.length > 0 &&
+          statements.every(
+            (statement) => isZeroRowProbe(statement) && verifiedProbes.has(statement.sql),
+          )
+        ) {
+          return statements.map(() => ({ rows: [], changes: 0 }));
+        }
+        const results = await sql.batch(statements);
+        if (startup) {
+          for (const statement of statements) {
+            if (isZeroRowProbe(statement)) verifiedProbes.add(statement.sql);
+          }
+        }
+        return results;
+      },
+    },
+  };
+}
+
+interface CachedV1Startup {
+  readonly origin: string;
+  readonly allowFreshCreateAndUpdate: boolean | undefined;
+  readonly v1: NonNullable<ReturnType<typeof parseTakoformV1ApplicationConfig>>;
+  readonly v2Config: ReturnType<typeof parseTakoformV2ApplicationConfig> | undefined;
+  readonly billingConfig: ReturnType<typeof parseBillingConfig>;
+  readonly hostedPricing: ReturnType<typeof parseHostedPricing>;
+  readonly integrationE2eCredentialAuthority: IntegrationE2eCredentialAuthorityConfig | undefined;
+  readonly integrationOrganizationBootstrap: IntegrationOrganizationBootstrapConfig | undefined;
+  readonly signingKey: Awaited<ReturnType<typeof loadSigningKey>>;
+  readonly edge: Awaited<ReturnType<typeof buildEdgeForms>>;
+  readonly implementationIdentity: PublicWorkerImplementationIdentity | undefined;
+  readonly formSource: ReturnType<typeof selectPublicHostFormSource>;
+  readonly credentials: ReturnType<typeof workerCredentials>;
+  readonly dataServices: ReturnType<typeof createWorkerDataServices>;
+  readonly deployment: ReturnType<typeof createWorkerProductionComposition>;
+  readonly runtimeInputKeyAuthority:
+    | Awaited<ReturnType<typeof parseRuntimeInputKeyAuthority>>
+    | {
+        readonly sealKeys: Awaited<ReturnType<typeof parseRuntimeInputSealKeyRing>>;
+        readonly privateInputCustody?: undefined;
+      }
+    | undefined;
+  readonly verifiedProbes: Set<string>;
+  readonly hasV1PricingConfig: boolean;
+  readonly v1PricingConfig: AppPorts["v1PricingConfig"];
+}
+
 async function composeApp(
   env: WorkerEnv,
   origin: string,
@@ -1041,6 +1143,10 @@ async function composeApp(
     readonly connection: WorkerRequestSql;
     readonly sharedAuth?: WorkerSharedAuthStaging;
     readonly retainedContainer?: true;
+  },
+  v1Cache?: {
+    readonly existing: CachedV1Startup | undefined;
+    readonly store: (entry: CachedV1Startup) => void;
   },
 ): Promise<App> {
   if (request !== undefined)
@@ -1087,8 +1193,11 @@ async function composeApp(
       new TypeError("v2 Worker entry Container acceptance composer must be a function"),
     );
   }
-  const allowFreshCreateAndUpdate =
-    composeV2FreshAdmission === undefined
+  const cachedV1 =
+    request === undefined && v1Cache?.existing?.origin === origin ? v1Cache.existing : undefined;
+  const allowFreshCreateAndUpdate = cachedV1
+    ? cachedV1.allowFreshCreateAndUpdate
+    : composeV2FreshAdmission === undefined
       ? undefined
       : startupStage("runtime-configuration", () => {
           const selected = composeV2FreshAdmission(
@@ -1098,9 +1207,11 @@ async function composeApp(
             throw new TypeError("v2 Worker entry fresh admission must be a boolean");
           return selected;
         });
-  const v1 = startupStage("runtime-configuration", () =>
-    parseTakoformV1ApplicationConfig(env.TAKOSERVER_TAKOFORM_V1_CONFIG, env),
-  );
+  const v1 = cachedV1
+    ? cachedV1.v1
+    : startupStage("runtime-configuration", () =>
+        parseTakoformV1ApplicationConfig(env.TAKOSERVER_TAKOFORM_V1_CONFIG, env),
+      );
   const hasV2Configuration =
     env.TAKOSERVER_TAKOFORM_V2_CONFIG !== undefined ||
     env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY !== undefined ||
@@ -1109,112 +1220,126 @@ async function composeApp(
     composeV2FreshAdmission !== undefined ||
     composeV2WorkerEndpointOrigin !== undefined ||
     composeV2ContainerHostAcceptance !== undefined;
-  const v2Config = startupStage("runtime-configuration", () =>
-    v1 && !hasV2Configuration ? undefined : parseTakoformV2ApplicationConfig(env),
-  );
-  const billingConfig = startupStage("runtime-configuration", () =>
-    parseBillingConfig(env.TAKOSERVER_BILLING_CONFIG),
-  );
-  const hostedPricing = startupStage("runtime-configuration", () => {
-    const pricing = parseHostedPricing(env.TAKOSERVER_HOSTED_PRICING);
-    if (pricing) assertHostedPricingMatchesBilling(pricing, billingConfig);
-    return pricing;
-  });
-  const canonicalHostedInputs = startupStage("runtime-configuration", () => {
-    const canonicalHostedBilling = canonicalHostedBillingSelected(env.TAKOSERVER_HOSTED_BILLING);
-    const onDemand = parseHostedOnDemandEnvironment(
-      env.TAKOSERVER_HOSTED_BILLING_ON_DEMAND,
-      canonicalHostedBilling,
-    );
-    if (!canonicalHostedBilling) return undefined;
-    if (
-      env.TAKOSERVER_STRIPE_MODE !== "test" ||
-      !billingConfig ||
-      !hostedPricing ||
-      !env.STRIPE_SECRET_KEY ||
-      !env.STRIPE_WEBHOOK_SECRET ||
-      !env.TAKOSERVER_CONSOLE_ORIGIN ||
-      !env.TAKOSERVER_HOSTED_BILLING_ACCOUNT_ID ||
-      !env.TAKOSERVER_HOSTED_BILLING_AUTHORITY
-    ) {
-      throw new TypeError(
-        "Canonical Hosted billing requires explicit TEST intent, selected realm and complete pricing/credential capabilities",
+  const v2Config = cachedV1
+    ? cachedV1.v2Config
+    : startupStage("runtime-configuration", () =>
+        v1 && !hasV2Configuration ? undefined : parseTakoformV2ApplicationConfig(env),
       );
-    }
-    const consoleOrigin = env.TAKOSERVER_CONSOLE_ORIGIN;
-    resolveValidatedBillingReturnBase({ consoleOrigin });
-    const webhookSecret = env.STRIPE_WEBHOOK_SECRET.trim();
-    const settings = paymentSettingsFromEnvironment({
-      TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR,
-      TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR,
-      TAKOSERVER_STRIPE_WEBHOOK_TOLERANCE_SECONDS: env.TAKOSERVER_STRIPE_WEBHOOK_TOLERANCE_SECONDS,
-      TAKOSERVER_STRIPE_RECONCILE_LOOKBACK_SECONDS:
-        env.TAKOSERVER_STRIPE_RECONCILE_LOOKBACK_SECONDS,
-    });
-    const publishedSettings = paymentSettingsFromEnvironment(hostedPricing.environment);
-    if (
-      !webhookSecret.startsWith("whsec_") ||
-      (settings.checkoutMinimumMinor !== undefined &&
-        settings.checkoutMinimumMinor !== publishedSettings.checkoutMinimumMinor) ||
-      (settings.checkoutMaximumMinor !== undefined &&
-        settings.checkoutMaximumMinor !== publishedSettings.checkoutMaximumMinor)
-    ) {
-      throw new TypeError(
-        "Canonical Hosted billing requires a canonical origin, webhook and published Checkout bounds",
+  const billingConfig = cachedV1
+    ? cachedV1.billingConfig
+    : startupStage("runtime-configuration", () =>
+        parseBillingConfig(env.TAKOSERVER_BILLING_CONFIG),
       );
-    }
-    return {
-      billingConfig,
-      pricing: hostedPricing,
-      client: createStripeBillingClient({ secretKey: env.STRIPE_SECRET_KEY, mode: "test" }),
-      accountId: env.TAKOSERVER_HOSTED_BILLING_ACCOUNT_ID,
-      billingAuthority: env.TAKOSERVER_HOSTED_BILLING_AUTHORITY,
-      consoleOrigin,
-      webhookSecret,
-      settings: Object.freeze(settings),
-      ...(onDemand === undefined ? {} : { onDemand }),
-    };
-  });
+  const hostedPricing = cachedV1
+    ? cachedV1.hostedPricing
+    : startupStage("runtime-configuration", () => {
+        const pricing = parseHostedPricing(env.TAKOSERVER_HOSTED_PRICING);
+        if (pricing) assertHostedPricingMatchesBilling(pricing, billingConfig);
+        return pricing;
+      });
+  const canonicalHostedInputs = cachedV1
+    ? undefined
+    : startupStage("runtime-configuration", () => {
+        const canonicalHostedBilling = canonicalHostedBillingSelected(
+          env.TAKOSERVER_HOSTED_BILLING,
+        );
+        const onDemand = parseHostedOnDemandEnvironment(
+          env.TAKOSERVER_HOSTED_BILLING_ON_DEMAND,
+          canonicalHostedBilling,
+        );
+        if (!canonicalHostedBilling) return undefined;
+        if (
+          env.TAKOSERVER_STRIPE_MODE !== "test" ||
+          !billingConfig ||
+          !hostedPricing ||
+          !env.STRIPE_SECRET_KEY ||
+          !env.STRIPE_WEBHOOK_SECRET ||
+          !env.TAKOSERVER_CONSOLE_ORIGIN ||
+          !env.TAKOSERVER_HOSTED_BILLING_ACCOUNT_ID ||
+          !env.TAKOSERVER_HOSTED_BILLING_AUTHORITY
+        ) {
+          throw new TypeError(
+            "Canonical Hosted billing requires explicit TEST intent, selected realm and complete pricing/credential capabilities",
+          );
+        }
+        const consoleOrigin = env.TAKOSERVER_CONSOLE_ORIGIN;
+        resolveValidatedBillingReturnBase({ consoleOrigin });
+        const webhookSecret = env.STRIPE_WEBHOOK_SECRET.trim();
+        const settings = paymentSettingsFromEnvironment({
+          TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR,
+          TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR: env.TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR,
+          TAKOSERVER_STRIPE_WEBHOOK_TOLERANCE_SECONDS:
+            env.TAKOSERVER_STRIPE_WEBHOOK_TOLERANCE_SECONDS,
+          TAKOSERVER_STRIPE_RECONCILE_LOOKBACK_SECONDS:
+            env.TAKOSERVER_STRIPE_RECONCILE_LOOKBACK_SECONDS,
+        });
+        const publishedSettings = paymentSettingsFromEnvironment(hostedPricing.environment);
+        if (
+          !webhookSecret.startsWith("whsec_") ||
+          (settings.checkoutMinimumMinor !== undefined &&
+            settings.checkoutMinimumMinor !== publishedSettings.checkoutMinimumMinor) ||
+          (settings.checkoutMaximumMinor !== undefined &&
+            settings.checkoutMaximumMinor !== publishedSettings.checkoutMaximumMinor)
+        ) {
+          throw new TypeError(
+            "Canonical Hosted billing requires a canonical origin, webhook and published Checkout bounds",
+          );
+        }
+        return {
+          billingConfig,
+          pricing: hostedPricing,
+          client: createStripeBillingClient({ secretKey: env.STRIPE_SECRET_KEY, mode: "test" }),
+          accountId: env.TAKOSERVER_HOSTED_BILLING_ACCOUNT_ID,
+          billingAuthority: env.TAKOSERVER_HOSTED_BILLING_AUTHORITY,
+          consoleOrigin,
+          webhookSecret,
+          settings: Object.freeze(settings),
+          ...(onDemand === undefined ? {} : { onDemand }),
+        };
+      });
   // File-backed tariff loading can be designed separately; this release accepts inline JSON only.
-  const integrationE2eCredentialAuthority = workerIntegrationE2eCredentialAuthority(env);
-  const integrationOrganizationBootstrap = workerIntegrationOrganizationBootstrap(
-    env,
-    origin,
-    integrationE2eCredentialAuthority,
-  );
+  const integrationE2eCredentialAuthority = cachedV1
+    ? cachedV1.integrationE2eCredentialAuthority
+    : workerIntegrationE2eCredentialAuthority(env);
+  const integrationOrganizationBootstrap = cachedV1
+    ? cachedV1.integrationOrganizationBootstrap
+    : workerIntegrationOrganizationBootstrap(env, origin, integrationE2eCredentialAuthority);
   const sql =
     request === undefined
       ? (() => {
-          const rawSql = createD1Sql(env.STATE_DB);
+          const rawSql = v1 ? createPrimaryD1Sql(env.STATE_DB) : createD1Sql(env.STATE_DB);
           const writerEpoch = moneyCutoverWriterPolicy(env);
           return writerEpoch === null ? rawSql : createMoneyCutoverSql(rawSql, writerEpoch);
         })()
       : request.connection.sql;
-  try {
-    // The wallet and ledger use USD micros even when tariff billing is disabled.
-    // This read-only proof precedes every normal serving composition and tariff write.
-    await assertOrgBillingSchema(sql, canonicalHostedInputs ? undefined : billingConfig);
-  } catch {
-    throw new WorkerStartupError(
-      "runtime-configuration",
-      new TypeError("Worker requires the complete 0094 USD-micros D1 schema and money-unit policy"),
-    );
+  if (!cachedV1) {
+    try {
+      // The wallet and ledger use USD micros even when tariff billing is disabled.
+      // This read-only proof precedes every normal serving composition and tariff write.
+      await assertOrgBillingSchema(sql, canonicalHostedInputs ? undefined : billingConfig);
+    } catch {
+      throw new WorkerStartupError(
+        "runtime-configuration",
+        new TypeError(
+          "Worker requires the complete 0094 USD-micros D1 schema and money-unit policy",
+        ),
+      );
+    }
+    try {
+      // D1 activation is an operator-qualified transition. Serving code only
+      // reads its immutable pin; it never claims a realm on behalf of D1.
+      await assertStripeModeRealm(sql, parseStripeMode(env.TAKOSERVER_STRIPE_MODE));
+    } catch {
+      throw new WorkerStartupError(
+        "runtime-configuration",
+        new TypeError("Worker requires the qualified 0098 Stripe realm pin"),
+      );
+    }
   }
-  try {
-    // D1 activation is an operator-qualified transition. Serving code only
-    // reads its immutable pin; it never claims a realm on behalf of D1.
-    await assertStripeModeRealm(sql, parseStripeMode(env.TAKOSERVER_STRIPE_MODE));
-  } catch {
-    throw new WorkerStartupError(
-      "runtime-configuration",
-      new TypeError("Worker requires the qualified 0098 Stripe realm pin"),
-    );
-  }
-  const signingKey = await loadSigningKey(
-    env.TAKOSERVER_SIGNING_KEY_ID,
-    env.TAKOSERVER_SIGNING_KEY,
-  );
-  if (integrationE2eCredentialAuthority) {
+  const signingKey = cachedV1
+    ? cachedV1.signingKey
+    : await loadSigningKey(env.TAKOSERVER_SIGNING_KEY_ID, env.TAKOSERVER_SIGNING_KEY);
+  if (!cachedV1 && integrationE2eCredentialAuthority) {
     if (!signingKey || !env.TAKOSERVER_SIGNING_KEY) {
       throw new TypeError(
         "integration E2E API-key authority requires the configured runtime signing key",
@@ -1222,11 +1347,16 @@ async function composeApp(
     }
     await proveSigningPublicJwk(env.TAKOSERVER_SIGNING_KEY, signingKey.privateKey);
   }
-  const edge = await buildEdgeForms();
-  const implementationIdentity = resolvePublicWorkerImplementationIdentity(env);
-  const formSource = startupStage("runtime-configuration", () =>
-    selectPublicHostFormSource(env.TAKOSERVER_FORM_SOURCE_CANDIDATE, implementationIdentity),
-  );
+  const edge = cachedV1 ? cachedV1.edge : await buildEdgeForms();
+  const implementationIdentity = cachedV1
+    ? cachedV1.implementationIdentity
+    : resolvePublicWorkerImplementationIdentity(env);
+  const formSource = cachedV1
+    ? cachedV1.formSource
+    : startupStage("runtime-configuration", () =>
+        selectPublicHostFormSource(env.TAKOSERVER_FORM_SOURCE_CANDIDATE, implementationIdentity),
+      );
+  const credentials = cachedV1 ? cachedV1.credentials : workerCredentials(env, origin);
   const {
     identity,
     identityProviders,
@@ -1235,8 +1365,8 @@ async function composeApp(
     billingPortal,
     paymentEvents,
     operatorPaymentsReconcile,
-  } = workerCredentials(env, origin);
-  if (hostedPricing) {
+  } = credentials;
+  if (!cachedV1 && hostedPricing) {
     try {
       await assertStripeBillingSchema(sql);
     } catch {
@@ -1247,6 +1377,7 @@ async function composeApp(
     }
   }
   if (
+    !cachedV1 &&
     v2Config !== undefined &&
     (v2Config.sqliteMigrationSet !== undefined ||
       v2Config.workerBundle !== undefined ||
@@ -1422,11 +1553,15 @@ async function composeApp(
   }
   const randomId = () => crypto.randomUUID();
   const originReservationBinding = createWorkerEndpointOriginReservationBindingHandle();
-  const runtimeInputKeyAuthority = env.TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING
-    ? selectedV2PrivateInputHooks
-      ? await parseRuntimeInputKeyAuthority(env.TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING)
-      : { sealKeys: await parseRuntimeInputSealKeyRing(env.TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING) }
-    : undefined;
+  const runtimeInputKeyAuthority = cachedV1
+    ? cachedV1.runtimeInputKeyAuthority
+    : env.TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING
+      ? selectedV2PrivateInputHooks
+        ? await parseRuntimeInputKeyAuthority(env.TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING)
+        : {
+            sealKeys: await parseRuntimeInputSealKeyRing(env.TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING),
+          }
+      : undefined;
   const runtimeInputs = runtimeInputKeyAuthority
     ? createRuntimeInputAuthority({
         sql,
@@ -1441,19 +1576,21 @@ async function composeApp(
     clock,
     randomId,
   });
-  const dataServices = createWorkerDataServices(env);
-  const deployment = startupStage("supply-composition", () =>
-    createWorkerProductionComposition({
-      env,
-      forms: formSource.forms,
-      retainedForms: [...edge.forms, ...formSource.retainedForms],
-      workerClassRuntimeContracts: formSource.workerClassRuntimeContracts,
-      ...(env.TAKOSERVER_FORM_SOURCE_CANDIDATE === "actor-forward"
-        ? { formSourceCandidate: "actor-forward" as const }
-        : {}),
-      now: new Date(),
-    }),
-  );
+  const dataServices = cachedV1 ? cachedV1.dataServices : createWorkerDataServices(env);
+  const deployment = cachedV1
+    ? cachedV1.deployment
+    : startupStage("supply-composition", () =>
+        createWorkerProductionComposition({
+          env,
+          forms: formSource.forms,
+          retainedForms: [...edge.forms, ...formSource.retainedForms],
+          workerClassRuntimeContracts: formSource.workerClassRuntimeContracts,
+          ...(env.TAKOSERVER_FORM_SOURCE_CANDIDATE === "actor-forward"
+            ? { formSourceCandidate: "actor-forward" as const }
+            : {}),
+          now: new Date(),
+        }),
+      );
   const originReservations = createWorkerEndpointOriginReservations({
     sql,
     clock,
@@ -1478,16 +1615,24 @@ async function composeApp(
     | "v1PaymentRails"
     | "v1PricingConfig"
   > = {};
+  const verifiedProbes = cachedV1 ? cachedV1.verifiedProbes : new Set<string>();
+  let composedV1PricingConfig: AppPorts["v1PricingConfig"];
+  let hasComposedV1PricingConfig = false;
   if (v1) {
-    const inputs = { env, sql, objects, clock };
+    const probeGuard = createStartupProbeSql(sql, verifiedProbes, Boolean(cachedV1));
+    const inputs = { env, sql: probeGuard.sql, objects, clock };
     try {
       const backends = await v1Composers.composeV1Backends?.(inputs);
       const rails = v1.enableSettlement
         ? await v1Composers.composeV1PaymentRails?.(inputs)
         : undefined;
-      const pricing = v1.enableSettlement
-        ? await v1Composers.composeV1PricingConfig?.(inputs)
-        : undefined;
+      const pricing = cachedV1?.hasV1PricingConfig
+        ? cachedV1.v1PricingConfig
+        : v1.enableSettlement
+          ? await v1Composers.composeV1PricingConfig?.(inputs)
+          : undefined;
+      composedV1PricingConfig = pricing;
+      hasComposedV1PricingConfig = true;
       v1Ports = {
         v1,
         ...(backends && {
@@ -1504,6 +1649,8 @@ async function composeApp(
         "runtime-configuration",
         new Error("Operator v1 composition failed", { cause }),
       );
+    } finally {
+      probeGuard.endStartup();
     }
   }
   let app: App;
@@ -1549,7 +1696,8 @@ async function composeApp(
         : { v2AllowFreshCreateAndUpdate: allowFreshCreateAndUpdate }),
       ...(selectedV2PrivateInputHooks &&
       runtimeInputKeyAuthority &&
-      "privateInputCustody" in runtimeInputKeyAuthority
+      "privateInputCustody" in runtimeInputKeyAuthority &&
+      runtimeInputKeyAuthority.privateInputCustody !== undefined
         ? { v2PrivateInputCustody: runtimeInputKeyAuthority.privateInputCustody }
         : {}),
       ...(selectedV2WorkerEndpointOrigin === undefined
@@ -1615,6 +1763,36 @@ async function composeApp(
       new Error("operator v2 Form application construction failed", { cause: error }),
     );
   }
+  if (
+    v1 &&
+    !cachedV1 &&
+    v1Cache &&
+    request === undefined &&
+    canonicalHostedInputs === undefined &&
+    !selectedV2PrivateInputHooks
+  ) {
+    v1Cache.store({
+      origin,
+      allowFreshCreateAndUpdate,
+      v1,
+      v2Config,
+      billingConfig,
+      hostedPricing,
+      integrationE2eCredentialAuthority,
+      integrationOrganizationBootstrap,
+      signingKey,
+      edge,
+      implementationIdentity,
+      formSource,
+      credentials,
+      dataServices,
+      deployment,
+      runtimeInputKeyAuthority,
+      verifiedProbes,
+      hasV1PricingConfig: hasComposedV1PricingConfig,
+      v1PricingConfig: composedV1PricingConfig,
+    });
+  }
   return app;
 }
 
@@ -1669,6 +1847,7 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
   const requestSqlSelected = () =>
     sharedRequestSelected() || composeV2ContainerHostAcceptance !== undefined;
   const starts = new WeakMap<WorkerEnv, Promise<App>>();
+  const v1Starts = new WeakMap<WorkerEnv, CachedV1Startup>();
   const assertSelectedNativeRequest = (connection: WorkerRequestSql | undefined) => {
     if (!auth103NativeSourceCodeSelected()) return;
     if (!connection || !readWorkerRequestFinancialAuthConsumerPort(connection))
@@ -1711,6 +1890,8 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
     }
     // A v1 Host coalesces drains inside an invocation. Its in-flight I/O belongs
     // to that Worker event, including any work registered with waitUntil.
+    // Cache only verified isolate-scoped schema readiness and immutable setup
+    // after startup succeeds, while giving each request a fresh primary-pinned D1 session.
     const freshV1 = Boolean(env.TAKOSERVER_TAKOFORM_V1_CONFIG?.trim());
     const existing = freshV1 ? undefined : starts.get(env);
     if (existing) return existing;
@@ -1723,6 +1904,15 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       composeV2FreshAdmission,
       composeV2WorkerEndpointOrigin,
       composeV2ContainerHostAcceptance,
+      undefined,
+      freshV1
+        ? {
+            existing: v1Starts.get(env),
+            store: (entry) => {
+              v1Starts.set(env, entry);
+            },
+          }
+        : undefined,
     ).catch((error: unknown) => {
       if (starts.get(env) === started) starts.delete(env);
       throw error;
@@ -1776,6 +1966,18 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       env: WorkerEnv,
       context?: { waitUntil(work: Promise<unknown>): void },
     ): Promise<Response> {
+      if (request.method === "GET" || request.method === "HEAD") {
+        try {
+          if (new URL(request.url).pathname === "/favicon.ico") {
+            return new Response(null, {
+              status: 204,
+              headers: { "Cache-Control": "public, max-age=86400" },
+            });
+          }
+        } catch {
+          // Malformed request URLs fall through to normal error handling.
+        }
+      }
       let app: App;
       try {
         const schemaMode = startupStage("runtime-configuration", () => schemaMaintenanceMode(env));
@@ -1829,7 +2031,10 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
           }
           if (connection.moneyGuard === "frozen") return moneyCutoverFrozenResponse();
         } else if (moneyPolicy !== null) {
-          const guard = await inspectMoneyCutoverGuard(createD1Sql(env.STATE_DB), moneyPolicy);
+          const guardSql = env.TAKOSERVER_TAKOFORM_V1_CONFIG?.trim()
+            ? createPrimaryD1Sql(env.STATE_DB)
+            : createD1Sql(env.STATE_DB);
+          const guard = await inspectMoneyCutoverGuard(guardSql, moneyPolicy);
           if (guard === "frozen") return moneyCutoverFrozenResponse();
         }
         app = await appFor(
@@ -1935,8 +2140,10 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
         }
         if (connection.moneyGuard === "frozen") return;
       } else if (writerEpoch !== null) {
-        if ((await inspectMoneyCutoverGuard(createD1Sql(env.STATE_DB), writerEpoch)) === "frozen")
-          return;
+        const guardSql = env.TAKOSERVER_TAKOFORM_V1_CONFIG?.trim()
+          ? createPrimaryD1Sql(env.STATE_DB)
+          : createD1Sql(env.STATE_DB);
+        if ((await inspectMoneyCutoverGuard(guardSql, writerEpoch)) === "frozen") return;
       }
       const app = await appFor(env, selectedOrigin ?? requirePublicOrigin(env), connection);
       assertSelectedNativeRequest(connection);
@@ -1944,8 +2151,8 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       assertSelectedNativeRequest(connection);
       const results = await Promise.allSettled([
         Promise.resolve().then(() => app.tick()),
-        // Run the v1 operation and allowance recovery pass once per cron tick.
-        Promise.resolve().then(() => app.takoformV1Host?.alarm(100)),
+        // Run the v1 operation, allowance recovery, and bounded GC pass once per cron tick.
+        Promise.resolve().then(() => app.takoformV1Host?.alarm(10)),
         Promise.resolve().then(() => drainV2Operations(() => app.tickTakoformV2())),
         // Every cron tick: payments nobody presented and no webhook delivered.
         Promise.resolve().then(() => app.reconcilePayments()),

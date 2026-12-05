@@ -648,7 +648,7 @@ describe("private inputs and crash recovery", () => {
         status: "failed",
         effect: "unknown",
         fenced: true,
-        error: { code: "operation_timeout", message: "Target confirms fencing." },
+        error: { code: "execution_failed", message: "Target confirms fencing." },
       }),
     });
     const core = makeCore({ settlement, backend, limits: { operationTimeoutSeconds: 2 } });
@@ -664,7 +664,7 @@ describe("private inputs and crash recovery", () => {
       id: operation.id,
       status: "failed",
       effect: "unknown",
-      error: { code: "operation_timeout" },
+      error: { code: "execution_failed" },
       settlement: { status: "released" },
     });
     expect(await settlement.getAllowance(alice, allowance.id)).toMatchObject({
