@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { previewFile } from "../scripts/pricing/preview.ts";
 import { computeMeterAmountMicros } from "../src/billing-config.ts";
 import {
+  buildTakoserverBillingConfigFromHostedPricing,
+  COMMITTED_SHARED_HOSTED_PRICING,
   compileSharedHostedPricing,
   parseSharedHostedPricing,
   SharedHostedPricingError,
@@ -37,7 +39,7 @@ describe("shared hosted pricing source", () => {
       products: ["takoserver", "takosumi-hosted"],
       currency: "USD",
       moneyUnit: "USD-micros",
-      revision: "hosted-20261015-container-proposed-v2",
+      revision: "hosted-2026-12-v1",
       freeIncludedMicros: "1500000",
       plans: [
         {
@@ -69,7 +71,7 @@ describe("shared hosted pricing source", () => {
     expect(compiled.unresolvedStripePricePlanIds).toEqual(["hosted-10", "hosted-50"]);
     expect(compiled.organizationAllowance).toEqual({
       freeIncludedMicros: "1500000",
-      sourceRevision: "hosted-20261015-container-proposed-v2",
+      sourceRevision: "hosted-2026-12-v1",
       stripePriceId: null,
     });
     expect(
@@ -98,6 +100,11 @@ describe("shared hosted pricing source", () => {
       ["kv.list", "request", "5000000", "1000000", "15000000", "1000000"],
       ["kv.storage", "GB-month", "500000", "1", "1500000", "1"],
       ["egress", "byte", "0", "1", "0", "1"],
+      ["queue.operations", "operation", "400000", "1000000", "1200000", "1000000"],
+      ["actor.requests", "request", "150000", "1000000", "450000", "1000000"],
+      ["actor.duration-ms", "ms", "15625", "10000000", "46875", "10000000"],
+      ["actor.storage", "GB-month", "200000", "1", "600000", "1"],
+      ["workflow.steps", "step", "800000", "100000", "2400000", "100000"],
       ["container.cpu", "vCPU-second", "20", "1", "60", "1"],
       ["container.memory", "GiB-second", "2500", "1000", "7500", "1000"],
       ["container.egress", "GB", "25000", "1", "75000", "1"],
@@ -197,7 +204,7 @@ describe("shared hosted pricing source", () => {
     ]);
     expect(output.activation).toBe("pending-stripe-price-ids");
     expect(output).not.toHaveProperty("environment");
-    expect(output.revision).toBe("hosted-20261015-container-proposed-v2");
+    expect(output.revision).toBe("hosted-2026-12-v1");
     expect(output.usageRates["wfp.requests"]).toMatchObject({
       numeratorMicros: "900000",
       denominator: "1000000",
@@ -239,5 +246,41 @@ describe("shared hosted pricing source", () => {
     } finally {
       await rm(path, { recursive: true, force: true });
     }
+  });
+
+  test("derives a zero-drift TAKOSERVER_BILLING_CONFIG with freeIncludedMinor=0 for Takoform v1 org-wallet", () => {
+    const derived = buildTakoserverBillingConfigFromHostedPricing(COMMITTED_SHARED_HOSTED_PRICING);
+    expect(derived.revision).toBe("hosted-2026-12-v1");
+    expect(derived.currency).toBe("USD");
+    expect(derived.freeIncludedMinor).toBe(0);
+    expect(derived.purchaseCreditExpiry).toEqual({ kind: "none" });
+    expect(derived.plans).toEqual({});
+    expect(derived.meters.egress).toBeUndefined();
+    expect(derived.meters["queue.operations"]).toEqual({
+      unit: "operation",
+      rate: { numeratorMicros: "1200000", denominator: "1000000" },
+    });
+    expect(derived.meters["actor.requests"]).toEqual({
+      unit: "request",
+      rate: { numeratorMicros: "450000", denominator: "1000000" },
+    });
+    expect(derived.meters["actor.duration-ms"]).toEqual({
+      unit: "ms",
+      rate: { numeratorMicros: "46875", denominator: "10000000" },
+    });
+    expect(derived.meters["actor.storage"]).toEqual({
+      unit: "GB-month",
+      rate: { numeratorMicros: "600000", denominator: "1" },
+    });
+    expect(derived.meters["workflow.steps"]).toEqual({
+      unit: "step",
+      rate: { numeratorMicros: "2400000", denominator: "100000" },
+    });
+    const nonZeroSourceMeters = Object.entries(COMMITTED_SHARED_HOSTED_PRICING.meters).filter(
+      ([, meter]) => meter.cloudflareCostMicros !== "0",
+    );
+    expect(Object.keys(derived.meters).sort()).toEqual(
+      nonZeroSourceMeters.map(([key]) => key).sort(),
+    );
   });
 });

@@ -1,6 +1,6 @@
 import type { ControlRoutes } from "./control.ts";
 import type { DataAiRoutes } from "./data-ai.ts";
-import { landingHtml } from "./landing.ts";
+import { landingHtml, orgWalletPaymentMethodHtml, termsHtml } from "./landing.ts";
 import { createOpenApiDocument } from "./openapi.ts";
 import type { RequestLifetime } from "./request-lifetime.ts";
 
@@ -27,6 +27,7 @@ export interface CreateRouterOptions {
   readonly aiAvailable?: boolean;
   readonly takoformV1Host?: {
     readonly basePath: string;
+    readonly forms?: readonly string[];
     fetchOrNull(request: Request, wake?: () => void): Promise<Response | null>;
   };
   readonly takoformV2Host: {
@@ -144,9 +145,48 @@ function dispatch(options: CreateRouterOptions, origin: string): Router {
     if (handled) return handled;
 
     if (request.method === "GET" && url.pathname === "/") {
-      return new Response(landingPage(console, origin, options.takoformV1Host?.basePath), {
-        headers: { "content-type": "text/html; charset=utf-8" },
-      });
+      return new Response(
+        landingPage(
+          console,
+          origin,
+          options.takoformV1Host?.basePath,
+          options.takoformV1Host?.forms,
+        ),
+        {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        },
+      );
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      if (url.pathname === "/terms" || url.pathname === "/terms/") {
+        return staticDocumentResponse(
+          request.method,
+          termsHtml({
+            apiOrigin: null,
+            hostOrigin: origin,
+            siteAssets: false,
+            ...(options.takoformV1Host?.basePath !== undefined && {
+              v1BasePath: options.takoformV1Host.basePath,
+            }),
+          }),
+        );
+      }
+      if (
+        url.pathname === "/payment-methods/org-wallet/1.0.0" ||
+        url.pathname === "/payment-methods/org-wallet/1.0.0/"
+      ) {
+        return staticDocumentResponse(
+          request.method,
+          orgWalletPaymentMethodHtml({
+            apiOrigin: null,
+            hostOrigin: origin,
+            siteAssets: false,
+            ...(options.takoformV1Host?.basePath !== undefined && {
+              v1BasePath: options.takoformV1Host.basePath,
+            }),
+          }),
+        );
+      }
     }
     if (request.method === "GET" && url.pathname === "/openapi.json") {
       return Response.json(createOpenApiDocument(origin));
@@ -200,15 +240,32 @@ function httpsOrigin(value: string): string {
   return url.origin;
 }
 
+const STATIC_DOCUMENT_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+} as const;
+
+function staticDocumentResponse(method: string, html: string): Response {
+  return new Response(method === "HEAD" ? null : html, {
+    status: 200,
+    headers: STATIC_DOCUMENT_HEADERS,
+  });
+}
+
 function landingPage(
   consoleOrigin: string | null,
   hostOrigin: string,
   v1BasePath?: string,
+  supportedForms?: readonly string[],
 ): string {
   return landingHtml({
     consoleOrigin,
     apiOrigin: null,
     hostOrigin,
     ...(v1BasePath !== undefined && { v1BasePath }),
+    ...(supportedForms !== undefined && { supportedForms }),
   });
 }

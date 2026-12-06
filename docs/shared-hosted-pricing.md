@@ -15,14 +15,33 @@ the default stop policy, 80% and 95% warning thresholds, unsupported postpaid,
 and no short-window limits. Those fields describe the selected contract;
 compiling the source does not implement or activate wallet policy or quotas.
 
-The revision `hosted-20261015-container-proposed-v2` records these supplied rates:
+The revision `hosted-2026-12-v1` builds on `hosted-20261015-container-proposed-v2` and
+completes full coverage of all 23 Edge Meters 1.0.0 by adding Queue, Actor, and
+Workflow rates alongside the Container rates:
 
 | Meter | Unit | Cloudflare cost micros / quantity | Customer rate micros / quantity |
 | --- | --- | --- | --- |
+| `queue.operations` | operation | 400000 / 1000000 | 1200000 / 1000000 |
+| `actor.requests` | request | 150000 / 1000000 | 450000 / 1000000 |
+| `actor.duration-ms` | ms | 15625 / 10000000 | 46875 / 10000000 |
+| `actor.storage` | GB-month | 200000 / 1 | 600000 / 1 |
+| `workflow.steps` | step | 800000 / 100000 | 2400000 / 100000 |
 | `container.cpu` | vCPU-second | 20 / 1 | 60 / 1 |
 | `container.memory` | GiB-second | 2500 / 1000 | 7500 / 1000 |
 | `container.egress` | GB | 25000 / 1 | 75000 / 1 |
 | `container.image-storage` | GB-month | 15000 / 1 | 45000 / 1 |
+
+Queue operations use Cloudflare Queues pricing ($0.40/M operations), Actor
+requests ($0.15/M), duration ($12.50/M GB-s at 128 MiB per instance = 15,625
+micros per 10,000,000 ms), and SQLite storage ($0.20/GB-month) use Durable
+Objects pricing, and Workflow steps ($0.80/100k steps) use Cloudflare Workflows
+pricing, all at 3x markup.
+
+The published `hosted-20261015-container-proposed-v1` and
+`hosted-20261015-container-proposed-v2` sources remain unchanged in the reviewed
+revision archive (`config/shared-hosted-pricing-revisions/`). Persisted invoice
+and phase snapshots continue to resolve their original terms. New authoring uses
+`hosted-2026-12-v1`.
 
 The same customer rates apply to hosted and executor Containers, using the
 supplied Cloudflare cost basis. CPU measures active CPU time; memory measures

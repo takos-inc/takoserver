@@ -12,6 +12,11 @@ import { createMemoryObjectStore } from "../../src/objects-mem.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
 import { parseTakoformV1ApplicationConfig } from "../../src/takoform-v1/config.ts";
 import { EDGE_FORM_URLS } from "../../src/takoform-v1/edge-catalog.ts";
+import {
+  buildTakoserverBillingConfigFromHostedPricing,
+  COMMITTED_SHARED_HOSTED_PRICING,
+  listEdgeFormDefinitions,
+} from "../../src/takoform-v1/index.ts";
 import { createSqlPaymentRailJournal } from "../../src/takoform-v1/org-wallet-bridge.ts";
 import {
   type StripeCheckoutClient,
@@ -1195,6 +1200,156 @@ test("createWorkerEntry boots a pure Takoform v1 Worker without v2 env vars and 
       TAKOSERVER_TAKOFORM_V2_CURSOR_KEY: KEY,
     });
     expect(rejected.status).toBe(503);
+  } finally {
+    db.close();
+  }
+});
+
+test("Host Worker serves zero-JS /terms and /payment-methods/org-wallet/1.0.0, filters Offerings and landing Forms to active backends, and settles with derived billing config", async () => {
+  const db = migratedDatabase();
+  try {
+    const sql = createSqliteSql(db);
+    await applyTakoformV1Schema(sql);
+    const clock = () => new Date("2026-12-06T12:00:00.000Z");
+    const identity = {
+      async verify({ assertion }: { assertion: string }) {
+        return {
+          providerSubject: assertion,
+          email: `${assertion}@example.test`,
+          displayName: assertion,
+        };
+      },
+    };
+    const accounts = createAccounts({ sql, identity, clock });
+    const session = await accounts.signIn({ provider: "google", assertion: "owner-derived" });
+    const actor = await accounts.authenticate(`Bearer ${session.sessionToken}`);
+    if (!actor) throw new Error("missing test actor");
+    const org = await accounts.createOrganization({ actor, name: "Derived Billing Org" });
+    const ledger = createLedger(sql, clock);
+    await ledger.fund({
+      organizationId: org.id,
+      fundingRef: "seed-derived-wallet",
+      amountMicros: 20_000_000,
+      kind: "purchased",
+      consumptionClass: "purchased",
+    });
+
+    const serverless17Forms = listEdgeFormDefinitions().filter(
+      (form) => form.form !== EDGE_FORM_URLS.Container,
+    );
+    expect(serverless17Forms).toHaveLength(17);
+
+    const derivedBilling = buildTakoserverBillingConfigFromHostedPricing(
+      COMMITTED_SHARED_HOSTED_PRICING,
+    );
+    expect(derivedBilling.revision).toBe(COMMITTED_SHARED_HOSTED_PRICING.revision);
+    expect(derivedBilling.freeIncludedMinor).toBe(0);
+
+    const app = buildApp({
+      sql,
+      objects: createMemoryObjectStore(),
+      identity,
+      settlement: {
+        async verify() {
+          throw new Error("unexpected settlement");
+        },
+      },
+      publicOrigin: ORIGIN,
+      billingConfig: derivedBilling,
+      forms: [],
+      hostForms: [],
+      offerings: [],
+      v1: parsedConfig(
+        JSON.stringify({
+          enableSettlement: true,
+          termsUrl: `${ORIGIN}/terms`,
+          publicForms: true,
+          publicOfferings: true,
+          usageDelayLimitSeconds: 0,
+        }),
+      ),
+      v1Forms: serverless17Forms,
+      v1SimulateMissingBackends: true,
+      v1PricingConfig: COMMITTED_SHARED_HOSTED_PRICING,
+      clock,
+    });
+
+    for (const path of [
+      "/terms",
+      "/terms/",
+      "/payment-methods/org-wallet/1.0.0",
+      "/payment-methods/org-wallet/1.0.0/",
+    ]) {
+      const getResponse = await app.fetch(new Request(`${ORIGIN}${path}`));
+      expect(getResponse.status, `GET ${path}`).toBe(200);
+      expect(getResponse.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(getResponse.headers.get("content-security-policy")).toContain("default-src 'none'");
+      const html = await getResponse.text();
+      expect(html).not.toContain("<script");
+      if (path.startsWith("/terms")) {
+        expect(html).toContain("Terms of Service");
+        expect(html).toContain("credit_only");
+        expect(html).toContain("86400");
+      } else {
+        expect(html).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
+        expect(html).toContain("supportsStanding");
+      }
+
+      const headResponse = await app.fetch(new Request(`${ORIGIN}${path}`, { method: "HEAD" }));
+      expect(headResponse.status, `HEAD ${path}`).toBe(200);
+      expect(await headResponse.text()).toBe("");
+    }
+
+    // Host root renders only the 17 active Forms (never Container 1.0.0).
+    const landingRes = await app.fetch(new Request(`${ORIGIN}/`));
+    expect(landingRes.status).toBe(200);
+    const landingBody = await landingRes.text();
+    expect(landingBody).toContain("Edge Forms (17 live)");
+    expect(landingBody).not.toContain("<code>Container 1.0.0</code>");
+
+    // GET /takoform/v1/offerings only emits Offerings for the 17 active Forms.
+    const offeringsRes = await app.fetch(new Request(`${ROOT}/offerings`));
+    expect(offeringsRes.status).toBe(200);
+    const offeringsJson = (await offeringsRes.json()) as {
+      items: readonly { id: string; form: string; revision: string }[];
+    };
+    expect(offeringsJson.items).toHaveLength(17);
+    expect(offeringsJson.items.some((item) => item.form === EDGE_FORM_URLS.Container)).toBe(false);
+    expect(
+      offeringsJson.items.every(
+        (item) => item.revision === COMMITTED_SHARED_HOSTED_PRICING.revision,
+      ),
+    ).toBe(true);
+
+    // Org-wallet allowance open & close succeeds cleanly with derived freeIncludedMinor=0 billing config.
+    const authHeaders = {
+      Authorization: `Bearer ${session.sessionToken}`,
+      "Takoform-Organization": org.id,
+      "Content-Type": "application/json",
+    };
+    const openRes = await app.fetch(
+      new Request(`${ROOT}/allowances`, {
+        method: "POST",
+        headers: { ...authHeaders, "Idempotency-Key": crypto.randomUUID() },
+        body: JSON.stringify({
+          method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+          asset: "USD",
+          maxAmount: "5",
+          windowSeconds: null,
+        }),
+      }),
+    );
+    expect(openRes.status).toBe(200);
+    const opened = (await openRes.json()) as { id: string; status: string };
+    expect(opened.status).toBe("active");
+
+    const closeRes = await app.fetch(
+      new Request(`${ROOT}/allowances/${opened.id}/close`, {
+        method: "POST",
+        headers: { ...authHeaders, "Idempotency-Key": crypto.randomUUID() },
+      }),
+    );
+    expect([200, 202]).toContain(closeRes.status);
   } finally {
     db.close();
   }

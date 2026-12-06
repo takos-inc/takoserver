@@ -3,7 +3,7 @@
   "products": ["takoserver", "takosumi-hosted"],
   "currency": "USD",
   "moneyUnit": "USD-micros",
-  "revision": "hosted-20261015-container-proposed-v2",
+  "revision": "hosted-2026-12-v1",
   "freeIncludedMicros": "1500000",
   "plans": [
     {
@@ -106,6 +106,31 @@
       "unit": "byte",
       "cloudflareCostMicros": "0",
       "quantity": "1"
+    },
+    "queue.operations": {
+      "unit": "operation",
+      "cloudflareCostMicros": "400000",
+      "quantity": "1000000"
+    },
+    "actor.requests": {
+      "unit": "request",
+      "cloudflareCostMicros": "150000",
+      "quantity": "1000000"
+    },
+    "actor.duration-ms": {
+      "unit": "ms",
+      "cloudflareCostMicros": "15625",
+      "quantity": "10000000"
+    },
+    "actor.storage": {
+      "unit": "GB-month",
+      "cloudflareCostMicros": "200000",
+      "quantity": "1"
+    },
+    "workflow.steps": {
+      "unit": "step",
+      "cloudflareCostMicros": "800000",
+      "quantity": "100000"
     },
     "container.cpu": {
       "unit": "vCPU-second",

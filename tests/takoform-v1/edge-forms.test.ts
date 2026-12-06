@@ -703,6 +703,68 @@ describe("Takoserver Edge Offerings", () => {
       unitPrice: "0.045",
     });
 
+    const queue = required(
+      offerings.find((offering) => offering.form === EDGE_FORM_URLS.AtLeastOnceQueue),
+      "AtLeastOnceQueue offering",
+    );
+    expect(queue.pricing).toBe("metered");
+    expect(queue.components).toEqual([
+      {
+        id: "queue-operations",
+        kind: "metered",
+        meter: EDGE_METER_URLS["queue-operations"],
+        unitQuantity: "1000000",
+        unitPrice: "1.2",
+      },
+    ]);
+
+    const actor = required(
+      offerings.find((offering) => offering.form === EDGE_FORM_URLS.ActorNamespace),
+      "ActorNamespace offering",
+    );
+    expect(actor.pricing).toBe("metered");
+    const actorById = new Map(actor.components.map((component) => [component.id, component]));
+    expect(actorById.get("actor-requests")).toMatchObject({
+      meter: EDGE_METER_URLS["actor-requests"],
+      unitQuantity: "1000000",
+      unitPrice: "0.45",
+    });
+    expect(actorById.get("actor-duration-ms")).toMatchObject({
+      meter: EDGE_METER_URLS["actor-duration-ms"],
+      unitQuantity: "10000000",
+      unitPrice: "0.046875",
+    });
+    expect(actorById.get("actor-storage-byte-seconds")).toMatchObject({
+      meter: EDGE_METER_URLS["actor-storage-byte-seconds"],
+      unitQuantity: (1_000_000_000n * 2_592_000n).toString(),
+      unitPrice: "0.6",
+    });
+
+    const workflow = required(
+      offerings.find((offering) => offering.form === EDGE_FORM_URLS.DurableWorkflow),
+      "DurableWorkflow offering",
+    );
+    expect(workflow.pricing).toBe("metered");
+    expect(workflow.components).toEqual([
+      {
+        id: "workflow-steps",
+        kind: "metered",
+        meter: EDGE_METER_URLS["workflow-steps"],
+        unitQuantity: "100000",
+        unitPrice: "2.4",
+      },
+    ]);
+
+    // Every canonical Edge Meter 1.0.0 is published in at least one metered Offering.
+    const publishedMeters = new Set(
+      offerings.flatMap((offering) =>
+        offering.components.flatMap((component) =>
+          component.kind === "metered" ? [component.meter] : [],
+        ),
+      ),
+    );
+    expect([...publishedMeters].sort()).toEqual(Object.values(EDGE_METER_URLS).sort());
+
     expect(() =>
       buildTakoserverEdgeOfferings(pricing, {
         termsUrl: "javascript:alert(1)",

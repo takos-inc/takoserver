@@ -622,6 +622,17 @@ describe("Edge catalogs", () => {
     expect(edgeMeterForPricingKey("d1.storage")).toBe(
       EDGE_METER_URLS["sqlite-storage-byte-seconds"],
     );
+    expect(edgeMeterForPricingKey("queue.operations")).toBe(EDGE_METER_URLS["queue-operations"]);
+    expect(edgeMeterForPricingKey("actor.requests")).toBe(EDGE_METER_URLS["actor-requests"]);
+    expect(edgeMeterForPricingKey("actor.duration-ms")).toBe(EDGE_METER_URLS["actor-duration-ms"]);
+    expect(edgeMeterForPricingKey("actor.storage")).toBe(
+      EDGE_METER_URLS["actor-storage-byte-seconds"],
+    );
+    expect(edgeMeterForPricingKey("workflow.steps")).toBe(EDGE_METER_URLS["workflow-steps"]);
+    const mappedMeters = new Set(
+      Object.keys(pricing.meters).map((key) => edgeMeterForPricingKey(key)),
+    );
+    expect([...mappedMeters].sort()).toEqual(Object.values(EDGE_METER_URLS).sort());
     for (const key of ["unknown", "constructor", "__proto__"])
       expect(edgeMeterForPricingKey(key)).toBeUndefined();
   });

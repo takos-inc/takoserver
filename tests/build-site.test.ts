@@ -53,6 +53,31 @@ describe("Takoserver public site build", () => {
       expect(japaneseHtml).not.toBe(rootHtml);
       expect(notFound).toContain("<title>404 | Takoserver</title>");
 
+      const termsFlat = readFileSync(join(root, "terms.html"), "utf8");
+      const termsDir = readFileSync(join(root, "terms", "index.html"), "utf8");
+      expect(termsFlat).toBe(termsDir);
+      expect(termsFlat).not.toContain("<script");
+      expect(termsFlat).toContain('<link rel="canonical" href="https://takoserver.com/terms">');
+      expect(termsFlat).toContain('href="https://api.takoserver.example/account"');
+      expect(termsFlat).toContain("credit_only");
+      expect(termsFlat).toContain("86400");
+
+      const walletFlat = readFileSync(
+        join(root, "payment-methods", "org-wallet", "1.0.0.html"),
+        "utf8",
+      );
+      const walletDir = readFileSync(
+        join(root, "payment-methods", "org-wallet", "1.0.0", "index.html"),
+        "utf8",
+      );
+      expect(walletFlat).toBe(walletDir);
+      expect(walletFlat).not.toContain("<script");
+      expect(walletFlat).toContain(
+        '<link rel="canonical" href="https://takoserver.com/payment-methods/org-wallet/1.0.0">',
+      );
+      expect(walletFlat).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
+      expect(walletFlat).toContain('href="https://api.takoserver.example/account"');
+
       for (const asset of ["og.png", "fonts/bricolage-grotesque-latin.woff2", "fonts/OFL.txt"]) {
         expect(readFileSync(join(root, asset))).toEqual(
           readFileSync(join(import.meta.dir, "..", "site", asset)),

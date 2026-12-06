@@ -1,6 +1,21 @@
+import committedSharedHostedPricingSource from "../config/shared-hosted-pricing.json" with {
+  type: "json",
+};
+import {
+  BILLING_CONFIG_SCHEMA_VERSION,
+  type BillingConfig,
+  type BillingConfigRevision,
+  type BillingMeter,
+  type BillingPlan,
+  DEFAULT_HOLD_TTL_SECONDS,
+  type PurchaseCreditExpiry,
+  parseBillingConfig,
+} from "./billing-config.ts";
+
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const CANONICAL_INTEGER = /^(0|[1-9][0-9]*)$/u;
 const PRODUCT_IDS = ["takoserver", "takosumi-hosted"] as const;
+const DEFAULT_HOSTED_BILLING_EFFECTIVE_AT = "2026-12-01T00:00:00.000Z";
 
 export interface SharedHostedPlan {
   readonly planId: string;
@@ -254,6 +269,72 @@ export function compileSharedHostedPricing(
       unresolvedStripePricePlanIds.length > 0 ? "pending-stripe-price-ids" : "preview-qualified",
   };
 }
+
+export interface TakoserverBillingConfigFromHostedPricingOptions {
+  /** Canonical UTC ISO date-time with milliseconds (defaults to `2026-12-01T00:00:00.000Z`). */
+  readonly effectiveAt?: string;
+  /** Optional revision override; defaults to `pricing.revision` so wallet holds and Offerings stay pinned together. */
+  readonly revision?: string;
+  /** Hold TTL in seconds (60..604800). Defaults to `DEFAULT_HOLD_TTL_SECONDS` (86400). */
+  readonly holdTtlSeconds?: number;
+  /**
+   * Monthly free entitlement in USD cents. Defaults to `0` so Takoform v1
+   * Organization Wallet holds (`org-wallet-bridge.ts`) are never allocated from
+   * expiring free lots, which are ineligible for prepaid escrow settlement.
+   */
+  readonly freeIncludedMinor?: number;
+  /** Optional subscription plan bindings; defaults to `{}` (pure prepaid wallet). */
+  readonly plans?: Readonly<Record<string, BillingPlan>>;
+  /** Optional purchase credit expiry; defaults to `{ kind: "none" }`. */
+  readonly purchaseCreditExpiry?: PurchaseCreditExpiry;
+  /** Optional prior immutable revisions retained for historical replay. */
+  readonly history?: readonly BillingConfigRevision[];
+}
+
+/**
+ * Derives a validated `TAKOSERVER_BILLING_CONFIG` tariff directly from a shared
+ * hosted pricing source with zero drift (same revision, exact 3x meter rates,
+ * and `freeIncludedMinor: 0` by default so org-wallet holds stay strictly
+ * backed by non-expiring purchased credit).
+ */
+export function buildTakoserverBillingConfigFromHostedPricing(
+  pricingInput: unknown = COMMITTED_SHARED_HOSTED_PRICING,
+  options: TakoserverBillingConfigFromHostedPricingOptions = {},
+): BillingConfig {
+  const pricing = parseSharedHostedPricing(pricingInput);
+  const compiled = compileSharedHostedPricing(pricing);
+  const meters: Record<string, BillingMeter> = {};
+  for (const [key, rate] of Object.entries(compiled.usageRates)) {
+    if (rate.numeratorMicros === "0") continue;
+    meters[key] = {
+      unit: rate.unit,
+      rate: {
+        numeratorMicros: rate.numeratorMicros,
+        denominator: rate.denominator,
+      },
+    };
+  }
+  const raw = {
+    schemaVersion: BILLING_CONFIG_SCHEMA_VERSION,
+    revision: options.revision ?? compiled.revision,
+    effectiveAt: options.effectiveAt ?? DEFAULT_HOSTED_BILLING_EFFECTIVE_AT,
+    currency: compiled.currency,
+    holdTtlSeconds: options.holdTtlSeconds ?? DEFAULT_HOLD_TTL_SECONDS,
+    freeIncludedMinor: options.freeIncludedMinor ?? 0,
+    purchaseCreditExpiry: options.purchaseCreditExpiry ?? { kind: "none" },
+    plans: options.plans ?? {},
+    meters,
+    ...(options.history !== undefined ? { history: options.history } : {}),
+  };
+  const parsed = parseBillingConfig(JSON.stringify(raw));
+  if (!parsed) throw new SharedHostedPricingError("$", "failed to derive billing config");
+  return parsed;
+}
+
+/** The canonical committed hosted pricing source, validated once at module load. */
+export const COMMITTED_SHARED_HOSTED_PRICING: SharedHostedPricing = Object.freeze(
+  parseSharedHostedPricing(committedSharedHostedPricingSource),
+);
 
 function objectAt(
   value: unknown,

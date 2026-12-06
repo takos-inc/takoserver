@@ -5,8 +5,8 @@
  * and the apex (`takoserver.com`) serves it as static files. Writing it twice
  * would produce two descriptions of one product, and they would drift.
  *
- * Takoserver implements Takoform v1 (`takoform.com/v1`) and runs all 18 Edge
- * Forms 1.0.0 with an active Settlement Profile. The separate Console SPA is
+ * Takoserver implements Takoform v1 (`takoform.com/v1`) and the Edge Forms 1.0.0
+ * catalog with an active Settlement Profile. The separate Console SPA is
  * retired: account sign-in, organizations, USD wallet funding, API keys, and
  * CLI Direct Login sessions live on the same-origin zero-JS SSR surface at
  * `/account/signin` and `/account`.
@@ -31,8 +31,33 @@ export interface LandingOptions {
   /** Optional Takoform v1 base path on this Host (defaults to `/takoform/v1`). */
   readonly v1BasePath?: string;
   /**
+   * Active Form URLs (or `"Kind Version"` labels) enabled on this Host, when
+   * rendered by a live Host. When provided, only those active Forms are shown
+   * as live on the Host root.
+   */
+  readonly supportedForms?: readonly string[];
+  /**
+   * Optional active Form count when a Host caller passes a count without the
+   * full Form list. Ignored when `supportedForms` is supplied.
+   */
+  readonly activeFormCount?: number;
+  /**
    * Whether to emit public-site static assets (canonical URL, hreflang, webfont).
    * Defaults to `options.apiOrigin !== null`.
+   */
+  readonly siteAssets?: boolean;
+}
+
+export interface StaticDocumentOptions {
+  /** Prefix for API and account links. Null when served by the Host directly. */
+  readonly apiOrigin?: string | null;
+  /** The Host's public origin when served directly by a Host. */
+  readonly hostOrigin?: string;
+  /** Optional Takoform v1 base path on this Host (defaults to `/takoform/v1`). */
+  readonly v1BasePath?: string;
+  /**
+   * Whether to emit public-site static assets (canonical URL, webfont).
+   * Defaults to `options.apiOrigin !== null && options.hostOrigin === undefined`.
    */
   readonly siteAssets?: boolean;
 }
@@ -60,7 +85,7 @@ const TAKOSUMI = "https://takosumi.com";
 const landingMessages = {
   en: {
     description:
-      "Takoserver is an open-source edge cloud implementing Takoform v1 (takoform.com/v1) with all 18 Edge Forms 1.0.0. Deploy with OpenTofu/Terraform, CLI Direct Login, or HTTP/JSON, and manage your account and USD wallet at /account.",
+      "Takoserver is an open-source edge cloud implementing Takoform v1 (takoform.com/v1) and Edge Forms 1.0.0. Cloudflare Hosted runs the 17 serverless Edge Forms live at /takoform/v1/forms; Container runs on self-hosted Docker or Container-enabled Hosts.",
     skip: "Skip to content",
     navPrimary: "Primary",
     navFooter: "Resources and links",
@@ -71,13 +96,13 @@ const landingMessages = {
     navSelfHost: "Self-host",
     navSignIn: "Sign in",
     lead: "Deploy Takoform v1.\nEdge cloud without lock-in.",
-    lede: "Takoserver implements the Takoform v1 protocol (takoform.com/v1) and runs all 18 Edge Forms 1.0.0 — Workers, SQLite, KV, object storage, queues, actors, workflows, and containers. Deploy with OpenTofu or Terraform, CLI Direct Login, or plain HTTP/JSON, and manage your account and USD wallet at /account.",
+    lede: "Takoserver implements the Takoform v1 protocol (takoform.com/v1) and Edge Forms 1.0.0 — Workers, SQLite, KV, object storage, queues, actors, and workflows on Cloudflare Hosted, plus OCI containers on self-hosted Docker or Container-enabled Hosts. Deploy with OpenTofu or Terraform, CLI Direct Login, or plain HTTP/JSON, and manage your account and USD wallet at /account.",
     heroSignIn: "Sign in / Account",
     heroQuickstart: "Quickstart",
     source: "Source code",
     stripProtocolLabel: "Protocol",
     stripDiscoveryLabel: "Discovery",
-    stripFormsLabel: "Edge Forms (18/18)",
+    stripFormsLabel: "Edge Forms 1.0.0",
     stripOfferingsLabel: "Offerings & Pricing",
     stripAccountLabel: "Account SSR (Zero-JS)",
     hereTitle: "This is a Takoserver Host",
@@ -85,11 +110,11 @@ const landingMessages = {
       "This Host speaks Takoform v1 (takoform.com/v1). Sign in at /account/signin to create an organization, fund your USD wallet, manage API keys, and approve CLI Direct Login sessions — or point OpenTofu, Terraform, or curl at this Host:",
     hereSignIn: "Sign in (/account/signin)",
     hereAccount: "Open account (/account)",
-    formsTitle: "All 18 Edge Forms 1.0.0",
+    formsTitle: "Edge Forms 1.0.0",
     formsBody:
       "Takoform v1 (takoform.com/v1) defines each resource kind as an immutable Form published at an exact versioned URL under edge.forms.takoform.com. Every conforming Host runs the same contract, so your infrastructure definitions stay portable.",
     formsLaunchNote:
-      "All 18 Edge Forms 1.0.0 are available together at launch. Inspect live capabilities and schemas at GET /.well-known/takoform and GET /takoform/v1/forms.",
+      "Cloudflare Hosted runs the 17 serverless Edge Forms 1.0.0 live; Container 1.0.0 runs on self-hosted Docker or Container-enabled Hosts. Inspect live capabilities and schemas at GET /.well-known/takoform and GET /takoform/v1/forms.",
     takoform: "Takoform v1 specification",
     edgeFormsLink: "Edge Forms 1.0.0 catalog",
     discoveryLink: "Host discovery (/.well-known/takoform)",
@@ -105,13 +130,15 @@ const landingMessages = {
       "SQLite databases with applied migration sets, Edge KV namespaces, and object buckets bound into your Workers.",
     asyncTitle: "Queues, actors, workflows and containers (5)",
     asyncBody:
-      "At-least-once queues and consumers, stateful actors, durable workflows, and OCI containers.",
+      "At-least-once queues and consumers, stateful actors, durable workflows, plus OCI containers on self-hosted Docker or Container-enabled Hosts.",
+    extraFormsTitle: "Additional Forms",
+    extraFormsBody: "Additional Forms advertised by this Host at GET /takoform/v1/forms.",
     quickstartTitle: "Quickstart",
     quickstartBody:
       "Start with the OpenTofu / Terraform provider registry.terraform.io/tako0614/takoform, authenticate any terminal via Takoform v1 Direct Login, or send standard HTTP/JSON requests directly to /takoform/v1.",
     tofuTitle: "OpenTofu / Terraform (Primary client)",
     tofuBody:
-      "Pin registry.terraform.io/tako0614/takoform and point it at your Host origin. Takoform v1 uses Principal as the single tenant boundary (no Space parameter required), and maps all 18 Edge Forms 1.0.0 to typed HCL resources.",
+      "Pin registry.terraform.io/tako0614/takoform and point it at your Host origin. Takoform v1 uses Principal as the single tenant boundary (no Space parameter required), and maps Edge Forms 1.0.0 to typed HCL resources.",
     tofuStep1:
       "Sign in at /account/signin, create an organization, and fund your shared USD organization wallet at /account (or use free/included offerings where available).",
     tofuStep2:
@@ -144,15 +171,17 @@ const landingMessages = {
       "Commercial terms, live unit prices, tax handling, refund rules, and exit protections are published openly and exposed machine-readably through Takoform v1 Discovery and Offerings.",
     pricingTitle: "Pricing & Offerings",
     pricingBody:
-      "Live prices, billingPrecision, free/included tiers, and accepted payment methods (org-wallet, stripe-checkout) are published as immutable Offering revisions at GET /takoform/v1/offerings and GET /takoform/v1/offerings/{id}/revisions/{revision}.",
+      "Live prices, billingPrecision, free/included tiers, and accepted payment methods — Organization Wallet (https://takoserver.com/payment-methods/org-wallet/1.0.0), topped up with Stripe Checkout at /account — are published as immutable Offering revisions at GET /takoform/v1/offerings and GET /takoform/v1/offerings/{id}/revisions/{revision}.",
     pricingLink: "Inspect GET /takoform/v1/offerings",
+    paymentMethodLink: "Organization Wallet spec (/payment-methods/org-wallet/1.0.0)",
     billingPolicyTitle: "Billing, Tax & Refund Policy",
     billingPolicyBody:
       "Every Offering declares its taxMode (exclusive or inclusive) and every payment rail discloses its refundPolicy (full, minus_rail_fee, credit_only, or none) before you commit funds. Inspect current charges and receipts via GET /takoform/v1/billing/summary and /account. Exit protection: resources bound to a closed or exhausted allowance receive a visible exitDeadline grace window so you can switch billing, export data, or DELETE for free.",
     billingPolicyLink: "Manage wallet & Stripe Portal (/account)",
     termsTitle: "Terms of Service",
     termsBody:
-      "The active Terms URL (termsUrl) is advertised in GET /.well-known/takoform alongside settlement limits and exit grace windows. Takoserver's Host software is open source under AGPL-3.0-or-later.",
+      "Service terms are published at /terms and advertised as termsUrl in GET /.well-known/takoform alongside settlement limits and the 24-hour (86400s) exit grace window. Takoserver's Host software is open source under AGPL-3.0-or-later.",
+    termsPageLink: "Read Terms of Service (/terms)",
     termsDiscoveryLink: "Read termsUrl in /.well-known/takoform",
     licenseLink: "AGPL-3.0-or-later License",
     privacyTitle: "Privacy & Credential Boundaries",
@@ -184,7 +213,7 @@ const landingMessages = {
       "Takoserver runs on capacity the Host operator owns and works independently without other products.",
     ecoTakoformTitle: "Takoform v1 & Edge Forms 1.0.0",
     ecoTakoformBody:
-      "Defines the portable Takoform v1 Core, Direct Login, Settlement Profile, and all 18 Edge Forms 1.0.0. Takoserver implements these frozen contracts so workloads remain portable across Hosts.",
+      "Defines the portable Takoform v1 Core, Direct Login, Settlement Profile, and Edge Forms 1.0.0. Takoserver implements these frozen contracts so workloads remain portable across Hosts.",
     ecoHostTitle: "Host-owned supply, not BYOC",
     ecoHostBody:
       "The Host operator provides compute, storage, and runtime capacity. Organizations manage resources via OpenTofu/Terraform or /takoform/v1 and billing at /account — Takoserver never takes tenant cloud-account credentials.",
@@ -199,11 +228,13 @@ const landingMessages = {
     accountLink: "Account",
     signInLink: "Sign in",
     policyLink: "Pricing & Policy",
+    termsFooterLink: "Terms",
+    paymentMethodFooterLink: "Payment method",
     product: "Product discovery",
   },
   ja: {
     description:
-      "Takoserverは、Takoform v1（takoform.com/v1）と全18種のEdge Forms 1.0.0を実装するオープンソースのエッジクラウドです。OpenTofu・Terraform、CLI Direct Login、HTTP/JSONでデプロイでき、アカウントとUSDウォレットは /account から管理できます。",
+      "Takoserverは、Takoform v1（takoform.com/v1）とEdge Forms 1.0.0を実装するオープンソースのエッジクラウドです。Cloudflare Hostedでは17種のサーバーレスEdge Formsが /takoform/v1/forms で稼働し、ContainerはセルフホストDockerまたはContainer対応Hostで動作します。",
     skip: "本文へ移動",
     navPrimary: "セクション移動",
     navFooter: "関連リンク",
@@ -214,13 +245,13 @@ const landingMessages = {
     navSelfHost: "セルフホスト",
     navSignIn: "サインイン",
     lead: "Takoform v1で動かす、\nロックインのないエッジクラウド。",
-    lede: "TakoserverはTakoform v1プロトコル（takoform.com/v1）を実装し、全18種のEdge Forms 1.0.0（Worker・SQLite・KV・オブジェクトストレージ・キュー・Actor・Workflow・Container）を実行するクラウドHostです。OpenTofu・Terraform、CLI Direct Login、または標準のHTTP/JSONからデプロイでき、アカウントとUSDウォレットは同一オリジンの /account で管理できます。",
+    lede: "TakoserverはTakoform v1プロトコル（takoform.com/v1）とEdge Forms 1.0.0を実装するクラウドHostです。Cloudflare HostedではWorker・SQLite・KV・オブジェクトストレージ・キュー・Actor・Workflowを実行し、セルフホストDockerやContainer対応HostではOCIコンテナも実行できます。OpenTofu・Terraform、CLI Direct Login、または標準のHTTP/JSONからデプロイでき、アカウントとUSDウォレットは同一オリジンの /account で管理できます。",
     heroSignIn: "サインイン / アカウント",
     heroQuickstart: "クイックスタート",
     source: "ソースコード",
     stripProtocolLabel: "プロトコル",
     stripDiscoveryLabel: "ディスカバリー",
-    stripFormsLabel: "Edge Forms（18/18）",
+    stripFormsLabel: "Edge Forms 1.0.0",
     stripOfferingsLabel: "料金・Offering",
     stripAccountLabel: "アカウント SSR（ゼロJS）",
     hereTitle: "ここはTakoserverのHostです",
@@ -228,11 +259,11 @@ const landingMessages = {
       "このHostはTakoform v1（takoform.com/v1）に対応しています。/account/signin からサインインして組織作成・USDウォレット入金・APIキー管理・CLI Direct Login承認を行うか、OpenTofu・Terraform・curlを次のアドレスへ向けてください。",
     hereSignIn: "サインイン（/account/signin）",
     hereAccount: "アカウント管理（/account）",
-    formsTitle: "対応する全18種のEdge Forms 1.0.0",
+    formsTitle: "対応するEdge Forms 1.0.0",
     formsBody:
       "Takoform v1（takoform.com/v1）では、各リソース種別を edge.forms.takoform.com 上の不変なバージョン付きURL（Form）として定義します。仕様準拠のHostなら同じ定義がそのまま動くため、特定の事業者に縛られません。",
     formsLaunchNote:
-      "公開時点で全18種のEdge Forms 1.0.0に同時対応しています。稼働中Hostの対応状況とスキーマは GET /.well-known/takoform と GET /takoform/v1/forms から確認できます。",
+      "Cloudflare Hostedでは17種のサーバーレスEdge Forms 1.0.0が稼働中で、Container 1.0.0はセルフホストDockerまたはContainer対応Hostで動作します。稼働中Hostの正確な対応状況とスキーマは GET /.well-known/takoform と GET /takoform/v1/forms から確認できます。",
     takoform: "Takoform v1 仕様",
     edgeFormsLink: "Edge Forms 1.0.0 カタログ",
     discoveryLink: "Hostディスカバリー（/.well-known/takoform）",
@@ -248,13 +279,15 @@ const landingMessages = {
       "マイグレーション適用付きのSQLiteデータベース、Edge KV、オブジェクトストレージをWorkerのBindingとして接続します。",
     asyncTitle: "キュー・Actor・Workflow・Container（5種）",
     asyncBody:
-      "少なくとも一度届くキューとそのコンシューマー、状態を持つActor、永続するWorkflow、OCIコンテナを実行します。",
+      "少なくとも一度届くキューとそのコンシューマー、状態を持つActor、永続するWorkflowに加え、セルフホストDockerまたはContainer対応HostでOCIコンテナを実行します。",
+    extraFormsTitle: "その他のForm",
+    extraFormsBody: "このHostが GET /takoform/v1/forms で公開している追加Formです。",
     quickstartTitle: "クイックスタート",
     quickstartBody:
       "標準クライアントのOpenTofu / Terraformプロバイダー（registry.terraform.io/tako0614/takoform）、端末向けCLI Direct Login、または /takoform/v1 への標準HTTP/JSONリクエストからすぐに利用できます。",
     tofuTitle: "OpenTofu / Terraform（推奨クライアント）",
     tofuBody:
-      "registry.terraform.io/tako0614/takoform を指定し、Hostオリジンを設定します。Takoform v1はPrincipalを単一のテナント境界とするためSpace指定は不要で、全18種のEdge Forms 1.0.0を型付きHCLリソースとして扱えます。",
+      "registry.terraform.io/tako0614/takoform を指定し、Hostオリジンを設定します。Takoform v1はPrincipalを単一のテナント境界とするためSpace指定は不要で、Edge Forms 1.0.0を型付きHCLリソースとして扱えます。",
     tofuStep1:
       "/account/signin でサインインして組織を作成し、/account から共有USD組織ウォレットへ入金します（無料・付属のOfferingがある場合はそのまま利用できます）。",
     tofuStep2:
@@ -287,15 +320,17 @@ const landingMessages = {
       "単価・税区分・返金方針・終了時のデータ保護などすべての商用条件を事前公開し、Takoform v1のDiscoveryおよびOfferingsから機械可読に検証できます。",
     pricingTitle: "料金とOfferings",
     pricingBody:
-      "最新の単価、billingPrecision、無料・付属枠、利用可能な決済手段（org-wallet・stripe-checkout）は、GET /takoform/v1/offerings および不変リビジョン GET /takoform/v1/offerings/{id}/revisions/{revision} で公開されます。",
+      "最新の単価、billingPrecision、無料・付属枠、利用可能な決済手段（/account のStripe Checkoutから入金する組織ウォレット https://takoserver.com/payment-methods/org-wallet/1.0.0）は、GET /takoform/v1/offerings および不変リビジョン GET /takoform/v1/offerings/{id}/revisions/{revision} で公開されます。",
     pricingLink: "GET /takoform/v1/offerings を確認",
+    paymentMethodLink: "組織ウォレット仕様（/payment-methods/org-wallet/1.0.0）",
     billingPolicyTitle: "課金・税区分・返金ポリシー",
     billingPolicyBody:
       "各Offeringは入金前に taxMode（exclusive または inclusive）を明示し、各決済手段は refundPolicy（full / minus_rail_fee / credit_only / none）を事前開示します。当月の利用額と領収書は GET /takoform/v1/billing/summary と /account で確認できます。終了保護（Exit protection）：Allowanceが終了または残高不足になっても即削除せず、可視な exitDeadline 猶予期間中に課金切替・データエクスポート・無料DELETEを行えます。",
     billingPolicyLink: "ウォレット・Stripe Portal管理（/account）",
     termsTitle: "利用規約",
     termsBody:
-      "有効な利用規約URL（termsUrl）は、決済制限や終了猶予期間とともに GET /.well-known/takoform で公開されます。TakoserverのHostソフトウェア本体はAGPL-3.0-or-laterのオープンソースです。",
+      "利用規約は /terms で公開されており、決済制限や24時間（86400秒）の終了猶予期間とともに GET /.well-known/takoform の termsUrl として通知されます。TakoserverのHostソフトウェア本体はAGPL-3.0-or-laterのオープンソースです。",
+    termsPageLink: "利用規約を読む（/terms）",
     termsDiscoveryLink: "/.well-known/takoform で termsUrl を確認",
     licenseLink: "AGPL-3.0-or-later ライセンス",
     privacyTitle: "プライバシーと資格情報の境界",
@@ -327,7 +362,7 @@ const landingMessages = {
       "Takoserverはホスト運用者が所有する環境で動き、他製品なしでも単独で利用できます。",
     ecoTakoformTitle: "Takoform v1 と Edge Forms 1.0.0",
     ecoTakoformBody:
-      "ポータブルなTakoform v1 Core・Direct Login・Settlement Profileと全18種のEdge Forms 1.0.0を定義します。Takoserverはこの仕様を実装しており、定義を特定の事業者に縛りません。",
+      "ポータブルなTakoform v1 Core・Direct Login・Settlement ProfileとEdge Forms 1.0.0を定義します。Takoserverはこの仕様を実装しており、定義を特定の事業者に縛りません。",
     ecoHostTitle: "運用者が所有する環境（BYOCではありません）",
     ecoHostBody:
       "計算資源と実行環境を用意するのはホスト運用者です。組織はOpenTofu・Terraformや /takoform/v1 でリソースを管理し /account で課金を管理するため、利用者のクラウドアカウント資格情報は受け取りません。",
@@ -342,6 +377,8 @@ const landingMessages = {
     accountLink: "アカウント",
     signInLink: "サインイン",
     policyLink: "料金・ポリシー",
+    termsFooterLink: "利用規約",
+    paymentMethodFooterLink: "決済手段仕様",
     product: "製品ディスカバリー",
   },
 } as const;
@@ -557,6 +594,23 @@ footer { display: flex; align-items: center; justify-content: space-between; fle
 .error p { margin: 12px 0 0; color: var(--ink-2); }
 .error .pill { margin-top: 28px; }
 
+.doc-head { padding: 56px 0 32px; border-bottom: 1px solid var(--line-1); }
+.doc-kicker { margin: 0 0 12px; color: var(--ink-3); font: 500 13px/1.4 var(--mono); overflow-wrap: anywhere; }
+.doc-head h1 { font-size: clamp(32px, 4.2vw, 48px); }
+.doc-lede { margin: 16px 0 0; max-width: 48em; color: var(--ink-2); font-size: 15px; line-height: 1.85; }
+.doc-body { max-width: 52rem; }
+.doc-section { padding: 36px 0 0; }
+.doc-section h2 { font-size: clamp(20px, 2.4vw, 26px); letter-spacing: -0.03em; }
+.doc-section p, .doc-section li { color: var(--ink-2); font-size: 15px; line-height: 1.85; }
+.doc-section p { margin: 12px 0 0; }
+.doc-section ul { margin: 12px 0 0; padding-left: 20px; }
+.doc-section li { margin: 6px 0; }
+.doc-section code, .spec-table code { padding: 2px 6px; border: 1px solid var(--line-1); border-radius: 6px; background: var(--surface-2); color: var(--ink-1); font: 13px/1.5 var(--mono); overflow-wrap: anywhere; }
+.spec-table { width: 100%; border-collapse: collapse; margin: 20px 0 0; font-size: 14px; }
+.spec-table th, .spec-table td { padding: 12px 16px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line-1); }
+.spec-table th { width: 34%; color: var(--ink-1); font: 500 13px/1.6 var(--mono); background: var(--surface-2); }
+.spec-table td { color: var(--ink-2); }
+
 @media (max-width: 1216px) { .deploy, .host, .after { grid-template-columns: minmax(0, 1fr); gap: 24px; } }
 @media (max-width: 960px) { .protocol-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fit, .policy { grid-template-columns: minmax(0, 1fr); gap: 24px; } }
 @media (max-width: 760px) {
@@ -577,17 +631,140 @@ footer { display: flex; align-items: center; justify-content: space-between; fle
   .forms > div, .deploy, .after, .host, .policy { grid-template-columns: minmax(0, 1fr); gap: 24px; }
   .more a { min-height: 44px; }
   .steps > li > pre, .steps > li > .chips { grid-column: 1 / -1; }
+  .doc-head { padding: 36px 0 24px; }
+  .spec-table th, .spec-table td { display: block; width: 100%; padding: 8px 12px; }
+  .spec-table th { border-bottom: none; padding-bottom: 2px; }
   footer { margin-top: 80px; }
 }
 @media (max-width: 360px) { .forms code { white-space: normal; } }
 @media (prefers-reduced-motion: reduce) { .pill { transition: none; } }
 `;
 
+type LandingCopy = { -readonly [K in keyof (typeof landingMessages)["en"]]: string };
+
+function normalizeFormLabel(value: string): string {
+  const match = /^https:\/\/edge\.forms\.takoform\.com\/forms\/([^/]+)\/([^/]+)\/?$/u.exec(
+    value.trim(),
+  );
+  if (match?.[1] && match[2]) return `${match[1]} ${match[2]}`;
+  return value.trim();
+}
+
+interface RenderedFormGroup {
+  readonly title: keyof LandingCopy;
+  readonly body: keyof LandingCopy;
+  readonly forms: readonly string[];
+}
+
+function buildLandingFormView(
+  options: LandingOptions,
+  v1BasePath: string,
+): {
+  readonly messages: { readonly en: LandingCopy; readonly ja: LandingCopy };
+  readonly groups: readonly RenderedFormGroup[];
+} {
+  const en: LandingCopy = { ...landingMessages.en };
+  const ja: LandingCopy = { ...landingMessages.ja };
+
+  if (options.supportedForms === undefined && options.activeFormCount === undefined) {
+    return {
+      messages: { en, ja },
+      groups: FORM_GROUPS,
+    };
+  }
+
+  if (options.supportedForms !== undefined) {
+    const normalized = Array.from(
+      new Set(options.supportedForms.map(normalizeFormLabel).filter((entry) => entry.length > 0)),
+    );
+    const activeSet = new Set(normalized);
+    const knownSet = new Set<string>(FORM_GROUPS.flatMap((group) => group.forms));
+    const groups: RenderedFormGroup[] = [];
+
+    for (const group of FORM_GROUPS) {
+      const activeForms = group.forms.filter((form) => activeSet.has(form));
+      if (activeForms.length === 0) continue;
+      groups.push({ title: group.title, body: group.body, forms: activeForms });
+      if (group.title === "artifactsTitle") {
+        en.artifactsTitle = `Artifacts (${activeForms.length})`;
+        ja.artifactsTitle = `成果物（${activeForms.length}種）`;
+      } else if (group.title === "workersTitle") {
+        en.workersTitle = `Workers and HTTPS (${activeForms.length})`;
+        ja.workersTitle = `WorkerとHTTPS公開（${activeForms.length}種）`;
+      } else if (group.title === "dataTitle") {
+        en.dataTitle = `Data (${activeForms.length})`;
+        ja.dataTitle = `データ（${activeForms.length}種）`;
+      } else if (group.title === "asyncTitle") {
+        const hasContainer = activeSet.has("Container 1.0.0");
+        en.asyncTitle = hasContainer
+          ? `Queues, actors, workflows and containers (${activeForms.length})`
+          : `Queues, actors and workflows (${activeForms.length})`;
+        en.asyncBody = hasContainer
+          ? "At-least-once queues and consumers, stateful actors, durable workflows, and OCI containers."
+          : "At-least-once queues and consumers, stateful actors, and durable workflows.";
+        ja.asyncTitle = hasContainer
+          ? `キュー・Actor・Workflow・Container（${activeForms.length}種）`
+          : `キュー・Actor・Workflow（${activeForms.length}種）`;
+        ja.asyncBody = hasContainer
+          ? "少なくとも一度届くキューとそのコンシューマー、状態を持つActor、永続するWorkflow、OCIコンテナを実行します。"
+          : "少なくとも一度届くキューとそのコンシューマー、状態を持つActor、永続するWorkflowを実行します。";
+      }
+    }
+
+    const extraForms = normalized.filter((form) => !knownSet.has(form));
+    if (extraForms.length > 0) {
+      en.extraFormsTitle = `Additional Forms (${extraForms.length})`;
+      ja.extraFormsTitle = `その他のForm（${extraForms.length}種）`;
+      en.extraFormsBody = `Additional Forms advertised by this Host at GET ${v1BasePath}/forms.`;
+      ja.extraFormsBody = `このHostが GET ${v1BasePath}/forms で公開している追加Formです。`;
+      groups.push({
+        title: "extraFormsTitle",
+        body: "extraFormsBody",
+        forms: extraForms,
+      });
+    }
+
+    const activeCount = normalized.length;
+    const hasContainer = activeSet.has("Container 1.0.0");
+    en.stripFormsLabel = `Edge Forms (${activeCount} live)`;
+    ja.stripFormsLabel = `Edge Forms（${activeCount}種稼働中）`;
+    en.formsTitle = `Live Edge Forms 1.0.0 (${activeCount})`;
+    ja.formsTitle = `このHostで稼働中のEdge Forms 1.0.0（${activeCount}種）`;
+    en.lede = `Takoserver implements the Takoform v1 protocol (takoform.com/v1) and runs ${activeCount} live Edge Forms 1.0.0 on this Host. Deploy with OpenTofu or Terraform, CLI Direct Login, or plain HTTP/JSON, and manage your account and USD wallet at /account.`;
+    ja.lede = `TakoserverはTakoform v1プロトコル（takoform.com/v1）を実装し、このHost上で ${activeCount} 種のEdge Forms 1.0.0を実行します。OpenTofu・Terraform、CLI Direct Login、または標準のHTTP/JSONからデプロイでき、アカウントとUSDウォレットは同一オリジンの /account で管理できます。`;
+    en.description = `Takoserver Takoform v1 Host running ${activeCount} live Edge Forms 1.0.0 at ${v1BasePath}/forms. Deploy with OpenTofu/Terraform, CLI Direct Login, or HTTP/JSON, and manage your account and USD wallet at /account.`;
+    ja.description = `このTakoserver Takoform v1 Hostでは ${activeCount} 種のEdge Forms 1.0.0が ${v1BasePath}/forms で稼働しています。OpenTofu・Terraform、CLI Direct Login、HTTP/JSONでデプロイでき、アカウントとUSDウォレットは /account から管理できます。`;
+    if (hasContainer && activeCount === 18) {
+      en.formsLaunchNote = `This Host runs all 18 Edge Forms 1.0.0 live. Inspect schemas and capabilities at GET /.well-known/takoform and GET ${v1BasePath}/forms.`;
+      ja.formsLaunchNote = `このHostでは全18種のEdge Forms 1.0.0が稼働中です。スキーマと対応状況は GET /.well-known/takoform と GET ${v1BasePath}/forms から確認できます。`;
+    } else if (!hasContainer) {
+      en.formsLaunchNote = `This Host runs ${activeCount} live Edge Forms 1.0.0 (listed below). Forms not advertised at GET ${v1BasePath}/forms — including Container 1.0.0 — are not enabled on this Host.`;
+      ja.formsLaunchNote = `このHostでは以下に示す ${activeCount} 種のEdge Forms 1.0.0が稼働中です。Container 1.0.0 を含め、GET ${v1BasePath}/forms に掲載されないFormはこのHostでは無効です。`;
+    } else {
+      en.formsLaunchNote = `This Host runs ${activeCount} live Edge Forms 1.0.0 (listed below). Inspect schemas and capabilities at GET /.well-known/takoform and GET ${v1BasePath}/forms.`;
+      ja.formsLaunchNote = `このHostでは以下に示す ${activeCount} 種のEdge Forms 1.0.0が稼働中です。スキーマと対応状況は GET /.well-known/takoform と GET ${v1BasePath}/forms から確認できます。`;
+    }
+
+    return { messages: { en, ja }, groups };
+  }
+
+  const count = Math.max(0, Math.trunc(options.activeFormCount ?? 0));
+  en.stripFormsLabel = `Edge Forms (${count} live)`;
+  ja.stripFormsLabel = `Edge Forms（${count}種稼働中）`;
+  en.formsLaunchNote = `This Host advertises ${count} live Edge Forms 1.0.0 at GET ${v1BasePath}/forms. Inspect live capabilities and schemas at GET /.well-known/takoform and GET ${v1BasePath}/forms.`;
+  ja.formsLaunchNote = `このHostは GET ${v1BasePath}/forms で ${count} 種のEdge Forms 1.0.0を公開しています。稼働中の対応状況とスキーマは GET /.well-known/takoform と GET ${v1BasePath}/forms から確認できます。`;
+  return { messages: { en, ja }, groups: FORM_GROUPS };
+}
+
 export function landingHtml(options: LandingOptions): string {
   const locale = options.locale ?? "en";
-  const copy = landingMessages[locale];
   const siteAssets = options.siteAssets ?? options.apiOrigin !== null;
   const v1BasePath = normalizeV1BasePath(options.v1BasePath);
+  const { messages: pageMessages, groups: renderedGroups } = buildLandingFormView(
+    options,
+    v1BasePath,
+  );
+  const copy = pageMessages[locale];
   const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
   const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
   const safeV1BasePath = escapeHtml(v1BasePath);
@@ -611,15 +788,17 @@ export function landingHtml(options: LandingOptions): string {
 
   const brandHref = siteAssets && locale === "ja" ? "/ja/" : "/";
   const overviewHref = locale === "ja" ? README_JA : README_EN;
-  const text = (key: keyof typeof copy, tag = "span", attributes = "") =>
-    `<${tag}${attributes} data-i18n="${key}">${copy[key]}</${tag}>`;
+  const text = (key: keyof LandingCopy, tag = "span", attributes = "") =>
+    `<${tag}${attributes} data-i18n="${key}">${escapeHtml(copy[key])}</${tag}>`;
 
-  const formGroups = FORM_GROUPS.map(
-    (group) =>
-      `<div><dt>${text(group.title, "h3")}${text(group.body, "p")}</dt><dd>${group.forms
-        .map((form) => `<code>${form}</code>`)
-        .join("")}</dd></div>`,
-  ).join("\n");
+  const formGroups = renderedGroups
+    .map(
+      (group) =>
+        `<div><dt>${text(group.title, "h3")}${text(group.body, "p")}</dt><dd>${group.forms
+          .map((form) => `<code>${escapeHtml(form)}</code>`)
+          .join("")}</dd></div>`,
+    )
+    .join("\n");
 
   const here = siteAssets
     ? ""
@@ -804,7 +983,7 @@ ${text("policyIntro", "p", ' class="intro"')}
 <article id="pricing">
 ${text("pricingTitle", "h3")}
 ${text("pricingBody", "p")}
-<p class="more"><a href="${base}${safeV1BasePath}/offerings" data-i18n="pricingLink">${copy.pricingLink}</a></p>
+<p class="more"><a href="${base}${safeV1BasePath}/offerings" data-i18n="pricingLink">${copy.pricingLink}</a><a href="/payment-methods/org-wallet/1.0.0" data-i18n="paymentMethodLink">${copy.paymentMethodLink}</a></p>
 </article>
 <article id="billing-policy">
 ${text("billingPolicyTitle", "h3")}
@@ -814,7 +993,7 @@ ${text("billingPolicyBody", "p")}
 <article id="terms">
 ${text("termsTitle", "h3")}
 ${text("termsBody", "p")}
-<p class="more"><a href="${base}/.well-known/takoform" data-i18n="termsDiscoveryLink">${copy.termsDiscoveryLink}</a><a href="${LICENSE_URL}" data-i18n="licenseLink">${copy.licenseLink}</a></p>
+<p class="more"><a href="/terms" data-i18n="termsPageLink">${copy.termsPageLink}</a><a href="${base}/.well-known/takoform" data-i18n="termsDiscoveryLink">${copy.termsDiscoveryLink}</a><a href="${LICENSE_URL}" data-i18n="licenseLink">${copy.licenseLink}</a></p>
 </article>
 <article id="privacy">
 ${text("privacyTitle", "h3")}
@@ -864,6 +1043,8 @@ ${text("ecosystemIntro", "p", ' class="intro"')}
 <a href="${accountHref}" data-i18n="accountLink">${copy.accountLink}</a>
 <a href="${signInHref}" data-i18n="signInLink">${copy.signInLink}</a>
 <a href="#policy" data-i18n="policyLink">${copy.policyLink}</a>
+<a href="/terms" data-i18n="termsFooterLink">${copy.termsFooterLink}</a>
+<a href="/payment-methods/org-wallet/1.0.0" data-i18n="paymentMethodFooterLink">${copy.paymentMethodFooterLink}</a>
 <a href="${base}/openapi.json" data-i18n="openapi">${copy.openapi}</a>
 <a href="${base}/.well-known/takoserver" data-i18n="product">${copy.product}</a>
 <a href="${TAKOFORM}">Takoform</a>
@@ -874,7 +1055,7 @@ ${text("ecosystemIntro", "p", ' class="intro"')}
 </footer>
 </div>
 <script>
-const messages=${JSON.stringify(landingMessages)};
+const messages=${JSON.stringify(pageMessages).replaceAll("<", "\\u003c")};
 const pathLocale=location.pathname.split("/")[1];
 const setLocale=(locale)=>{const lang=locale==="ja"?"ja":"en";document.documentElement.lang=lang;for(const selector of['meta[name="description"]','meta[property="og:description"]','meta[name="twitter:description"]'])document.querySelector(selector).content=messages[lang].description;for(const node of document.querySelectorAll("[data-i18n]"))node.textContent=messages[lang][node.dataset.i18n];for(const node of document.querySelectorAll("[data-i18n-aria-label]"))node.setAttribute("aria-label",messages[lang][node.dataset.i18nAriaLabel]);for(const node of document.querySelectorAll("[data-locale-href-en]"))node.href=lang==="ja"?node.dataset.localeHrefJa:node.dataset.localeHrefEn};
 const browserLocale=(navigator.languages??[navigator.language]).map(language=>String(language).toLowerCase().split("-")[0]).find(language=>language==="ja"||language==="en")??"en";
@@ -884,6 +1065,234 @@ ${siteAssets ? "" : 'for(const node of document.querySelectorAll("[data-origin]"
 </body>
 </html>
 `;
+}
+
+const staticDocumentShell = (input: {
+  readonly title: string;
+  readonly description: string;
+  readonly canonicalPath: string;
+  readonly kicker: string;
+  readonly heading: string;
+  readonly lede: string;
+  readonly body: string;
+  readonly options?: StaticDocumentOptions;
+}): string => {
+  const options = input.options ?? {};
+  const siteAssets =
+    options.siteAssets ?? (options.apiOrigin !== null && options.hostOrigin === undefined);
+  const v1BasePath = normalizeV1BasePath(options.v1BasePath);
+  const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
+  const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
+  const safeV1BasePath = escapeHtml(v1BasePath);
+  const base = safeApiOrigin ?? safeHostOrigin ?? "";
+  const accountBase = safeApiOrigin ?? "";
+  const accountHref = `${accountBase}/account`;
+  const canonicalUrl = `https://takoserver.com${input.canonicalPath}`;
+  const pageUrl = safeHostOrigin ? `${safeHostOrigin}${input.canonicalPath}` : canonicalUrl;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(input.title)}</title>
+<meta name="description" content="${escapeHtml(input.description)}">
+<meta property="og:title" content="${escapeHtml(input.title)}">
+<meta property="og:description" content="${escapeHtml(input.description)}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Takoserver">
+<meta property="og:url" content="${pageUrl}">
+${siteAssets ? `<link rel="canonical" href="${canonicalUrl}">` : '<meta name="robots" content="noindex">'}
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="${FAVICON_HREF}">
+${siteAssets ? '<link rel="preload" href="/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>' : ""}
+<style>${pageStyles}
+${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: normal; font-display: swap; font-weight: 200 800; src: url("/fonts/bricolage-grotesque-latin.woff2") format("woff2"); }' : ""}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="shell">
+<header class="top">
+<a class="brand" href="/" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
+<nav class="top-nav" aria-label="Primary">
+<a class="top-link" href="/">Home</a>
+<a class="top-link" href="/terms">Terms</a>
+<a class="top-link" href="/payment-methods/org-wallet/1.0.0">Payment Method</a>
+<a class="top-link" href="${accountHref}">Account</a>
+<a class="top-link" href="${REPOSITORY}">GitHub</a>
+</nav>
+</header>
+<main id="main" tabindex="-1" class="doc-body">
+<header class="doc-head">
+<p class="doc-kicker">${escapeHtml(input.kicker)}</p>
+<h1>${escapeHtml(input.heading)}</h1>
+<p class="doc-lede">${escapeHtml(input.lede)}</p>
+</header>
+${input.body}
+</main>
+<footer>
+<span class="footer-brand">takoserver</span>
+<nav class="footer-links" aria-label="Resources and links">
+<a href="/">Home</a>
+<a href="/terms">Terms of Service</a>
+<a href="/payment-methods/org-wallet/1.0.0">Organization Wallet 1.0.0</a>
+<a href="${base}/.well-known/takoform">Takoform v1 discovery</a>
+<a href="${base}${safeV1BasePath}/offerings">Offerings</a>
+<a href="${accountHref}">Account</a>
+<a href="${LICENSE_URL}">AGPL-3.0-or-later</a>
+<a href="${REPOSITORY}">Source code</a>
+</nav>
+</footer>
+</div>
+</body>
+</html>
+`;
+};
+
+/**
+ * Static zero-JS Terms of Service page served at `/terms` (and `/terms/`) by
+ * both the Host Worker and the static apex site (`takoserver.com`).
+ */
+export function termsHtml(options: StaticDocumentOptions = {}): string {
+  const v1BasePath = normalizeV1BasePath(options.v1BasePath);
+  const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
+  const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
+  const safeV1BasePath = escapeHtml(v1BasePath);
+  const base = safeApiOrigin ?? safeHostOrigin ?? "";
+  const accountHref = `${safeApiOrigin ?? ""}/account`;
+
+  const body = `
+<section class="doc-section" id="scope">
+<h2>1. Service Scope &amp; Machine-Readable Discovery</h2>
+<p>Takoserver Hosted operates an independent Takoform v1 (<code>takoform.com/v1</code>) Host on Host-owned supply. Takoserver is not a BYOC control plane and never asks for your cloud-provider credentials.</p>
+<p>Live supported Edge Forms, published Offerings, pricing revisions, tax handling, and settlement limits are advertised machine-readably at <a href="${base}/.well-known/takoform"><code>GET /.well-known/takoform</code></a>, <a href="${base}${safeV1BasePath}/forms"><code>GET ${safeV1BasePath}/forms</code></a>, and <a href="${base}${safeV1BasePath}/offerings"><code>GET ${safeV1BasePath}/offerings</code></a>.</p>
+</section>
+
+<section class="doc-section" id="billing">
+<h2>2. Prepaid Organization Wallet Billing (USD)</h2>
+<p>Paid metered Resources on Takoserver Hosted are billed in <code>USD</code> at micro-dollar precision (<code>billingPrecision: 6</code>) using the <a href="/payment-methods/org-wallet/1.0.0"><code>https://takoserver.com/payment-methods/org-wallet/1.0.0</code></a> payment method.</p>
+<ul>
+<li>Organizations pre-fund their shared USD wallet via Stripe Checkout at <a href="${accountHref}"><code>/account</code></a> and manage payment methods and receipts in Stripe Billing Portal.</li>
+<li>Postpaid billing is not supported. Standing and windowed Allowances require prepaid Organization Wallet balance.</li>
+<li>Unit prices and billing precision are pinned per immutable Offering revision before you bind a Resource.</li>
+</ul>
+</section>
+
+<section class="doc-section" id="taxes">
+<h2>3. Taxes (<code>taxMode: &quot;exclusive&quot;</code>)</h2>
+<p>Published Offering unit prices exclude applicable taxes (<code>taxMode: &quot;exclusive&quot;</code>). Any applicable sales tax, VAT, or similar government levy is calculated and disclosed prior to payment confirmation or checkout settlement.</p>
+</section>
+
+<section class="doc-section" id="refunds">
+<h2>4. Refund Policy (<code>refundPolicy: &quot;credit_only&quot;</code>)</h2>
+<p>When a Takoform v1 Allowance closes, usage metering drains and freezes, exact billed USD micros are settled, and any unused prepaid escrow is returned to the Organization&apos;s wallet as non-expiring purchased USD credit.</p>
+<p>Prepaid Organization Wallet balances are refundable only as Organization Wallet credit (<code>credit_only</code>) and are not refunded to the original payment instrument, except where a cash refund is required by applicable law. Failed resource operations release holds at $0.</p>
+</section>
+
+<section class="doc-section" id="exit-grace">
+<h2>5. Exit Grace Period (24 Hours / <code>86400s</code>)</h2>
+<p>When an Allowance is closed, exhausted, or expires, bound Resources are not immediately destroyed. Resources enter a minimum 24-hour (<code>86400</code> seconds) Exit Grace Period with a visible <code>exitDeadline</code> timestamp.</p>
+<p>During the Exit Grace Period, the Principal may attach a new funded Allowance, export data, or <code>DELETE</code> bound Resources at no additional charge.</p>
+</section>
+
+<section class="doc-section" id="fair-use">
+<h2>6. Fair Use &amp; Abuse Suspension (Takoform v1 Settlement &sect;7)</h2>
+<p>You may not use Takoserver Hosted for unlawful activity, unauthorized network scanning or attack traffic, malware distribution, credential abuse, or attempts to bypass Host isolation, rate limits, or capacity boundaries.</p>
+<p>If Takoserver suspends execution for abuse or a policy violation, active execution is halted while preserving a data-export window in accordance with Takoform v1 Settlement &sect;7, except where immediate deletion or preservation lock is required by law or to prevent ongoing harm.</p>
+</section>
+
+<section class="doc-section" id="open-source">
+<h2>7. Open-Source Software &amp; Self-Host Portability</h2>
+<p>Takoserver&apos;s Host software is open source under <a href="${LICENSE_URL}"><code>AGPL-3.0-or-later</code></a>. Infrastructure definitions use the portable Takoform v1 Edge Forms 1.0.0 contract so you can self-host Takoserver on your own infrastructure or move workloads to any other conforming Takoform v1 Host without vendor lock-in.</p>
+<p class="more"><a href="/payment-methods/org-wallet/1.0.0">Organization Wallet Payment Method Spec</a><a href="${accountHref}">Manage Organization Wallet (/account)</a><a href="${SECURITY_POLICY}">Security Policy</a><a href="${LICENSE_URL}">AGPL-3.0-or-later License</a></p>
+</section>`;
+
+  return staticDocumentShell({
+    title: "Terms of Service | Takoserver",
+    description:
+      "Takoserver Hosted Takoform v1 Terms of Service: prepaid USD Organization Wallet billing, credit_only refund policy, taxMode exclusive, 24-hour (86400s) Exit Grace Period, Settlement §7 export window protection, and AGPL-3.0-or-later self-host portability.",
+    canonicalPath: "/terms",
+    kicker: "TAKOSERVER HOSTED · TAKOFORM V1",
+    heading: "Terms of Service",
+    lede: "Commercial and operational terms for Takoserver Hosted Takoform v1 service. Machine-readable settlement limits, active Offerings, and this termsUrl are published at GET /.well-known/takoform.",
+    body,
+    options,
+  });
+}
+
+/**
+ * Static zero-JS Payment Method Specification page served at
+ * `/payment-methods/org-wallet/1.0.0` (and with trailing slash) by both the
+ * Host Worker and the static apex site (`takoserver.com`).
+ */
+export function orgWalletPaymentMethodHtml(options: StaticDocumentOptions = {}): string {
+  const v1BasePath = normalizeV1BasePath(options.v1BasePath);
+  const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
+  const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
+  const safeV1BasePath = escapeHtml(v1BasePath);
+  const base = safeApiOrigin ?? safeHostOrigin ?? "";
+  const accountHref = `${safeApiOrigin ?? ""}/account`;
+
+  const body = `
+<section class="doc-section" id="contract">
+<h2>1. Declared Payment Method Contract</h2>
+<p>This document specifies the canonical Takoform v1 Settlement Payment Method identified by the <code>ExactUrl</code> <code>https://takoserver.com/payment-methods/org-wallet/1.0.0</code>.</p>
+<table class="spec-table">
+<tbody>
+<tr><th scope="row">method</th><td><code>https://takoserver.com/payment-methods/org-wallet/1.0.0</code></td></tr>
+<tr><th scope="row">label</th><td><code>Organization wallet</code></td></tr>
+<tr><th scope="row">asset</th><td><code>USD</code></td></tr>
+<tr><th scope="row">billingModel</th><td><code>prepaid</code></td></tr>
+<tr><th scope="row">settlementQuantum</th><td><code>0.000001</code> (1 USD micro)</td></tr>
+<tr><th scope="row">minAmount</th><td><code>0.000001</code></td></tr>
+<tr><th scope="row">maxAmount</th><td><code>90071992547409.91</code></td></tr>
+<tr><th scope="row">supportsStanding</th><td><code>true</code></td></tr>
+<tr><th scope="row">maxWindowSeconds</th><td><code>null</code> (unbounded standing Allowances supported via prepaid escrow)</td></tr>
+<tr><th scope="row">supportsTopUp</th><td><code>true</code></td></tr>
+<tr><th scope="row">refundPolicy</th><td><code>credit_only</code></td></tr>
+<tr><th scope="row">autonomous</th><td><code>true</code></td></tr>
+<tr><th scope="row">challengeRequired</th><td><code>false</code></td></tr>
+</tbody>
+</table>
+</section>
+
+<section class="doc-section" id="funding">
+<h2>2. Funding Source &amp; Principal Binding</h2>
+<p>The Organization Wallet rail draws exclusively from the authenticated Organization Principal&apos;s (<code>org:&lt;organizationId&gt;</code>) prepaid, non-expiring purchased USD wallet balance.</p>
+<ul>
+<li>Organizations add funds to their shared USD wallet via Stripe Checkout at <a href="${accountHref}"><code>/account</code></a> and manage payment methods and receipts through Stripe Billing Portal.</li>
+<li>Because wallet funds are pre-deposited before Allowance creation, opening or topping up an Allowance executes autonomously (<code>autonomous: true</code>, <code>challengeRequired: false</code>) with no interactive browser redirect.</li>
+<li>Only non-expiring purchased USD wallet credit is eligible to back Allowance escrow, ensuring unused balances returned on Allowance close remain non-expiring purchased credit.</li>
+</ul>
+</section>
+
+<section class="doc-section" id="lifecycle">
+<h2>3. Allowance Lifecycle</h2>
+<ul>
+<li><strong>Open (<code>POST ${safeV1BasePath}/allowances</code>):</strong> Accepts <code>asset: &quot;USD&quot;</code>, <code>method: &quot;https://takoserver.com/payment-methods/org-wallet/1.0.0&quot;</code>, and a positive whole USD-micro <code>maxAmount</code> (at least <code>0.000001</code>), with either a finite <code>windowSeconds</code> or standing <code>windowSeconds: null</code>. Atomically reserves and escrows funds under the request&apos;s <code>Idempotency-Key</code>. Insufficient balance fails closed without creating partial funding.</li>
+<li><strong>Top-up / extend (<code>POST ${safeV1BasePath}/allowances/{id}/fund</code>):</strong> Adds whole USD-micro prepaid escrow (<code>supportsTopUp: true</code>) or extends a finite window when existing backing covers the extended deadline.</li>
+<li><strong>Close (<code>POST ${safeV1BasePath}/allowances/{id}/close</code>):</strong> Drains and freezes metered usage at <code>billingPrecision: 6</code>, settles exact billed USD micros, and credits any unused prepaid escrow back to the Organization&apos;s non-expiring purchased wallet balance (<code>refundPolicy: &quot;credit_only&quot;</code>).</li>
+</ul>
+</section>
+
+<section class="doc-section" id="references">
+<h2>4. Related Resources</h2>
+<p>Use of this payment method is governed by the <a href="/terms">Takoserver Terms of Service</a> (<code>taxMode: &quot;exclusive&quot;</code>, 24-hour / <code>86400s</code> Exit Grace Period).</p>
+<p class="more"><a href="/terms">Terms of Service (/terms)</a><a href="${accountHref}">Fund Organization Wallet (/account)</a><a href="${base}${safeV1BasePath}/offerings">Live Offerings (${safeV1BasePath}/offerings)</a><a href="${base}/.well-known/takoform">Host Discovery (/.well-known/takoform)</a></p>
+</section>`;
+
+  return staticDocumentShell({
+    title: "Organization Wallet Payment Method 1.0.0 | Takoserver",
+    description:
+      "Takoform v1 Payment Method specification for https://takoserver.com/payment-methods/org-wallet/1.0.0: prepaid USD Organization Wallet funded via Stripe Checkout at /account.",
+    canonicalPath: "/payment-methods/org-wallet/1.0.0",
+    kicker: "TAKOFORM V1 PAYMENT METHOD SPECIFICATION",
+    heading: "Organization Wallet (1.0.0)",
+    lede: "Canonical ExactUrl specification for https://takoserver.com/payment-methods/org-wallet/1.0.0 — autonomous prepaid USD Settlement Allowances backed by an Organization's shared wallet funded via Stripe Checkout at /account.",
+    body,
+    options,
+  });
 }
 
 /**

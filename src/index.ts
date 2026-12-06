@@ -254,6 +254,14 @@ export {
   type SharedAppStagingOriginHistoryRecord,
 } from "./shared-app-staging-origin-history.ts";
 export {
+  buildTakoserverBillingConfigFromHostedPricing,
+  COMMITTED_SHARED_HOSTED_PRICING,
+  compileSharedHostedPricing,
+  parseSharedHostedPricing,
+  type SharedHostedPricing,
+  type TakoserverBillingConfigFromHostedPricingOptions,
+} from "./shared-hosted-pricing.ts";
+export {
   createSponsorshipAuthority,
   type SponsorshipAuthority,
   SponsorshipAuthorityError,

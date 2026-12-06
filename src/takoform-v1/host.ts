@@ -715,8 +715,10 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     }
     return response;
   };
+  const activeFormUrls = Object.freeze(forms.map((form) => form.form));
   return {
     basePath,
+    forms: activeFormUrls,
     fetchOrNull,
     async fetch(request: Request, context?: unknown) {
       const approvalResponse = await approval?.fetchOrNull(request);

@@ -7,6 +7,9 @@ import retainedSharedHostedPricingV1 from "../config/shared-hosted-pricing-revis
 import retainedContainerPricingV1 from "../config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v1.json" with {
   type: "json",
 };
+import retainedContainerPricingV2 from "../config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json" with {
+  type: "json",
+};
 import { type BillingConfig, BillingConfigError, parseBillingConfig } from "./billing-config.ts";
 import { canonicalJson } from "./json.ts";
 import { MoneyError, minorToMicros } from "./money.ts";
@@ -24,6 +27,7 @@ const retainedSharedTerms = new Map<string, string>();
 for (const source of [
   retainedSharedHostedPricingV1,
   retainedContainerPricingV1,
+  retainedContainerPricingV2,
   committedSharedHostedPricing,
 ]) {
   const reviewed = parseSharedHostedPricing(source);

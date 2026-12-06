@@ -1001,6 +1001,13 @@ const rates: Partial<Record<EdgeFormKind, readonly RateMapping[]>> = {
     ["d1.rows-written", "row", 1n],
     ["d1.storage", "GB-month", gbMonth],
   ],
+  AtLeastOnceQueue: [["queue.operations", "operation", 1n]],
+  ActorNamespace: [
+    ["actor.requests", "request", 1n],
+    ["actor.duration-ms", "ms", 1n],
+    ["actor.storage", "GB-month", gbMonth],
+  ],
+  DurableWorkflow: [["workflow.steps", "step", 1n]],
   Container: [
     ["container.cpu", "vCPU-second", 1000n],
     ["container.memory", "GiB-second", 1024n],
@@ -1009,9 +1016,9 @@ const rates: Partial<Record<EdgeFormKind, readonly RateMapping[]>> = {
   ],
 };
 
-/** Builds a snapshot for publication by the Host. Queue, Actor and Workflow
- * have no rates in this source revision and are offered free. Billing rounds
- * usage at USD micro precision; the tariff numerator itself stays exact. */
+/** Builds a snapshot for publication by the Host covering all 23 Edge Meters
+ * across metered Edge Forms; immutable artifacts and routing attachments remain
+ * free. Billing rounds usage at USD micro precision; the tariff numerator stays exact. */
 export function buildTakoserverEdgeOfferings(
   pricing: HostedPriceInput,
   options: EdgeOfferingOptions,

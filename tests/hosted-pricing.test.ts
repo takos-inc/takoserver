@@ -125,7 +125,7 @@ describe("hosted pricing runtime policy", () => {
       },
     });
     const tariff = parseBillingConfig(compiled.environment.TAKOSERVER_BILLING_CONFIG);
-    expect(tariff?.revision).toBe("hosted-20261015-container-proposed-v2");
+    expect(tariff?.revision).toBe("hosted-2026-12-v1");
     expect(tariff?.meters["container.egress"]).toEqual({
       unit: "GB",
       rate: { numeratorMicros: "75000", denominator: "1" },
@@ -140,6 +140,25 @@ describe("hosted pricing runtime policy", () => {
     expect(() =>
       parsePersistedHostedPricing(JSON.stringify(original), original.sharedPricing.revision),
     ).toThrow(HostedPricingError);
+  });
+
+  test("retains the published Container v2 bytes across the hosted-2026-12-v1 revision", () => {
+    const sourcePath =
+      "../config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json";
+    expect(
+      createHash("sha256")
+        .update(readFileSync(new URL(sourcePath, import.meta.url)))
+        .digest("hex"),
+    ).toBe("5cd106b8ed7f3e531c9952139ce33f52cf02d811ce2d67da904c3634cace7fb5");
+    const prior = sharedAuthoring(sourcePath);
+    const bytes = JSON.stringify(prior);
+    const retained = parsePersistedHostedPricing(bytes, prior.sharedPricing.revision);
+    expect(retained?.environment.TAKOSERVER_HOSTED_PRICING).toBe(bytes);
+    const historical = parseBillingConfig(retained?.environment.TAKOSERVER_BILLING_CONFIG);
+    expect(historical?.revision).toBe("hosted-20261015-container-proposed-v2");
+    expect(historical?.meters["queue.operations"]).toBeUndefined();
+    expect(() => compilePricingAuthoring(prior)).toThrow(/reviewed source/u);
+    expect(() => parseHostedPricing(bytes)).toThrow(HostedPricingError);
   });
 
   test("rejects self-consistent v2 cash, allowance, identity, markup, meter, and warning drift", () => {
@@ -309,7 +328,7 @@ describe("hosted pricing runtime policy", () => {
       },
     });
     const billing = parseBillingConfig(pricing.environment.TAKOSERVER_BILLING_CONFIG);
-    expect(billing?.revision).toBe("hosted-20261015-container-proposed-v2");
+    expect(billing?.revision).toBe("hosted-2026-12-v1");
     expect(billing?.history?.[0]?.revision).toBe("hosted-20261014-final-v1");
     expect(billing?.history?.[0]?.meters).toEqual(historical.meters);
     expect(billing?.history?.[0]?.meters["container.memory"]).toBeUndefined();
@@ -379,7 +398,7 @@ describe("hosted pricing runtime policy", () => {
       HostedPricingError,
     );
     const transplant = sharedAuthoring(sourcePath);
-    transplant.sharedPricing.revision = "hosted-20261015-container-proposed-v2";
+    transplant.sharedPricing.revision = "hosted-2026-12-v1";
     transplant.billingConfig.revision = transplant.sharedPricing.revision;
     expect(() =>
       parsePersistedHostedPricing(JSON.stringify(transplant), transplant.sharedPricing.revision),

@@ -1,6 +1,11 @@
 import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { landingHtml, notFoundHtml } from "../src/landing.ts";
+import {
+  landingHtml,
+  notFoundHtml,
+  orgWalletPaymentMethodHtml,
+  termsHtml,
+} from "../src/landing.ts";
 
 /**
  * Builds the site served at the apex.
@@ -46,6 +51,21 @@ for (const locale of ["ja", "en"] as const) {
   mkdirSync(localeDirectory, { recursive: true });
   await Bun.write(join(localeDirectory, "index.html"), landingHtml({ ...commonOptions, locale }));
 }
+
+// Emit both `<path>.html` and `<path>/index.html` so Cloudflare Pages answers
+// both exact extensionless URLs (including dotted versions like `1.0.0`) and
+// trailing-slash URLs directly with HTTP 200 and zero redirect hops.
+const documentOptions = { apiOrigin: commonOptions.apiOrigin, siteAssets: true };
+const terms = termsHtml(documentOptions);
+await Bun.write(join(outDir, "terms.html"), terms);
+mkdirSync(join(outDir, "terms"), { recursive: true });
+await Bun.write(join(outDir, "terms", "index.html"), terms);
+
+const orgWalletSpec = orgWalletPaymentMethodHtml(documentOptions);
+const orgWalletDir = join(outDir, "payment-methods", "org-wallet", "1.0.0");
+mkdirSync(orgWalletDir, { recursive: true });
+await Bun.write(join(outDir, "payment-methods", "org-wallet", "1.0.0.html"), orgWalletSpec);
+await Bun.write(join(orgWalletDir, "index.html"), orgWalletSpec);
 
 await Bun.write(join(outDir, "404.html"), notFoundHtml());
 

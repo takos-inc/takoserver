@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { landingHtml, notFoundHtml } from "../src/landing.ts";
+import {
+  landingHtml,
+  notFoundHtml,
+  orgWalletPaymentMethodHtml,
+  termsHtml,
+} from "../src/landing.ts";
 import { EDGE_FORM_URLS } from "../src/takoform-v1/edge-catalog.ts";
 
 /** "ModuleWorker 1.0.0" for each exact Edge Form URL in the canonical v1 catalog. */
@@ -128,12 +133,124 @@ describe("Takoserver Takoform v1 public landing page", () => {
         expect(html).toContain(`id="${anchor}"`);
       }
       expect(html).toContain("GET /takoform/v1/offerings");
+      expect(html).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
+      expect(html).not.toContain("stripe-checkout");
+      expect(html).toContain('href="/terms"');
+      expect(html).toContain('href="/payment-methods/org-wallet/1.0.0"');
       expect(html).toContain("refundPolicy");
       expect(html).toContain("taxMode");
       expect(html).toContain("exitDeadline");
       expect(html).toContain("termsUrl");
       expect(html).toContain("AGPL-3.0-or-later");
     }
+  });
+
+  test("accurately separates serverless Cloudflare Hosted Forms from self-hosted Container and filters Host root to active supportedForms", () => {
+    const staticEn = landingHtml(site);
+    const staticJa = landingHtml({ ...site, locale: "ja" });
+    expect(staticEn).not.toContain("Edge Forms (18/18)");
+    expect(staticJa).not.toContain("Edge Forms（18/18）");
+    expect(staticEn).toContain("17 serverless Edge Forms 1.0.0");
+    expect(staticEn).toContain("Container 1.0.0 runs on self-hosted Docker");
+    expect(staticJa).toContain("17種のサーバーレスEdge Forms 1.0.0");
+    expect(staticJa).toContain("Container 1.0.0はセルフホストDocker");
+
+    const serverless17 = Object.values(EDGE_FORM_URLS).filter(
+      (url) => url !== EDGE_FORM_URLS.Container,
+    );
+    expect(serverless17).toHaveLength(17);
+    const host17 = landingHtml({
+      apiOrigin: null,
+      hostOrigin: "https://api.takoserver.com",
+      supportedForms: serverless17,
+    });
+    expect(host17).toContain("Edge Forms (17 live)");
+    expect(host17).toContain("Live Edge Forms 1.0.0 (17)");
+    expect(host17).toContain("Queues, actors and workflows (4)");
+    expect(host17).not.toContain("<code>Container 1.0.0</code>");
+    expect(host17).not.toContain("Queues, actors, workflows and containers");
+    expect(host17).toContain("Edge Forms（17種稼働中）");
+    expect(host17).toContain("キュー・Actor・Workflow（4種）");
+    for (const form of ALL_18_EDGE_FORMS.filter((label) => label !== "Container 1.0.0")) {
+      expect(host17).toContain(`<code>${form}</code>`);
+    }
+
+    const host18 = landingHtml({
+      apiOrigin: null,
+      hostOrigin: "https://selfhost.example",
+      supportedForms: Object.values(EDGE_FORM_URLS),
+    });
+    expect(host18).toContain("Edge Forms (18 live)");
+    expect(host18).toContain("<code>Container 1.0.0</code>");
+    expect(host18).toContain("This Host runs all 18 Edge Forms 1.0.0 live.");
+
+    const hostCountOnly = landingHtml({
+      apiOrigin: null,
+      hostOrigin: "https://api.takoserver.com",
+      activeFormCount: 17,
+    });
+    expect(hostCountOnly).toContain("Edge Forms (17 live)");
+  });
+
+  test("renders zero-JS Terms of Service (/terms) and Organization Wallet Payment Method (/payment-methods/org-wallet/1.0.0) pages", () => {
+    const staticTerms = termsHtml({
+      apiOrigin: "https://api.takoserver.example",
+      siteAssets: true,
+    });
+    const hostTerms = termsHtml({
+      apiOrigin: null,
+      hostOrigin: "https://api.takoserver.example",
+      siteAssets: false,
+    });
+    for (const html of [staticTerms, hostTerms]) {
+      expect(html).not.toContain("<script");
+      expect(html).toContain("<title>Terms of Service | Takoserver</title>");
+      expect(html).toContain("USD");
+      expect(html).toContain("credit_only");
+      expect(html).toContain("taxMode");
+      expect(html).toContain("exclusive");
+      expect(html).toContain("86400");
+      expect(html).toContain("Exit Grace Period");
+      expect(html).toContain("Settlement &sect;7");
+      expect(html).toContain("AGPL-3.0-or-later");
+      expect(html).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
+      expect(html).toContain("/payment-methods/org-wallet/1.0.0");
+    }
+    expect(staticTerms).toContain('<link rel="canonical" href="https://takoserver.com/terms">');
+    expect(staticTerms).toContain('href="https://api.takoserver.example/account"');
+    expect(hostTerms).toContain('<meta name="robots" content="noindex">');
+    expect(hostTerms).toContain('href="/account"');
+
+    const staticSpec = orgWalletPaymentMethodHtml({
+      apiOrigin: "https://api.takoserver.example",
+      siteAssets: true,
+    });
+    const hostSpec = orgWalletPaymentMethodHtml({
+      apiOrigin: null,
+      hostOrigin: "https://api.takoserver.example",
+      siteAssets: false,
+    });
+    for (const html of [staticSpec, hostSpec]) {
+      expect(html).not.toContain("<script");
+      expect(html).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
+      expect(html).toContain("<code>USD</code>");
+      expect(html).toContain("<code>prepaid</code>");
+      expect(html).toContain("supportsStanding");
+      expect(html).toContain("maxWindowSeconds");
+      expect(html).toContain("<code>null</code>");
+      expect(html).toContain("supportsTopUp");
+      expect(html).toContain("<code>credit_only</code>");
+      expect(html).toContain("autonomous");
+      expect(html).toContain("challengeRequired");
+      expect(html).toContain("<code>false</code>");
+      expect(html).toContain("Stripe Checkout");
+      expect(html).toContain("/account");
+      expect(html).toContain('href="/terms"');
+    }
+    expect(staticSpec).toContain(
+      '<link rel="canonical" href="https://takoserver.com/payment-methods/org-wallet/1.0.0">',
+    );
+    expect(hostSpec).toContain('<meta name="robots" content="noindex">');
   });
 
   test("chooses the language without visible controls or stored preference", () => {

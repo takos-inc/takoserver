@@ -1,6 +1,14 @@
 /** Public Takoform v1 Host contracts and composition. */
 
 export {
+  buildTakoserverBillingConfigFromHostedPricing,
+  COMMITTED_SHARED_HOSTED_PRICING,
+  compileSharedHostedPricing,
+  parseSharedHostedPricing,
+  type SharedHostedPricing,
+  type TakoserverBillingConfigFromHostedPricingOptions,
+} from "../shared-hosted-pricing.ts";
+export {
   createV2WorkflowResourceAuthority,
   V1_DURABLE_WORKFLOW_FORM_URL,
   v1WorkflowLiveSql,
