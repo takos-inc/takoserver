@@ -69,13 +69,13 @@ const PROVIDER_REGISTRY = "https://registry.terraform.io/providers/tako0614/tako
 const landingMessages = {
   en: {
     description:
-      "Takoserver is the open-source, Takoform-native PaaS. Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows directly from OpenTofu definitions on managed cloud or your own Linux server.",
+      "Takoserver is the open-source Takoform-native PaaS. Deploy apps straight from OpenTofu definitions on managed cloud or your own Linux server.",
     skip: "Skip to content",
     navPrimary: "Primary",
     navFooter: "Links",
     navSignIn: "Sign in",
     lead: "The open-source Takoform-native PaaS.",
-    lede: "Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows straight from OpenTofu definitions. Run on our managed cloud or host the exact same open-source server on your own Linux machine.",
+    lede: "Deploy apps straight from OpenTofu definitions—on managed cloud or your own Linux server.",
     heroSignIn: "Sign in",
     heroSelfHost: "Self-host",
     hereTitle: "This is a Takoserver Host",
@@ -122,13 +122,13 @@ const landingMessages = {
   },
   ja: {
     description:
-      "Takoserver はオープンソースの Takoform ネイティブ PaaS です。Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を OpenTofu の定義からそのまま動かせます。",
+      "Takoserver はオープンソースの Takoform ネイティブ PaaS です。OpenTofu の定義から、公式クラウドでも自分のサーバーでもそのままアプリを動かせます。",
     skip: "本文へ移動",
     navPrimary: "主要リンク",
     navFooter: "関連リンク",
     navSignIn: "サインイン",
     lead: "オープンソースの Takoform ネイティブ PaaS。",
-    lede: "Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を、OpenTofu の定義からそのままデプロイして動かせます。公式クラウドでも、自分の Linux サーバーでも、同じオープンソースの基盤がそのまま動きます。",
+    lede: "OpenTofu の定義から、公式クラウドでも自分のサーバーでもそのままアプリを動かせます。",
     heroSignIn: "サインイン",
     heroSelfHost: "セルフホストする",
     hereTitle: "ここは Takoserver の Host です",
