@@ -135,6 +135,13 @@ import {
   SELFHOST_OPERATOR_SIGN_IN_IDENTITY,
   selfhostOperatorAssertionDue,
 } from "./selfhost-startup-instructions.ts";
+import {
+  applySelfhostTakoformV1Schemas,
+  createSelfhostTakoformV1Composition,
+  createSelfhostTakoformV1Ingress,
+  isSelfhostLoopbackHttpBareOrigin,
+  parseSelfhostTakoformV1RuntimeConfig,
+} from "./selfhost-takoform-v1-composition.ts";
 import { createSelfhostTakoformV2Ingress } from "./selfhost-takoform-v2-ingress.ts";
 import {
   assertActiveSelfhostTenantRunCredentialSigningKey,
@@ -168,6 +175,7 @@ import { assertStripeBillingSchema } from "./stripe-billing.ts";
 import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
+import { parseTakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
 import { parseTakoformV2ApplicationConfig } from "./takoform-v2/config.ts";
 import { selectClosedGraphWorkerd } from "./workerd-artifact.ts";
 import { spawnWorkerdWithParentDeath, workerPortOwnership } from "./workerd-linux-process.ts";
@@ -254,10 +262,35 @@ if (process.env.TAKOSERVER_R2_BUCKET !== undefined) {
   );
 }
 
-const takoformV2Config = parseTakoformV2ApplicationConfig({
-  TAKOSERVER_TAKOFORM_V2_CONFIG: process.env.TAKOSERVER_TAKOFORM_V2_CONFIG,
-  TAKOSERVER_TAKOFORM_V2_CURSOR_KEY: process.env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY,
-});
+const takoformV1Config = parseTakoformV1ApplicationConfig(
+  process.env.TAKOSERVER_TAKOFORM_V1_CONFIG,
+  {
+    TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: process.env.TAKOSERVER_TAKOFORM_V1_CURSOR_KEY,
+    TAKOSERVER_TAKOFORM_V1_PRIVATE_INPUTS_KEY:
+      process.env.TAKOSERVER_TAKOFORM_V1_PRIVATE_INPUTS_KEY,
+  },
+);
+const takoformV1RuntimeConfig = takoformV1Config
+  ? parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED:
+        process.env.TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED,
+      TAKOSERVER_V1_HELD_ARTIFACTS: process.env.TAKOSERVER_V1_HELD_ARTIFACTS,
+      TAKOSERVER_V1_TARGET_KEY: process.env.TAKOSERVER_V1_TARGET_KEY,
+    })
+  : undefined;
+const hasV2Configuration =
+  process.env.TAKOSERVER_TAKOFORM_V2_CONFIG !== undefined ||
+  process.env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY !== undefined ||
+  process.env.TAKOSERVER_V2_WORKER_RUNTIME_BOOT !== undefined ||
+  process.env.TAKOSERVER_V2_WORKER_PRIVATE_PLANES !== undefined ||
+  process.env.TAKOSERVER_V2_WORKER_ENDPOINT_HTTPS !== undefined;
+const takoformV2Config =
+  takoformV1Config && !hasV2Configuration
+    ? undefined
+    : parseTakoformV2ApplicationConfig({
+        TAKOSERVER_TAKOFORM_V2_CONFIG: process.env.TAKOSERVER_TAKOFORM_V2_CONFIG,
+        TAKOSERVER_TAKOFORM_V2_CURSOR_KEY: process.env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY,
+      });
 // File-backed tariff loading can be designed separately; this release accepts inline JSON only.
 const billingConfig = parseBillingConfig(process.env.TAKOSERVER_BILLING_CONFIG);
 const hostedPricing = parseHostedPricing(process.env.TAKOSERVER_HOSTED_PRICING);
@@ -280,7 +313,15 @@ const v2RuntimeSelection = parseSelfhostV2RuntimeBoot(
   process.env.TAKOSERVER_V2_WORKER_RUNTIME_BOOT,
 );
 const publicOrigin = process.env.TAKOSERVER_PUBLIC_ORIGIN;
-if (!publicOrigin || !runtimeInputCanonicalOriginSupported(publicOrigin)) {
+const v1LoopbackHttpOrigin =
+  takoformV1Config !== undefined &&
+  takoformV2Config === undefined &&
+  publicOrigin !== undefined &&
+  isSelfhostLoopbackHttpBareOrigin(publicOrigin);
+if (
+  !publicOrigin ||
+  (!runtimeInputCanonicalOriginSupported(publicOrigin) && !v1LoopbackHttpOrigin)
+) {
   throw new Error("TAKOSERVER_PUBLIC_ORIGIN must be a canonical HTTPS bare origin");
 }
 const port = Number(process.env.PORT ?? 8787);
@@ -556,6 +597,7 @@ await assertStripeModeRealm(sql, stripeMode);
 // Wallet reads use the micros ledger even when optional billing is disabled.
 await assertOrgBillingSchema(sql, canonicalHostedBilling ? undefined : billingConfig);
 if (hostedPricing) await assertStripeBillingSchema(sql);
+if (takoformV1Config) await applySelfhostTakoformV1Schemas(sql);
 /**
  * The port a published Worker endpoint address carries.
  *
@@ -946,13 +988,15 @@ const v2QueueCustody =
     ? createQueueCustody({ sql })
     : undefined;
 type V2BootWorkers = ReturnType<typeof createSelfhostV2WorkerComposition>;
-let restoredV2Boot: {
-  readonly workers: V2BootWorkers;
-  readonly queue: ReturnType<typeof createSelfhostV2QueueComposition> | undefined;
-  readonly runtime: ReturnType<typeof createSelfhostV2RuntimeBoot> | undefined;
-  readonly workerUids: readonly string[];
-};
-{
+let restoredV2Boot:
+  | {
+      readonly workers: V2BootWorkers;
+      readonly queue: ReturnType<typeof createSelfhostV2QueueComposition> | undefined;
+      readonly runtime: ReturnType<typeof createSelfhostV2RuntimeBoot> | undefined;
+      readonly workerUids: readonly string[];
+    }
+  | undefined;
+if (takoformV2Config) {
   let ownerState:
     | { readonly phase: "pending-restore"; readonly workers: V2BootWorkers }
     | {
@@ -1111,12 +1155,10 @@ let restoredV2Boot: {
     throw error;
   }
 }
-const {
-  workers: v2WorkerComposition,
-  queue: v2QueueComposition,
-  runtime: v2RuntimeBoot,
-  workerUids: restoredV2WorkerUids,
-} = restoredV2Boot;
+const v2WorkerComposition = restoredV2Boot?.workers;
+const v2QueueComposition = restoredV2Boot?.queue;
+const v2RuntimeBoot = restoredV2Boot?.runtime;
+const restoredV2WorkerUids = restoredV2Boot?.workerUids ?? [];
 if (v2QueueComposition) {
   // No delivery pass has run in this process yet, so an unsent reservation
   // was left by an earlier one. Refusing it is the pre-send cancel, safe even
@@ -1136,7 +1178,7 @@ if (v2QueueComposition) {
     );
 }
 const v2QueueScheduler =
-  v2QueueComposition && v2QueueCustody
+  v2QueueComposition && v2QueueCustody && v2WorkerComposition
     ? createSelfhostV2QueueScheduler({
         sql,
         custody: v2QueueCustody,
@@ -1396,6 +1438,9 @@ let selfhostEndpointIngressFetch: ((request: Request) => Promise<Response | null
 let selfhostV2WorkerEndpointBoot: SelfhostV2WorkerEndpointBoot | undefined;
 if (v2WorkerEndpointHttpsSelection) {
   if (!workerdTls) throw new Error("selected v2 Worker Endpoint HTTPS lost its TLS inputs");
+  if (!v2WorkerComposition) {
+    throw new Error("selected v2 Worker Endpoint HTTPS requires v2 Worker composition");
+  }
   try {
     selfhostV2WorkerEndpointBoot = await createSelfhostV2WorkerEndpointBoot({
       sql,
@@ -1423,8 +1468,8 @@ if (v2WorkerEndpointHttpsSelection) {
 // configured inputs remain recoverable even if the public Form is unavailable.
 const completeV2WorkerForms =
   workerdBinary !== null &&
-  takoformV2Config.workerBundle?.targetKey === v2WorkerTargetKey &&
-  takoformV2Config.staticAssetBundle?.targetKey === v2WorkerTargetKey &&
+  takoformV2Config?.workerBundle?.targetKey === v2WorkerTargetKey &&
+  takoformV2Config?.staticAssetBundle?.targetKey === v2WorkerTargetKey &&
   v2RuntimeBoot?.v2Actor !== undefined &&
   v2RuntimeBoot.v2Workflow !== undefined &&
   v2SqliteStore !== undefined &&
@@ -1437,15 +1482,15 @@ const completeV2WorkerForms =
   v2PrivatePlaneBoot.objectBucket !== undefined &&
   v2PrivatePlaneBoot.queue !== undefined &&
   v2PrivatePlaneBoot.queueProducer !== undefined &&
-  v2WorkerComposition.queueCapability !== undefined;
+  v2WorkerComposition?.queueCapability !== undefined;
 const ownedResourceCloseActions = {
   workerdShutdown: () => workerd.shutdown(),
   v2WorkerSuspend: async () => {
-    await v2WorkerComposition.closeScheduledHost();
+    await v2WorkerComposition?.closeScheduledHost();
     await v2QueueScheduler?.close();
-    await v2WorkerComposition.closeWorkflowHost();
+    await v2WorkerComposition?.closeWorkflowHost();
     await v2RuntimeBoot?.closeActor();
-    await v2WorkerComposition.suspendOwnersRetainingCustody();
+    await v2WorkerComposition?.suspendOwnersRetainingCustody();
     await v2QueueComposition?.close();
   },
   actorClose: async () => {
@@ -1469,6 +1514,7 @@ async function closeBeforePublicIngress(): Promise<void> {
   if (!closed) throw new Error("self-host startup owner cleanup is unconfirmed");
 }
 let app: ReturnType<typeof buildApp>;
+let takoformV1Composition: ReturnType<typeof createSelfhostTakoformV1Composition> | undefined;
 try {
   // Qualify the selected existing realm; startup never binds or repairs one.
   const hostedBilling = canonicalHostedInputs
@@ -1502,11 +1548,23 @@ try {
         warnings: { state: "unavailable", reason: "transport-not-composed" },
       })
     : undefined;
-  const v2FormSelectionFactory = completeV2WorkerForms
-    ? runtimeInputKeyAuthority
-      ? v2WorkerComposition.privateInputFormFactory(selfhostV2WorkerEndpointBoot?.endpoint)
-      : v2WorkerComposition.secretFreeFormFactory(selfhostV2WorkerEndpointBoot?.endpoint)
-    : undefined;
+  const v2FormSelectionFactory =
+    completeV2WorkerForms && v2WorkerComposition
+      ? runtimeInputKeyAuthority
+        ? v2WorkerComposition.privateInputFormFactory(selfhostV2WorkerEndpointBoot?.endpoint)
+        : v2WorkerComposition.secretFreeFormFactory(selfhostV2WorkerEndpointBoot?.endpoint)
+      : undefined;
+  takoformV1Composition =
+    takoformV1Config && takoformV1RuntimeConfig
+      ? createSelfhostTakoformV1Composition({
+          sql,
+          objects,
+          clock,
+          dataRoot,
+          runtimeConfig: takoformV1RuntimeConfig,
+          ...(selfhostContainer ? { container: selfhostContainer } : {}),
+        })
+      : undefined;
   app = buildApp({
     sql,
     resourceStores,
@@ -1520,15 +1578,27 @@ try {
       (legacyPublicKeyJwk
         ? createOperatorSettlement({ publicKeyJwk: legacyPublicKeyJwk })
         : unconfigured),
-    v2: takoformV2Config,
+    ...(takoformV1Config && takoformV1Composition
+      ? {
+          v1: takoformV1Config,
+          v1Forms: takoformV1Composition.forms,
+          v1Backends: takoformV1Composition.v2Backends,
+          v1Observers: takoformV1Composition.v2Observers,
+        }
+      : {}),
+    ...(takoformV2Config
+      ? {
+          v2: takoformV2Config,
+          v2ArtifactSourceFactory: createSelfhostPublicArtifactSource,
+          ...(v2FormSelectionFactory ? { v2FormSelectionFactory } : {}),
+          ...(v2FormSelectionFactory && runtimeInputKeyAuthority
+            ? { v2PrivateInputCustody: runtimeInputKeyAuthority.privateInputCustody }
+            : {}),
+        }
+      : {}),
     ...(billingConfig ? { billingConfig } : {}),
     hostedPaidFreeExclusion: Boolean(hostedPricing),
     ...(hostedBilling ? { hostedBilling } : {}),
-    v2ArtifactSourceFactory: createSelfhostPublicArtifactSource,
-    ...(v2FormSelectionFactory ? { v2FormSelectionFactory } : {}),
-    ...(v2FormSelectionFactory && runtimeInputKeyAuthority
-      ? { v2PrivateInputCustody: runtimeInputKeyAuthority.privateInputCustody }
-      : {}),
     ...(!hostedBilling && payment.checkout ? { checkout: payment.checkout } : {}),
     ...(!hostedBilling && payment.billingPortal ? { billingPortal: payment.billingPortal } : {}),
     ...(!hostedBilling && payment.events ? { paymentEvents: payment.events } : {}),
@@ -1661,15 +1731,39 @@ const selfhostHealth = createSelfhostHealthHandler({
   backlog: backlogSampler,
   backgroundPasses,
 });
-const takoformV2Ingress = createSelfhostTakoformV2Ingress({
-  publicOrigin,
-  appFetch: (request) => app.fetch(request),
-});
+let wakeTakoformV1: (() => void) | undefined;
+const invokeAppFetch = (request: Request): Promise<Response> =>
+  app.fetch(
+    request,
+    wakeTakoformV1
+      ? {
+          waitUntil: (work) => {
+            void work.catch((cause: unknown) =>
+              reportBackgroundFailure("request-wait-until", cause),
+            );
+          },
+          wakeTakoformV1,
+        }
+      : undefined,
+  );
+const takoformV2Ingress = takoformV2Config
+  ? createSelfhostTakoformV2Ingress({
+      publicOrigin,
+      appFetch: invokeAppFetch,
+    })
+  : invokeAppFetch;
+const takoformHostIngress = takoformV1Config
+  ? createSelfhostTakoformV1Ingress({
+      publicOrigin,
+      basePath: takoformV1Config.basePath,
+      appFetch: takoformV2Ingress,
+    })
+  : takoformV2Ingress;
 
 const bunFetch = createSelfhostBunFetchHandler({
   health: selfhostHealth,
   provision,
-  appFetch: takoformV2Ingress,
+  appFetch: takoformHostIngress,
 });
 let bunServer: ReturnType<typeof Bun.serve> | undefined;
 let shutdownClean = true;
@@ -1791,6 +1885,7 @@ observedPasses.startInterval(
       await dataPlanes.maintenance.reconcileOrphanObjectFiles();
     }
     if (queuePump) await queuePump.sweep();
+    if (app.takoformV1Host) await app.takoformV1Host.alarm(10);
   },
   reportBackgroundFailure,
 );
@@ -1806,17 +1901,38 @@ if (canonicalHostedInputs || payment.events) {
     reportBackgroundFailure,
   );
 }
-observedPasses.startInterval(
-  "takoform-v2",
-  1_000,
-  async () => {
-    await app.tickTakoformV2();
-  },
-  reportBackgroundFailure,
-);
-startSelfhostV2ScheduledDuePass(observedPasses, v2WorkerComposition, reportBackgroundFailure);
-if (v2RuntimeBoot?.v2Workflow) {
-  startSelfhostV2WorkflowDuePass(observedPasses, v2WorkerComposition, reportBackgroundFailure);
+if (takoformV1Config) {
+  wakeTakoformV1 = () => {
+    void observedPasses
+      .runPass("takoform-v1", async () => {
+        await app.drainTakoformV1();
+      })
+      .catch((cause: unknown) => reportBackgroundFailure("takoform-v1", cause));
+  };
+  observedPasses.startInterval(
+    "takoform-v1",
+    1_000,
+    async () => {
+      await app.tickTakoformV1();
+    },
+    reportBackgroundFailure,
+  );
+}
+if (takoformV2Config) {
+  observedPasses.startInterval(
+    "takoform-v2",
+    1_000,
+    async () => {
+      await app.tickTakoformV2();
+    },
+    reportBackgroundFailure,
+  );
+}
+if (v2WorkerComposition) {
+  startSelfhostV2ScheduledDuePass(observedPasses, v2WorkerComposition, reportBackgroundFailure);
+  if (v2RuntimeBoot?.v2Workflow) {
+    startSelfhostV2WorkflowDuePass(observedPasses, v2WorkerComposition, reportBackgroundFailure);
+  }
 }
 observedPasses.startInterval(
   "queue-wake",
@@ -1870,6 +1986,14 @@ console.log(
     // first thing that misleads them.
     `(provisioning: ${providers.map((provider) => provider.id).join(", ") || "none"})`,
 );
+if (takoformV1Config && takoformV1Composition) {
+  console.log(
+    `takoform v1 listening at ${publicOrigin}${takoformV1Config.basePath} ` +
+      `(${takoformV1Composition.forms.length} Form(s): ${
+        takoformV1Composition.forms.map((form) => form.form).join(", ") || "none"
+      })`,
+  );
+}
 
 // Having minted the way in, say what it is. A machine that generates a key and
 // leaves the operator to discover how to present it has automated the easy half.

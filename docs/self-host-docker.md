@@ -4,31 +4,32 @@
 >
 > - **Time:** about 5 minutes.
 > - **What you get:** a local Takoserver Host listening on `127.0.0.1:8787` with
->   Host API v2, operator sign-in, organizations, API keys, and the artifact
->   Forms (`WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`), backed by
->   a persistent Docker volume.
+>   **Takoform v1 (`takoform.com/v1`)** ready for OpenTofu (`tako0614/takoform` v5)
+>   and HTTP clients, operator sign-in, organizations, API keys, and 8 live Edge
+>   Forms `1.0.0` (`EdgeKVNamespace`, `ObjectBucket`, `SQLiteDatabase`,
+>   `AtLeastOnceQueue`, `WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`,
+>   and `SQLiteMigrationApplication`), backed by a persistent Docker volume.
 > - **What it does not include:** running Workers (`workerd`), the Workflow
->   execution guard, or TCP 443 Worker Endpoints. Those require the native Linux
->   x86-64 setup in
+>   execution guard, or TCP 443 Worker Endpoints. Those require managed cloud or
+>   the native Linux x86-64 setup in
 >   [First install and first use](self-host-operations.md#first-install-and-first-use).
 
-This runs the Host's API, operator sign-in, organizations and API keys in one
-container on `127.0.0.1:8787`, with its SQLite state in a Docker volume. It also
-serves the artifact Forms that keep Worker code, static files and SQL
-migrations. It runs no Workers: the image has no workerd or Workflow execution
-guard. For those, follow
+This runs the Host's Takoform v1 API, operator sign-in, organizations, API keys,
+and local data, queue, artifact, and SQLite migration Forms in one container on
+`127.0.0.1:8787`, with its SQLite state in a Docker volume. It runs no Workers:
+the image has no `workerd` or Workflow execution guard. For native self-hosted
+Worker execution, follow
 [First install and first use](self-host-operations.md#first-install-and-first-use);
-a Docker installation does not later become one that runs Workers, and a native
-install starts with its own data root.
+a Docker installation does not later convert into one that runs Workers, and a
+native install starts with its own data root.
 
 You need git, Docker Engine with Compose 2.30 or later (`docker compose
 version`; the Compose file uses raw env-file values), python3, curl and jq. Get
-the source, check out a reviewed commit of `main` (the Docker files are newer
-than the v2.0.0-rc.1 release, which has none), and run every command below from
-that directory:
+the source, check out a reviewed commit of `main`, and run every command below
+from that directory:
 
 ```sh
-git clone https://github.com/tako0614/takoserver
+git clone https://github.com/takos-inc/takoserver
 cd takoserver
 COMMIT=$(git rev-parse origin/main)   # the commit to review and run
 git checkout --detach "$COMMIT"
@@ -44,16 +45,21 @@ docker build -t takoserver-selfhost:local .
 
 The base image pins Bun 1.4.3, matching `.bun-version`, by its registry digest,
 and dependencies come from the frozen lockfile. Only the source, its committed
-pricing configuration, the vendored Takoform v2.1.1 reference files, the
-lockfile and package manifest, the license and the operator and artifact CLIs
-enter the build context; local credentials and data stay out. The image runs as
-UID/GID 1000 and keeps its data root at mode 0700.
+pricing configuration, the vendored Takoform reference files, the lockfile and
+package manifest, the license, and the operator and artifact CLIs enter the
+build context; local credentials and data stay out. The image runs as UID/GID
+1000, keeps its data root at mode 0700, and sets
+`TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true` so the artifact and SQLite
+migration Forms work out of the box when Takoform v1 is enabled (set it to
+`false` if you want only local KV, bucket, SQLite, and queue Forms with no
+outbound HTTPS artifact fetches).
 
-Keep the three required settings in a private file outside the checkout. This
-Python example creates a new file without overwriting an existing cursor key.
-For a local look the example origin works as it is; for real use, replace it and
-the documentation URLs with your own, and use your host in the `Host` headers
-below:
+Keep the required settings in a private file outside the checkout. This Python
+example creates a new file without overwriting an existing cursor key. For a
+quick local evaluation without a TLS front end, you can set
+`TAKOSERVER_PUBLIC_ORIGIN=http://127.0.0.1:8787`; for real use behind HTTPS,
+replace `https://api.example.com` with your own origin and send its host in the
+`Host` header below:
 
 ```sh
 export TAKOSERVER_ENV_FILE="$HOME/.config/takoserver/docker.env"
@@ -61,17 +67,15 @@ install -d -m 0700 "$(dirname "$TAKOSERVER_ENV_FILE")"
 python3 - "$TAKOSERVER_ENV_FILE" <<'PY'
 import json, os, secrets, sys
 config = {
-    "documentation": "https://docs.example.com/resources",
-    "authenticationDocumentation": "https://docs.example.com/access",
-    "sqliteMigrationSet": {"targetKey": "selfhost-artifacts", "heldArtifacts": []},
-    "workerBundle": {"targetKey": "selfhost-artifacts", "heldArtifacts": []},
-    "staticAssetBundle": {"targetKey": "selfhost-artifacts", "heldArtifacts": []},
+    "name": "My Takoserver",
+    "publicForms": True,
+    "login": True,
 }
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as out:
     out.write("TAKOSERVER_PUBLIC_ORIGIN=https://api.example.com\n")
-    out.write("TAKOSERVER_TAKOFORM_V2_CONFIG=" + json.dumps(config, separators=(",", ":")) + "\n")
-    out.write("TAKOSERVER_TAKOFORM_V2_CURSOR_KEY=" + secrets.token_urlsafe(32) + "\n")
+    out.write("TAKOSERVER_TAKOFORM_V1_CONFIG=" + json.dumps(config, separators=(",", ":")) + "\n")
+    out.write("TAKOSERVER_TAKOFORM_V1_CURSOR_KEY=" + secrets.token_urlsafe(32) + "\n")
 PY
 printf 'TAKOSERVER_ENV_FILE=%s\n' "$TAKOSERVER_ENV_FILE" > .env
 docker compose up -d --no-build
@@ -97,24 +101,24 @@ api.example.com {
 ```
 
 The site address must match `TAKOSERVER_PUBLIC_ORIGIN`, port included: the Host
-compares the whole host, so the native guide's `api.example.com:8443` in front
-of this origin gets `421` on every v2 request. The matcher keeps the
-operational probes off the public origin, as in
+compares the whole host, so an origin mismatch gets `421` on every Takoform API
+request. The matcher keeps the operational probes off the public origin, as in
 [control API ingress](self-host-operations.md#4-https-and-tcp-443). A proxy on the
 same host can reach the loopback port. A proxy in another container needs an
 explicit private network connecting it to this service. Do not publish the
 plaintext backend on a public interface.
 
-Compose keeps `/var/lib/takoserver` (SQLite, the operator and signing keys and
-stored artifacts) in a volume named `<project>_takoserver-data`, where
-`<project>` is the checkout directory's name: `takoserver_takoserver-data` for a
-clone named `takoserver`. Run every `docker compose` command from that directory,
-or pass the same `-p <project>`; from another directory Compose starts a new,
-empty installation. Keep the env file and its cursor key stable across restarts
-and updates. Do not set `TAKOSERVER_DB` or `TAKOSERVER_DATA_ROOT` outside that
-mount. A bind mount is also possible if its short absolute path and ancestry
-satisfy the operations guide, and its data directory is owned by UID/GID 1000
-with mode 0700. Run only one Host per data volume.
+Compose keeps `/var/lib/takoserver` (SQLite, the operator and signing keys, local
+KV/object/SQLite storage, and stored artifacts) in a volume named
+`<project>_takoserver-data`, where `<project>` is the checkout directory's name:
+`takoserver_takoserver-data` for a clone named `takoserver`. Run every
+`docker compose` command from that directory, or pass the same `-p <project>`;
+from another directory Compose starts a new, empty installation. Keep the env
+file and its cursor key stable across restarts and updates. Do not set
+`TAKOSERVER_DB` or `TAKOSERVER_DATA_ROOT` outside that mount. A bind mount is
+also possible if its short absolute path and ancestry satisfy the operations
+guide, and its data directory is owned by UID/GID 1000 with mode 0700. Run only
+one Host per data volume.
 
 To use Docker directly instead of Compose, choose a fresh dedicated name and
 volume. The rest of this guide uses Compose; with `docker run`, use
@@ -132,29 +136,29 @@ docker run -d --init --stop-timeout 30 --restart unless-stopped --name takoserve
 ## Health and first use
 
 Wait until `docker compose ps` shows the service as `healthy` (the first start
-can take up to 30 seconds), then check it:
+can take up to 30 seconds), then check readiness, Takoform v1 discovery, and the
+live Form catalog:
 
 ```sh
 docker compose ps
 curl --fail --silent --show-error http://127.0.0.1:8787/_takoserver/health/live
 curl --fail --silent --show-error http://127.0.0.1:8787/_takoserver/health/ready
 curl --fail --silent --show-error -H 'Host: api.example.com' \
-  http://127.0.0.1:8787/.well-known/takoform/v2
+  http://127.0.0.1:8787/.well-known/takoform | jq .
+curl --fail --silent --show-error -H 'Host: api.example.com' \
+  http://127.0.0.1:8787/takoform/v1/forms | jq '[.items[].form]'
 ```
 
 The health check uses the read-only readiness probe; a healthy API does not
 prove public HTTPS or application readiness. See
-[Monitoring](self-host-operations.md#monitoring). Host API v2 requests must carry
-the configured public origin's host in the `Host` header; on the loopback port
-without it, v2 answers 421.
+[Monitoring](self-host-operations.md#monitoring). When `TAKOSERVER_PUBLIC_ORIGIN`
+is `https://...`, Takoform v1 requests on the loopback port must carry the
+configured public origin's host in the `Host` header; without it, the Host
+answers `421`. (If you configured `TAKOSERVER_PUBLIC_ORIGIN=http://127.0.0.1:8787`
+for local-only evaluation, you can omit `-H 'Host: ...'`.)
 
-Then sign in, create an organization and a read-only API key, and ask the Host
-which Forms it serves. The first boot created the operator key, so you can mint
-a single-use sign-in assertion with it at once (the first boot also writes one
-to the container logs, which you do not need). These requests use the loopback
-port with the public origin's host as the `Host` header, as
-`bun run test:selfhost-docker` does; for real use, send them through your HTTPS
-origin.
+Then sign in as the operator, create an organization and an API key, and create
+your first real `EdgeKVNamespace` Resource:
 
 ```sh
 B=http://127.0.0.1:8787
@@ -171,62 +175,45 @@ ORG=$(curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $SESSION" \
     "$B/v1/organizations" | jq -r .organization.id)
 KEY=$(curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $SESSION" \
     -H 'content-type: application/json' \
-    --data '{"name":"look around","scopes":["resources:read"],"expiresInSeconds":86400}' \
+    --data '{"name":"takoform-v1","scopes":["resources:read","resources:write"],"expiresInSeconds":86400}' \
     "$B/v1/organizations/$ORG/api-keys" | jq -r .secret)
-for form in WorkerBundle/0.2.0 ModuleWorker/0.3.0; do
-  curl -sS --fail-with-body -G -H "$H" -H "authorization: Bearer $KEY" \
-    --data-urlencode "form=https://edge.forms.takoform.com/forms/$form/" \
-    "$B/apis/forms.takoform.com/v2/support" | jq -c '{form, supported}'
-done
-```
 
-`WorkerBundle` reports `supported: true` and `ModuleWorker` `false`: this image
-keeps artifacts and runs no Workers. Keep the assertion, session and key out of
-shared logs and shell history, and treat the container logs as credentials. Do
-not dump `docker inspect` or `docker compose config`: the container environment
-holds the cursor key.
-
-To keep an artifact, publish it over public HTTPS and create it by the URL and
-SHA-256 of its manifest; the Host fetches it itself. The manifest's shape and
-the URLs the Host fetches are in step 10's
-[Publish them over public HTTPS](self-host-operations.md#10-ship-a-new-version).
-A create needs a key with `resources:write`. In the same shell, with your own
-manifest URL:
-
-```sh
-MANIFEST=https://artifacts.example.com/hello/v1/manifest.json
-WKEY=$(curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $SESSION" \
+OPERATION=$(jq -n \
+    '{form: "https://edge.forms.takoform.com/forms/EdgeKVNamespace/1.0.0/",
+      name: "demo-kv", spec: {}}' |
+  curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $KEY" \
     -H 'content-type: application/json' \
-    --data '{"name":"writer","scopes":["resources:write"],"expiresInSeconds":86400}' \
-    "$B/v1/organizations/$ORG/api-keys" | jq -er .secret) &&
-curl -sS --fail -o "$HOME/manifest.json" "$MANIFEST" &&
-SHA=$(sha256sum < "$HOME/manifest.json" | cut -d' ' -f1) &&
-OPERATION=$(jq -n --arg org "$ORG" --arg url "$MANIFEST" --arg sha "$SHA" \
-    '{form: "https://edge.forms.takoform.com/forms/WorkerBundle/0.2.0/", space: $org,
-      name: "hello-bundle-v1", spec: {artifact: {$url, sha256: $sha}}}' |
-  curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $WKEY" \
-    -H 'content-type: application/json' -H 'idempotency-key: takoserver-docker-hello-bundle-v1' \
-    --data @- "$B/apis/forms.takoform.com/v2/resources" | jq -er .id) &&
-curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $WKEY" \
-  "$B/apis/forms.takoform.com/v2/operations/$OPERATION" | jq -c '{status, error}'
+    -H "idempotency-key: create-demo-kv-$(date +%s)" \
+    --data @- "$B/takoform/v1/resources" | jq -er .id)
+curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $KEY" \
+  "$B/takoform/v1/operations/$OPERATION" | jq -c '{status, effect, resourceUid, error}'
 ```
 
-The chain stops at the first step that fails, so a manifest that could not be
-fetched is never sent with the digest of nothing; a create that was sent and
-failed uses up its name. Ask for the Operation again until its `status` is
-`succeeded` or `failed`.
-Seeding held artifacts from local files
-([step 6](self-host-operations.md#6-seed-held-artifacts)) needs the Host
-stopped, and in this image the Host is the container's main process, so it is
-not covered for Docker yet.
+Poll `/takoform/v1/operations/$OPERATION` until `status` is `succeeded` or
+`failed`, then inspect the Resource at `/takoform/v1/resources/<resourceUid>`.
+To manage the same Host with OpenTofu (`tako0614/takoform` v5), export
+`TAKOFORM_TOKEN="$KEY"` and point `provider "takoform"` at your Host's
+`TAKOSERVER_PUBLIC_ORIGIN` (with `allow_insecure_loopback = true` if you used
+`http://127.0.0.1:8787`).
 
-This image serves no console page. The console is static files built from the
-checkout with Bun on this machine; see
-[the console](self-host-operations.md#the-console-optional), which also needs
-the API behind HTTPS on the same site. Its `TAKOSERVER_CONSOLE_ORIGIN` goes in
-the env file, and a changed env file takes effect with
-`docker compose up -d --no-build`; `docker compose restart` keeps the old
-environment.
+Keep the assertion, session, and API key out of shared logs and shell history,
+and treat the container logs as credentials. Do not dump `docker inspect` or
+`docker compose config`: the container environment holds the cursor key.
+
+To keep an artifact (`WorkerBundle/1.0.0/`, `StaticAssetBundle/1.0.0/`, or
+`SQLiteMigrationSet/1.0.0/`), publish the manifest and files over public HTTPS
+and create the Resource by the manifest URL and SHA-256; the Host fetches and
+verifies the bytes itself when `TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true`.
+Once a `SQLiteDatabase/1.0.0/` and a `SQLiteMigrationSet/1.0.0/` exist, you can
+apply the SQL migrations directly with `SQLiteMigrationApplication/1.0.0/`.
+
+## Legacy Host API v2 mode
+
+To run the container in Host API v2 mode instead of Takoform v1, set
+`TAKOSERVER_TAKOFORM_V2_CONFIG` and `TAKOSERVER_TAKOFORM_V2_CURSOR_KEY` (and
+omit `TAKOSERVER_TAKOFORM_V1_CONFIG`). You can also supply both v1 and v2
+configuration together on an HTTPS origin to serve both surfaces during a
+transition.
 
 ## Stop, update, and verify
 
@@ -271,7 +258,7 @@ To update, in the same checkout directory:
    If an earlier rollback added a `TAKOSERVER_DOCKER_IMAGE` line to `.env`,
    delete that line before `up`, or it starts the old image again; keep
    `COMPOSE_PROJECT_NAME`.
-3. Rerun the health, discovery and support checks above.
+3. Rerun the health, discovery, and Forms checks above.
 
 Going back means restoring the copy into a fresh volume and starting
 `takoserver-selfhost:before-<stamp>` with it (`compose.yaml` takes its image from
@@ -306,7 +293,7 @@ It builds a uniquely tagged image, starts Docker-run and Compose Hosts with
 fresh named volumes and random local credentials, checks non-root execution,
 mode 0700, loopback publication, health, discovery, rejection without a key,
 operator sign-in, organization/API-key creation, Form support and authenticated
-v2 reads, then restarts both Hosts and confirms identity/state persistence.
+reads, then restarts both Hosts and confirms identity/state persistence.
 It prints no credentials or container logs. The check stops its own containers
 and retains them, their volumes, and its image for inspection; it does not
 remove or touch existing resources. The canonical quality workflow runs this
@@ -314,5 +301,5 @@ check separately from the portable `bun run check` gate.
 
 ## Related
 
-The opt-in private Docker supply wiring and unpublished portable Container
-qualification are documented in [Container Docker candidate](container-docker-candidate.md).
+The opt-in private Docker container supply wiring is documented in
+[Container Docker candidate](container-docker-candidate.md).

@@ -553,6 +553,21 @@ const LAYERS: readonly Layer[] = [
     may: ["v2-contract"],
   },
   {
+    name: "v1-selfhost-composition",
+    match: /^src\/selfhost-takoform-v1-composition\.ts$/u,
+    may: [
+      "core",
+      "adapter",
+      "app",
+      "takoform-v1-primitives",
+      "takoform-v1-edge",
+      "takoform-v1-native",
+      "v2-form",
+      "v2-sqlite-migration-native",
+      "selfhost-public-https-artifact-transport",
+    ],
+  },
+  {
     // The native HTTPS dialer has no portable product dependency. Only its
     // self-host composition may pair it with the portable artifact Form.
     name: "selfhost-public-https-artifact-transport",
@@ -762,6 +777,7 @@ const LAYERS: readonly Layer[] = [
       "app",
       "entry",
       "takoform-v1-primitives",
+      "v1-selfhost-composition",
       "v2-config",
       "v2-selfhost-composition",
       "v2-selfhost-queue-composition",
@@ -1480,6 +1496,7 @@ const HOST_ONLY = [
   "src/selfhost-data-root.ts",
   "src/selfhost-public-https-artifact-fetch.ts",
   "src/selfhost-public-artifact-source-composition.ts",
+  "src/selfhost-takoform-v1-composition.ts",
   // The Bun API listener's bind address; a Worker binds nothing.
   "src/selfhost-listen-address.ts",
   "src/selfhost-socket-root.ts",

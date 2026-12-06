@@ -1,151 +1,184 @@
-# Takoserver（日本語ガイド）
+# Takoserver
 
 English: [README.md](README.md)
 
-Takoserverは、自分のLinuxマシンで動かせるオープンソースのクラウドです。[Takoform](https://takoform.com) の定義（Form）からWorkerとSQLiteデータベース・KV・オブジェクトストレージ・キューをデプロイし、独自ドメインのHTTPSホスト名で公開できます。
+Takoserver は、OpenTofu の定義から Web アプリ・データベース・ストレージ・バックグラウンド処理をそのまま動かせる、オープンソースの [Takoform](https://takoform.com) ネイティブ PaaS です。ベンダー独自の管理画面や設定ファイルに閉じ込められず、マネージドクラウドでも自分の Linux サーバーや Docker 環境でも、同じ OpenTofu 定義でアプリを運用できます。
 
-このリポジトリが提供するのは、自分のサーバーとドメインで動かすためのソフトウェア本体です。ホスティング済みのアカウントではなく、ホスト運用者自身が所有するマシンと実行基盤（Host-owned supply）でリソースを動かします。
+このリポジトリでは、AGPL-3.0 で公開しているサーバー本体とセルフホスト向けの動作環境を提供しています。標準の **Takoform v1（`takoform.com/v1`、[仕様](https://takoform.com/spec/v1/)）** と OpenTofu プロバイダー [`tako0614/takoform`](https://registry.terraform.io/providers/tako0614/takoform) v5 に対応しています。
 
-> **現在のクライアント対応状況**
->
-> Takoserverは [Takoform Host API v2](https://takoform.com/spec/host-api/v2/) のみを提供します。Host API v2 に対応するTakoformクライアント（OpenTofu providerを含む）はまだリリースされていないため、現在は `curl` または自分で配信するブラウザコンソールからデプロイします。
+## できること
 
-## Takoform・Takosumiとの関係
+- **OpenTofu でそのままデプロイできます。** 専用のデプロイ CLI を覚え直す必要はありません。標準の OpenTofu 定義（`tako0614/takoform` v5）や HTTP API から、計画・適用・更新・削除まで普段どおりの手順で完結します。
+- **必要なリソースをまとめて扱えます。** Worker、SQLite データベースとマイグレーション、KV ストア、オブジェクトストレージ、キュー、状態を持つ Actor、永続する Workflow、コンテナを統一された仕様（Form）で管理できます。
+- **自分のマシンでも手軽に起動できます。** Bun または Docker があれば、数分で手元のローカル環境に Takoform v1 ホストを立ち上げ、組織の作成・API キーの発行・ローカルストレージや成果物の管理を試せます。
+- **対応していない機能は偽装せず安全側に停止します。** 起動中のホストは、実際に動作する Form だけを `GET /takoform/v1/forms` で公開します。未設定の機能を見かけだけ成功させることはありません。
+- **単独で完結します。** 運用者自身のサーバーと容量で動作するため、利用者のクラウドアカウント資格情報（BYOC）を預かる必要はありません。[Takosumi](https://takosumi.com) なしでも単体で利用できます。
 
-- **Takoform（[takoform.com](https://takoform.com)）**: リソースの意味と操作手順を定める仕様です（[Host API v2 仕様](https://takoform.com/spec/host-api/v2/)）。Takoserverはその仕様を実装する独立したHostです。
-- **Takoserver（このリポジトリ）**: 運用者自身のマシンや容量を使ってFormを実行するHostです。利用者個人のクラウドアカウント資格情報（BYOC）を持ち込む仕組みではありません。
-- **Takosumi（[takosumi.com](https://takosumi.com)）**: アプリの導入や、利用者自身のクラウドアカウント連携（BYOC）を扱う別のOpenTofu管理基盤です。Takoserverは単独で動作し、Takosumiは不要です。
+## 始め方
 
-## デプロイできるもの
-
-Bunベースのセルフホストが対応できるTakoform v2のFormは次の16種類です。
-
-- **成果物（Artifacts）**: `WorkerBundle 0.2.0`、`StaticAssetBundle 0.2.0`、`SQLiteMigrationSet 0.4.0`
-  - Workerコード・静的ファイル・SQLマイグレーションをURLとSHA-256で固定して保持します。これ単体ではWorkerの実行や公開は行いません。
-- **WorkerとHTTPS公開**: `ModuleWorker 0.3.0`、`WorkerVersion 0.5.0`、`WorkerDeployment 0.4.0`、`WorkerCronTrigger 0.3.0`、`WorkerEndpoint 0.3.0`
-  - Workerの作成、変更不可の版の管理、最大8バージョン間のトラフィック配分、定期実行、HTTPSホスト名での公開を行います。
-- **データ（Data）**: `SQLiteDatabase 0.2.0`、`SQLiteMigrationApplication 0.4.0`、`EdgeKVNamespace 0.2.0`、`ObjectBucket 0.2.0`
-  - WorkerからBinding経由で利用するSQLite・KV・オブジェクトストレージと、SQLマイグレーションの適用です。
-- **キュー・Actor・Workflow**: `AtLeastOnceQueue 0.2.0`、`QueueConsumer 0.3.0`、`ActorNamespace 0.3.0`、`DurableWorkflow 0.3.0`
-  - 少なくとも一度届くキューとその受信、状態を持つActor、永続するWorkflowです。
-
-設定に応じて2つの構成から選ばれます。
-
-1. **成果物と管理APIの構成（Dockerで手軽に試せます）**: 必須の3設定とBunだけで起動し、Host API v2・サインイン・組織・APIキー・成果物Formを提供します。
-2. **Worker実行を含む完全構成（Linux x86-64ネイティブ）**: 上記に加えて固定版の `workerd`、GoでビルドするWorkflow execution guard、ワイルドカードTLS証明書とTCP 443を用意すると、Workerの実行・公開と全データBindingが有効になります。
-
-稼働中のHostがどのFormに対応しているかは、次のエンドポイントへ問い合わせて確認できます。
-
-```sh
-GET /apis/forms.takoform.com/v2/support?form=<URLエンコードしたForm URL>
-```
-
-## どちらから始めるか
+目的に合わせて 3 つの起動方法から選べます。
 
 | 目的 | 所要時間・前提 | 手順 |
 | --- | --- | --- |
-| **まずAPI・サインイン・組織・APIキー・成果物Formを試す** | 約5分 / Docker + Compose 2.30以降・`python3`・`curl`・`jq` | 下の[最短で試す（Docker）](#最短で試すdocker) または [Dockerセルフホスト手順（英語）](docs/self-host-docker.md) |
-| **自分のLinuxマシンでWorkerをHTTPS公開する** | Linux x86-64（Ubuntu 24.04などglibc 2.38以降）・Bun 1.4.3・Go・ドメインとワイルドカード証明書 | [導入・初回利用手順（英語）](docs/self-host-operations.md#first-install-and-first-use) の手順1〜9 |
-| **新しいコードの配信・SQLite/KV/バケット/キュー連携・削除** | Worker公開済み | 同じ手順書の [手順10](docs/self-host-operations.md#10-ship-a-new-version) 〜 [手順13](docs/self-host-operations.md#13-delete-resources) |
-| **公開範囲・セキュリティ設計を確認する** | 任意 | [セルフホストのセキュリティ（英語）](docs/self-host-security.md) |
-| **設定仕様・全Form制約を確認する** | 任意 | [Takoform v2 設定と仕様（英語）](docs/takoform-v2.md) |
+| **手元のマシンで Takoform v1 をすぐ試す（Bun）** | 約 2 分 / Bun 1.4.3・`curl`・`jq` | 下の[1. Bun でローカル起動する](#1-bun-でローカル起動する) |
+| **Docker / Compose で永続データつきで起動する** | 約 5 分 / Docker + Compose 2.30 以降・`python3`・`curl`・`jq` | 下の[2. Docker で起動する](#2-docker-で起動する) または [Docker セルフホスト手順（英語）](docs/self-host-docker.md) |
+| **自分の Linux x86-64 サーバーで Worker を HTTPS 公開する** | Linux x86-64（Ubuntu 24.04 など）・Bun 1.4.3・Go・ドメインとワイルドカード証明書 | 下の[3. Linux x86-64 で Worker を公開する](#3-linux-x86-64-で-worker-を公開する) および [導入手順（英語）](docs/self-host-operations.md#first-install-and-first-use) |
 
-Docker環境からネイティブWorker構成へのインプレース移行はありません。最初からWorkerを動かす場合は、ネイティブ手順で新しいデータディレクトリから始めてください。
+### 1. Bun でローカル起動する
 
-## 最短で試す（Docker）
-
-約5分で、ローカルの `127.0.0.1:8787` にTakoserver Hostを起動し、サインイン・組織作成・APIキー発行・Form対応確認まで試せます（このイメージはWorkerを実行しません）。
-
-### 1. ソースを取得してイメージをビルドする
+ローカルでの動作確認では、`http://127.0.0.1:8787` をそのまま公開オリジンに使えます。まずリポジトリを取得し、依存パッケージを入れて起動します。
 
 ```sh
-git clone https://github.com/tako0614/takoserver
+git clone https://github.com/takos-inc/takoserver
 cd takoserver
-COMMIT=$(git rev-parse origin/main)   # 確認したコミットを固定
-git checkout --detach "$COMMIT"
-docker build -t takoserver-selfhost:local .
+bun install --frozen-lockfile
+
+export TAKOSERVER_PUBLIC_ORIGIN="http://127.0.0.1:8787"
+export TAKOSERVER_TAKOFORM_V1_CONFIG='{"name":"Local Takoserver","publicForms":true,"login":true}'
+export TAKOSERVER_TAKOFORM_V1_CURSOR_KEY="$(bun -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"))')"
+export TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true
+
+bun --no-env-file src/entry-bun.ts
 ```
 
-### 2. 必須の3設定を作って起動する
-
-リポジトリ外の安全な場所に環境変数ファイルを作成します。
+別のターミナルから、ディスカバリー情報と有効な Edge Forms `1.0.0` の一覧を確認します。
 
 ```sh
+curl -sS http://127.0.0.1:8787/.well-known/takoform | jq .
+curl -sS http://127.0.0.1:8787/takoform/v1/forms | jq '[.items[].form]'
+```
+
+初回起動時に `.takoserver/operator-key.jwk` が自動作成されます。次のコマンドでサインインし、組織と書き込み用の API キーを発行します。
+
+```sh
+B="http://127.0.0.1:8787"
+ASSERTION=$(TAKOSERVER_OPERATOR_KEY=.takoserver/operator-key.jwk \
+  TAKOSERVER_PUBLIC_ORIGIN="$B" \
+  bun --no-env-file scripts/operator-key.ts sign-in google operator operator@localhost Operator)
+SESSION=$(jq -n --arg assertion "$ASSERTION" \
+  '{provider:"google",method:"operator-assertion",$assertion}' |
+  curl -sS --fail-with-body -H 'content-type: application/json' --data @- "$B/v1/sessions" | jq -r .sessionToken)
+ORG=$(curl -sS --fail-with-body -H "authorization: Bearer $SESSION" \
+  -H 'content-type: application/json' --data '{"name":"Local Org"}' \
+  "$B/v1/organizations" | jq -r .organization.id)
+export TAKOFORM_TOKEN=$(curl -sS --fail-with-body -H "authorization: Bearer $SESSION" \
+  -H 'content-type: application/json' \
+  --data '{"name":"local-v1","scopes":["resources:read","resources:write"],"expiresInSeconds":86400}' \
+  "$B/v1/organizations/$ORG/api-keys" | jq -r .secret)
+```
+
+発行した `TAKOFORM_TOKEN` を使って、OpenTofu（`tako0614/takoform` v5）で KV ストアや SQLite データベースを作成できます。
+
+```hcl
+terraform {
+  required_providers {
+    takoform = {
+      source  = "registry.terraform.io/tako0614/takoform"
+      version = "~> 5.0"
+    }
+  }
+}
+
+provider "takoform" {
+  endpoint                = "http://127.0.0.1:8787"
+  allow_insecure_loopback = true
+  # 認証トークンは環境変数 TAKOFORM_TOKEN から読み込みます。
+}
+
+resource "takoform_edge_kv_namespace" "cache" {
+  name = "app-cache"
+}
+
+resource "takoform_sqlite_database" "main" {
+  name = "app-db"
+}
+```
+
+OpenTofu を使わず `curl` で直接作成して完了を確認することもできます。
+
+```sh
+OP=$(curl -sS --fail-with-body -X POST "$B/takoform/v1/resources" \
+  -H "authorization: Bearer $TAKOFORM_TOKEN" \
+  -H 'content-type: application/json' \
+  -H "idempotency-key: create-app-cache-$(date +%s)" \
+  --data '{"form":"https://edge.forms.takoform.com/forms/EdgeKVNamespace/1.0.0/","name":"app-cache","spec":{}}' | jq -er .id)
+curl -sS --fail-with-body -H "authorization: Bearer $TAKOFORM_TOKEN" \
+  "$B/takoform/v1/operations/$OP" | jq .
+```
+
+ループバック以外のホスト名で公開する場合は、必ず Caddy などのリバースプロキシで HTTPS 終端し、`TAKOSERVER_PUBLIC_ORIGIN` に `https://` から始まるオリジンを指定してください。
+
+### 2. Docker で起動する
+
+`Dockerfile` では `TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true` を既定値にしているため、3 つの必須環境変数を設定するだけでローカルの 8 つの Takoform v1 Form がそのまま有効になります。
+
+```sh
+git clone https://github.com/takos-inc/takoserver
+cd takoserver
+docker build -t takoserver-selfhost:local .
+
 export TAKOSERVER_ENV_FILE="$HOME/.config/takoserver/docker.env"
 install -d -m 0700 "$(dirname "$TAKOSERVER_ENV_FILE")"
 python3 - "$TAKOSERVER_ENV_FILE" <<'PY'
 import json, os, secrets, sys
-config = {
-    "documentation": "https://docs.example.com/resources",
-    "authenticationDocumentation": "https://docs.example.com/access",
-    "sqliteMigrationSet": {"targetKey": "selfhost-artifacts", "heldArtifacts": []},
-    "workerBundle": {"targetKey": "selfhost-artifacts", "heldArtifacts": []},
-    "staticAssetBundle": {"targetKey": "selfhost-artifacts", "heldArtifacts": []},
-}
+config = {"name": "My Takoserver", "publicForms": True, "login": True}
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as out:
-    out.write("TAKOSERVER_PUBLIC_ORIGIN=https://api.example.com\n")
-    out.write("TAKOSERVER_TAKOFORM_V2_CONFIG=" + json.dumps(config, separators=(",", ":")) + "\n")
-    out.write("TAKOSERVER_TAKOFORM_V2_CURSOR_KEY=" + secrets.token_urlsafe(32) + "\n")
+    out.write("TAKOSERVER_PUBLIC_ORIGIN=http://127.0.0.1:8787\n")
+    out.write("TAKOSERVER_TAKOFORM_V1_CONFIG=" + json.dumps(config, separators=(",", ":")) + "\n")
+    out.write("TAKOSERVER_TAKOFORM_V1_CURSOR_KEY=" + secrets.token_urlsafe(32) + "\n")
 PY
 printf 'TAKOSERVER_ENV_FILE=%s\n' "$TAKOSERVER_ENV_FILE" > .env
 docker compose up -d --no-build
 ```
 
-### 3. 起動確認・サインイン・APIキー発行・Form対応確認
+起動したら `docker compose ps` が `healthy` になるのを待ち、`curl -sS http://127.0.0.1:8787/.well-known/takoform | jq .` で応答を確認します。本番向けの HTTPS プロキシ設定・更新・バックアップ・復元手順は [Docker セルフホスト手順（英語）](docs/self-host-docker.md) にまとめています。
 
-`docker compose ps` で `healthy` になったら、次のコマンドで動作確認と初回サインインを行います。Host API v2は `TAKOSERVER_PUBLIC_ORIGIN` と一致する `Host` ヘッダーが必要です。
+### 3. Linux x86-64 で Worker を公開する
 
-```sh
-B=http://127.0.0.1:8787
-H='Host: api.example.com'
+自分の Linux x86-64 サーバー上で固定バージョンの `workerd` を使い、Worker を独自ドメインの HTTPS で公開する場合は、[導入・初回利用手順（英語）](docs/self-host-operations.md#first-install-and-first-use) の手順 1〜9 に沿ってネイティブ構成でセットアップします（現在のセルフホスト向け `workerd` 実行構成は Host API v2 を使用します）。
 
-curl --fail --silent --show-error "$B/_takoserver/health/ready"
-curl --fail --silent --show-error -H "$H" "$B/.well-known/takoform/v2"
+必要な環境は次のとおりです。
 
-ASSERTION=$(docker compose exec -T \
-    -e TAKOSERVER_OPERATOR_KEY=/var/lib/takoserver/operator-key.jwk takoserver \
-    bun --no-env-file scripts/operator-key.ts sign-in google operator operator@localhost Operator)
-SESSION=$(jq -n --arg assertion "$ASSERTION" \
-    '{provider: "google", method: "operator-assertion", $assertion}' |
-  curl -sS --fail-with-body -H "$H" -H 'content-type: application/json' \
-    --data @- "$B/v1/sessions" | jq -r .sessionToken)
-ORG=$(curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $SESSION" \
-    -H 'content-type: application/json' --data '{"name":"My organization"}' \
-    "$B/v1/organizations" | jq -r .organization.id)
-KEY=$(curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $SESSION" \
-    -H 'content-type: application/json' \
-    --data '{"name":"look around","scopes":["resources:read"],"expiresInSeconds":86400}' \
-    "$B/v1/organizations/$ORG/api-keys" | jq -r .secret)
+- **OS とツール**: Linux x86-64（glibc 2.38 以降、Ubuntu 24.04 など）、Bun 1.4.3、Go ツールチェーン
+- **固定バイナリ**: [v2.0.0-rc.1 プレリリース](https://github.com/takos-inc/takoserver/releases/tag/v2.0.0-rc.1) の固定バージョン `workerd` と、ソースからビルドする `workflow-execution-guard`
+- **DNS と証明書**: Worker 用のワイルドカード DNS 名と証明書（例: `*.apps.example.com`、TCP 443）、および管理 API 用の HTTPS フロントエンド（Caddy など）
 
-for form in WorkerBundle/0.2.0 ModuleWorker/0.3.0; do
-  curl -sS --fail-with-body -G -H "$H" -H "authorization: Bearer $KEY" \
-    --data-urlencode "form=https://edge.forms.takoform.com/forms/$form/" \
-    "$B/apis/forms.takoform.com/v2/support" | jq -c '{form, supported}'
-done
-```
+Docker 環境からネイティブ Worker 構成への移行には対応していません。最初から Worker をセルフホストする場合は、ネイティブ手順で新しいデータディレクトリを作成してください。
 
-`WorkerBundle/0.2.0` が `supported: true`、`ModuleWorker/0.3.0` が `supported: false` と返れば成功です。この先の成果物作成・HTTPSリバースプロキシ・更新・復元手順は [Dockerセルフホスト手順（英語）](docs/self-host-docker.md) に続きます。
+## 仕組みと構成
 
-## Linux x86-64でWorkerをHTTPS公開する流れ
+### 実行環境ごとの対応 Form 一覧
 
-Workerを実行・公開するには、以下の要素を用意して [導入・初回利用手順（英語）](docs/self-host-operations.md#first-install-and-first-use) に沿って進めます。
+Takoform の Form は、リソースの意味と仕様をバージョン付き URL で定める共通契約です。Takoserver は設定された実行環境に応じて、実際に動作する Form だけを公開します。
 
-- **OS・ランタイム**: Linux x86-64（glibc 2.38以降、Ubuntu 24.04など）、Bun 1.4.3、Goツールチェーン
-- **固定バイナリ**: [v2.0.0-rc.1 プレリリース](https://github.com/tako0614/takoserver/releases/tag/v2.0.0-rc.1) に添付された固定版 `workerd`（`SHA256SUMS` で検証）と、チェックアウトからビルドする `workflow-execution-guard`
-- **HTTPSとDNS**: Worker用のワイルドカードDNS名と証明書（例: `*.apps.example.com`、TCP 443をHostが直接待機）および管理API用のCaddyなどのHTTPSフロントエンド（別ポート、例: `api.example.com:8443`）
+| 構成 | 有効な Edge Forms `1.0.0`（Takoform v1） | 説明 |
+| --- | --- | --- |
+| **Bun / Docker 最小構成**（成果物取得オフ） | `EdgeKVNamespace`、`ObjectBucket`、`SQLiteDatabase`、`AtLeastOnceQueue`（4 種類） | ローカルの SQLite とファイルシステム（`<dataRoot>/takoform-v1/`）に永続保存します。 |
+| **Bun / Docker 標準構成**（`TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true` または `TAKOSERVER_V1_HELD_ARTIFACTS` を設定） | 上記に加えて `WorkerBundle`、`StaticAssetBundle`、`SQLiteMigrationSet`、`SQLiteMigrationApplication`（計 8 種類） | SHA-256 を検証した成果物保管と、ローカル `SQLiteDatabase` への SQL マイグレーション適用が動作します。 |
+| **Bun + Docker コンテナ構成**（`TAKOSERVER_SELFHOST_CONTAINER_DOCKER_SOCKET` と `TAKOSERVER_SELFHOST_CONTAINER_NETWORK` を設定） | 上記に加えて `Container`（最大 9 種類） | ダイジェスト固定のコンテナイメージを内部ネットワークで起動します（外部インターネット接続と機密環境変数は未対応として拒否されます）。 |
+| **Takoserver クラウド（`takoserver.com`）** | Worker 実行・HTTPS 公開・定期実行・Actor・Workflow を含む Edge Forms `1.0.0` 一式 | Cloudflare Workers for Platforms 上で運用されるマネージド環境で提供されます。 |
 
-手順の全体像:
+セルフホストの Bun / Docker 向け Takoform v1 では、現時点でデータ・キュー・成果物・SQLite マイグレーション・オプションの Docker コンテナが有効です。セルフホストの Linux x86-64 マシン上で `workerd` による Worker 実行を行う場合は、既存の Host API v2 Worker 構成（16 種類の Form に対応、[詳細（英語）](docs/takoform-v2.md)）を利用できます。
 
-1. **Hostの構築（手順1〜5）**: [前提条件](docs/self-host-operations.md#1-prerequisites) → [データディレクトリ](docs/self-host-operations.md#2-data-root) → [設定とsystemd](docs/self-host-operations.md#3-configuration) → [HTTPSとTCP 443](docs/self-host-operations.md#4-https-and-tcp-443) → [初回起動とサインイン](docs/self-host-operations.md#5-first-boot-and-operator-sign-in)（任意で [コンソール](docs/self-host-operations.md#the-console-optional) をビルドして配信）
-2. **最初のWorker公開（手順6〜9）**: [成果物の配置](docs/self-host-operations.md#6-seed-held-artifacts) → [Form対応確認](docs/self-host-operations.md#7-check-form-support) → [5つのリソース作成](docs/self-host-operations.md#8-create-and-serve-a-worker)（`ModuleWorker` → `WorkerBundle` → `WorkerVersion` → `WorkerDeployment` → `WorkerEndpoint`）→ [疎通確認](docs/self-host-operations.md#9-verify)
-3. **更新・データ連携・削除（手順10〜13）**: [新しい版の配信と切り戻し](docs/self-host-operations.md#10-ship-a-new-version) · [SQLite連携](docs/self-host-operations.md#11-bind-a-sqlite-database) · [KV・バケット・キュー連携](docs/self-host-operations.md#12-bind-kv-a-bucket-and-a-queue) · [参照順の削除](docs/self-host-operations.md#13-delete-resources)
-4. **継続運用**: [監視](docs/self-host-operations.md#monitoring)（`GET /_takoserver/health/ready`）· [コールドスナップショット](docs/self-host-operations.md#cold-snapshot) · [更新とコードロールバック](docs/self-host-operations.md#update-and-code-rollback)
+### Takoform・Takosumi との関係
 
-## 開発・検証とライセンス
+- **Takoform（[takoform.com](https://takoform.com)）**: リソースの仕様と操作手順（[Takoform v1 仕様](https://takoform.com/spec/v1/)）を定めるオープン標準です。Takoserver はその仕様を実装するホストです。
+- **Takoserver（このリポジトリ）**: 運用者自身のマシンや容量を使って Form を動かすソフトウェア本体です。利用者のクラウド資格情報を預かりません。
+- **Takosumi（[takosumi.com](https://takosumi.com)）**: アプリの導入や利用者自身のクラウド連携を扱う別の OpenTofu 管理基盤です。Takoserver は単体で動作し、Takosumi を前提としません。
 
-- 開発者向けの完全検証ゲート: `bun run check`（読み取り専用）
+### リソースの作成と所有の仕組み
+
+- すべてのリソースは**組織**に属し、組織の API キー（`resources:read` / `resources:write`）またはオーナーのセッションで操作します。API キーをローテーションしてもリソースは維持されます。
+- 作成・更新・削除は `Idempotency-Key` を付けて受け付けられ（何度実行しても結果が同じになります）、バックグラウンドの Operation として処理されます。完了状態は `GET /takoform/v1/operations/{id}` で確認します。
+- 他のリソースから参照されているリソースは削除できません。削除するときは依存している側から順番に削除します。
+
+## 開発者向け
+
+- 読み取り専用の完全検証ゲート: `bun run check`
+- Takoform v1 セルフホスト E2E テスト: `bun test tests/selfhost-takoform-v1.test.ts`
+- Docker セルフホスト結合テスト: `bun run test:selfhost-docker`
 - フォーマット修正: `bun run fmt`
-- 英語版の全リファレンス: [README.md](README.md)
-- セキュリティ報告: [SECURITY.md](SECURITY.md)
+- 英語版の全リファレンス・設定詳細: [README.md](README.md)
+- セキュリティ設計・脆弱性報告: [Self-host security（英語）](docs/self-host-security.md) / [SECURITY.md](SECURITY.md)
 - ライセンス: [GNU Affero General Public License v3.0](LICENSE)

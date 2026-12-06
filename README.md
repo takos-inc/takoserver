@@ -2,244 +2,312 @@
 
 日本語: [README.ja.md](README.ja.md)
 
-Takoserver is an open-source cloud you run on your own Linux machine. You deploy
-Workers, with their SQLite databases, KV namespaces, object buckets and queues,
-from [Takoform](https://takoform.com) definitions, and it serves each Worker at
-an HTTPS hostname on your domain. It is for people who run their own server and
-domain: this repository gives you the software, not a hosted account.
+Takoserver is the open-source [Takoform](https://takoform.com)-native PaaS.
+Declare Workers, SQLite databases, KV namespaces, object buckets, queues,
+Actors, Workflows, and containers in standard OpenTofu definitions with the
+[`tako0614/takoform` v5](https://registry.terraform.io/providers/tako0614/takoform)
+provider, and run them on Takoserver Cloud or self-hosted on your own Linux
+machine or Docker host.
 
-No released Takoform client speaks the Host API v2 this Host uses yet (the
-OpenTofu provider, `terraform-provider-takoform` 4.1.0, is v1-only), so today you
-deploy with curl, or in a browser console you serve yourself. An organization
-owns its Resources, and its API keys, each with read or write permission,
-manage them.
+This repository contains the AGPL-3.0 Host and its self-host runtime. It speaks
+**Takoform v1 (`takoform.com/v1`, [spec](https://takoform.com/spec/v1/))**
+natively on both the Cloudflare Worker entry and the Bun / Docker self-host
+entry, while retaining Host API v2 (`forms.takoform.com/v2`) compatibility for
+existing native Linux x86-64 `workerd` deployments.
 
-## What you need
+## Quick start (Takoform v1)
 
-To serve Workers:
+### Option 1: Run locally with Bun (~2 minutes)
+
+You need Bun (`1.4.3`, matching `.bun-version`), `curl`, and `jq`. Clone the
+repository, install dependencies, and start a local Takoform v1 Host on
+loopback HTTP:
+
+```sh
+git clone https://github.com/takos-inc/takoserver
+cd takoserver
+bun install --frozen-lockfile
+
+export TAKOSERVER_PUBLIC_ORIGIN="http://127.0.0.1:8787"
+export TAKOSERVER_TAKOFORM_V1_CONFIG='{"name":"Local Takoserver","publicForms":true,"login":true}'
+export TAKOSERVER_TAKOFORM_V1_CURSOR_KEY="$(bun -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"))')"
+export TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true
+
+bun --no-env-file src/entry-bun.ts
+```
+
+In a second terminal, verify discovery and the exact Edge Forms `1.0.0` this
+Host serves:
+
+```sh
+curl -sS http://127.0.0.1:8787/.well-known/takoform | jq .
+curl -sS http://127.0.0.1:8787/takoform/v1/forms | jq '[.items[].form]'
+```
+
+The first boot generates `.takoserver/operator-key.jwk` and prints a single-use
+operator sign-in assertion. Exchange it for a session, create an organization,
+and mint an API key (`resources:read`, `resources:write`):
+
+```sh
+B="http://127.0.0.1:8787"
+ASSERTION=$(TAKOSERVER_OPERATOR_KEY=.takoserver/operator-key.jwk \
+  TAKOSERVER_PUBLIC_ORIGIN="$B" \
+  bun --no-env-file scripts/operator-key.ts sign-in google operator operator@localhost Operator)
+SESSION=$(jq -n --arg assertion "$ASSERTION" \
+  '{provider:"google",method:"operator-assertion",$assertion}' |
+  curl -sS --fail-with-body -H 'content-type: application/json' --data @- "$B/v1/sessions" | jq -r .sessionToken)
+ORG=$(curl -sS --fail-with-body -H "authorization: Bearer $SESSION" \
+  -H 'content-type: application/json' --data '{"name":"Local Org"}' \
+  "$B/v1/organizations" | jq -r .organization.id)
+export TAKOFORM_TOKEN=$(curl -sS --fail-with-body -H "authorization: Bearer $SESSION" \
+  -H 'content-type: application/json' \
+  --data '{"name":"local-v1","scopes":["resources:read","resources:write"],"expiresInSeconds":86400}' \
+  "$B/v1/organizations/$ORG/api-keys" | jq -r .secret)
+```
+
+Now manage Resources with OpenTofu (`tako0614/takoform` v5) or `curl`:
+
+```hcl
+terraform {
+  required_providers {
+    takoform = {
+      source  = "registry.terraform.io/tako0614/takoform"
+      version = "~> 5.0"
+    }
+  }
+}
+
+provider "takoform" {
+  endpoint                = "http://127.0.0.1:8787"
+  allow_insecure_loopback = true
+  # Reads bearer credentials from TAKOFORM_TOKEN.
+}
+
+resource "takoform_edge_kv_namespace" "cache" {
+  name = "app-cache"
+}
+
+resource "takoform_sqlite_database" "main" {
+  name = "app-db"
+}
+```
+
+Or create the same `EdgeKVNamespace` directly over HTTP:
+
+```sh
+OP=$(curl -sS --fail-with-body -X POST "$B/takoform/v1/resources" \
+  -H "authorization: Bearer $TAKOFORM_TOKEN" \
+  -H 'content-type: application/json' \
+  -H "idempotency-key: create-app-cache-$(date +%s)" \
+  --data '{"form":"https://edge.forms.takoform.com/forms/EdgeKVNamespace/1.0.0/","name":"app-cache","spec":{}}' | jq -er .id)
+curl -sS --fail-with-body -H "authorization: Bearer $TAKOFORM_TOKEN" \
+  "$B/takoform/v1/operations/$OP" | jq .
+```
+
+Loopback HTTP (`http://127.0.0.1:<port>` / `http://localhost:<port>`) is allowed
+for local Takoform v1 evaluation; any non-loopback deployment must use a
+canonical `https://` `TAKOSERVER_PUBLIC_ORIGIN` behind TLS termination.
+
+### Option 2: Run with Docker and Compose (~5 minutes)
+
+Follow [Docker and Compose self-host](docs/self-host-docker.md) to build the
+image and run a persistent Takoform v1 Host on `127.0.0.1:8787`. The `Dockerfile`
+defaults `TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true`, so setting
+`TAKOSERVER_PUBLIC_ORIGIN`, `TAKOSERVER_TAKOFORM_V1_CONFIG`, and
+`TAKOSERVER_TAKOFORM_V1_CURSOR_KEY` enables all 8 local Takoform v1 Edge Forms
+`1.0.0` out of the box.
+
+### Option 3: Native Linux x86-64 with self-hosted Workers (`workerd`)
+
+To serve self-hosted Workers behind HTTPS on your own Linux x86-64 server
+(currently via the Host API v2 Worker profile), follow
+[First install and first use](docs/self-host-operations.md#first-install-and-first-use).
+You need:
 
 - a Linux x86-64 machine with glibc 2.38 or newer, such as Ubuntu 24.04;
 - git, curl, jq, Bun 1.4.3, and the Go toolchain to build the Workflow
   execution guard;
-- the pinned `workerd`, attached to the
-  [2.0.0-rc.1 pre-release](https://github.com/tako0614/takoserver/releases/tag/v2.0.0-rc.1);
-  1.0.0, the release marked Latest, does not have it;
-- a domain with a wildcard DNS name for the Workers, such as
-  `*.apps.example.com`, pointing at the machine, a wildcard certificate for it,
-  issued through a DNS challenge that needs your DNS provider's API, and TCP
-  443;
-- an HTTPS front end such as Caddy for the API, on its own name and another
-  port, such as `api.example.com:8443`, and TCP 80 for its certificate.
-
-For a quick local look without Workers (~5 minutes), Docker with Compose 2.30+ is enough.
-
-## Get started
-
-Choose one of two starting paths depending on what you want to try first:
-
-- **Try the API in ~5 minutes (Docker, no Workers):** Start with
-  [Docker and Compose self-host](docs/self-host-docker.md). It brings up the
-  Host API v2, operator sign-in, organizations, API keys, and artifact Forms on
-  `127.0.0.1:8787`.
-- **Deploy and serve your first Worker over HTTPS (Linux x86-64):** Start with
-  [First install and first use](docs/self-host-operations.md#first-install-and-first-use),
-  steps 1 to 9. A Docker installation does not later convert into a native
-  Worker Host; start natively when you want to serve Workers.
+- the pinned closed-graph `workerd` binary (`workerd/README.md`, also attached
+  to the [v2.0.0-rc.1 pre-release](https://github.com/takos-inc/takoserver/releases/tag/v2.0.0-rc.1));
+- a domain with a wildcard DNS name for Workers (such as `*.apps.example.com`),
+  a wildcard TLS certificate, and TCP 443, plus an HTTPS front end such as Caddy
+  for the control API.
 
 | To | Follow |
 | --- | --- |
-| Look around: the Host API, operator sign-in, organizations and API keys, without Workers | [Docker and Compose self-host](docs/self-host-docker.md) |
-| Serve a Worker over HTTPS: install, sign in, and create the five Resources of one Worker, with curl or in the console | [First install and first use](docs/self-host-operations.md#first-install-and-first-use), steps 1 to 9 |
-| Ship new code, add SQLite, KV, a bucket or a queue, and delete Resources | Steps [10](docs/self-host-operations.md#10-ship-a-new-version) to [13](docs/self-host-operations.md#13-delete-resources) of the same guide |
+| Run Takoform v1 locally with Bun in ~2 minutes | [Option 1 above](#option-1-run-locally-with-bun-2-minutes) |
+| Run Takoform v1 in Docker / Compose (~5 minutes) | [Docker and Compose self-host](docs/self-host-docker.md) |
+| Serve self-hosted Workers over HTTPS on Linux x86-64 (Host API v2 profile) | [First install and first use](docs/self-host-operations.md#first-install-and-first-use), steps 1 to 9 |
+| Ship new Worker code, bind SQLite, KV, buckets or queues, and delete Resources | Steps [10](docs/self-host-operations.md#10-ship-a-new-version) to [13](docs/self-host-operations.md#13-delete-resources) of the same guide |
 | Decide what to expose and how to harden the machine | [Self-host security](docs/self-host-security.md) |
 | Monitor, back up, update or roll back | [Monitoring](docs/self-host-operations.md#monitoring), [Cold snapshot](docs/self-host-operations.md#cold-snapshot), [Update and code rollback](docs/self-host-operations.md#update-and-code-rollback) |
-| Look up a v2 setting, the Forms a Bun Host supports, or how organizations own Resources | [Takoform v2 architecture and operator setup](docs/takoform-v2.md) |
+| Look up legacy Host API v2 settings and Form gates | [Takoform v2 architecture and operator setup](docs/takoform-v2.md) |
 | Change the code | [Working on it](#working-on-it): `bun run check` is the gate |
 
 ## What you can deploy
 
-A Takoform Form defines one kind of resource, such as a Worker or a SQLite
-database, at a versioned URL. These are the Forms a Bun Host can serve:
+A Takoform Form defines one portable resource type at a versioned URL. A running
+Takoserver Host advertises **only** the Forms backed by its actual configured
+runtime — never fake or simulated capabilities. Always query a running Host's
+live catalog (`GET /takoform/v1/forms`) before assuming a Form is enabled.
 
-- **Artifacts:** `WorkerBundle 0.2.0`, `StaticAssetBundle 0.2.0` and
-  `SQLiteMigrationSet 0.4.0`. Worker code, static files and SQL migrations,
-  pinned by URL and SHA-256 and kept by the Host. By themselves they do not run
-  a Worker, serve assets, apply SQL or create an endpoint.
+### Takoform v1 (`takoform.com/v1`) — Edge Forms `1.0.0`
+
+| Profile | Live Edge Forms `1.0.0` | Notes |
+| --- | --- | --- |
+| **Bun / Docker minimal** (durable `TAKOSERVER_DATA_ROOT`, no artifact fetch) | `EdgeKVNamespace`, `ObjectBucket`, `SQLiteDatabase`, `AtLeastOnceQueue` (4 Forms) | Backed by local SQLite and filesystem stores under `<dataRoot>/takoform-v1/`. |
+| **Bun / Docker standard** (`TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true` or `TAKOSERVER_V1_HELD_ARTIFACTS`) | Adds `WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`, `SQLiteMigrationApplication` (8 Forms) | Verified exact-SHA-256 artifact custody and real DDL execution against local `SQLiteDatabase` files. |
+| **Bun + Docker container runtime** (`TAKOSERVER_SELFHOST_CONTAINER_DOCKER_SOCKET` + `TAKOSERVER_SELFHOST_CONTAINER_NETWORK`) | Adds `Container` (up to 9 Forms) | Digest-pinned images on an operator-managed internal Docker bridge network (`outboundInternet=true` and sensitive container vars are refused cleanly with `effect: "none"`). |
+| **Managed cloud (`takoserver.com`)** | All Edge Forms `1.0.0` for Workers, data, and async execution (`ModuleWorker`, `WorkerVersion`, `WorkerDeployment`, `WorkerEndpoint`, `WorkerCronTrigger`, `WorkerCustomDomain`, `QueueConsumer`, `ActorNamespace`, `DurableWorkflow`, plus artifacts & storage) | Backed by Cloudflare Workers for Platforms in the separately operated managed deployment. |
+
+> **Self-hosted Workers note:** On the Bun / Docker self-host entry, Takoform v1
+> currently wires local data, queue, artifact, SQLite migration, and optional
+> Docker `Container` Forms. Worker execution (`ModuleWorker`, `WorkerVersion`,
+> `WorkerDeployment`, `WorkerEndpoint`, `WorkerCronTrigger`, `QueueConsumer`,
+> `ActorNamespace`, `DurableWorkflow`) on self-hosted Linux x86-64 `workerd` is
+> currently served via the Host API v2 Worker profile below while self-host v1
+> Worker runtime composition is completed.
+
+### Host API v2 (`forms.takoform.com/v2`) — Native Linux x86-64 Worker profile
+
+When configured with `TAKOSERVER_TAKOFORM_V2_CONFIG` and the full Linux x86-64
+native Worker profile (`workerd` + Workflow execution guard + private planes +
+TCP 443 TLS), the Bun Host serves up to 16 v2 Forms:
+
+- **Artifacts:** `WorkerBundle 0.2.0`, `StaticAssetBundle 0.2.0`,
+  `SQLiteMigrationSet 0.4.0`.
 - **Workers and HTTPS:** `ModuleWorker 0.3.0`, `WorkerVersion 0.5.0`,
-  `WorkerDeployment 0.4.0`, `WorkerCronTrigger 0.3.0` and `WorkerEndpoint 0.3.0`.
-  A Worker, its versions, how its traffic is split across up to eight of them,
-  a schedule, and an HTTPS hostname.
+  `WorkerDeployment 0.4.0`, `WorkerCronTrigger 0.3.0`, `WorkerEndpoint 0.3.0`.
 - **Data:** `SQLiteDatabase 0.2.0`, `SQLiteMigrationApplication 0.4.0`,
-  `EdgeKVNamespace 0.2.0` and `ObjectBucket 0.2.0`. SQLite databases, KV
-  namespaces and object buckets, which a Worker reaches through Bindings, and
-  the application of a migration set to a database.
+  `EdgeKVNamespace 0.2.0`, `ObjectBucket 0.2.0`.
 - **Queues, actors and workflows:** `AtLeastOnceQueue 0.2.0`,
-  `QueueConsumer 0.3.0`, `ActorNamespace 0.3.0` and `DurableWorkflow 0.3.0`.
-  At-least-once queues and the consumers that deliver their messages to a
-  Worker, actors that keep state, and durable workflows. A Worker reaches the
-  queues, actors and workflows through Bindings.
+  `QueueConsumer 0.3.0`, `ActorNamespace 0.3.0`, `DurableWorkflow 0.3.0`.
 
-A Host serves exactly the Forms its configuration composes:
-
-- An artifact Form needs only Bun and its block in
-  `TAKOSERVER_TAKOFORM_V2_CONFIG`. It validates and keeps bytes the operator
-  has seeded or that are reachable over public HTTPS.
-- Everything else needs the complete local Worker profile: on Linux x86-64, the
-  pinned `workerd`, the Workflow execution guard and the settings listed for
-  that profile under [Settings](#settings). A partial Worker profile advertises
-  none of these Forms.
-- Within that profile, `SQLiteMigrationApplication 0.4.0` also needs a
-  `sqliteMigrationSet` block, and `WorkerEndpoint 0.3.0` needs the listener on
-  TCP 443; without one of them, only that Form is absent.
-- `SQLiteMigrationSet` and `SQLiteMigrationApplication` 0.2.0 and 0.3.0 are
-  retained, not offered: Resources a Host already accepted under them stay
-  readable, recoverable and deletable, but the support endpoint reports them
-  unsupported and a new create or update is refused with `unsupported_form`.
-
-Before relying on a Form, ask a running Host with an API key, passing the
-URL-encoded Form URL, for example
-`https://edge.forms.takoform.com/forms/ModuleWorker/0.3.0/`:
-`GET /apis/forms.takoform.com/v2/support?form=<Form URL>`.
-
-[Takoform v2 architecture and operator setup](docs/takoform-v2.md) has the
-exact gates, Form map and limits.
+Query v2 support with an API key at
+`GET /apis/forms.takoform.com/v2/support?form=<URL-encoded Form URL>`. See
+[Takoform v2 architecture and operator setup](docs/takoform-v2.md) for the exact
+gates, Form map, and limits.
 
 ## How it works
 
 A Takoform Form is identified by a versioned HTTPS URL, such as
-`https://edge.forms.takoform.com/forms/SQLiteDatabase/0.2.0/`, that fixes what
-a Resource's spec, observed state and output mean without naming a provider.
+`https://edge.forms.takoform.com/forms/SQLiteDatabase/1.0.0/`, that fixes what
+a Resource's spec, observed state, and output mean without naming a provider.
 Takoserver is a Host: it implements the Forms its configuration composes and
 serves them from this machine.
 
-- **Declare** a Resource with its exact Form URL, a name, the Space and a spec.
-  Host API v2 accepts each create, update or delete as an Operation and applies
-  it in the background; poll `/apis/forms.takoform.com/v2/operations/{id}` until
-  it is `succeeded` or `failed`. Every create, update and delete carries an
-  `Idempotency-Key` of 16 to 128 characters, and an update or delete also names
-  the generation it read in `takoform-expected-generation`. A Form this Host
-  does not compose is refused, never approximated, so check it first as in
-  [What you can deploy](#what-you-can-deploy). Steps
-  [8](docs/self-host-operations.md#8-create-and-serve-a-worker),
-  [10](docs/self-host-operations.md#10-ship-a-new-version) and
-  [13](docs/self-host-operations.md#13-delete-resources) of the install
-  path show the exact create, update and delete requests.
-- **Own** Resources through an organization. Its ID is the v2 Space, and its API
-  keys and its owner's session act as one principal, so replacing a key does
-  not strand a Resource. A `resources:read` key reads; a `resources:write` key
-  reads and changes. A key cannot choose another organization; a signed-in
-  owner names one with the `takoform-organization` header on every request.
-- **Ship code** as a WorkerBundle, which names an exact HTTPS URL and SHA-256
-  rather than accepting an upload (see [Held artifacts](#held-artifacts-and-workers)).
-  A ModuleWorker is the Worker's identity, with an empty spec. A WorkerVersion
-  names its ModuleWorker, at most one WorkerBundle (a static-site Version names
-  only a StaticAssetBundle), its handlers, vars and Bindings, and cannot be
-  changed afterwards.
-- **Bind** Resources into a Worker by UID. A WorkerVersion lists them in
-  `sqliteBindings`, `kvBindings`, `bucketBindings`, `queueProducerBindings`,
-  `serviceBindings`, `actorBindings` and `workflowBindings`, each entry
-  `{name, resource: {resourceUid}}`, and the Worker reaches each one by its name,
-  such as `env.DB`. The Host serves the SQLite, KV, bucket and queue Bindings
-  from private loopback services, not from its public listener. A Resource that
-  another still names cannot be deleted, so delete in reference order.
-- **Serve** a Worker with a WorkerDeployment, which splits its traffic across up
-  to eight WorkerVersions by weights that add up to 10000, and a WorkerEndpoint,
-  which publishes the Worker at an HTTPS hostname on the Host's TCP 443
-  listener. Neither a bundle nor a WorkerVersion can be changed, so to
-  ship new code, create a new WorkerBundle and WorkerVersion, then update the
-  Deployment's versions.
+- **Discover** a Takoform v1 Host at `GET /.well-known/takoform` and inspect its
+  live capabilities at `GET /takoform/v1/forms` (public when `publicForms: true`).
+- **Declare** a Resource with its exact Form URL, a name, and a spec (directly
+  with OpenTofu `tako0614/takoform` v5 or via `POST /takoform/v1/resources`).
+  Each create, update, or delete returns an Operation (`202 Accepted`) that runs
+  in the background; poll `GET /takoform/v1/operations/{id}` until `status` is
+  `succeeded` or `failed`. Every mutation carries an `Idempotency-Key`, and
+  updates or deletes carry `Expected-Generation`. Unsupported Forms are refused,
+  never approximated.
+- **Own** Resources through an organization. Its API keys (`resources:read`,
+  `resources:write`) and its owner's session act under the same principal
+  (`org:<id>`), so rotating a key does not strand a Resource.
+- **Ship code & SQL migrations** as exact content-addressed artifacts
+  (`WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`), pinned by URL and
+  SHA-256 and verified before custody is confirmed.
+- **Bind** Resources by UID: `SQLiteMigrationApplication` applies a verified
+  `SQLiteMigrationSet` to a `SQLiteDatabase` and records applied entries in the
+  database's migration ledger; in Worker profiles, `WorkerVersion` binds
+  databases, KV namespaces, buckets, queues, services, Actors, and Workflows by
+  UID. Referenced Resources cannot be deleted until dependents are removed first.
 
 ## Scope
 
-- **This repository is the Host and its self-host plugin**: everything needed
-  to build and run a Takoserver on your own machine.
+- **This repository is the Host and its self-host runtime**: everything needed
+  to build and run a Takoserver on your own machine or in Docker.
 - **Host-owned supply only (no tenant BYOC).** Takoserver runs Resources on
   machines and capacity owned by the Host operator. Organizations manage
-  Resources through API keys or the console; Takoserver never onboards customer
-  vendor cloud credentials.
+  Resources through OpenTofu, HTTP API keys, or the built-in `/account` pages;
+  Takoserver never onboards customer vendor cloud credentials.
 - **Standalone with Takoform, independent of Takosumi.**
   [Takoform](https://takoform.com) defines the portable Forms and
-  [Host API v2](https://takoform.com/spec/host-api/v2/) contract that
-  Takoserver implements. [Takosumi](https://takosumi.com) is a separate,
-  optional OpenTofu control plane for installing apps and managing your own
-  cloud accounts (BYOC); Takoserver works standalone without Takosumi.
-- **It serves Takoform Host API v2 only.** Host-side code implements each Form
-  it composes; the Host does not install Form packages, check their
-  signatures, or translate requests into Takoform Host API v1. Its own `/v1`
-  account, wallet and AI APIs are separate product APIs.
+  [Takoform v1](https://takoform.com/spec/v1/) API contract that Takoserver
+  implements. [Takosumi](https://takosumi.com) is a separate, optional OpenTofu
+  control plane for installing apps and managing your own cloud accounts (BYOC);
+  Takoserver works standalone without Takosumi.
+- **Takoform v1 primary, Host API v2 retained.** Both the Cloudflare Worker
+  entry and the Bun self-host entry natively implement `takoform.com/v1` and
+  Edge Forms `1.0.0`. Host API v2 (`forms.takoform.com/v2`) remains available on
+  the Bun entry for existing native Linux x86-64 `workerd` deployments, and both
+  can run side-by-side on an HTTPS origin during transitions. Takoserver's own
+  `/v1` account, wallet, and AI APIs are separate Host-specific product APIs.
 - **takoserver.com's managed backend is not here.** Its non-public Workers for
   Platforms backend is supplied separately by its operator and is not needed to
-  build or run a self-host. Where the control plane runs is a separate
-  deployment choice.
+  build or run a self-host.
 
 ## Self-hosting
 
-[Docker and Compose self-host](docs/self-host-docker.md) packages the
-artifact/control API profile with persistent local state and a loopback-only
-host port. Build it from a reviewed checkout; the complete Worker runtime
-requires the additional native setup below.
+[Docker and Compose self-host](docs/self-host-docker.md) packages the Takoform
+v1 local storage, queue, artifact, and SQLite migration profile with persistent
+local state and a loopback-only host port. Build it from a reviewed checkout.
 
 [Self-host operations](docs/self-host-operations.md#first-install-and-first-use)
-is the install path, step by step, from a reviewed checkout to a Worker served
-over HTTPS. This section summarises it and lists the settings.
+covers native Linux x86-64 installation, TLS/Caddy reverse proxying, backups,
+monitoring, and the complete local `workerd` Worker profile (Host API v2).
 
-The Bun entry (`src/entry-bun.ts`) runs one of two profiles, selected by
-configuration:
-
-- **Artifact profile.** The v2 Host API, operator sign-in, organizations, API
-  keys, and the artifact Forms `WorkerBundle` and `StaticAssetBundle`, plus
-  `SQLiteMigrationSet` once a migration set is seeded, which validate and
-  retain bytes without running them.
-  It needs Bun and the three required settings below.
-- **Complete local Worker profile.** Adds the Worker lifecycle Forms and their
-  SQLite, KV, ObjectBucket and Queue Bindings, run on Linux x86-64 by the
-  pinned closed-graph [workerd](workerd/README.md) (a release attaches the
-  binary with its notices; see [release assets](docs/release-assets.md)). The
-  Host advertises them only when every setting in the second table is present
-  and the existing Worker owners restore at startup; a partial setup advertises
-  no reduced Worker profile. `WorkerEndpoint` also needs the HTTPS listener on
-  TCP 443 described below.
-
-Neither profile needs publisher-set admission: the v2 Host serves the Forms
-its configuration composes. `scripts/selfhost-form-admission.ts` and
-[Self-host admission](docs/form-authority.md#self-host-admission) belong to the
-retained v1 repair path and are not v2 setup.
+The Bun entry (`src/entry-bun.ts`) activates Takoform v1 whenever
+`TAKOSERVER_TAKOFORM_V1_CONFIG` is configured (and omits Host API v2 unless
+`TAKOSERVER_TAKOFORM_V2_CONFIG` or v2 Worker settings are also set). It refuses
+to start without at least one of Takoform v1 or v2 configured.
 
 ### First start
 
-A Bun Host keeps its control state in local SQLite and its artifacts in a
-local content-addressed store, by default under the data root
+A Bun Host keeps its control state in local SQLite and its artifacts and local
+v1 KV/object/SQLite stores under the data root
 ([Data root and backups](#data-root-and-backups)), and it refuses
 `TAKOSERVER_D1_DATABASE_ID` and `TAKOSERVER_R2_BUCKET` before opening that
 state; D1- and R2-bound execution belongs to the Worker entry
-([Running it on Cloudflare](#running-it-on-cloudflare)). In the complete Worker
-profile it runs Workers on this machine with the pinned
-[workerd](https://github.com/cloudflare/workerd), the runtime Cloudflare runs at
-the edge.
+([Running it on Cloudflare](#running-it-on-cloudflare)).
 
-With the settings below, the first start creates the local schema and starts
-serving. With no identity provider configured, it generates the operator key and
+With the settings below, the first start applies the base SQLite migrations
+(plus additive Takoform v1 tables when v1 is enabled) and starts serving. With
+no external identity provider configured, it generates the operator key and
 prints a ten-minute, single-use sign-in assertion until the operator has signed
-in ([Operator sign-in and funding](#operator-sign-in-and-funding)). If
-`TAKOSERVER_CONSOLE_ORIGIN` is set, sign in at that exact console origin;
-otherwise the Host prints its origin, API documentation URL and how to sign in
-over the API. The Bun Host does not serve a console page itself. With an
-identity provider configured, use its sign-in flow instead. Then create the
-organization that will own Resources; its ID is the v2 Space.
+in ([Operator sign-in and funding](#operator-sign-in-and-funding)). Then create
+an organization and an API key (`resources:read`, `resources:write`) to start
+managing Resources.
 
 ### Settings
 
-Three settings are required; startup stops without them:
+#### Takoform v1 self-host settings
+
+Three settings enable Takoform v1 (`takoform.com/v1`) on the Bun entry:
 
 | Variable | What it does |
 |---|---|
-| `TAKOSERVER_PUBLIC_ORIGIN` | Canonical bare `https://` origin of the control API, used for Host identity, operator audience, and the session cookie's Secure policy. The Bun listener speaks HTTP, so this is the origin of the TLS front end in front of it. |
+| `TAKOSERVER_PUBLIC_ORIGIN` | Canonical bare `https://` origin of the Host (for production behind TLS termination), or loopback `http://127.0.0.1:<port>` / `http://localhost:<port>` when running Takoform v1 locally without Host API v2. |
+| `TAKOSERVER_TAKOFORM_V1_CONFIG` | Strict, non-secret JSON for the v1 Host, e.g. `{"name":"My Takoserver","publicForms":true,"login":true}`. Optional fields include `basePath` (default `/takoform/v1`), `name`, `publicForms`, `login`, `allowPlainHttpPrivateInputs`, and `enableSettlement`. |
+| `TAKOSERVER_TAKOFORM_V1_CURSOR_KEY` | At least 32 random bytes as canonical, unpadded base64url. An operator secret used to sign list cursors; keep it stable across restarts. |
+
+Optional Takoform v1 runtime settings:
+
+| Variable | What it does |
+|---|---|
+| `TAKOSERVER_TAKOFORM_V1_PRIVATE_INPUTS_KEY` | Optional 32+ byte base64url key enabling encrypted apply-time `privateInputs` staging. |
+| `TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED` | Set to `true` (the `Dockerfile` default) to allow verified anonymous public HTTPS fetches for `WorkerBundle`, `StaticAssetBundle`, and `SQLiteMigrationSet` `1.0.0`, plus `SQLiteMigrationApplication 1.0.0`. Set to `false` or omit to disable outbound artifact fetches. |
+| `TAKOSERVER_V1_HELD_ARTIFACTS` | Optional JSON array of operator-held artifact grant entries (`{url, sha256, objectKey, grants}`) stored in the local object store. Enables the 4 artifact/migration Forms even when public HTTPS fetch is disabled. |
+| `TAKOSERVER_V1_TARGET_KEY` | Optional logical target identifier for local v1 native backends (default `selfhost-v1-primary`; keep stable across restarts). |
+| `TAKOSERVER_SELFHOST_CONTAINER_DOCKER_SOCKET` / `TAKOSERVER_SELFHOST_CONTAINER_NETWORK` | Optional Docker daemon socket path and internal bridge network name; when both are configured on a durable data root, enables `Container 1.0.0` (digest-pinned images, no outbound internet or sensitive vars). |
+
+#### Host API v2 and native Linux x86-64 Worker profile settings
+
+To enable Host API v2 instead of (or alongside) Takoform v1, set:
+
+| Variable | What it does |
+|---|---|
+| `TAKOSERVER_PUBLIC_ORIGIN` | Canonical bare `https://` origin of the control API (Host API v2 requires HTTPS). |
 | `TAKOSERVER_TAKOFORM_V2_CONFIG` | Strict, non-secret JSON with `documentation` and `authenticationDocumentation` URLs and the optional `sqliteMigrationSet`, `workerBundle` and `staticAssetBundle` blocks of held artifacts. See [v2 operator setup](docs/takoform-v2.md#normal-application-and-operator-setup). |
 | `TAKOSERVER_TAKOFORM_V2_CURSOR_KEY` | At least 32 random bytes as canonical, unpadded base64url. An operator secret; keep it stable across restarts. |
 
-The complete local Worker profile needs all of these, plus `workerBundle` and
-`staticAssetBundle` blocks that both use `targetKey`
-`selfhost-v2-worker-primary`:
+The complete local Worker profile (Host API v2 on Linux x86-64) needs all of
+these, plus `workerBundle` and `staticAssetBundle` blocks that both use
+`targetKey` `selfhost-v2-worker-primary`:
 
 | Variable | What it does |
 |---|---|
@@ -619,8 +687,9 @@ every other configured writer before copying the complete root. Include an
 external `TAKOSERVER_DB` and any existing SQLite `-wal`, `-shm`, or
 rollback-journal sidecars from the same quiescent window. Preserve protected
 external configuration and key material needed to restore the same identity
-separately: the exact `TAKOSERVER_TAKOFORM_V2_CONFIG`, the
-`TAKOSERVER_TAKOFORM_V2_CURSOR_KEY`, the private-plane key files and the native
+separately: the exact `TAKOSERVER_TAKOFORM_V1_CONFIG` / `TAKOSERVER_TAKOFORM_V1_CURSOR_KEY`
+(and/or `TAKOSERVER_TAKOFORM_V2_CONFIG` / `TAKOSERVER_TAKOFORM_V2_CURSOR_KEY`),
+the private-plane key files and the native
 binaries, among others (the full list is in
 [What belongs to one installation](docs/self-host-operations.md#what-belongs-to-one-installation)).
 Do not store secrets in this repository, and do not copy the runtime-only
@@ -633,7 +702,8 @@ the procedure and its limits.
   control.sqlite        organizations, keys, the ledger, resources
   signing-key.jwk       signs data-plane tokens
   operator-key.jwk      signs operator assertions
-  objects/              seeded held artifacts under operator-held/; pre-v2 objects and uploaded bundles
+  objects/              held artifacts under operator-held/ and verified artifact chunks
+  takoform-v1/          Takoform v1 local KV, ObjectBucket, and SQLiteDatabase stores
   databases/            pre-v2 SQL databases
   v2-sqlite-databases/  v2 SQLiteDatabase files
   v2-kv-namespaces/     v2 EdgeKVNamespace data
@@ -1139,22 +1209,21 @@ fixtures. The probe reports restart durability, fault injection, concurrency,
 cross-principal authority, optional features and Form-specific behavior as not
 tested, and neither lane qualifies Hosted D1, Cloudflare or a deployment.
 
-### Historical: Host API v1 interoperability
+### Takoform v1 (`takoform.com/v1`) and historical legacy v1 tests
 
-> These commands target the retired Host API v1 and do not work against the
-> current entry, which serves only `forms.takoform.com/v2`. They are kept as a
-> record of earlier evidence, not as current checks. No released
-> `terraform-provider-takoform` speaks Host API v2 yet (v4.1.0 is v1-only); v2
-> provider support is that repository's work, not Takoserver's.
-
-`bun run test:selfhost-opentofu` (`scripts/selfhost-opentofu-e2e.ts`) was a
-native journey for OpenTofu 1.12.5 and provider 4.0.0 against the v1 Bun Host:
-Core-verifier Form admission, EdgeKVNamespace and SQLiteDatabase CRUD with a
-no-change plan, and optionally a nine-resource workerd Worker journey. It waits
-for `/.well-known/takoform/v1` on a plain-HTTP origin, both of which the current
-entry refuses. `bun run conformance:takoform-v1`
-(`scripts/conformance-takoform-v1.ts`) runs the frozen stable-v1 suite against
-the separate v1 conformance entry and says nothing about the v2 Host.
+- **Current Takoform v1 (`takoform.com/v1`):** `tests/selfhost-takoform-v1.test.ts`
+  exercises the real `bun --no-env-file src/entry-bun.ts` process end to end on
+  both loopback HTTP and HTTPS reverse-proxy ingress, covering discovery
+  (`/.well-known/takoform`), Form catalog accuracy (`/takoform/v1/forms`),
+  operator sign-in, organizations, API keys, local storage/queue lifecycles,
+  held artifacts, real `SQLiteMigrationApplication` execution, restart
+  persistence, and `Container 1.0.0` composition.
+- **Historical legacy `forms.takoform.com/v1` scripts:** `bun run test:selfhost-opentofu`
+  (`scripts/selfhost-opentofu-e2e.ts`) and `bun run conformance:takoform-v1`
+  (`scripts/conformance-takoform-v1.ts`) target the retired legacy
+  `forms.takoform.com/v1` protocol (`/.well-known/takoform/v1` and Provider
+  4.x), not current `takoform.com/v1` (`/.well-known/takoform` and OpenTofu
+  provider `tako0614/takoform` v5). They are kept as historical records only.
 
 ## Security
 

@@ -1304,7 +1304,7 @@ test("Host Worker serves zero-JS /terms and /payment-methods/org-wallet/1.0.0, f
     const landingRes = await app.fetch(new Request(`${ORIGIN}/`));
     expect(landingRes.status).toBe(200);
     const landingBody = await landingRes.text();
-    expect(landingBody).toContain("Edge Forms (17 live)");
+    expect(landingBody).toContain("17 active Forms advertised at /takoform/v1/forms:");
     expect(landingBody).not.toContain("<code>Container 1.0.0</code>");
 
     // GET /takoform/v1/offerings only emits Offerings for the 17 active Forms.

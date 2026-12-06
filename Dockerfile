@@ -20,7 +20,8 @@ RUN mkdir -p /var/lib/takoserver \
     && chmod 0700 /var/lib/takoserver
 ENV TAKOSERVER_DATA_ROOT=/var/lib/takoserver \
     TAKOSERVER_LISTEN_HOST=0.0.0.0 \
-    PORT=8787
+    PORT=8787 \
+    TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true
 USER bun
 EXPOSE 8787/tcp
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
