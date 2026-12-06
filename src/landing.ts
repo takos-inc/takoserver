@@ -117,12 +117,12 @@ const landingMessages = {
   },
   ja: {
     description:
-      "Takoserver はオープンソースの Takoform ネイティブ PaaS です。OpenTofu の定義から、公式クラウドでも自分のサーバーでもそのままアプリを動かせます。",
+      "Takoserver はオープンソースの Takoform ネイティブ PaaS です。OpenTofu の定義から、クラウドでも自分のサーバーでもそのまま動かせます。",
     skip: "本文へ移動",
     navPrimary: "主要リンク",
     navFooter: "関連リンク",
     lead: "オープンソースの Takoform ネイティブ PaaS。",
-    lede: "OpenTofu の定義から、公式クラウドでも自分のサーバーでもそのままアプリを動かせます。",
+    lede: "OpenTofu の定義から、クラウドでも自分のサーバーでもそのまま動かせます。",
     heroStart: "始め方",
     heroSource: "ソースコード",
     hereTitle: "ここは Takoserver の Host です",
@@ -261,7 +261,7 @@ a { color: inherit; }
 .hero-title svg { width: 56px; height: 56px; flex: none; }
 h1 { margin: 0; font-family: var(--display); font-size: clamp(42px, 5.5vw, 68px); font-weight: 500; line-height: 1.15; letter-spacing: -0.055em; overflow-wrap: anywhere; min-width: 0; }
 .lead { margin: 24px auto 0; font-size: clamp(20px, 2.2vw, 26px); font-weight: 500; line-height: 1.55; color: var(--ink-1); white-space: pre-line; text-wrap: balance; word-break: auto-phrase; }
-.lede { margin: 18px auto 0; max-width: 40em; color: var(--ink-2); font-size: 15px; line-height: 1.9; }
+.lede { margin: 18px auto 0; max-width: 44em; color: var(--ink-2); font-size: 15px; line-height: 1.9; text-wrap: balance; word-break: auto-phrase; }
 .actions { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 32px; flex-wrap: wrap; }
 .pill { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 48px; padding: 12px 24px; border-radius: 999px; font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: opacity 120ms ease-out, border-color 120ms ease-out; }
 .pill.external::after { content: "\\2197"; }
