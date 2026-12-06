@@ -106,9 +106,9 @@ describe("Takoserver public site build", () => {
         }
       }
 
-      expect(rootHtml).toContain("The Takoform-native PaaS.");
+      expect(rootHtml).toContain("The open-source Takoform-native PaaS.");
       expect(japaneseHtml).toContain('<html lang="ja">');
-      expect(japaneseHtml).toContain("Takoform ネイティブの PaaS。");
+      expect(japaneseHtml).toContain("オープンソースの Takoform ネイティブ PaaS。");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

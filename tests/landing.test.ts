@@ -53,9 +53,9 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
     const japanese = landingHtml({ ...site, locale: "ja" });
 
     expect(english).toContain("<title>Takoserver</title>");
-    expect(english).toContain("The Takoform-native PaaS.");
+    expect(english).toContain("The open-source Takoform-native PaaS.");
     expect(japanese).toContain('<html lang="ja">');
-    expect(japanese).toContain("Takoform ネイティブの PaaS。");
+    expect(japanese).toContain("オープンソースの Takoform ネイティブ PaaS。");
 
     for (const html of [english, japanese]) {
       expect(html).toContain('<div class="hero-title">');

@@ -69,15 +69,15 @@ const PROVIDER_REGISTRY = "https://registry.terraform.io/providers/tako0614/tako
 const landingMessages = {
   en: {
     description:
-      "Takoserver is the Takoform-native PaaS. Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows directly from OpenTofu definitions, with no lock-in.",
+      "Takoserver is the open-source, Takoform-native PaaS. Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows directly from OpenTofu definitions on managed cloud or your own Linux server.",
     skip: "Skip to content",
     navPrimary: "Primary",
     navFooter: "Links",
     navSignIn: "Sign in",
-    lead: "The Takoform-native PaaS.",
-    lede: "Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows straight from OpenTofu definitions. Start on our managed cloud with zero server setup, or move the same definitions to your own Linux server anytime.",
+    lead: "The open-source Takoform-native PaaS.",
+    lede: "Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows straight from OpenTofu definitions. Run on our managed cloud or host the exact same open-source server on your own Linux machine.",
     heroSignIn: "Sign in",
-    heroGuide: "Read the guide",
+    heroSelfHost: "Self-host",
     hereTitle: "This is a Takoserver Host",
     hereBody: "Deploy with OpenTofu or any Takoform v1 client at this endpoint:",
     hereAccount: "Open account",
@@ -106,7 +106,7 @@ const landingMessages = {
     deploySignIn: "Sign in",
     deployProvider: "OpenTofu provider",
     deploySpec: "About Takoform",
-    runTitle: "Managed cloud today, your own server whenever you want",
+    runTitle: "On managed cloud, or on your own server",
     cloudTitle: "Takoserver Cloud",
     cloudBody:
       "Ship apps immediately with no servers to maintain. Pay only for what your apps use, and manage organizations and keys in one place.",
@@ -114,7 +114,7 @@ const landingMessages = {
     cloudTerms: "Terms",
     selfHostTitle: "Open-source self-host",
     selfHostBody:
-      "The same server is open source under AGPL-3.0. Run it on your own Linux machine or in Docker using the exact same definitions.",
+      "The server itself is open source under AGPL-3.0. Run it on your own Linux machine or in Docker with the exact same definitions.",
     selfHostGuide: "Self-host guide",
     selfHostDocker: "Docker",
     selfHostSource: "Source code",
@@ -122,15 +122,15 @@ const landingMessages = {
   },
   ja: {
     description:
-      "Takoserver は Takoform ネイティブの PaaS です。Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を OpenTofu の定義からそのままデプロイして動かせます。",
+      "Takoserver はオープンソースの Takoform ネイティブ PaaS です。Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を OpenTofu の定義からそのまま動かせます。",
     skip: "本文へ移動",
     navPrimary: "主要リンク",
     navFooter: "関連リンク",
     navSignIn: "サインイン",
-    lead: "Takoform ネイティブの PaaS。",
-    lede: "Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を、OpenTofu の定義からそのままデプロイして動かせます。サーバー構築は不要で、必要になれば同じ定義のまま別の環境やセルフホストへ移せます。",
+    lead: "オープンソースの Takoform ネイティブ PaaS。",
+    lede: "Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を、OpenTofu の定義からそのままデプロイして動かせます。公式クラウドでも、自分の Linux サーバーでも、同じオープンソースの基盤がそのまま動きます。",
     heroSignIn: "サインイン",
-    heroGuide: "ガイドを読む",
+    heroSelfHost: "セルフホストする",
     hereTitle: "ここは Takoserver の Host です",
     hereBody:
       "OpenTofu や Takoform v1 対応クライアントから、このエンドポイントへデプロイできます。",
@@ -160,7 +160,7 @@ const landingMessages = {
     deploySignIn: "サインイン",
     deployProvider: "OpenTofu プロバイダー",
     deploySpec: "Takoform について",
-    runTitle: "クラウドのままでも、自分のサーバーでも",
+    runTitle: "クラウドでも、自分のサーバーでも",
     cloudTitle: "Takoserver クラウド",
     cloudBody:
       "インフラの構築や保守なしで、すぐアプリを動かせます。使った分だけの従量課金で、必要なときにすぐ始められます。",
@@ -168,7 +168,7 @@ const landingMessages = {
     cloudTerms: "利用規約",
     selfHostTitle: "オープンソースでセルフホスト",
     selfHostBody:
-      "サーバー本体も同じ AGPL-3.0 のオープンソースです。自分の Linux マシンや Docker に立てて、同じ定義をそのまま動かせます。",
+      "サーバー本体は AGPL-3.0 のオープンソースです。自分の Linux マシンや Docker に立てて、同じ定義をそのまま動かせます。",
     selfHostGuide: "導入手順",
     selfHostDocker: "Docker",
     selfHostSource: "ソースコード",
@@ -513,7 +513,7 @@ ${text("lead", "p", ' class="lead"')}
 ${text("lede", "p", ' class="lede"')}
 <div class="actions">
 <a class="pill primary" href="${signInHref}" data-i18n="heroSignIn">${escapeHtml(copy.heroSignIn)}</a>
-<a class="pill secondary external" href="${readmeHref}" data-locale-href-en="${README_EN}" data-locale-href-ja="${README_JA}" data-i18n="heroGuide">${escapeHtml(copy.heroGuide)}</a>
+<a class="pill secondary external" href="${readmeHref}" data-locale-href-en="${README_EN}" data-locale-href-ja="${README_JA}" data-i18n="heroSelfHost">${escapeHtml(copy.heroSelfHost)}</a>
 </div>
 </section>
 
