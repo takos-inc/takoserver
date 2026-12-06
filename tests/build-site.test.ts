@@ -23,6 +23,8 @@ const STALE_STRINGS = [
   "Takoserver Console",
   "コンソールを使う",
   "コンソールを用意する",
+  "stripe-checkout",
+  "protocol-strip",
 ] as const;
 
 describe("Takoserver public site build", () => {
@@ -83,20 +85,17 @@ describe("Takoserver public site build", () => {
           readFileSync(join(import.meta.dir, "..", "site", asset)),
         );
       }
-      // Retired Console SPA screenshots are no longer copied into the published static output.
       expect(existsSync(join(root, "screens"))).toBe(false);
 
       expect(ALL_18_EDGE_FORMS).toHaveLength(18);
       for (const html of [rootHtml, japaneseHtml]) {
         expect(html).toContain("takoform.com/v1");
-        expect(html).toContain("registry.terraform.io/tako0614/takoform");
+        expect(html).toContain("https://github.com/takos-inc/takoserver");
         expect(html).toContain("https://api.takoserver.example/account");
         expect(html).toContain("https://api.takoserver.example/account/signin");
-        expect(html).toContain("https://api.takoserver.example/.well-known/takoform");
-        expect(html).toContain("https://api.takoserver.example/takoform/v1/forms");
         expect(html).toContain("https://api.takoserver.example/takoform/v1/offerings");
         for (const form of ALL_18_EDGE_FORMS) {
-          expect(html).toContain(`<code>${form}</code>`);
+          expect(html).toContain(`<span class="form-item">${form}</span>`);
         }
         for (const stale of STALE_STRINGS) {
           expect(html).not.toContain(stale);
@@ -104,7 +103,7 @@ describe("Takoserver public site build", () => {
       }
 
       expect(japaneseHtml).toContain('<html lang="ja">');
-      expect(japaneseHtml).toContain("Takoform v1で動かす、\nロックインのないエッジクラウド。");
+      expect(japaneseHtml).toContain("Takoform v1 で動かすクラウド Host。");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -122,11 +121,9 @@ describe("Takoserver public site build", () => {
       expect(result.exitCode).toBe(0);
       const html = readFileSync(join(root, "index.html"), "utf8");
       expect(html).toContain('<link rel="canonical" href="https://takoserver.com/">');
-      expect(html).not.toContain('<section class="here"');
+      expect(html).not.toContain('<div class="host-bar">');
       expect(html).toContain('href="/account"');
       expect(html).toContain('href="/account/signin"');
-      expect(html).toContain('href="/.well-known/takoform"');
-      expect(html).toContain('href="/takoform/v1/forms"');
       expect(html).toContain('href="/takoform/v1/offerings"');
     } finally {
       rmSync(root, { recursive: true, force: true });
