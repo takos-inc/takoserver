@@ -16,7 +16,7 @@ function formLabel(url: string): string {
 
 const ALL_18_EDGE_FORMS = Object.values(EDGE_FORM_URLS).map(formLabel);
 
-const STALE_STRINGS = [
+const STALE_OR_JARGON_STRINGS = [
   "Host API v2",
   "forms.takoform.com/v2",
   "No released Takoform client",
@@ -35,6 +35,11 @@ const STALE_STRINGS = [
   "コンソールを用意する",
   "stripe-checkout",
   "protocol-strip",
+  "クラウド Host",
+  "GET /takoform/v1/forms",
+  "GET /takoform/v1/offerings",
+  "前払い USD ウォレット",
+  "bun --no-env-file src/entry-bun.ts",
 ] as const;
 
 const site = {
@@ -42,58 +47,48 @@ const site = {
   apiOrigin: "https://api.takoserver.example",
 };
 
-describe("Takoserver Takoform v1 public landing page", () => {
-  test("presents a concise Takoform v1 landing page with zero stale v2 or Console SPA strings", () => {
+describe("Takoserver Takoform-native PaaS public landing page", () => {
+  test("restores the centered Takoserver hero with plain PaaS copy and zero internal schema dumps", () => {
     const english = landingHtml(site);
     const japanese = landingHtml({ ...site, locale: "ja" });
 
     expect(english).toContain("<title>Takoserver</title>");
-    expect(english).toContain("A cloud Host for Takoform v1.");
+    expect(english).toContain("The Takoform-native PaaS.");
     expect(japanese).toContain('<html lang="ja">');
-    expect(japanese).toContain("Takoform v1 で動かすクラウド Host。");
+    expect(japanese).toContain("Takoform ネイティブの PaaS。");
 
     for (const html of [english, japanese]) {
-      expect(html).toContain("takoform.com/v1");
+      expect(html).toContain('<div class="hero-title">');
+      expect(html).toContain('class="pill primary"');
+      expect(html).toContain('class="pill secondary external"');
       expect(html).toContain('href="https://takoform.com"');
-      expect(html).toContain('href="https://edge.forms.takoform.com"');
       expect(html).toContain('href="https://github.com/takos-inc/takoserver"');
-      expect(html).toContain('href="https://api.takoserver.example/takoform/v1/offerings"');
+      expect(html).toContain('href="https://registry.terraform.io/providers/tako0614/takoform"');
       expect(html).toContain('href="https://api.takoserver.example/account/signin"');
       expect(html).toContain('href="https://api.takoserver.example/account"');
       expect(html).toContain('href="/terms"');
-      expect(html).toContain('href="/payment-methods/org-wallet/1.0.0"');
-      expect(html).not.toContain("<script src=");
-      for (const stale of STALE_STRINGS) {
-        expect(html).not.toContain(stale);
-      }
-    }
-  });
-
-  test("lists all 18 canonical Edge Forms 1.0.0 in the spec sheet and shows a minimal OpenTofu example", () => {
-    expect(ALL_18_EDGE_FORMS).toHaveLength(18);
-    const english = landingHtml(site);
-    const japanese = landingHtml({ ...site, locale: "ja" });
-
-    for (const html of [english, japanese]) {
-      for (const form of ALL_18_EDGE_FORMS) {
-        expect(html).toContain(`<span class="form-item">${form}</span>`);
-      }
-      expect(html).not.toMatch(/0\.2\.0|0\.3\.0|0\.4\.0|0\.5\.0/u);
       expect(html).toContain('endpoint = "https://api.takoserver.example"');
       expect(html).toContain('resource "takoform_module_worker" "app"');
       expect(html).toContain('resource "takoform_sqlite_database" "db"');
       expect(html).toContain("$ tofu init &amp;&amp; tofu apply");
-      expect(html).toContain("bun --no-env-file src/entry-bun.ts");
       expect(html).toContain("AGPL-3.0");
+      expect(html).not.toContain("<script src=");
+      expect(html).not.toMatch(/0\.2\.0|0\.3\.0|0\.4\.0|0\.5\.0/u);
+      for (const form of ALL_18_EDGE_FORMS) {
+        expect(html).not.toContain(form);
+      }
+      for (const forbidden of STALE_OR_JARGON_STRINGS) {
+        expect(html).not.toContain(forbidden);
+      }
     }
-    expect(english).toContain("Container 1.0.0 runs on self-hosted Docker");
-    expect(japanese).toContain("Container 1.0.0 はセルフホスト Docker");
+
     expect(japanese).toContain(
       'href="https://github.com/takos-inc/takoserver/blob/main/README.ja.md"',
     );
+    expect(english).toContain('href="https://github.com/takos-inc/takoserver/blob/main/README.md"');
   });
 
-  test("filters Host root spec sheet to active supportedForms without false capabilities", () => {
+  test("renders live Host root status panel with exact active supportedForms and no false capabilities", () => {
     const serverless16 = Object.values(EDGE_FORM_URLS).filter(
       (url) => url !== EDGE_FORM_URLS.Container && url !== EDGE_FORM_URLS.WorkerCustomDomain,
     );
@@ -103,14 +98,15 @@ describe("Takoserver Takoform v1 public landing page", () => {
       hostOrigin: "https://v1.takoserver.com",
       supportedForms: serverless16,
     });
-    expect(host16).toContain("This Host runs 16 live Edge Forms 1.0.0.");
-    expect(host16).toContain("この Host では 16 種の Edge Forms 1.0.0 が稼働しています。");
+    expect(host16).toContain('<section class="here"');
+    expect(host16).toContain("16 active Forms advertised at /takoform/v1/forms:");
+    expect(host16).toContain("/takoform/v1/forms で 16 種の Form が稼働しています。");
     expect(host16).not.toContain("Container 1.0.0");
     expect(host16).not.toContain("WorkerCustomDomain 1.0.0");
     for (const form of ALL_18_EDGE_FORMS.filter(
       (label) => label !== "Container 1.0.0" && label !== "WorkerCustomDomain 1.0.0",
     )) {
-      expect(host16).toContain(`<span class="form-item">${form}</span>`);
+      expect(host16).toContain(`<code>${form}</code>`);
     }
 
     const host18 = landingHtml({
@@ -118,15 +114,16 @@ describe("Takoserver Takoform v1 public landing page", () => {
       hostOrigin: "https://selfhost.example",
       supportedForms: Object.values(EDGE_FORM_URLS),
     });
-    expect(host18).toContain("This Host runs 18 live Edge Forms 1.0.0.");
-    expect(host18).toContain('<span class="form-item">Container 1.0.0</span>');
+    expect(host18).toContain("18 active Forms advertised at /takoform/v1/forms:");
+    expect(host18).toContain("<code>Container 1.0.0</code>");
 
     const hostCountOnly = landingHtml({
       apiOrigin: null,
       hostOrigin: "https://v1.takoserver.com",
       activeFormCount: 16,
     });
-    expect(hostCountOnly).toContain("This Host advertises 16 live Edge Forms 1.0.0");
+    expect(hostCountOnly).toContain("16 active Forms advertised at /takoform/v1/forms.");
+    expect(hostCountOnly).not.toContain('<div class="host-forms">');
   });
 
   test("renders zero-JS Terms of Service (/terms) and Organization Wallet Payment Method (/payment-methods/org-wallet/1.0.0) pages", () => {
@@ -210,18 +207,18 @@ describe("Takoserver Takoform v1 public landing page", () => {
     );
     expect(html).toContain('<link rel="canonical" href="https://takoserver.com/">');
     expect(html).not.toContain('content="noindex"');
-    expect(html).not.toContain('<div class="host-bar">');
+    expect(html).not.toContain('<section class="here"');
     expect(html).not.toContain("data-origin>");
   });
 
-  test("renders Host root with same-origin /account links, compact host-bar discovery, and ignores legacy consoleOrigin", () => {
+  test("renders Host root with same-origin /account links, .here discovery panel, and ignores legacy consoleOrigin", () => {
     const hostPage = landingHtml({
       consoleOrigin: "https://console.host.example",
       apiOrigin: null,
       hostOrigin: "https://api.host.example",
     });
 
-    expect(hostPage).toContain('<div class="host-bar">');
+    expect(hostPage).toContain('<section class="here"');
     expect(hostPage).toContain("<code>https://api.host.example/takoform/v1</code>");
     expect(hostPage).toContain('href="/account/signin"');
     expect(hostPage).toContain('href="/account"');
@@ -262,6 +259,7 @@ describe("Takoserver Takoform v1 public landing page", () => {
     expect(html).toContain('<meta name="robots" content="noindex">');
     expect(html).toContain('rel="icon"');
     expect(html).toContain('href="/"');
+    expect(html).toContain('class="pill primary"');
     expect(html).toContain('ja={title:"ページが見つかりません"');
     expect(html).toContain('if(first==="ja"||(first!=="en"&&browser==="ja"))');
     expect(html).toContain(
@@ -269,17 +267,16 @@ describe("Takoserver Takoform v1 public landing page", () => {
     );
   });
 
-  test("enforces minimal nav and mobile-first responsive overflow/wrap protections", () => {
+  test("keeps original calm 1160px shell, minimal top nav, and mobile overflow protections", () => {
     const english = landingHtml(site);
     const japanese = landingHtml({ ...site, locale: "ja" });
 
-    expect(english).toContain('<header class="nav-edge">');
+    expect(english).toContain('<header class="top">');
     expect(english).toContain('<a class="brand" href="/"');
     expect(japanese).toContain('<a class="brand" href="/ja/"');
+    expect(english).toContain("width: min(1160px, calc(100% - 80px))");
     expect(english).toContain("html, body { overflow-x: clip; }");
-    expect(english).toContain("white-space: nowrap;");
     expect(english).toContain("min-height: 44px;");
-    expect(english).toContain("@media (min-width: 40rem)");
-    expect(english).toContain("@media (min-width: 60rem)");
+    expect(english).toContain("@media (max-width: 760px)");
   });
 });

@@ -1,7 +1,7 @@
 /**
  * The page Takoserver shows a person who arrives without an application.
  *
- * One page, rendered in two places: the Host answers it at its own root (`/`),
+ * One page, rendered in two places: a Host answers it at its own root (`/`),
  * and the apex (`takoserver.com`) serves it as static files.
  *
  * Terms of Service (`/terms`), the Organization Wallet Payment Method
@@ -26,7 +26,8 @@ export interface LandingOptions {
   readonly v1BasePath?: string;
   /**
    * Active Form URLs (or `"Kind Version"` labels) enabled on this Host, when
-   * rendered by a live Host. When provided, only those active Forms are shown.
+   * rendered by a live Host. When provided, only those active Forms are listed
+   * in the Host status panel.
    */
   readonly supportedForms?: readonly string[];
   /**
@@ -63,129 +64,123 @@ const SECURITY_POLICY = `${REPOSITORY}/blob/main/SECURITY.md`;
 const INSTALL_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-operations.md#first-install-and-first-use`;
 const DOCKER_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-docker.md`;
 const TAKOFORM = "https://takoform.com";
-const EDGE_FORMS = "https://edge.forms.takoform.com";
 const PROVIDER_REGISTRY = "https://registry.terraform.io/providers/tako0614/takoform";
 
 const landingMessages = {
   en: {
     description:
-      "Takoserver is an open-source cloud Host for Takoform v1 (takoform.com/v1) and Edge Forms 1.0.0. Run Workers, SQLite, KV, object storage, queues, actors, and workflows on our hosted service or your own Linux server.",
+      "Takoserver is the Takoform-native PaaS. Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows directly from OpenTofu definitions, with no lock-in.",
     skip: "Skip to content",
     navPrimary: "Primary",
     navFooter: "Links",
     navSignIn: "Sign in",
-    lead: "A cloud Host for Takoform v1.",
-    lede: "Run Workers, SQLite, KV, object storage, queues, actors, and workflows from standard OpenTofu definitions. Use the hosted service or run the same open-source server on your own Linux machine.",
+    lead: "The Takoform-native PaaS.",
+    lede: "Deploy Workers, SQLite, KV, object storage, queues, actors, and workflows straight from OpenTofu definitions. Start on our managed cloud with zero server setup, or move the same definitions to your own Linux server anytime.",
     heroSignIn: "Sign in",
-    heroSelfHost: "Self-host guide",
-    hostEndpointLabel: "Host endpoint",
-    formsTitle: "What runs",
-    formsIntro:
-      "Implements Takoform v1 and Edge Forms 1.0.0. Inspect live schemas at GET /takoform/v1/forms.",
-    formsFootnote:
-      "Container 1.0.0 runs on self-hosted Docker or Container-enabled Hosts; hosted capabilities are listed at GET /takoform/v1/forms.",
-    workersLabel: "Workers",
-    dataLabel: "Data",
-    asyncLabel: "Async",
-    artifactsLabel: "Artifacts",
-    extraLabel: "Additional",
-    hostedTitle: "Hosted",
-    hostedBody:
-      "Create an organization, manage API keys and CLI login approvals, and fund a prepaid USD wallet at /account. Live unit prices are published at GET /takoform/v1/offerings.",
-    hostedAccount: "Account",
-    hostedOfferings: "Offerings",
-    hostedTerms: "Terms",
-    selfHostTitle: "Self-host",
+    heroGuide: "Read the guide",
+    hereTitle: "This is a Takoserver Host",
+    hereBody: "Deploy with OpenTofu or any Takoform v1 client at this endpoint:",
+    hereAccount: "Open account",
+    hereDiscovery: "Discovery",
+    hereForms: "Forms",
+    hereOfferings: "Offerings",
+    hereActiveSummary: "",
+    featuresTitle: "What runs on Takoserver",
+    featuresIntro:
+      "Everything your app needs—compute, data, and background execution—declared in one place and run natively.",
+    workersTitle: "Workers and HTTPS",
+    workersBody:
+      "Deploy web apps and APIs behind HTTPS with immutable versions, weighted rollouts, and scheduled triggers.",
+    dataTitle: "Databases and storage",
+    dataBody:
+      "Built-in SQLite databases with schema migrations, edge KV namespaces, and object storage buckets bound directly to your Workers.",
+    asyncTitle: "Queues, Actors, and Workflows",
+    asyncBody:
+      "At-least-once queues and consumers, stateful Actors, and durable Workflows for reliable background and multi-step execution.",
+    nativeTitle: "Takoform-native",
+    nativeBody:
+      "No proprietary YAML or dashboard lock-in. Every resource follows the open Takoform standard and deploys directly with OpenTofu.",
+    deployTitle: "Deploy with OpenTofu",
+    deployBody:
+      "No proprietary deploy CLI to learn. Sign in, write standard OpenTofu definitions, and ship updates with the workflow you already use.",
+    deploySignIn: "Sign in",
+    deployProvider: "OpenTofu provider",
+    deploySpec: "About Takoform",
+    runTitle: "Managed cloud today, your own server whenever you want",
+    cloudTitle: "Takoserver Cloud",
+    cloudBody:
+      "Ship apps immediately with no servers to maintain. Pay only for what your apps use, and manage organizations and keys in one place.",
+    cloudAccount: "Account",
+    cloudTerms: "Terms",
+    selfHostTitle: "Open-source self-host",
     selfHostBody:
-      "Open source under AGPL-3.0-or-later. Run the same Host on Linux x86-64 (Ubuntu 24.04) with Bun, or try it locally in Docker.",
-    selfHostGuide: "Install guide",
+      "The same server is open source under AGPL-3.0. Run it on your own Linux machine or in Docker using the exact same definitions.",
+    selfHostGuide: "Self-host guide",
     selfHostDocker: "Docker",
-    selfHostReadme: "README",
-    providerLink: "OpenTofu provider",
-    discoveryLink: "Discovery",
-    formsLink: "Forms",
-    offeringsLink: "Offerings",
-    termsLink: "Terms",
-    paymentMethodLink: "Payment method",
+    selfHostSource: "Source code",
+    footerTerms: "Terms",
   },
   ja: {
     description:
-      "TakoserverはTakoform v1（takoform.com/v1）とEdge Forms 1.0.0を動かすオープンソースのクラウドHostです。Worker・SQLite・KV・オブジェクトストレージ・キュー・Actor・Workflowをホスト提供または自分のLinuxサーバーで実行できます。",
+      "Takoserver は Takoform ネイティブの PaaS です。Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を OpenTofu の定義からそのままデプロイして動かせます。",
     skip: "本文へ移動",
     navPrimary: "主要リンク",
-    navFooter: "フッターリンク",
+    navFooter: "関連リンク",
     navSignIn: "サインイン",
-    lead: "Takoform v1 で動かすクラウド Host。",
-    lede: "OpenTofu の標準定義から、Worker・SQLite・KV・オブジェクトストレージ・キュー・Actor・Workflow を動かせます。ホスト提供でも、自分の Linux サーバーでも同じソフトウェアが動きます。",
+    lead: "Takoform ネイティブの PaaS。",
+    lede: "Worker、SQLite、KV、オブジェクトストレージ、キュー、Actor、Workflow を、OpenTofu の定義からそのままデプロイして動かせます。サーバー構築は不要で、必要になれば同じ定義のまま別の環境やセルフホストへ移せます。",
     heroSignIn: "サインイン",
-    heroSelfHost: "セルフホスト手順",
-    hostEndpointLabel: "Host エンドポイント",
-    formsTitle: "動かせるリソース",
-    formsIntro:
-      "Takoform v1 と Edge Forms 1.0.0 に対応します。有効なスキーマは GET /takoform/v1/forms で確認できます。",
-    formsFootnote:
-      "Container 1.0.0 はセルフホスト Docker または Container 対応 Host で動作します。稼働中の対応一覧は GET /takoform/v1/forms を参照してください。",
-    workersLabel: "Workers",
-    dataLabel: "データ",
-    asyncLabel: "非同期・実行",
-    artifactsLabel: "成果物",
-    extraLabel: "その他",
-    hostedTitle: "ホスト提供",
-    hostedBody:
-      "組織の作成・API キー管理・CLI ログイン承認・前払い USD ウォレットの入金は /account で行えます。単価は GET /takoform/v1/offerings で公開しています。",
-    hostedAccount: "アカウント",
-    hostedOfferings: "料金・Offerings",
-    hostedTerms: "利用規約",
-    selfHostTitle: "セルフホスト",
+    heroGuide: "ガイドを読む",
+    hereTitle: "ここは Takoserver の Host です",
+    hereBody:
+      "OpenTofu や Takoform v1 対応クライアントから、このエンドポイントへデプロイできます。",
+    hereAccount: "アカウントを開く",
+    hereDiscovery: "ディスカバリー",
+    hereForms: "対応 Form",
+    hereOfferings: "料金仕様",
+    hereActiveSummary: "",
+    featuresTitle: "動かせるもの",
+    featuresIntro:
+      "Web アプリからバックグラウンド処理まで、必要な実行基盤をひとつの定義にまとめられます。",
+    workersTitle: "Worker と HTTPS 公開",
+    workersBody:
+      "Web アプリや API をデプロイし、HTTPS ですぐに公開できます。バージョン切り替え、重み付け配信、定期実行に対応します。",
+    dataTitle: "データベースとストレージ",
+    dataBody:
+      "Worker からそのまま使える SQLite データベース、マイグレーション適用、エッジ KV、オブジェクトストレージを用意しています。",
+    asyncTitle: "キュー・Actor・Workflow",
+    asyncBody:
+      "非同期処理のキュー、状態を持つ Actor、長時間動く Workflow を組み合わせて動かせます。",
+    nativeTitle: "Takoform ネイティブ",
+    nativeBody:
+      "ベンダー独自の管理画面や設定ファイルに閉じ込めません。すべてのリソースをオープンな Takoform 仕様と OpenTofu でそのまま扱えます。",
+    deployTitle: "OpenTofu でそのままデプロイ",
+    deployBody:
+      "専用の CLI を覚え直す必要はありません。OpenTofu の定義を書くだけで、計画から適用、更新まで普段どおりの手順で完結します。",
+    deploySignIn: "サインイン",
+    deployProvider: "OpenTofu プロバイダー",
+    deploySpec: "Takoform について",
+    runTitle: "クラウドのままでも、自分のサーバーでも",
+    cloudTitle: "Takoserver クラウド",
+    cloudBody:
+      "インフラの構築や保守なしで、すぐアプリを動かせます。使った分だけの従量課金で、必要なときにすぐ始められます。",
+    cloudAccount: "アカウント",
+    cloudTerms: "利用規約",
+    selfHostTitle: "オープンソースでセルフホスト",
     selfHostBody:
-      "本体は AGPL-3.0-or-later のオープンソースです。Ubuntu 24.04（Linux x86-64）と Bun、または Docker でそのまま動かせます。",
+      "サーバー本体も同じ AGPL-3.0 のオープンソースです。自分の Linux マシンや Docker に立てて、同じ定義をそのまま動かせます。",
     selfHostGuide: "導入手順",
     selfHostDocker: "Docker",
-    selfHostReadme: "日本語ガイド",
-    providerLink: "OpenTofu プロバイダー",
-    discoveryLink: "ディスカバリー",
-    formsLink: "Form 一覧",
-    offeringsLink: "料金",
-    termsLink: "利用規約",
-    paymentMethodLink: "決済手段仕様",
+    selfHostSource: "ソースコード",
+    footerTerms: "利用規約",
   },
 } as const;
 
-const FORM_GROUPS = [
-  {
-    label: "workersLabel",
-    forms: [
-      "ModuleWorker 1.0.0",
-      "WorkerVersion 1.0.0",
-      "WorkerDeployment 1.0.0",
-      "WorkerEndpoint 1.0.0",
-      "WorkerCustomDomain 1.0.0",
-      "WorkerCronTrigger 1.0.0",
-    ],
-  },
-  {
-    label: "dataLabel",
-    forms: [
-      "SQLiteDatabase 1.0.0",
-      "SQLiteMigrationApplication 1.0.0",
-      "EdgeKVNamespace 1.0.0",
-      "ObjectBucket 1.0.0",
-    ],
-  },
-  {
-    label: "asyncLabel",
-    forms: [
-      "AtLeastOnceQueue 1.0.0",
-      "QueueConsumer 1.0.0",
-      "ActorNamespace 1.0.0",
-      "DurableWorkflow 1.0.0",
-      "Container 1.0.0",
-    ],
-  },
-  {
-    label: "artifactsLabel",
-    forms: ["WorkerBundle 1.0.0", "StaticAssetBundle 1.0.0", "SQLiteMigrationSet 1.0.0"],
-  },
+const FEATURE_ROWS = [
+  { title: "workersTitle", body: "workersBody" },
+  { title: "dataTitle", body: "dataBody" },
+  { title: "asyncTitle", body: "asyncBody" },
+  { title: "nativeTitle", body: "nativeBody" },
 ] as const;
 
 function escapeHtml(value: string): string {
@@ -211,534 +206,6 @@ function normalizeV1BasePath(value: string | undefined): string {
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
 
-/** The product mark — the pixel tako, drawn once so the page can place it
- *  at any scale without duplicating rects. */
-const TAKO_RECTS =
-  '<rect x="9" y="0" width="17" height="8" fill="var(--color-accent)"/><rect x="8" y="1" width="1" height="30" fill="var(--color-accent)"/><rect x="26" y="1" width="1" height="33" fill="var(--color-accent)"/><rect x="7" y="2" width="1" height="30" fill="var(--color-accent)"/><rect x="27" y="2" width="1" height="30" fill="var(--color-accent)"/><rect x="6" y="3" width="1" height="31" fill="var(--color-accent)"/><rect x="28" y="3" width="1" height="22" fill="var(--color-accent)"/><rect x="29" y="4" width="1" height="20" fill="var(--color-accent)"/><rect x="5" y="5" width="1" height="29" fill="var(--color-accent)"/><rect x="4" y="6" width="1" height="15" fill="var(--color-accent)"/><rect x="30" y="6" width="1" height="17" fill="var(--color-accent)"/><rect x="3" y="7" width="1" height="13" fill="var(--color-accent)"/><rect x="31" y="7" width="1" height="15" fill="var(--color-accent)"/><rect x="2" y="8" width="1" height="9" fill="var(--color-accent)"/><rect x="9" y="8" width="4" height="23" fill="var(--color-accent)"/><rect x="15" y="8" width="5" height="3" fill="var(--color-accent)"/><rect x="22" y="8" width="4" height="23" fill="var(--color-accent)"/><rect x="32" y="8" width="1" height="13" fill="var(--color-accent)"/><rect x="1" y="10" width="1" height="4" fill="var(--color-accent)"/><rect x="13" y="10" width="2" height="21" fill="var(--color-accent)"/><rect x="20" y="10" width="2" height="24" fill="var(--color-accent)"/><rect x="33" y="10" width="1" height="10" fill="var(--color-accent)"/><rect x="17" y="11" width="3" height="20" fill="var(--color-accent)"/><rect x="16" y="12" width="1" height="1" fill="var(--color-accent)"/><rect x="15" y="14" width="1" height="20" fill="var(--color-accent)"/><rect x="16" y="16" width="1" height="18" fill="var(--color-accent)"/><rect x="0" y="20" width="3" height="2" fill="var(--color-accent)"/><rect x="1" y="22" width="2" height="2" fill="var(--color-accent)"/><rect x="3" y="23" width="2" height="8" fill="var(--color-accent)"/><rect x="2" y="24" width="1" height="2" fill="var(--color-accent)"/><rect x="28" y="27" width="1" height="4" fill="var(--color-accent)"/><rect x="29" y="28" width="1" height="3" fill="var(--color-accent)"/><rect x="2" y="29" width="1" height="2" fill="var(--color-accent)"/><rect x="30" y="29" width="1" height="2" fill="var(--color-accent)"/><rect x="1" y="30" width="1" height="1" fill="var(--color-accent)"/><rect x="31" y="30" width="1" height="1" fill="var(--color-accent)"/><rect x="10" y="31" width="3" height="1" fill="var(--color-accent)"/><rect x="17" y="31" width="1" height="1" fill="var(--color-accent)"/><rect x="22" y="31" width="1" height="1" fill="var(--color-accent)"/><rect x="25" y="31" width="1" height="3" fill="var(--color-accent)"/><rect x="10" y="32" width="2" height="2" fill="var(--color-accent)"/><rect x="13" y="8" width="2" height="2" fill="var(--color-mark-face)"/><rect x="20" y="8" width="2" height="2" fill="var(--color-mark-face)"/><rect x="15" y="11" width="2" height="1" fill="var(--color-mark-face)"/><rect x="15" y="12" width="1" height="2" fill="var(--color-mark-face)"/><rect x="16" y="13" width="1" height="3" fill="var(--color-mark-face)"/>';
-const takoMark = (size: number) =>
-  `<svg viewBox="0 0 34 34" width="${size}" height="${size}" shape-rendering="crispEdges" aria-hidden="true">${TAKO_RECTS}</svg>`;
-const FAVICON_HREF = `data:image/svg+xml,${encodeURIComponent(
-  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 34" shape-rendering="crispEdges">${TAKO_RECTS.replaceAll("var(--color-accent)", "#b0301f").replaceAll("var(--color-mark-face)", "#17100f")}</svg>`,
-)}`;
-
-/* Hallmark · genre: modern-minimal · macrostructure: Split Studio · H2 Split Diptych knobs: ratio=5.5/6.5, right=code-proof, divider=negative-space · F3 Tabular spec sheet · nav: N9 Edge-aligned minimal · footer: Ft2 Inline single line · theme: custom (warm-neutral OKLCH + pixel-tako red) · enrichment: none */
-const pageStyles = `
-:root {
-  color-scheme: light dark;
-  --color-paper: oklch(98.5% 0.003 28);
-  --color-surface: oklch(95.8% 0.005 28);
-  --color-rule: oklch(88% 0.006 28);
-  --color-rule-strong: oklch(74% 0.008 28);
-  --color-ink: oklch(17% 0.008 28);
-  --color-muted: oklch(42% 0.008 28);
-  --color-subtle: oklch(52% 0.006 28);
-  --color-accent: oklch(49% 0.165 28);
-  --color-focus: oklch(49% 0.165 28);
-  --color-mark-face: oklch(98.5% 0.003 28);
-
-  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
-  --font-body: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-
-  --space-2xs: 0.25rem;
-  --space-xs: 0.5rem;
-  --space-sm: 0.75rem;
-  --space-md: 1rem;
-  --space-lg: 1.5rem;
-  --space-xl: 2.5rem;
-  --space-2xl: 4rem;
-  --space-3xl: 5.5rem;
-
-  --radius-control: 6px;
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-short: 140ms;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --color-paper: oklch(13% 0.006 28);
-    --color-surface: oklch(16.5% 0.008 28);
-    --color-rule: oklch(25% 0.008 28);
-    --color-rule-strong: oklch(36% 0.01 28);
-    --color-ink: oklch(94% 0.005 28);
-    --color-muted: oklch(72% 0.007 28);
-    --color-subtle: oklch(60% 0.006 28);
-    --color-accent: oklch(64% 0.165 28);
-    --color-focus: oklch(64% 0.165 28);
-    --color-mark-face: oklch(16.5% 0.008 28);
-  }
-}
-
-* { box-sizing: border-box; }
-html, body { overflow-x: clip; }
-body {
-  margin: 0;
-  background: var(--color-paper);
-  color: var(--color-ink);
-  font-family: var(--font-body);
-  font-size: 1rem;
-  line-height: 1.65;
-  -webkit-font-smoothing: antialiased;
-}
-a { color: inherit; }
-:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 3px; }
-
-.shell {
-  width: min(1080px, 100%);
-  margin-inline: auto;
-  padding-inline: clamp(1rem, 4vw, 2.5rem);
-}
-.skip {
-  position: absolute;
-  top: -100px;
-  left: var(--space-md);
-  padding: var(--space-xs) var(--space-sm);
-  background: var(--color-paper);
-  border: 1px solid var(--color-rule-strong);
-}
-.skip:focus { top: var(--space-sm); }
-
-/* N9 Edge-aligned minimal nav */
-.nav-edge {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-md);
-  padding-block: var(--space-md);
-  border-bottom: 1px solid var(--color-rule);
-}
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-sm);
-  min-height: 44px;
-  font-family: var(--font-display);
-  font-size: 1.0625rem;
-  font-weight: 600;
-  letter-spacing: -0.025em;
-  text-decoration: none;
-  white-space: nowrap;
-}
-.brand svg { flex: none; }
-.nav-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-lg);
-}
-.nav-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  font-size: 0.875rem;
-  color: var(--color-muted);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: color var(--dur-short) var(--ease-out);
-}
-.nav-link:hover { color: var(--color-ink); }
-
-/* H2 Split Diptych hero */
-.hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-xl);
-  padding-block: var(--space-xl) var(--space-2xl);
-  align-items: start;
-}
-.hero-copy { min-width: 0; }
-h1 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-style: normal;
-  font-size: clamp(2.25rem, 4.5vw, 3.5rem);
-  font-weight: 600;
-  line-height: 1.1;
-  letter-spacing: -0.035em;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.lead {
-  margin: var(--space-md) 0 0;
-  font-family: var(--font-display);
-  font-size: clamp(1.1875rem, 2vw, 1.4375rem);
-  font-weight: 500;
-  line-height: 1.4;
-  letter-spacing: -0.02em;
-  color: var(--color-ink);
-}
-.lede {
-  margin: var(--space-sm) 0 0;
-  max-width: 54ch;
-  color: var(--color-muted);
-  font-size: 0.9375rem;
-  line-height: 1.75;
-}
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-sm);
-  margin-top: var(--space-lg);
-}
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 44px;
-  padding: 0 var(--space-lg);
-  border-radius: var(--radius-control);
-  font-size: 0.875rem;
-  font-weight: 500;
-  text-decoration: none;
-  white-space: nowrap;
-  transition: opacity var(--dur-short) var(--ease-out), border-color var(--dur-short) var(--ease-out);
-}
-.btn-primary {
-  background: var(--color-ink);
-  color: var(--color-paper);
-  border: 1px solid var(--color-ink);
-}
-.btn-secondary {
-  background: transparent;
-  color: var(--color-ink);
-  border: 1px solid var(--color-rule-strong);
-}
-.btn:active { opacity: 0.78; }
-.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; pointer-events: none; }
-@media (hover: hover) {
-  .btn-primary:hover { opacity: 0.88; }
-  .btn-secondary:hover { border-color: var(--color-ink); }
-}
-
-.host-bar {
-  margin-top: var(--space-lg);
-  padding-top: var(--space-md);
-  border-top: 1px solid var(--color-rule);
-  font-size: 0.875rem;
-}
-.host-bar-label {
-  margin: 0;
-  color: var(--color-subtle);
-  font-size: 0.8125rem;
-}
-.host-bar-url {
-  margin: var(--space-2xs) 0 0;
-  font-family: var(--font-mono);
-  font-size: 0.875rem;
-  overflow-wrap: anywhere;
-}
-.host-bar-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-xs) var(--space-md);
-  margin: var(--space-xs) 0 0;
-}
-
-/* Typographic code proof (no fake window chrome) */
-.proof {
-  min-width: 0;
-  border-top: 1px solid var(--color-rule-strong);
-  border-bottom: 1px solid var(--color-rule);
-}
-.proof-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-sm);
-  padding: var(--space-xs) 0;
-  border-bottom: 1px solid var(--color-rule);
-  color: var(--color-subtle);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-}
-.proof pre, .cmd pre {
-  margin: 0;
-  padding: var(--space-md);
-  background: var(--color-surface);
-  color: var(--color-ink);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  line-height: 1.65;
-  overflow-x: auto;
-}
-.proof-cmd {
-  margin: 0;
-  padding: var(--space-xs) var(--space-md);
-  border-top: 1px solid var(--color-rule);
-  color: var(--color-muted);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  overflow-x: auto;
-  white-space: nowrap;
-}
-
-/* F3 Tabular spec sheet */
-.band {
-  padding-block: var(--space-2xl) 0;
-  border-top: 1px solid var(--color-rule);
-}
-.band-tight {
-  padding-block: var(--space-xl) 0;
-  margin-top: var(--space-2xl);
-  border-top: 1px solid var(--color-rule);
-}
-h2 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-style: normal;
-  font-size: clamp(1.375rem, 2.2vw, 1.75rem);
-  font-weight: 600;
-  line-height: 1.25;
-  letter-spacing: -0.03em;
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.band-intro {
-  margin: var(--space-xs) 0 0;
-  max-width: 60ch;
-  color: var(--color-muted);
-  font-size: 0.9375rem;
-}
-
-.spec-sheet {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: var(--space-lg);
-  font-variant-numeric: tabular-nums;
-}
-.spec-sheet tr {
-  display: block;
-  padding-block: var(--space-md);
-  border-top: 1px solid var(--color-rule);
-}
-.spec-sheet tr:last-child { border-bottom: 1px solid var(--color-rule); }
-.spec-sheet th {
-  display: block;
-  text-align: left;
-  font-weight: 600;
-  font-size: 0.875rem;
-  color: var(--color-ink);
-  padding: 0 0 var(--space-2xs) 0;
-}
-.spec-sheet td {
-  display: block;
-  padding: 0;
-  color: var(--color-muted);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  line-height: 1.75;
-}
-.form-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2xs) var(--space-lg);
-}
-.form-item { white-space: nowrap; }
-.footnote {
-  margin: var(--space-md) 0 0;
-  color: var(--color-subtle);
-  font-size: 0.8125rem;
-  max-width: 65ch;
-}
-
-/* Split run modes: Hosted vs Self-host */
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-xl);
-}
-.split-col { min-width: 0; }
-.split-col p {
-  margin: var(--space-sm) 0 0;
-  max-width: 52ch;
-  color: var(--color-muted);
-  font-size: 0.9375rem;
-}
-.cmd {
-  margin-top: var(--space-md);
-  border: 1px solid var(--color-rule);
-  border-radius: var(--radius-control);
-  overflow: hidden;
-}
-.links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-xs) var(--space-lg);
-  margin: var(--space-md) 0 0;
-}
-.text-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  font-size: 0.875rem;
-  font-weight: 500;
-  text-decoration: underline;
-  text-decoration-color: var(--color-rule-strong);
-  text-underline-offset: 4px;
-  white-space: nowrap;
-  transition: text-decoration-color var(--dur-short) var(--ease-out);
-}
-.text-link:hover { text-decoration-color: var(--color-ink); }
-
-/* Ft2 Inline-rule single line footer */
-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-sm) var(--space-lg);
-  margin-top: var(--space-3xl);
-  padding-block: var(--space-lg) var(--space-xl);
-  border-top: 1px solid var(--color-rule);
-  color: var(--color-subtle);
-  font-size: 0.8125rem;
-}
-.footer-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-sm);
-  white-space: nowrap;
-}
-.footer-brand {
-  color: var(--color-ink);
-  font-family: var(--font-display);
-  font-weight: 600;
-}
-.footer-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 var(--space-lg);
-}
-.footer-links a {
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  text-decoration: none;
-  white-space: nowrap;
-  transition: color var(--dur-short) var(--ease-out);
-}
-.footer-links a:hover { color: var(--color-ink); }
-
-/* Static document pages (/terms, /payment-methods/org-wallet/1.0.0) & 404 */
-.doc-body { max-width: 48rem; }
-.doc-head {
-  padding-block: var(--space-xl) var(--space-lg);
-  border-bottom: 1px solid var(--color-rule);
-}
-.doc-head h1 { font-size: clamp(1.875rem, 3.5vw, 2.75rem); }
-.doc-lede {
-  margin: var(--space-sm) 0 0;
-  max-width: 60ch;
-  color: var(--color-muted);
-  font-size: 0.9375rem;
-  line-height: 1.75;
-}
-.doc-section { padding-top: var(--space-xl); }
-.doc-section h2 { font-size: clamp(1.1875rem, 2vw, 1.4375rem); }
-.doc-section p, .doc-section li {
-  color: var(--color-muted);
-  font-size: 0.9375rem;
-  line-height: 1.75;
-}
-.doc-section p { margin: var(--space-sm) 0 0; }
-.doc-section ul { margin: var(--space-sm) 0 0; padding-left: var(--space-lg); }
-.doc-section li { margin: var(--space-xs) 0; }
-.doc-section code, .spec-table code {
-  padding: 1px 5px;
-  border: 1px solid var(--color-rule);
-  border-radius: 4px;
-  background: var(--color-surface);
-  color: var(--color-ink);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  overflow-wrap: anywhere;
-}
-.spec-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: var(--space-md);
-  font-size: 0.875rem;
-  font-variant-numeric: tabular-nums;
-}
-.spec-table th, .spec-table td {
-  display: block;
-  width: 100%;
-  padding: var(--space-xs) var(--space-sm);
-  text-align: left;
-  vertical-align: top;
-}
-.spec-table th {
-  color: var(--color-ink);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  font-weight: 500;
-  background: var(--color-surface);
-  border-top: 1px solid var(--color-rule);
-}
-.spec-table td {
-  color: var(--color-muted);
-  border-bottom: 1px solid var(--color-rule);
-}
-
-.error {
-  min-height: 100svh;
-  display: grid;
-  place-items: center;
-  padding: var(--space-lg);
-}
-.error main { max-width: 26rem; }
-.error .code-label {
-  margin: var(--space-lg) 0 var(--space-xs);
-  color: var(--color-subtle);
-  font-family: var(--font-mono);
-  font-size: 0.8125rem;
-}
-.error h1 { font-size: 2rem; }
-.error p { margin: var(--space-sm) 0 0; color: var(--color-muted); }
-.error .btn { margin-top: var(--space-lg); }
-
-@media (min-width: 40rem) {
-  .spec-sheet tr {
-    display: table-row;
-    padding-block: 0;
-  }
-  .spec-sheet th {
-    display: table-cell;
-    width: 10rem;
-    padding: var(--space-md) var(--space-lg) var(--space-md) 0;
-    vertical-align: baseline;
-  }
-  .spec-sheet td {
-    display: table-cell;
-    padding: var(--space-md) 0;
-    vertical-align: baseline;
-  }
-  .spec-table th, .spec-table td {
-    display: table-cell;
-    padding: var(--space-sm) var(--space-md);
-    border-bottom: 1px solid var(--color-rule);
-  }
-  .spec-table th { width: 32%; border-top: none; }
-}
-
-@media (min-width: 60rem) {
-  .hero {
-    grid-template-columns: minmax(0, 5.5fr) minmax(0, 6.5fr);
-    gap: var(--space-2xl);
-    padding-block: var(--space-2xl) var(--space-3xl);
-  }
-  .split {
-    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
-    gap: var(--space-2xl);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .btn, .nav-link, .text-link, .footer-links a { transition: none; }
-}
-`;
-
-type LandingCopy = { -readonly [K in keyof (typeof landingMessages)["en"]]: string };
-
 function normalizeFormLabel(value: string): string {
   const match = /^https:\/\/edge\.forms\.takoform\.com\/forms\/([^/]+)\/([^/]+)\/?$/u.exec(
     value.trim(),
@@ -747,77 +214,204 @@ function normalizeFormLabel(value: string): string {
   return value.trim();
 }
 
-interface RenderedFormRow {
-  readonly label: keyof LandingCopy;
-  readonly forms: readonly string[];
-}
+/** The product mark — the pixel tako, drawn once so the page can place it
+ *  at any scale without duplicating rects. */
+const TAKO_RECTS =
+  '<rect x="9" y="0" width="17" height="8" fill="var(--accent)"/><rect x="8" y="1" width="1" height="30" fill="var(--accent)"/><rect x="26" y="1" width="1" height="33" fill="var(--accent)"/><rect x="7" y="2" width="1" height="30" fill="var(--accent)"/><rect x="27" y="2" width="1" height="30" fill="var(--accent)"/><rect x="6" y="3" width="1" height="31" fill="var(--accent)"/><rect x="28" y="3" width="1" height="22" fill="var(--accent)"/><rect x="29" y="4" width="1" height="20" fill="var(--accent)"/><rect x="5" y="5" width="1" height="29" fill="var(--accent)"/><rect x="4" y="6" width="1" height="15" fill="var(--accent)"/><rect x="30" y="6" width="1" height="17" fill="var(--accent)"/><rect x="3" y="7" width="1" height="13" fill="var(--accent)"/><rect x="31" y="7" width="1" height="15" fill="var(--accent)"/><rect x="2" y="8" width="1" height="9" fill="var(--accent)"/><rect x="9" y="8" width="4" height="23" fill="var(--accent)"/><rect x="15" y="8" width="5" height="3" fill="var(--accent)"/><rect x="22" y="8" width="4" height="23" fill="var(--accent)"/><rect x="32" y="8" width="1" height="13" fill="var(--accent)"/><rect x="1" y="10" width="1" height="4" fill="var(--accent)"/><rect x="13" y="10" width="2" height="21" fill="var(--accent)"/><rect x="20" y="10" width="2" height="24" fill="var(--accent)"/><rect x="33" y="10" width="1" height="10" fill="var(--accent)"/><rect x="17" y="11" width="3" height="20" fill="var(--accent)"/><rect x="16" y="12" width="1" height="1" fill="var(--accent)"/><rect x="15" y="14" width="1" height="20" fill="var(--accent)"/><rect x="16" y="16" width="1" height="18" fill="var(--accent)"/><rect x="0" y="20" width="3" height="2" fill="var(--accent)"/><rect x="1" y="22" width="2" height="2" fill="var(--accent)"/><rect x="3" y="23" width="2" height="8" fill="var(--accent)"/><rect x="2" y="24" width="1" height="2" fill="var(--accent)"/><rect x="28" y="27" width="1" height="4" fill="var(--accent)"/><rect x="29" y="28" width="1" height="3" fill="var(--accent)"/><rect x="2" y="29" width="1" height="2" fill="var(--accent)"/><rect x="30" y="29" width="1" height="2" fill="var(--accent)"/><rect x="1" y="30" width="1" height="1" fill="var(--accent)"/><rect x="31" y="30" width="1" height="1" fill="var(--accent)"/><rect x="10" y="31" width="3" height="1" fill="var(--accent)"/><rect x="17" y="31" width="1" height="1" fill="var(--accent)"/><rect x="22" y="31" width="1" height="1" fill="var(--accent)"/><rect x="25" y="31" width="1" height="3" fill="var(--accent)"/><rect x="10" y="32" width="2" height="2" fill="var(--accent)"/><rect x="13" y="8" width="2" height="2" fill="var(--mark-face)"/><rect x="20" y="8" width="2" height="2" fill="var(--mark-face)"/><rect x="15" y="11" width="2" height="1" fill="var(--mark-face)"/><rect x="15" y="12" width="1" height="2" fill="var(--mark-face)"/><rect x="16" y="13" width="1" height="3" fill="var(--mark-face)"/>';
+const takoMark = (size: number, cls = "") =>
+  `<svg viewBox="0 0 34 34" width="${size}" height="${size}" shape-rendering="crispEdges"${cls ? ` class="${cls}"` : ""} aria-hidden="true">${TAKO_RECTS}</svg>`;
+const FAVICON_HREF = `data:image/svg+xml,${encodeURIComponent(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 34 34" shape-rendering="crispEdges">${TAKO_RECTS.replaceAll("var(--accent)", "#b0301f").replaceAll("var(--mark-face)", "#17100f")}</svg>`,
+)}`;
 
-function buildLandingFormView(
+/*
+ * Takoserver's neutral visual system: white and near-black dark surfaces that
+ * follow the device, with the pixel tako's restrained red as the sole accent.
+ * Content sits in a calm 1160px column with a centered hero and pill actions.
+ */
+const pageStyles = `
+:root {
+  color-scheme: light dark;
+  --ink-1: #18181b; --ink-2: #56565d; --ink-3: #6b6b73;
+  --surface-0: #ffffff; --surface-2: #f5f5f6; --surface-3: #ececee;
+  --line-1: #e7e7ea; --line-2: #d6d6da;
+  --accent: #b0301f; --mark-face: #ffffff;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Helvetica Neue", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  --display: "Bricolage Grotesque", var(--sans);
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink-1: #f3f3f4; --ink-2: #b2b2ba; --ink-3: #929299;
+    --surface-0: #0a0a0b; --surface-2: #161618; --surface-3: #1f1f22;
+    --line-1: #2a2a2e; --line-2: #3a3a40;
+    --accent: #e45c46; --mark-face: #161618;
+  }
+}
+* { box-sizing: border-box; }
+html, body { overflow-x: clip; }
+body { margin: 0; background: var(--surface-0); color: var(--ink-1); font: 400 16px/1.8 var(--sans); -webkit-font-smoothing: antialiased; letter-spacing: -0.01em; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.shell { width: min(1160px, calc(100% - 80px)); margin: 0 auto; }
+.skip { position: absolute; top: -100px; left: 16px; padding: 8px 12px; background: var(--surface-0); z-index: 2; }
+.skip:focus { top: 12px; }
+
+.top { min-height: 88px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 24px; padding: 12px 0; }
+.brand { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; font-size: 17px; font-weight: 550; letter-spacing: -0.035em; text-decoration: none; white-space: nowrap; }
+.brand svg { flex: none; }
+.top-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 0 24px; }
+.top-link { display: inline-flex; align-items: center; min-height: 44px; font-size: 13px; color: var(--ink-2); text-decoration: none; white-space: nowrap; }
+.top-link:hover { color: var(--ink-1); }
+
+.hero { padding: 76px 0 40px; text-align: center; }
+.hero-title { display: flex; align-items: center; justify-content: center; gap: 20px; }
+.hero-title svg { width: 56px; height: 56px; flex: none; }
+h1 { margin: 0; font-family: var(--display); font-size: clamp(42px, 5.5vw, 68px); font-weight: 500; line-height: 1.15; letter-spacing: -0.055em; overflow-wrap: anywhere; min-width: 0; }
+.lead { margin: 24px auto 0; font-size: clamp(20px, 2.2vw, 26px); font-weight: 500; line-height: 1.55; color: var(--ink-1); white-space: pre-line; text-wrap: balance; word-break: auto-phrase; }
+.lede { margin: 18px auto 0; max-width: 40em; color: var(--ink-2); font-size: 15px; line-height: 1.9; }
+.actions { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 32px; flex-wrap: wrap; }
+.pill { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 48px; padding: 12px 24px; border-radius: 999px; font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: opacity 120ms ease-out, border-color 120ms ease-out; }
+.pill.external::after { content: "\\2197"; }
+.pill.primary { background: var(--ink-1); color: var(--surface-0); border: 1px solid var(--ink-1); }
+.pill.secondary { background: var(--surface-2); border: 1px solid var(--line-1); }
+.pill:active { opacity: 0.72; }
+@media (hover: hover) { .pill.primary:hover { opacity: 0.86; } .pill.secondary:hover { border-color: var(--ink-3); } }
+
+.here { margin: 40px auto 0; max-width: 760px; padding: 28px 32px; text-align: left; background: var(--surface-2); border: 1px solid var(--line-1); border-radius: 18px; }
+.here h2 { font-size: clamp(20px, 2.2vw, 24px); }
+.here p { margin: 12px 0 0; color: var(--ink-2); font-size: 14px; }
+.here .address { margin-top: 10px; overflow-wrap: anywhere; color: var(--ink-1); font: 13.5px/1.6 var(--mono); }
+.here .actions { justify-content: flex-start; margin-top: 20px; }
+.here .host-forms { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+.here .host-forms code { padding: 3px 9px; border: 1px solid var(--line-1); border-radius: 999px; background: var(--surface-0); color: var(--ink-2); font: 12px/1.6 var(--mono); white-space: nowrap; }
+
+section.block { padding: 96px 0 0; scroll-margin-top: 24px; }
+h2 { margin: 0; font-family: var(--display); font-size: clamp(28px, 3.2vw, 40px); font-weight: 500; line-height: 1.3; letter-spacing: -0.045em; text-wrap: balance; word-break: auto-phrase; }
+.intro { margin: 16px 0 0; max-width: 44em; color: var(--ink-2); font-size: 15px; }
+h3 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.02em; }
+
+.features { margin: 40px 0 0; padding: 0; border-top: 1px solid var(--line-1); }
+.features > div { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.65fr); gap: 12px 48px; padding: 28px 0; border-bottom: 1px solid var(--line-1); align-items: baseline; }
+.features dt { margin: 0; }
+.features dd { margin: 0; color: var(--ink-2); font-size: 15px; line-height: 1.8; max-width: 46em; }
+
+.deploy { display: grid; grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr); gap: 48px; margin-top: 32px; align-items: start; }
+.deploy-copy { min-width: 0; }
+.deploy-copy p { margin: 0; color: var(--ink-2); font-size: 15px; line-height: 1.85; max-width: 38em; }
+.code { display: grid; gap: 12px; min-width: 0; }
+pre { margin: 0; padding: 18px 22px; border: 1px solid var(--line-1); border-radius: 14px; background: var(--surface-2); color: var(--ink-1); font: 13px/1.7 var(--mono); letter-spacing: 0; overflow-x: auto; }
+pre .file { display: block; margin-bottom: 10px; color: var(--ink-3); }
+pre .cmd { display: block; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-1); color: var(--ink-2); }
+
+.after { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 48px; margin-top: 40px; }
+.after > div { min-width: 0; padding-top: 24px; border-top: 1px solid var(--line-1); }
+.after p { margin: 12px 0 0; color: var(--ink-2); font-size: 15px; line-height: 1.85; }
+
+.more { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 22px 0 0; }
+.more a { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; font-weight: 500; line-height: 1.5; text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 4px; white-space: nowrap; }
+.more a:hover { text-decoration-color: var(--ink-1); }
+
+footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; margin-top: 112px; padding: 24px 0 32px; border-top: 1px solid var(--line-1); color: var(--ink-3); font-size: 13px; }
+.footer-brand { color: var(--ink-1); font-weight: 550; }
+.footer-links { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.footer-links a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; white-space: nowrap; }
+.footer-links a:hover { color: var(--ink-1); }
+
+/* Static document pages (/terms, /payment-methods/org-wallet/1.0.0) & 404 */
+.doc-body { max-width: 48rem; }
+.doc-head { padding: 48px 0 28px; border-bottom: 1px solid var(--line-1); }
+.doc-head h1 { font-size: clamp(30px, 3.8vw, 44px); }
+.doc-lede { margin: 14px 0 0; max-width: 46em; color: var(--ink-2); font-size: 15px; line-height: 1.85; }
+.doc-section { padding-top: 36px; }
+.doc-section h2 { font-size: clamp(20px, 2.2vw, 24px); }
+.doc-section p, .doc-section li { color: var(--ink-2); font-size: 15px; line-height: 1.85; }
+.doc-section p { margin: 12px 0 0; }
+.doc-section ul { margin: 12px 0 0; padding-left: 24px; }
+.doc-section li { margin: 6px 0; }
+.doc-section code, .spec-table code { padding: 2px 6px; border: 1px solid var(--line-1); border-radius: 6px; background: var(--surface-2); color: var(--ink-1); font: 13px/1.6 var(--mono); overflow-wrap: anywhere; }
+.spec-table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.spec-table th, .spec-table td { display: block; width: 100%; padding: 8px 12px; text-align: left; vertical-align: top; }
+.spec-table th { color: var(--ink-1); font: 500 13px/1.6 var(--mono); background: var(--surface-2); border-top: 1px solid var(--line-1); }
+.spec-table td { color: var(--ink-2); border-bottom: 1px solid var(--line-1); }
+
+.error { min-height: 100svh; display: grid; place-items: center; padding: 24px; }
+.error main { max-width: 28rem; }
+.error .code-label { margin: 24px 0 8px; color: var(--ink-3); font: 13px var(--mono); }
+.error h1 { font-size: 32px; }
+.error p { margin: 12px 0 0; color: var(--ink-2); }
+.error .pill { margin-top: 28px; }
+
+@media (min-width: 640px) {
+  .spec-table th, .spec-table td { display: table-cell; padding: 10px 14px; border-bottom: 1px solid var(--line-1); }
+  .spec-table th { width: 32%; border-top: none; }
+}
+@media (max-width: 960px) {
+  .deploy { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+}
+@media (max-width: 760px) {
+  .shell { width: calc(100% - 32px); }
+  .top { min-height: 72px; gap: 4px 16px; }
+  .top-nav { gap: 0 16px; }
+  .hero { padding: 48px 0 28px; }
+  .hero-title { gap: 12px; }
+  .hero-title svg { width: 36px; height: 36px; }
+  h1 { font-size: clamp(34px, 8.7vw, 56px); }
+  .lead { font-size: 19px; margin-top: 20px; }
+  .actions { margin-top: 28px; gap: 8px; }
+  .pill { min-height: 44px; max-width: 100%; padding: 10px 18px; font-size: 13px; white-space: normal; text-align: center; }
+  .here { margin-top: 28px; padding: 22px 20px; }
+  section.block { padding-top: 64px; }
+  .features > div, .after { grid-template-columns: minmax(0, 1fr); gap: 10px 24px; }
+  .after { gap: 28px; }
+  pre { padding: 14px 16px; font-size: 11.5px; }
+  footer { margin-top: 76px; }
+}
+@media (max-width: 360px) {
+  .here .host-forms code { white-space: normal; overflow-wrap: anywhere; }
+}
+@media (prefers-reduced-motion: reduce) { .pill { transition: none; } }
+`;
+
+type LandingCopy = { -readonly [K in keyof (typeof landingMessages)["en"]]: string };
+
+function buildHostView(
   options: LandingOptions,
   v1BasePath: string,
 ): {
   readonly messages: { readonly en: LandingCopy; readonly ja: LandingCopy };
-  readonly rows: readonly RenderedFormRow[];
-  readonly showFootnote: boolean;
+  readonly activeForms: readonly string[];
 } {
   const en: LandingCopy = { ...landingMessages.en };
   const ja: LandingCopy = { ...landingMessages.ja };
 
-  if (options.supportedForms === undefined && options.activeFormCount === undefined) {
-    return {
-      messages: { en, ja },
-      rows: FORM_GROUPS,
-      showFootnote: true,
-    };
-  }
-
   if (options.supportedForms !== undefined) {
-    const normalized = Array.from(
+    const activeForms = Array.from(
       new Set(options.supportedForms.map(normalizeFormLabel).filter((entry) => entry.length > 0)),
     );
-    const activeSet = new Set(normalized);
-    const knownSet = new Set<string>(FORM_GROUPS.flatMap((group) => group.forms));
-    const rows: RenderedFormRow[] = [];
-
-    for (const group of FORM_GROUPS) {
-      const activeForms = group.forms.filter((form) => activeSet.has(form));
-      if (activeForms.length === 0) continue;
-      rows.push({ label: group.label, forms: activeForms });
-    }
-
-    const extraForms = normalized.filter((form) => !knownSet.has(form));
-    if (extraForms.length > 0) {
-      rows.push({ label: "extraLabel", forms: extraForms });
-    }
-
-    const activeCount = normalized.length;
-    en.formsIntro = `This Host runs ${activeCount} live Edge Forms 1.0.0. Inspect schemas at GET ${v1BasePath}/forms.`;
-    ja.formsIntro = `この Host では ${activeCount} 種の Edge Forms 1.0.0 が稼働しています。スキーマは GET ${v1BasePath}/forms で確認できます。`;
-    en.formsFootnote = "";
-    ja.formsFootnote = "";
-    en.description = `Takoserver Takoform v1 Host running ${activeCount} live Edge Forms 1.0.0 at ${v1BasePath}/forms.`;
-    ja.description = `この Takoserver Host では ${activeCount} 種の Edge Forms 1.0.0 が ${v1BasePath}/forms で稼働しています。`;
-
-    return { messages: { en, ja }, rows, showFootnote: false };
+    const activeCount = activeForms.length;
+    en.hereActiveSummary = `${activeCount} active Forms advertised at ${v1BasePath}/forms:`;
+    ja.hereActiveSummary = `${v1BasePath}/forms で ${activeCount} 種の Form が稼働しています。`;
+    en.description = `Takoserver Takoform v1 Host running ${activeCount} active Forms at ${v1BasePath}/forms.`;
+    ja.description = `この Takoserver Host では ${activeCount} 種の Form が ${v1BasePath}/forms で稼働しています。`;
+    return { messages: { en, ja }, activeForms };
   }
 
-  const count = Math.max(0, Math.trunc(options.activeFormCount ?? 0));
-  en.formsIntro = `This Host advertises ${count} live Edge Forms 1.0.0 at GET ${v1BasePath}/forms.`;
-  ja.formsIntro = `この Host は GET ${v1BasePath}/forms で ${count} 種の Edge Forms 1.0.0 を公開しています。`;
-  en.formsFootnote = "";
-  ja.formsFootnote = "";
-  return { messages: { en, ja }, rows: FORM_GROUPS, showFootnote: false };
+  if (options.activeFormCount !== undefined) {
+    const count = Math.max(0, Math.trunc(options.activeFormCount));
+    en.hereActiveSummary = `${count} active Forms advertised at ${v1BasePath}/forms.`;
+    ja.hereActiveSummary = `${v1BasePath}/forms で ${count} 種の Form を公開しています。`;
+    return { messages: { en, ja }, activeForms: [] };
+  }
+
+  return { messages: { en, ja }, activeForms: [] };
 }
 
 export function landingHtml(options: LandingOptions): string {
   const locale = options.locale ?? "en";
   const siteAssets = options.siteAssets ?? options.apiOrigin !== null;
   const v1BasePath = normalizeV1BasePath(options.v1BasePath);
-  const {
-    messages: pageMessages,
-    rows: renderedRows,
-    showFootnote,
-  } = buildLandingFormView(options, v1BasePath);
+  const { messages: pageMessages, activeForms } = buildHostView(options, v1BasePath);
   const copy = pageMessages[locale];
   const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
   const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
@@ -840,22 +434,27 @@ export function landingHtml(options: LandingOptions): string {
   const text = (key: keyof LandingCopy, tag = "span", attributes = "") =>
     `<${tag}${attributes} data-i18n="${key}">${escapeHtml(copy[key])}</${tag}>`;
 
-  const specRows = renderedRows
-    .map((row) => {
-      const items = row.forms
-        .map((form) => `<span class="form-item">${escapeHtml(form)}</span>`)
-        .join("");
-      return `<tr><th scope="row">${text(row.label)}</th><td><div class="form-list">${items}</div></td></tr>`;
-    })
-    .join("\n");
+  const featureRows = FEATURE_ROWS.map(
+    (row) => `<div><dt>${text(row.title, "h3")}</dt><dd>${text(row.body)}</dd></div>`,
+  ).join("\n");
 
-  const hostBar = siteAssets
+  const hostFormsMarkup =
+    activeForms.length > 0
+      ? `<div class="host-forms">${activeForms.map((form) => `<code>${escapeHtml(form)}</code>`).join("")}</div>`
+      : "";
+  const hostSummaryMarkup = copy.hereActiveSummary ? text("hereActiveSummary", "p") : "";
+
+  const here = siteAssets
     ? ""
-    : `<div class="host-bar">
-${text("hostEndpointLabel", "p", ' class="host-bar-label"')}
-<p class="host-bar-url"><code>${hostAddress}${safeV1BasePath}</code></p>
-<p class="host-bar-links"><a class="text-link" href="${base}/.well-known/takoform" data-i18n="discoveryLink">${escapeHtml(copy.discoveryLink)}</a><a class="text-link" href="${base}${safeV1BasePath}/forms" data-i18n="formsLink">${escapeHtml(copy.formsLink)}</a><a class="text-link" href="${base}${safeV1BasePath}/offerings" data-i18n="offeringsLink">${escapeHtml(copy.offeringsLink)}</a></p>
-</div>`;
+    : `<section class="here" aria-labelledby="here-title">
+${text("hereTitle", "h2", ' id="here-title"')}
+${text("hereBody", "p")}
+<p class="address"><code>${hostAddress}${safeV1BasePath}</code></p>
+${hostSummaryMarkup}
+${hostFormsMarkup}
+<div class="actions"><a class="pill primary" href="${accountHref}" data-i18n="hereAccount">${escapeHtml(copy.hereAccount)}</a></div>
+<p class="more"><a href="${base}/.well-known/takoform" data-i18n="hereDiscovery">${escapeHtml(copy.hereDiscovery)}</a><a href="${base}${safeV1BasePath}/forms" data-i18n="hereForms">${escapeHtml(copy.hereForms)}</a><a href="${base}${safeV1BasePath}/offerings" data-i18n="hereOfferings">${escapeHtml(copy.hereOfferings)}</a></p>
+</section>`;
 
   const locales = `<link rel="alternate" hreflang="en" href="https://takoserver.com/en/">
 <link rel="alternate" hreflang="ja" href="https://takoserver.com/ja/">
@@ -898,29 +497,47 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 <body>
 <a class="skip" href="#main" data-i18n="skip">${escapeHtml(copy.skip)}</a>
 <div class="shell">
-<header class="nav-edge">
-<a class="brand" href="${brandHref}" aria-label="Takoserver">${takoMark(24)}<span>takoserver</span></a>
-<nav class="nav-actions" aria-label="${escapeHtml(copy.navPrimary)}" data-i18n-aria-label="navPrimary">
-<a class="nav-link" href="${signInHref}" data-i18n="navSignIn">${escapeHtml(copy.navSignIn)}</a>
-<a class="nav-link" href="${REPOSITORY}">GitHub</a>
+<header class="top">
+<a class="brand" href="${brandHref}" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
+<nav class="top-nav" aria-label="${escapeHtml(copy.navPrimary)}" data-i18n-aria-label="navPrimary">
+<a class="top-link" href="${signInHref}" data-i18n="navSignIn">${escapeHtml(copy.navSignIn)}</a>
+<a class="top-link" href="${REPOSITORY}">GitHub</a>
 </nav>
 </header>
 
 <main id="main" tabindex="-1">
 <section class="hero" aria-labelledby="headline">
-<div class="hero-copy">
-<h1 id="headline">Takoserver</h1>
+<div class="hero-title">${takoMark(56)}<h1 id="headline">Takoserver</h1></div>
+${here}
 ${text("lead", "p", ' class="lead"')}
 ${text("lede", "p", ' class="lede"')}
 <div class="actions">
-<a class="btn btn-primary" href="${signInHref}" data-i18n="heroSignIn">${escapeHtml(copy.heroSignIn)}</a>
-<a class="btn btn-secondary" href="${INSTALL_GUIDE}" data-i18n="heroSelfHost">${escapeHtml(copy.heroSelfHost)}</a>
+<a class="pill primary" href="${signInHref}" data-i18n="heroSignIn">${escapeHtml(copy.heroSignIn)}</a>
+<a class="pill secondary external" href="${readmeHref}" data-locale-href-en="${README_EN}" data-locale-href-ja="${README_JA}" data-i18n="heroGuide">${escapeHtml(copy.heroGuide)}</a>
 </div>
-${hostBar}
+</section>
+
+<section class="block" id="features" aria-labelledby="features-title">
+${text("featuresTitle", "h2", ' id="features-title"')}
+${text("featuresIntro", "p", ' class="intro"')}
+<dl class="features">
+${featureRows}
+</dl>
+</section>
+
+<section class="block" id="deploy" aria-labelledby="deploy-title">
+${text("deployTitle", "h2", ' id="deploy-title"')}
+<div class="deploy">
+<div class="deploy-copy">
+${text("deployBody", "p")}
+<p class="more">
+<a href="${signInHref}" data-i18n="deploySignIn">${escapeHtml(copy.deploySignIn)}</a>
+<a href="${PROVIDER_REGISTRY}" data-i18n="deployProvider">${escapeHtml(copy.deployProvider)}</a>
+<a href="${TAKOFORM}" data-i18n="deploySpec">${escapeHtml(copy.deploySpec)}</a>
+</p>
 </div>
-<div class="proof">
-<div class="proof-head"><span>main.tf</span><span>takoform.com/v1</span></div>
-<pre tabindex="0">provider "takoform" {
+<div class="code">
+<pre tabindex="0"><span class="file">main.tf</span>provider "takoform" {
   endpoint = "${endpointOrigin}"
 }
 
@@ -930,45 +547,29 @@ resource "takoform_module_worker" "app" {
 
 resource "takoform_sqlite_database" "db" {
   name = "hello-db"
-}</pre>
-<p class="proof-cmd">$ tofu init &amp;&amp; tofu apply</p>
+}<span class="cmd">$ tofu init &amp;&amp; tofu apply</span></pre>
+</div>
 </div>
 </section>
 
-<section class="band" id="forms" aria-labelledby="forms-title">
-${text("formsTitle", "h2", ' id="forms-title"')}
-${text("formsIntro", "p", ' class="band-intro"')}
-<table class="spec-sheet">
-<tbody>
-${specRows}
-</tbody>
-</table>
-${showFootnote ? text("formsFootnote", "p", ' class="footnote"') : ""}
-</section>
-
-<section class="band-tight" id="run" aria-label="Hosted and Self-host">
-<div class="split">
-<div class="split-col">
-${text("hostedTitle", "h2")}
-${text("hostedBody", "p")}
-<p class="links">
-<a class="text-link" href="${accountHref}" data-i18n="hostedAccount">${escapeHtml(copy.hostedAccount)}</a>
-<a class="text-link" href="${base}${safeV1BasePath}/offerings" data-i18n="hostedOfferings">${escapeHtml(copy.hostedOfferings)}</a>
-<a class="text-link" href="/terms" data-i18n="hostedTerms">${escapeHtml(copy.hostedTerms)}</a>
+<section class="block" id="run" aria-labelledby="run-title">
+${text("runTitle", "h2", ' id="run-title"')}
+<div class="after">
+<div>
+${text("cloudTitle", "h3")}
+${text("cloudBody", "p")}
+<p class="more">
+<a href="${accountHref}" data-i18n="cloudAccount">${escapeHtml(copy.cloudAccount)}</a>
+<a href="/terms" data-i18n="cloudTerms">${escapeHtml(copy.cloudTerms)}</a>
 </p>
 </div>
-<div class="split-col">
-${text("selfHostTitle", "h2")}
+<div>
+${text("selfHostTitle", "h3")}
 ${text("selfHostBody", "p")}
-<div class="cmd"><pre tabindex="0">git clone ${REPOSITORY}
-cd takoserver
-bun install --frozen-lockfile
-bun --no-env-file src/entry-bun.ts</pre></div>
-<p class="links">
-<a class="text-link" href="${INSTALL_GUIDE}" data-i18n="selfHostGuide">${escapeHtml(copy.selfHostGuide)}</a>
-<a class="text-link" href="${DOCKER_GUIDE}" data-i18n="selfHostDocker">${escapeHtml(copy.selfHostDocker)}</a>
-<a class="text-link" href="${readmeHref}" data-locale-href-en="${README_EN}" data-locale-href-ja="${README_JA}" data-i18n="selfHostReadme">${escapeHtml(copy.selfHostReadme)}</a>
-<a class="text-link" href="${PROVIDER_REGISTRY}" data-i18n="providerLink">${escapeHtml(copy.providerLink)}</a>
+<p class="more">
+<a href="${INSTALL_GUIDE}" data-i18n="selfHostGuide">${escapeHtml(copy.selfHostGuide)}</a>
+<a href="${DOCKER_GUIDE}" data-i18n="selfHostDocker">${escapeHtml(copy.selfHostDocker)}</a>
+<a href="${REPOSITORY}" data-i18n="selfHostSource">${escapeHtml(copy.selfHostSource)}</a>
 </p>
 </div>
 </div>
@@ -976,13 +577,10 @@ bun --no-env-file src/entry-bun.ts</pre></div>
 </main>
 
 <footer>
-<span class="footer-meta"><span class="footer-brand">takoserver</span><span>&middot;</span><a href="${LICENSE_URL}">AGPL-3.0</a></span>
+<span class="footer-brand">takoserver</span>
 <nav class="footer-links" aria-label="${escapeHtml(copy.navFooter)}" data-i18n-aria-label="navFooter">
-<a href="${TAKOFORM}">Takoform v1</a>
-<a href="${EDGE_FORMS}">Edge Forms</a>
-<a href="${base}${safeV1BasePath}/offerings" data-i18n="offeringsLink">${escapeHtml(copy.offeringsLink)}</a>
-<a href="/terms" data-i18n="termsLink">${escapeHtml(copy.termsLink)}</a>
-<a href="/payment-methods/org-wallet/1.0.0" data-i18n="paymentMethodLink">${escapeHtml(copy.paymentMethodLink)}</a>
+<a href="${TAKOFORM}">Takoform</a>
+<a href="/terms" data-i18n="footerTerms">${escapeHtml(copy.footerTerms)}</a>
 <a href="${REPOSITORY}">GitHub</a>
 </nav>
 </footer>
@@ -1045,11 +643,11 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <div class="shell">
-<header class="nav-edge">
-<a class="brand" href="/" aria-label="Takoserver">${takoMark(24)}<span>takoserver</span></a>
-<nav class="nav-actions" aria-label="Primary">
-<a class="nav-link" href="${accountHref}">Account</a>
-<a class="nav-link" href="${REPOSITORY}">GitHub</a>
+<header class="top">
+<a class="brand" href="/" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
+<nav class="top-nav" aria-label="Primary">
+<a class="top-link" href="${accountHref}">Account</a>
+<a class="top-link" href="${REPOSITORY}">GitHub</a>
 </nav>
 </header>
 <main id="main" tabindex="-1" class="doc-body">
@@ -1060,7 +658,7 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 ${input.body}
 </main>
 <footer>
-<span class="footer-meta"><span class="footer-brand">takoserver</span><span>&middot;</span><a href="${LICENSE_URL}">AGPL-3.0-or-later</a></span>
+<span class="footer-brand">takoserver</span>
 <nav class="footer-links" aria-label="Links">
 <a href="/">Home</a>
 <a href="/terms">Terms</a>
@@ -1131,7 +729,7 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
 <section class="doc-section" id="open-source">
 <h2>7. Open-Source Software &amp; Self-Host Portability</h2>
 <p>Takoserver&apos;s Host software is open source under <a href="${LICENSE_URL}"><code>AGPL-3.0-or-later</code></a>. Infrastructure definitions use the portable Takoform v1 Edge Forms 1.0.0 contract so you can self-host Takoserver on your own infrastructure or move workloads to any other conforming Takoform v1 Host.</p>
-<p class="links"><a class="text-link" href="/payment-methods/org-wallet/1.0.0">Payment method spec</a><a class="text-link" href="${accountHref}">Account</a><a class="text-link" href="${SECURITY_POLICY}">Security policy</a><a class="text-link" href="${LICENSE_URL}">AGPL-3.0-or-later</a></p>
+<p class="more"><a href="/payment-methods/org-wallet/1.0.0">Payment method spec</a><a href="${accountHref}">Account</a><a href="${SECURITY_POLICY}">Security policy</a><a href="${LICENSE_URL}">AGPL-3.0-or-later</a></p>
 </section>`;
 
   return staticDocumentShell({
@@ -1204,7 +802,7 @@ export function orgWalletPaymentMethodHtml(options: StaticDocumentOptions = {}):
 <section class="doc-section" id="references">
 <h2>4. Related Resources</h2>
 <p>Use of this payment method is governed by the <a href="/terms">Takoserver Terms of Service</a> (<code>taxMode: &quot;exclusive&quot;</code>, 24-hour / <code>86400s</code> Exit Grace Period).</p>
-<p class="links"><a class="text-link" href="/terms">Terms of Service</a><a class="text-link" href="${accountHref}">Account</a><a class="text-link" href="${base}${safeV1BasePath}/offerings">Offerings</a><a class="text-link" href="${base}/.well-known/takoform">Discovery</a></p>
+<p class="more"><a href="/terms">Terms of Service</a><a href="${accountHref}">Account</a><a href="${base}${safeV1BasePath}/offerings">Offerings</a><a href="${base}/.well-known/takoform">Discovery</a></p>
 </section>`;
 
   return staticDocumentShell({
@@ -1239,11 +837,11 @@ export function notFoundHtml(): string {
 </head>
 <body class="error">
 <main>
-<a class="brand" href="/" aria-label="Takoserver">${takoMark(24)}<span>takoserver</span></a>
+<a class="brand" href="/" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
 <p class="code-label">404</p>
 <h1 data-404="title">Page not found</h1>
 <p data-404="body">This address does not name a page on takoserver.com.</p>
-<a class="btn btn-primary" href="/" data-404="back">Back to takoserver.com</a>
+<a class="pill primary" href="/" data-404="back">Back to takoserver.com</a>
 </main>
 <script>
 const ja={title:"ページが見つかりません",body:"このアドレスにtakoserver.comのページはありません。",back:"takoserver.comに戻る"};
