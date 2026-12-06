@@ -95,9 +95,9 @@ describe("Takoserver public site build", () => {
       for (const html of [rootHtml, japaneseHtml]) {
         expect(html).toContain('<div class="hero-title">');
         expect(html).toContain("https://github.com/takos-inc/takoserver");
-        expect(html).toContain("https://api.takoserver.example/account");
-        expect(html).toContain("https://api.takoserver.example/account/signin");
+        expect(html).toContain('href="#deploy"');
         expect(html).toContain('href="/terms"');
+        expect(html).not.toContain("/account/signin");
         for (const form of ALL_18_EDGE_FORMS) {
           expect(html).not.toContain(form);
         }
@@ -114,7 +114,7 @@ describe("Takoserver public site build", () => {
     }
   });
 
-  test("builds cleanly with default flags (same-origin /account links and public site assets)", () => {
+  test("builds cleanly with default flags (public site assets)", () => {
     const root = mkdtempSync(join(tmpdir(), "takoserver-site-default-"));
     try {
       const result = Bun.spawnSync({
@@ -127,8 +127,8 @@ describe("Takoserver public site build", () => {
       const html = readFileSync(join(root, "index.html"), "utf8");
       expect(html).toContain('<link rel="canonical" href="https://takoserver.com/">');
       expect(html).not.toContain('<section class="here"');
-      expect(html).toContain('href="/account"');
-      expect(html).toContain('href="/account/signin"');
+      expect(html).not.toContain("/account/signin");
+      expect(html).toContain('href="#deploy"');
       expect(html).toContain('href="/terms"');
     } finally {
       rmSync(root, { recursive: true, force: true });

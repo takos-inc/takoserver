@@ -64,9 +64,9 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
       expect(html).toContain('href="https://takoform.com"');
       expect(html).toContain('href="https://github.com/takos-inc/takoserver"');
       expect(html).toContain('href="https://registry.terraform.io/providers/tako0614/takoform"');
-      expect(html).toContain('href="https://api.takoserver.example/account/signin"');
-      expect(html).toContain('href="https://api.takoserver.example/account"');
+      expect(html).toContain('href="#deploy"');
       expect(html).toContain('href="/terms"');
+      expect(html).not.toContain("/account/signin");
       expect(html).toContain('endpoint = "https://api.takoserver.example"');
       expect(html).toContain('resource "takoform_module_worker" "app"');
       expect(html).toContain('resource "takoform_sqlite_database" "db"');
@@ -81,11 +81,6 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
         expect(html).not.toContain(forbidden);
       }
     }
-
-    expect(japanese).toContain(
-      'href="https://github.com/takos-inc/takoserver/blob/main/README.ja.md"',
-    );
-    expect(english).toContain('href="https://github.com/takos-inc/takoserver/blob/main/README.md"');
   });
 
   test("renders live Host root status panel with exact active supportedForms and no false capabilities", () => {
@@ -220,7 +215,6 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
 
     expect(hostPage).toContain('<section class="here"');
     expect(hostPage).toContain("<code>https://api.host.example/takoform/v1</code>");
-    expect(hostPage).toContain('href="/account/signin"');
     expect(hostPage).toContain('href="/account"');
     expect(hostPage).toContain('href="https://api.host.example/.well-known/takoform"');
     expect(hostPage).toContain('href="https://api.host.example/takoform/v1/forms"');
@@ -239,7 +233,6 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
     expect(bare).toContain(
       'for(const node of document.querySelectorAll("[data-origin]"))node.textContent=location.origin;',
     );
-    expect(bare).toContain('href="/account/signin"');
     expect(bare).toContain('href="/account"');
 
     const customPath = landingHtml({

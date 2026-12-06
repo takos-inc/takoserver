@@ -57,8 +57,6 @@ export interface StaticDocumentOptions {
 }
 
 const REPOSITORY = "https://github.com/takos-inc/takoserver";
-const README_EN = `${REPOSITORY}/blob/main/README.md`;
-const README_JA = `${REPOSITORY}/blob/main/README.ja.md`;
 const LICENSE_URL = `${REPOSITORY}/blob/main/LICENSE`;
 const SECURITY_POLICY = `${REPOSITORY}/blob/main/SECURITY.md`;
 const INSTALL_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-operations.md#first-install-and-first-use`;
@@ -73,11 +71,10 @@ const landingMessages = {
     skip: "Skip to content",
     navPrimary: "Primary",
     navFooter: "Links",
-    navSignIn: "Sign in",
     lead: "The open-source Takoform-native PaaS.",
     lede: "Deploy apps straight from OpenTofu definitions—on managed cloud or your own Linux server.",
-    heroSignIn: "Sign in",
-    heroSelfHost: "Self-host",
+    heroStart: "Get started",
+    heroSource: "Source code",
     hereTitle: "This is a Takoserver Host",
     hereBody: "Deploy with OpenTofu or any Takoform v1 client at this endpoint:",
     hereAccount: "Open account",
@@ -102,15 +99,13 @@ const landingMessages = {
       "No proprietary YAML or dashboard lock-in. Every resource follows the open Takoform standard and deploys directly with OpenTofu.",
     deployTitle: "Deploy with OpenTofu",
     deployBody:
-      "No proprietary deploy CLI to learn. Sign in, write standard OpenTofu definitions, and ship updates with the workflow you already use.",
-    deploySignIn: "Sign in",
+      "No proprietary deploy CLI to learn. Write standard OpenTofu definitions and ship updates with the workflow you already use.",
     deployProvider: "OpenTofu provider",
     deploySpec: "About Takoform",
     runTitle: "On managed cloud, or on your own server",
     cloudTitle: "Takoserver Cloud",
     cloudBody:
-      "Ship apps immediately with no servers to maintain. Pay only for what your apps use, and manage organizations and keys in one place.",
-    cloudAccount: "Account",
+      "Ship apps immediately with no servers to maintain. Pay only for what your apps use.",
     cloudTerms: "Terms",
     selfHostTitle: "Open-source self-host",
     selfHostBody:
@@ -126,11 +121,10 @@ const landingMessages = {
     skip: "本文へ移動",
     navPrimary: "主要リンク",
     navFooter: "関連リンク",
-    navSignIn: "サインイン",
     lead: "オープンソースの Takoform ネイティブ PaaS。",
     lede: "OpenTofu の定義から、公式クラウドでも自分のサーバーでもそのままアプリを動かせます。",
-    heroSignIn: "サインイン",
-    heroSelfHost: "セルフホストする",
+    heroStart: "始め方",
+    heroSource: "ソースコード",
     hereTitle: "ここは Takoserver の Host です",
     hereBody:
       "OpenTofu や Takoform v1 対応クライアントから、このエンドポイントへデプロイできます。",
@@ -157,14 +151,12 @@ const landingMessages = {
     deployTitle: "OpenTofu でそのままデプロイ",
     deployBody:
       "専用の CLI を覚え直す必要はありません。OpenTofu の定義を書くだけで、計画から適用、更新まで普段どおりの手順で完結します。",
-    deploySignIn: "サインイン",
     deployProvider: "OpenTofu プロバイダー",
     deploySpec: "Takoform について",
     runTitle: "クラウドでも、自分のサーバーでも",
     cloudTitle: "Takoserver クラウド",
     cloudBody:
       "インフラの構築や保守なしで、すぐアプリを動かせます。使った分だけの従量課金で、必要なときにすぐ始められます。",
-    cloudAccount: "アカウント",
     cloudTerms: "利用規約",
     selfHostTitle: "オープンソースでセルフホスト",
     selfHostBody:
@@ -420,7 +412,6 @@ export function landingHtml(options: LandingOptions): string {
   const base = safeApiOrigin ?? safeHostOrigin ?? "";
   const accountBase = safeApiOrigin ?? "";
   const accountHref = `${accountBase}/account`;
-  const signInHref = `${accountBase}/account/signin`;
 
   const pageUrl = safeHostOrigin
     ? `${safeHostOrigin}/`
@@ -430,7 +421,6 @@ export function landingHtml(options: LandingOptions): string {
   const endpointOrigin = siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : hostAddress;
 
   const brandHref = siteAssets && locale === "ja" ? "/ja/" : "/";
-  const readmeHref = locale === "ja" ? README_JA : README_EN;
   const text = (key: keyof LandingCopy, tag = "span", attributes = "") =>
     `<${tag}${attributes} data-i18n="${key}">${escapeHtml(copy[key])}</${tag}>`;
 
@@ -500,7 +490,6 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 <header class="top">
 <a class="brand" href="${brandHref}" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
 <nav class="top-nav" aria-label="${escapeHtml(copy.navPrimary)}" data-i18n-aria-label="navPrimary">
-<a class="top-link" href="${signInHref}" data-i18n="navSignIn">${escapeHtml(copy.navSignIn)}</a>
 <a class="top-link" href="${REPOSITORY}">GitHub</a>
 </nav>
 </header>
@@ -512,8 +501,8 @@ ${here}
 ${text("lead", "p", ' class="lead"')}
 ${text("lede", "p", ' class="lede"')}
 <div class="actions">
-<a class="pill primary" href="${signInHref}" data-i18n="heroSignIn">${escapeHtml(copy.heroSignIn)}</a>
-<a class="pill secondary external" href="${readmeHref}" data-locale-href-en="${README_EN}" data-locale-href-ja="${README_JA}" data-i18n="heroSelfHost">${escapeHtml(copy.heroSelfHost)}</a>
+<a class="pill primary" href="#deploy" data-i18n="heroStart">${escapeHtml(copy.heroStart)}</a>
+<a class="pill secondary external" href="${REPOSITORY}" data-i18n="heroSource">${escapeHtml(copy.heroSource)}</a>
 </div>
 </section>
 
@@ -531,7 +520,6 @@ ${text("deployTitle", "h2", ' id="deploy-title"')}
 <div class="deploy-copy">
 ${text("deployBody", "p")}
 <p class="more">
-<a href="${signInHref}" data-i18n="deploySignIn">${escapeHtml(copy.deploySignIn)}</a>
 <a href="${PROVIDER_REGISTRY}" data-i18n="deployProvider">${escapeHtml(copy.deployProvider)}</a>
 <a href="${TAKOFORM}" data-i18n="deploySpec">${escapeHtml(copy.deploySpec)}</a>
 </p>
@@ -559,7 +547,6 @@ ${text("runTitle", "h2", ' id="run-title"')}
 ${text("cloudTitle", "h3")}
 ${text("cloudBody", "p")}
 <p class="more">
-<a href="${accountHref}" data-i18n="cloudAccount">${escapeHtml(copy.cloudAccount)}</a>
 <a href="/terms" data-i18n="cloudTerms">${escapeHtml(copy.cloudTerms)}</a>
 </p>
 </div>
