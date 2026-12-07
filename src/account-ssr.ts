@@ -6,6 +6,7 @@ import {
   type IdentityProviderDescriptor,
   type Organization,
 } from "./auth.ts";
+import { CONSOLE_STYLES_CSS, takoMarkSvg } from "./console-styles.ts";
 import { base64UrlDecode, base64UrlEncode } from "./json.ts";
 import type { FundingSettlementVerifier, Ledger } from "./ledger.ts";
 import { minorToMicros } from "./money.ts";
@@ -22,6 +23,15 @@ import {
   validateBillingPortalSessionUrl,
   validateStripeCheckoutSessionUrl,
 } from "./stripe-settlement.ts";
+import type {
+  Allowance,
+  BillingSummary,
+  Discovery,
+  Operation,
+  Page,
+  Resource,
+  UsageRecord,
+} from "./takoform-v1/index.ts";
 
 export interface TakoformV1LoginSessionView {
   readonly id: string;
@@ -56,6 +66,63 @@ export interface TakoformV1AccountSessions {
   ): Promise<{ readonly revokedCount: number }>;
 }
 
+export interface TakoformV1AccountSettlementConsole {
+  getBillingSummary(
+    principal: TakoformV1LoginSessionPrincipal,
+    query?: {
+      readonly periodStart?: string;
+      readonly periodEnd?: string;
+      readonly latestReceiptsLimit?: number;
+    },
+  ): Promise<BillingSummary>;
+  listAllowances(
+    principal: TakoformV1LoginSessionPrincipal,
+    query?: {
+      readonly status?: Allowance["status"];
+      readonly limit?: number;
+      readonly cursor?: string;
+    },
+  ): Promise<Page<Allowance>>;
+  listAllowanceUsage(
+    principal: TakoformV1LoginSessionPrincipal,
+    allowanceId: string,
+    query?: {
+      readonly resourceUid?: string;
+      readonly limit?: number;
+      readonly cursor?: string;
+    },
+  ): Promise<Page<UsageRecord>>;
+  closeAllowance(
+    principal: TakoformV1LoginSessionPrincipal,
+    allowanceId: string,
+  ): Promise<{ readonly status: 200 | 202; readonly allowance: Allowance }>;
+}
+
+export interface TakoformV1AccountConsole {
+  readonly basePath: string;
+  readonly discovery: Discovery;
+  readonly forms: readonly string[];
+  listResources(
+    principal: TakoformV1LoginSessionPrincipal,
+    query?: {
+      readonly form?: string;
+      readonly phase?: Resource["phase"];
+      readonly limit?: number;
+      readonly cursor?: string;
+    },
+  ): Promise<Page<Resource>>;
+  listOperations(
+    principal: TakoformV1LoginSessionPrincipal,
+    query?: {
+      readonly resourceUid?: string;
+      readonly status?: Operation["status"];
+      readonly limit?: number;
+      readonly cursor?: string;
+    },
+  ): Promise<Page<Operation>>;
+  readonly settlement?: TakoformV1AccountSettlementConsole;
+}
+
 export interface CreateAccountSsrOptions {
   readonly publicOrigin: string;
   readonly signingKey: Uint8Array;
@@ -70,6 +137,7 @@ export interface CreateAccountSsrOptions {
   readonly hostedBilling?: boolean;
   readonly billingPortal?: BillingPortal;
   readonly takoformV1Sessions?: TakoformV1AccountSessions;
+  readonly takoformV1Console?: TakoformV1AccountConsole;
   readonly clock?: Clock;
   readonly fetch?: (request: Request) => Promise<Response>;
 }
@@ -79,9 +147,9 @@ export interface AccountSsrHandler {
 }
 
 const STRICT_CSP =
-  "default-src 'none'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const ACCOUNT_BILLING_CSP =
-  "default-src 'none'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
@@ -92,10 +160,22 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "X-Content-Type-Options": "nosniff",
 };
 
+const STYLES_HEADERS: Readonly<Record<string, string>> = {
+  "Content-Type": "text/css; charset=utf-8",
+  "X-Content-Type-Options": "nosniff",
+  "Cache-Control": "public, max-age=3600",
+  "Referrer-Policy": "same-origin",
+};
+
 const FORM_MEDIA = /^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/iu;
 const MAX_FORM_BYTES = 16 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,240}$/u;
+const TAKOFORM_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const DNS_HOSTNAME =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/iu;
+const WORKER_ENDPOINT_FORM = "https://edge.forms.takoform.com/forms/WorkerEndpoint/1.0.0/";
+const WORKER_CUSTOM_DOMAIN_FORM = "https://edge.forms.takoform.com/forms/WorkerCustomDomain/1.0.0/";
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_ORIGIN = "https://accounts.google.com";
 
@@ -107,12 +187,27 @@ const GOOGLE_OIDC_COOKIE_BASE = "takoserver_oidc_google";
 const PREAUTH_TTL_MS = 15 * 60 * 1000;
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
 
+type ConsoleTab = "overview" | "resources" | "operations" | "billing" | "access";
+
+const RESOURCE_PHASES: ReadonlySet<Resource["phase"]> = new Set([
+  "pending",
+  "idle",
+  "deleting",
+  "error",
+]);
+const OPERATION_STATUSES: ReadonlySet<Operation["status"]> = new Set([
+  "pending",
+  "succeeded",
+  "failed",
+]);
+
 const NOTICES: Readonly<Record<string, string>> = {
   org_created: "Organization created.",
   session_revoked: "Login session revoked.",
   sessions_revoked: "All active login sessions revoked.",
   api_key_revoked: "API key revoked.",
   checkout_credited: "Payment verified and credited to your organization wallet.",
+  allowance_closed: "Allowance close requested.",
 };
 
 const OPERATOR_PROVIDER_IDS: readonly IdentityProvider[] = ["google", "github", "takos-id"];
@@ -185,21 +280,67 @@ function escapeHtml(value: string): string {
   });
 }
 
+interface HtmlPageOptions {
+  readonly layout?: "default" | "console" | "auth";
+  readonly headerRightHtml?: string;
+  readonly v1BasePath?: string;
+  readonly hasSettlement?: boolean;
+}
+
 function htmlResponse(
   title: string,
   body: string,
   status = 200,
   extraCookies: readonly string[] = [],
   csp?: string,
+  pageOptions: HtmlPageOptions = {},
 ): Response {
   const headers = new Headers(SECURITY_HEADERS);
   if (csp !== undefined) headers.set("Content-Security-Policy", csp);
   headers.set("Content-Type", "text/html; charset=utf-8");
   for (const cookie of extraCookies) headers.append("Set-Cookie", cookie);
+  const layout = pageOptions.layout ?? "default";
+  const v1BasePath = pageOptions.v1BasePath ?? "/takoform/v1";
+  const headerRight = pageOptions.headerRightHtml
+    ? `<div class="top-right">${pageOptions.headerRightHtml}</div>`
+    : "";
+  const header =
+    `<header class="top">` +
+    `<div class="top-left">` +
+    `<a class="brand-icon" href="/" aria-hidden="true" tabindex="-1">${takoMarkSvg(26)}</a>` +
+    `<nav aria-label="Takoserver"><a href="/">Takoserver</a><a href="/#deploy">Deploy</a><a href="/terms">Terms</a><a href="/account">Account</a></nav>` +
+    `</div>` +
+    `${headerRight}` +
+    `</header>`;
+  const main =
+    layout === "console"
+      ? `<main id="main" tabindex="-1">${body}</main>`
+      : layout === "auth"
+        ? `<main id="main" tabindex="-1" class="auth-main"><section class="auth-card"><div class="auth-card-head">${takoMarkSvg(30)}<h1>${escapeHtml(title)}</h1></div>${body}</section></main>`
+        : `<main id="main" tabindex="-1" class="auth-main"><section class="auth-card"><div class="auth-card-head">${takoMarkSvg(28)}<h1>${escapeHtml(title)}</h1></div>${body}</section></main>`;
+  const footer =
+    `<footer class="console-footer">` +
+    `<span class="footer-brand">takoserver</span>` +
+    `<nav class="footer-links" aria-label="Links">` +
+    `<a href="/.well-known/takoform">Discovery</a>` +
+    `<a href="${escapeHtml(v1BasePath)}/forms">Forms</a>` +
+    (pageOptions.hasSettlement
+      ? `<a href="${escapeHtml(v1BasePath)}/offerings">Offerings</a>`
+      : "") +
+    `<a href="/terms">Terms</a>` +
+    `<a href="/payment-methods/org-wallet/1.0.0">Org Wallet Spec</a>` +
+    `</nav></footer>`;
   return new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><title>${escapeHtml(title)} | Takoserver</title></head><body><header><nav aria-label="Takoserver"><a href="/">Takoserver</a> · <a href="/account">Account</a> · <a href="/#deploy">Deploy</a> · <a href="/terms">Terms &amp; Policy</a></nav></header><main><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><link rel="stylesheet" href="/account/styles.css"><title>${escapeHtml(title)} | Takoserver</title></head><body><a class="skip" href="#main">Skip to content</a><div class="shell">${header}${main}${footer}</div></body></html>`,
     { status, headers },
   );
+}
+
+function stylesCssResponse(method: string): Response {
+  return new Response(method === "HEAD" ? null : CONSOLE_STYLES_CSS, {
+    status: 200,
+    headers: STYLES_HEADERS,
+  });
 }
 
 function redirectResponse(location: string, extraCookies: readonly string[] = []): Response {
@@ -461,13 +602,200 @@ async function readStripeCustomerId(sql: Sql, organizationId: string): Promise<s
   return isValidStripeCustomerId(customerId) ? customerId : null;
 }
 
+function problemStatus(error: unknown): number | null {
+  if (typeof error !== "object" || error === null || !("status" in error)) return null;
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" ? status : null;
+}
+
 function isNotFoundProblem(error: unknown): boolean {
+  return problemStatus(error) === 404;
+}
+
+function parseConsoleTab(raw: string | null): ConsoleTab {
+  switch (raw) {
+    case "resources":
+    case "operations":
+    case "billing":
+    case "access":
+      return raw;
+    default:
+      return "overview";
+  }
+}
+
+function isIdentifierString(value: string): boolean {
+  return TAKOFORM_IDENTIFIER.test(value);
+}
+
+function isValidDnsHostname(value: unknown): value is string {
   return (
-    typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    (error as { status?: unknown }).status === 404
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 253 &&
+    !value.endsWith(".") &&
+    DNS_HOSTNAME.test(value)
   );
+}
+
+function isSafeHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return false;
+  if (hasControlChar(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function shortFormName(formUrl: string): {
+  readonly kind: string;
+  readonly version: string | null;
+} {
+  const edge = /^https:\/\/edge\.forms\.takoform\.com\/forms\/([^/]+)\/([^/]+)\/?$/u.exec(formUrl);
+  if (edge?.[1] && edge[2]) return { kind: edge[1], version: edge[2] };
+  try {
+    const parsed = new URL(formUrl);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length >= 2) {
+      return {
+        kind: segments[segments.length - 2] ?? parsed.hostname,
+        version: segments[segments.length - 1] ?? null,
+      };
+    }
+    return { kind: segments[0] ?? parsed.hostname, version: null };
+  } catch {
+    return { kind: formUrl, version: null };
+  }
+}
+
+function shortMeterName(meterUrl: string): string {
+  const edge = /^https:\/\/edge\.forms\.takoform\.com\/meters\/([^/]+)\/([^/]+)\/?$/u.exec(
+    meterUrl,
+  );
+  if (edge?.[1]) return edge[1];
+  try {
+    const parsed = new URL(meterUrl);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    return segments[segments.length - 2] ?? segments[0] ?? meterUrl;
+  } catch {
+    return meterUrl;
+  }
+}
+
+function shortPaymentMethod(methodUrl: string): string {
+  if (methodUrl === "https://takoserver.com/payment-methods/org-wallet/1.0.0") {
+    return "Org Wallet";
+  }
+  if (methodUrl === "https://takoserver.com/payment-methods/stripe-checkout/1.0.0") {
+    return "Stripe Checkout";
+  }
+  try {
+    const parsed = new URL(methodUrl);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    return segments.slice(-2).join(" ") || parsed.hostname;
+  } catch {
+    return methodUrl;
+  }
+}
+
+function badge(label: string, tone: "ok" | "warn" | "err" | "accent" | "muted" = "muted"): string {
+  const cls = tone === "muted" ? "badge" : `badge badge-${tone}`;
+  return `<span class="${cls}">${escapeHtml(label)}</span>`;
+}
+
+function phaseBadge(phase: Resource["phase"]): string {
+  switch (phase) {
+    case "idle":
+      return badge("idle", "ok");
+    case "pending":
+      return badge("pending", "warn");
+    case "deleting":
+      return badge("deleting", "warn");
+    case "error":
+      return badge("error", "err");
+  }
+}
+
+function operationStatusBadge(status: Operation["status"]): string {
+  switch (status) {
+    case "succeeded":
+      return badge("succeeded", "ok");
+    case "pending":
+      return badge("pending", "warn");
+    case "failed":
+      return badge("failed", "err");
+  }
+}
+
+function operationEffectBadge(effect: Operation["effect"]): string {
+  switch (effect) {
+    case "complete":
+      return badge("complete", "ok");
+    case "partial":
+      return badge("partial", "warn");
+    case "unknown":
+      return badge("unknown", "warn");
+    case "none":
+      return badge("none", "muted");
+  }
+}
+
+function allowanceStatusBadge(status: Allowance["status"]): string {
+  switch (status) {
+    case "active":
+      return badge("active", "ok");
+    case "pending":
+    case "closing":
+      return badge(status, "warn");
+    case "exhausted":
+      return badge("exhausted", "err");
+    case "closed":
+      return badge("closed", "muted");
+  }
+}
+
+function renderJsonPre(value: unknown): string {
+  return `<pre class="json-pre">${escapeHtml(JSON.stringify(value, null, 2))}</pre>`;
+}
+
+function renderPrimaryOutput(resource: Resource): string {
+  if (resource.form === WORKER_ENDPOINT_FORM || resource.form === WORKER_CUSTOM_DOMAIN_FORM) {
+    const hostname = resource.output.hostname;
+    if (isValidDnsHostname(hostname)) {
+      const href = `https://${hostname}/`;
+      return `<a class="ext-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>`;
+    }
+    const specHost = resource.spec.hostname;
+    if (resource.form === WORKER_CUSTOM_DOMAIN_FORM && isValidDnsHostname(specHost)) {
+      return `<span class="mono muted">${escapeHtml(specHost)} (pending)</span>`;
+    }
+    return `<span class="muted">&mdash;</span>`;
+  }
+  const scalarEntries = Object.entries(resource.output).filter(
+    ([, val]) => typeof val === "string" || typeof val === "number" || typeof val === "boolean",
+  );
+  if (scalarEntries.length === 0) return `<span class="muted">&mdash;</span>`;
+  return `<div class="cell-stack">${scalarEntries
+    .slice(0, 2)
+    .map(([key, val]) => {
+      const text = String(val);
+      const clipped = text.length > 48 ? `${text.slice(0, 45)}...` : text;
+      return `<span class="mono"><span class="muted">${escapeHtml(key)}=</span>${escapeHtml(clipped)}</span>`;
+    })
+    .join("")}</div>`;
+}
+
+function accountHref(params: Readonly<Record<string, string | null | undefined>>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== null && value !== undefined && value !== "") {
+      search.set(key, value);
+    }
+  }
+  const qs = search.toString();
+  return qs ? `/account?${qs}` : "/account";
 }
 
 /** Strict zero-JS same-origin SSR surface for account sign-in, sessions, keys, and billing. */
@@ -629,6 +957,23 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return provider ?? null;
   }
 
+  const v1BasePath = options.takoformV1Console?.basePath || "/takoform/v1";
+  const hasSettlement = Boolean(options.takoformV1Console?.settlement);
+  const pageShell = (
+    layout: HtmlPageOptions["layout"] = "default",
+    headerRightHtml?: string,
+  ): HtmlPageOptions => ({
+    layout,
+    ...(headerRightHtml !== undefined ? { headerRightHtml } : {}),
+    v1BasePath,
+    hasSettlement,
+  });
+
+  function v1PageLimit(desired: number): number {
+    const max = options.takoformV1Console?.discovery.limits.maxPageSize ?? desired;
+    return Math.max(1, Math.min(desired, max));
+  }
+
   async function renderSignInPage(
     returnTo: string,
     optionsInput: { readonly status?: number; readonly errorMessage?: string } = {},
@@ -659,42 +1004,57 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
 
     const encodedReturnTo = encodeURIComponent(returnTo);
     const parts: string[] = [
-      `<p>Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`,
+      `<p class="secondary-text">Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`,
     ];
     if (optionsInput.errorMessage) {
-      parts.push(`<p role="alert"><strong>${escapeHtml(optionsInput.errorMessage)}</strong></p>`);
-    }
-    if (takosId) {
       parts.push(
-        `<p><a href="/auth/takos-id/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(takosId.displayName)}</a></p>`,
+        `<div class="banner banner-error" role="alert"><strong>${escapeHtml(optionsInput.errorMessage)}</strong></div>`,
       );
     }
-    if (google) {
-      parts.push(
-        `<p><a href="/auth/google/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(google.displayName)}</a></p>`,
-      );
+    if (takosId || google) {
+      const providerLinks: string[] = [];
+      if (takosId) {
+        providerLinks.push(
+          `<a class="pill primary full" href="/auth/takos-id/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(takosId.displayName)}</a>`,
+        );
+      }
+      if (google) {
+        providerLinks.push(
+          `<a class="pill ${takosId ? "secondary" : "primary"} full" href="/auth/google/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(google.displayName)}</a>`,
+        );
+      }
+      parts.push(`<div class="auth-providers">${providerLinks.join("")}</div>`);
     }
 
     const operatorFormHtml =
       `<form method="post" action="/account/signin">` +
       `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` +
       `<input type="hidden" name="returnTo" value="${escapeHtml(returnTo)}">` +
-      `<p><label>Provider <select name="provider">${operatorSelectProviders
+      `<div class="field"><label class="field-label" for="signin-provider">Provider</label><select id="signin-provider" name="provider">${operatorSelectProviders
         .map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`)
-        .join("")}</select></label></p>` +
-      `<p><label>Assertion <textarea name="assertion" rows="4" cols="64" required></textarea></label></p>` +
-      `<p><button type="submit">Sign in</button></p>` +
+        .join("")}</select></div>` +
+      `<div class="field"><label class="field-label" for="signin-assertion">Assertion</label><textarea id="signin-assertion" name="assertion" rows="4" cols="64" required></textarea></div>` +
+      `<div class="action-row"><button class="pill primary" type="submit">Sign in</button></div>` +
       `</form>`;
 
     if (operatorProviders.length > 0 || (!takosId && !google)) {
-      parts.push(`<section><h2>Operator assertion</h2>${operatorFormHtml}</section>`);
+      parts.push(
+        `<section class="auth-divider"><h2>Operator assertion</h2>${operatorFormHtml}</section>`,
+      );
     } else {
       parts.push(
-        `<details><summary>Operator assertion sign-in</summary>${operatorFormHtml}</details>`,
+        `<div class="auth-divider"><details class="drawer"><summary>Operator assertion sign-in</summary><div class="drawer-body">${operatorFormHtml}</div></details></div>`,
       );
     }
 
-    return htmlResponse("Sign in", parts.join(""), optionsInput.status ?? 200, [cookie]);
+    return htmlResponse(
+      "Sign in",
+      parts.join(""),
+      optionsInput.status ?? 200,
+      [cookie],
+      undefined,
+      pageShell("auth"),
+    );
   }
 
   async function requireOwnedOrganization(
@@ -707,6 +1067,931 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       if (error instanceof AuthError && error.code === "not_found") return null;
       throw error;
     }
+  }
+
+  async function renderWalletCard(input: {
+    readonly orgId: string;
+    readonly wallet: {
+      readonly availableMicros: number;
+      readonly settledMicros: number;
+      readonly heldMicros: number;
+    };
+    readonly sessionBinding: string;
+    readonly showFullLink: boolean;
+  }): Promise<string> {
+    const { orgId, wallet, sessionBinding, showFullLink } = input;
+    const billingParts: string[] = [
+      `<p class="wallet-balance-line">Available balance: <strong>${escapeHtml(formatUsdMicros(wallet.availableMicros))}</strong> ` +
+        `<span class="muted">(Settled: ${escapeHtml(formatUsdMicros(wallet.settledMicros))}, Held: ${escapeHtml(formatUsdMicros(wallet.heldMicros))})</span></p>`,
+    ];
+
+    const checkoutAvailable = !options.hostedBilling && options.checkout !== undefined;
+    if (options.hostedBilling) {
+      billingParts.push(
+        `<p class="secondary-text">Wallet top-ups in Hosted billing mode use the Hosted billing continuation flow.</p>`,
+      );
+    } else if (checkoutAvailable && options.checkout) {
+      const checkoutCsrf = await csrfFor(sessionBinding, "billing.checkout", orgId);
+      const minLabel = formatUsdMinor(options.checkout.bounds.minimumMinor);
+      const maxLabel = formatUsdMinor(options.checkout.bounds.maximumMinor);
+      const defaultUsd = formatUsdMinor(
+        Math.min(
+          Math.max(1000, options.checkout.bounds.minimumMinor),
+          options.checkout.bounds.maximumMinor,
+        ),
+      ).slice(1);
+      billingParts.push(
+        `<form class="form-row" method="post" action="/account/billing/checkout">` +
+          `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
+          `<input type="hidden" name="csrf" value="${escapeHtml(checkoutCsrf)}">` +
+          `<label>Top up amount (USD, ${escapeHtml(minLabel)}–${escapeHtml(maxLabel)})` +
+          `<input class="mono" name="amountUsd" type="text" value="${escapeHtml(defaultUsd)}" required></label>` +
+          `<button class="pill primary sm" type="submit">Top up via Stripe Checkout</button>` +
+          `</form>`,
+      );
+    }
+
+    if (options.billingPortal) {
+      const customerId = await readStripeCustomerId(options.sql, orgId);
+      if (customerId) {
+        const portalCsrf = await csrfFor(sessionBinding, "billing.portal", orgId);
+        billingParts.push(
+          `<form class="action-row" method="post" action="/account/billing/portal">` +
+            `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
+            `<input type="hidden" name="csrf" value="${escapeHtml(portalCsrf)}">` +
+            `<button class="pill secondary sm" type="submit">Manage billing in Stripe Portal</button>` +
+            `</form>`,
+        );
+      }
+    }
+
+    const headAction = showFullLink
+      ? `<a class="action-link" href="${escapeHtml(accountHref({ org: orgId, tab: "billing" }))}">Billing &amp; allowances &rarr;</a>`
+      : `<a class="action-link" href="/payment-methods/org-wallet/1.0.0">Org Wallet spec</a>`;
+    return (
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>Wallet &amp; Billing</h2>${headAction}</div>` +
+      `${billingParts.join("")}` +
+      `</section>`
+    );
+  }
+
+  async function renderSessionsCard(input: {
+    readonly orgId: string;
+    readonly v1Principal: TakoformV1LoginSessionPrincipal;
+    readonly sessionBinding: string;
+    readonly preloadedSessions?: readonly TakoformV1LoginSessionView[];
+  }): Promise<string> {
+    if (!options.takoformV1Sessions?.loginEnabled) return "";
+    const items =
+      input.preloadedSessions ??
+      (await options.takoformV1Sessions.listLoginSessions(input.v1Principal)).items;
+    const revokeOneCsrf = await csrfFor(input.sessionBinding, "sessions.revoke", input.orgId);
+    const revokeAllCsrf = await csrfFor(input.sessionBinding, "sessions.revoke-all", input.orgId);
+    if (items.length === 0) {
+      return (
+        `<section class="panel">` +
+        `<div class="panel-head"><h2>Active Takoform v1 Login Sessions</h2><a class="action-link" href="${escapeHtml(v1BasePath)}/login/approve">Approve device code</a></div>` +
+        `<p class="secondary-text">No active login sessions.</p>` +
+        `</section>`
+      );
+    }
+    const rows = items
+      .map(
+        (item) =>
+          `<tr>` +
+          `<td><code>${escapeHtml(item.id)}</code></td>` +
+          `<td>${escapeHtml(item.clientName ?? "Unnamed client")}</td>` +
+          `<td class="mono">${escapeHtml(item.createdAt)}</td>` +
+          `<td class="mono">${escapeHtml(item.lastUsedAt ?? "Never")}</td>` +
+          `<td>` +
+          `<form class="inline-form" method="post" action="/account/sessions/revoke">` +
+          `<input type="hidden" name="organizationId" value="${escapeHtml(input.orgId)}">` +
+          `<input type="hidden" name="sessionId" value="${escapeHtml(item.id)}">` +
+          `<input type="hidden" name="csrf" value="${escapeHtml(revokeOneCsrf)}">` +
+          `<button class="pill danger sm" type="submit">Revoke</button>` +
+          `</form>` +
+          `</td>` +
+          `</tr>`,
+      )
+      .join("");
+    const revokeAllForm =
+      `<form class="action-row" method="post" action="/account/sessions/revoke-all">` +
+      `<input type="hidden" name="organizationId" value="${escapeHtml(input.orgId)}">` +
+      `<input type="hidden" name="csrf" value="${escapeHtml(revokeAllCsrf)}">` +
+      `<button class="pill danger sm" type="submit">Revoke all sessions</button>` +
+      `</form>`;
+    return (
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>Active Takoform v1 Login Sessions</h2><span class="badge">${items.length} active</span></div>` +
+      `<div class="table-wrap"><table class="data-table"><thead><tr><th>Session ID</th><th>Client</th><th>Created</th><th>Last used</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+      `${revokeAllForm}` +
+      `</section>`
+    );
+  }
+
+  async function renderApiKeysCard(input: {
+    readonly orgId: string;
+    readonly apiKeys: Awaited<ReturnType<Accounts["apiKeys"]>>;
+    readonly sessionBinding: string;
+  }): Promise<string> {
+    const revokeKeyCsrf = await csrfFor(input.sessionBinding, "api-keys.revoke", input.orgId);
+    if (input.apiKeys.length === 0) {
+      return (
+        `<section class="panel">` +
+        `<div class="panel-head"><h2>Legacy Organization API Keys</h2></div>` +
+        `<p class="secondary-text">No active API keys.</p>` +
+        `</section>`
+      );
+    }
+    const rows = input.apiKeys
+      .map(
+        (key) =>
+          `<tr>` +
+          `<td><strong>${escapeHtml(key.name)}</strong></td>` +
+          `<td><code>${escapeHtml(key.id)}</code></td>` +
+          `<td><div class="badge-group">${key.scopes.map((scope) => badge(scope)).join("")}</div></td>` +
+          `<td class="mono">${escapeHtml(key.expiresAt)}</td>` +
+          `<td>` +
+          `<form class="inline-form" method="post" action="/account/api-keys/revoke">` +
+          `<input type="hidden" name="organizationId" value="${escapeHtml(input.orgId)}">` +
+          `<input type="hidden" name="apiKeyId" value="${escapeHtml(key.id)}">` +
+          `<input type="hidden" name="csrf" value="${escapeHtml(revokeKeyCsrf)}">` +
+          `<button class="pill danger sm" type="submit">Revoke</button>` +
+          `</form>` +
+          `</td>` +
+          `</tr>`,
+      )
+      .join("");
+    return (
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>Legacy Organization API Keys</h2><span class="badge">${input.apiKeys.length} active</span></div>` +
+      `<div class="table-wrap"><table class="data-table"><thead><tr><th>Name</th><th>Key ID</th><th>Scopes</th><th>Expires</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+      `</section>`
+    );
+  }
+
+  function renderOrganizationsCard(input: {
+    readonly ownedOrgs: readonly Organization[];
+    readonly selectedOrg: Organization | null;
+    readonly safeReturnTo: string;
+    readonly createOrgCsrf: string;
+    readonly currentTab: ConsoleTab;
+    readonly showDirectoryTable: boolean;
+  }): string {
+    const { ownedOrgs, selectedOrg, safeReturnTo, createOrgCsrf, currentTab, showDirectoryTable } =
+      input;
+    const returnToInput =
+      safeReturnTo !== "/account"
+        ? `<input type="hidden" name="returnTo" value="${escapeHtml(safeReturnTo)}">`
+        : "";
+    const tabInput =
+      currentTab !== "overview"
+        ? `<input type="hidden" name="tab" value="${escapeHtml(currentTab)}">`
+        : "";
+    const orgSelector =
+      ownedOrgs.length > 0
+        ? `<form class="form-row" method="get" action="/account">${tabInput}<label>Active organization<select name="org">${ownedOrgs
+            .map(
+              (org) =>
+                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)} (${escapeHtml(org.id)})</option>`,
+            )
+            .join(
+              "",
+            )}</select></label><button class="pill secondary sm" type="submit">Select</button></form>`
+        : `<p class="secondary-text">You do not own any organizations yet.</p>`;
+
+    const directoryTable =
+      showDirectoryTable && ownedOrgs.length > 0
+        ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>Organization</th><th>Organization ID</th><th>Takoform v1 Principal</th><th></th></tr></thead><tbody>${ownedOrgs
+            .map(
+              (org) =>
+                `<tr>` +
+                `<td><strong>${escapeHtml(org.name)}</strong>${org.id === selectedOrg?.id ? ` ${badge("active", "accent")}` : ""}</td>` +
+                `<td><code>${escapeHtml(org.id)}</code></td>` +
+                `<td><code>org:${escapeHtml(org.id)}</code></td>` +
+                `<td><a class="action-link" href="${escapeHtml(accountHref({ org: org.id, tab: currentTab === "overview" ? null : currentTab }))}">Open</a></td>` +
+                `</tr>`,
+            )
+            .join("")}</tbody></table></div>`
+        : "";
+
+    const createOrgForm =
+      `<form class="form-row" method="post" action="/account/organizations">` +
+      `<input type="hidden" name="csrf" value="${escapeHtml(createOrgCsrf)}">` +
+      returnToInput +
+      `<label>New organization name<input name="name" type="text" required maxlength="128" placeholder="my-org"></label>` +
+      `<button class="pill primary sm" type="submit">Create organization</button>` +
+      `</form>`;
+
+    return (
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>Organizations</h2><span class="panel-head-sub">${ownedOrgs.length} owned</span></div>` +
+      `${directoryTable}${orgSelector}${createOrgForm}` +
+      `</section>`
+    );
+  }
+
+  function renderEndpointsQuickstartCard(): string {
+    const v1Console = options.takoformV1Console;
+    const advertisedForms = v1Console?.forms ?? [];
+    const formChips =
+      advertisedForms.length > 0
+        ? `<div class="form-chips">${advertisedForms
+            .map((formUrl) => {
+              const { kind, version } = shortFormName(formUrl);
+              return `<code title="${escapeHtml(formUrl)}">${escapeHtml(version ? `${kind} ${version}` : kind)}</code>`;
+            })
+            .join("")}</div>`
+        : `<p class="secondary-text">Takoform v1 is not enabled on this Host.</p>`;
+    const quickstartHcl =
+      `terraform {\n` +
+      `  required_providers {\n` +
+      `    edge     = { source = "takos-inc/edge" }\n` +
+      `    takoform = { source = "takos-inc/takoform" }\n` +
+      `  }\n` +
+      `}\n\n` +
+      `provider "edge" {\n` +
+      `  endpoint = "${publicOrigin}"\n` +
+      `}`;
+    const cliSnippet =
+      `export TAKOFORM_ENDPOINT="${publicOrigin}"\n` +
+      `export TAKOFORM_TOKEN="<approved-direct-login-token>"\n` +
+      `tofu init && tofu apply`;
+    return (
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>Live Endpoints &amp; Quickstart</h2>${badge("takoform.com/v1", "accent")}</div>` +
+      `<dl class="kv-list">` +
+      `<div class="kv-row"><dt>Host Origin</dt><dd><code>${escapeHtml(publicOrigin)}</code></dd></div>` +
+      `<div class="kv-row"><dt>API Root</dt><dd><code>${escapeHtml(publicOrigin)}${escapeHtml(v1BasePath)}</code></dd></div>` +
+      `<div class="kv-row"><dt>Discovery</dt><dd><a class="action-link mono" href="/.well-known/takoform">GET /.well-known/takoform</a></dd></div>` +
+      `<div class="kv-row"><dt>Catalog</dt><dd><a class="action-link mono" href="${escapeHtml(v1BasePath)}/forms">GET ${escapeHtml(v1BasePath)}/forms</a>${hasSettlement ? ` &middot; <a class="action-link mono" href="${escapeHtml(v1BasePath)}/offerings">GET ${escapeHtml(v1BasePath)}/offerings</a>` : ""}</dd></div>` +
+      `</dl>` +
+      `<pre><span class="code-file">main.tf</span>${escapeHtml(quickstartHcl)}</pre>` +
+      `<pre><span class="code-file">shell</span>${escapeHtml(cliSnippet)}</pre>` +
+      `${formChips}` +
+      `</section>`
+    );
+  }
+
+  function renderRecentOperationsCard(orgId: string, operations: readonly Operation[]): string {
+    const allHref = accountHref({ org: orgId, tab: "operations" });
+    if (operations.length === 0) {
+      return (
+        `<section class="panel">` +
+        `<div class="panel-head"><h2>Recent Operations</h2><a class="action-link" href="${escapeHtml(allHref)}">View all &rarr;</a></div>` +
+        `<div class="empty-state"><strong>No operations recorded yet</strong><p>Deploy a resource with OpenTofu (<code>takos-inc/edge</code> or <code>takos-inc/takoform</code>) to see live operation state here.</p></div>` +
+        `</section>`
+      );
+    }
+    const rows = operations
+      .map((op) => {
+        const resOpsHref = accountHref({ org: orgId, tab: "operations", resource: op.resourceUid });
+        return (
+          `<tr>` +
+          `<td><div class="cell-stack"><span>${badge(op.action)}</span><code class="cell-sub">${escapeHtml(op.id)}</code></div></td>` +
+          `<td><a class="action-link mono" href="${escapeHtml(resOpsHref)}">${escapeHtml(op.resourceUid)}</a></td>` +
+          `<td><div class="badge-group">${operationStatusBadge(op.status)}${operationEffectBadge(op.effect)}${op.reconciling ? badge("reconciling", "warn") : ""}</div></td>` +
+          `<td class="mono">g${op.generation}</td>` +
+          `<td class="mono">${escapeHtml(op.updatedAt)}</td>` +
+          `</tr>`
+        );
+      })
+      .join("");
+    return (
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>Recent Operations</h2><a class="action-link" href="${escapeHtml(allHref)}">View all &rarr;</a></div>` +
+      `<div class="table-wrap"><table class="data-table"><thead><tr><th>Action</th><th>Resource</th><th>Status</th><th>Gen</th><th>Updated</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+      `</section>`
+    );
+  }
+
+  async function renderResourcesTab(input: {
+    readonly orgId: string;
+    readonly v1Principal: TakoformV1LoginSessionPrincipal;
+    readonly url: URL;
+    readonly warnings: string[];
+  }): Promise<string> {
+    const { orgId, v1Principal, url, warnings } = input;
+    const v1Console = options.takoformV1Console;
+    if (!v1Console) {
+      return `<div class="empty-state"><strong>Takoform v1 is not enabled on this Host.</strong><p>Configure Takoform v1 to inspect live resources here.</p></div>`;
+    }
+
+    const rawForm = url.searchParams.get("form")?.trim() ?? "";
+    const rawPhase = url.searchParams.get("phase")?.trim() ?? "";
+    const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
+
+    let formFilter: string | undefined;
+    if (rawForm) {
+      if (isSafeHttpsUrl(rawForm)) {
+        formFilter = rawForm;
+      } else {
+        warnings.push("Ignored invalid Form filter.");
+      }
+    }
+    let phaseFilter: Resource["phase"] | undefined;
+    if (rawPhase) {
+      if (RESOURCE_PHASES.has(rawPhase as Resource["phase"])) {
+        phaseFilter = rawPhase as Resource["phase"];
+      } else {
+        warnings.push("Ignored invalid phase filter.");
+      }
+    }
+
+    const baseQuery = {
+      limit: v1PageLimit(25),
+      ...(formFilter !== undefined ? { form: formFilter } : {}),
+      ...(phaseFilter !== undefined ? { phase: phaseFilter } : {}),
+    };
+    let page: Page<Resource>;
+    let usedCursor = rawCursor;
+    try {
+      page = await v1Console.listResources(v1Principal, {
+        ...baseQuery,
+        ...(rawCursor ? { cursor: rawCursor } : {}),
+      });
+    } catch (error) {
+      if (problemStatus(error) === 400 && rawCursor) {
+        warnings.push("Pagination cursor expired or invalid. Showing the first page.");
+        usedCursor = "";
+        page = await v1Console.listResources(v1Principal, baseQuery);
+      } else if (problemStatus(error) === 400 && formFilter) {
+        warnings.push("Invalid Form URL filter. Showing all Forms.");
+        formFilter = undefined;
+        usedCursor = "";
+        page = await v1Console.listResources(v1Principal, {
+          limit: v1PageLimit(25),
+          ...(phaseFilter !== undefined ? { phase: phaseFilter } : {}),
+        });
+      } else {
+        throw error;
+      }
+    }
+
+    const formOptions = Array.from(
+      new Set([...v1Console.forms, ...(formFilter ? [formFilter] : [])]),
+    );
+    const filterBar =
+      `<form class="filter-bar" method="get" action="/account">` +
+      `<input type="hidden" name="org" value="${escapeHtml(orgId)}">` +
+      `<input type="hidden" name="tab" value="resources">` +
+      `<label>Form<select name="form"><option value="">All Forms</option>${formOptions
+        .map((formUrl) => {
+          const { kind, version } = shortFormName(formUrl);
+          const label = version ? `${kind} (${version})` : kind;
+          return `<option value="${escapeHtml(formUrl)}"${formUrl === formFilter ? " selected" : ""}>${escapeHtml(label)}</option>`;
+        })
+        .join("")}</select></label>` +
+      `<label>Phase<select name="phase"><option value="">All phases</option>${(
+        ["idle", "pending", "deleting", "error"] as const
+      )
+        .map(
+          (phase) =>
+            `<option value="${phase}"${phase === phaseFilter ? " selected" : ""}>${phase}</option>`,
+        )
+        .join("")}</select></label>` +
+      `<button class="pill primary sm" type="submit">Filter</button>` +
+      `<a class="pill secondary sm" href="${escapeHtml(accountHref({ org: orgId, tab: "resources" }))}">Reset</a>` +
+      `</form>`;
+
+    if (page.items.length === 0) {
+      const hasFilters = Boolean(formFilter || phaseFilter);
+      return (
+        `${filterBar}` +
+        `<div class="empty-state">` +
+        `<strong>${hasFilters ? "No resources match the current filter." : "No Takoform v1 resources yet."}</strong>` +
+        `<p>${
+          hasFilters
+            ? `Try clearing the active filters or switching organizations.`
+            : `Deploy resources to <code>${escapeHtml(publicOrigin)}${escapeHtml(v1BasePath)}</code> with OpenTofu to inspect them here.`
+        }</p>` +
+        `</div>`
+      );
+    }
+
+    const rows = page.items
+      .map((resource) => {
+        const { kind, version } = shortFormName(resource.form);
+        const ready = resource.observed.ready;
+        const readyBadge =
+          ready === true ? badge("ready", "ok") : ready === false ? badge("not ready", "warn") : "";
+        const pausedBadge = resource.settlement?.paused ? badge("paused", "warn") : "";
+        const exitBadge = resource.settlement?.exitDeadline ? badge("exit grace", "warn") : "";
+        const opsHref = accountHref({ org: orgId, tab: "operations", resource: resource.uid });
+
+        const inspectParts: string[] = [
+          `<dl class="kv-list">` +
+            `<div class="kv-row"><dt>Form URL</dt><dd><code>${escapeHtml(resource.form)}</code></dd></div>` +
+            `<div class="kv-row"><dt>Created</dt><dd class="mono">${escapeHtml(resource.createdAt)}</dd></div>` +
+            `<div class="kv-row"><dt>Observed At</dt><dd class="mono">${escapeHtml(resource.observedAt ?? "Never")}</dd></div>` +
+            `<div class="kv-row"><dt>Last Op</dt><dd><a class="action-link mono" href="${escapeHtml(opsHref)}">${escapeHtml(resource.lastOperation)}</a></dd></div>` +
+            `</dl>`,
+          `<div class="drawer-section-label">Observed</div>${renderJsonPre(resource.observed)}`,
+          `<div class="drawer-section-label">Output</div>${renderJsonPre(resource.output)}`,
+        ];
+        if (resource.lastError) {
+          inspectParts.push(
+            `<div class="drawer-section-label">Last Error</div>` +
+              `<div class="banner banner-error">` +
+              `<div><strong>${escapeHtml(resource.lastError.code)}</strong> (${escapeHtml(resource.lastError.action)}, effect: ${escapeHtml(resource.lastError.effect)})</div>` +
+              `<p>${escapeHtml(resource.lastError.message)}</p>` +
+              `<p class="mono muted">${escapeHtml(resource.lastError.at)}</p>` +
+              `</div>`,
+          );
+        }
+        if (resource.settlement) {
+          inspectParts.push(
+            `<div class="drawer-section-label">Settlement</div>` +
+              `<dl class="kv-list">` +
+              `<div class="kv-row"><dt>Offering</dt><dd><code>${escapeHtml(resource.settlement.offering.id)}</code> @ <code>${escapeHtml(resource.settlement.offering.revision)}</code></dd></div>` +
+              `<div class="kv-row"><dt>Allowance</dt><dd>${resource.settlement.allowanceId ? `<code>${escapeHtml(resource.settlement.allowanceId)}</code>` : `<span class="muted">None (free)</span>`}</dd></div>` +
+              `<div class="kv-row"><dt>Exit Grace</dt><dd class="mono">${resource.settlement.exitGraceSeconds}s${resource.settlement.exitDeadline ? ` (deadline: ${escapeHtml(resource.settlement.exitDeadline)})` : ""}</dd></div>` +
+              `<div class="kv-row"><dt>Paused</dt><dd>${resource.settlement.paused ? "true" : "false"}</dd></div>` +
+              `</dl>`,
+          );
+        }
+
+        return (
+          `<tr>` +
+          `<td><div class="cell-stack"><span>${badge(kind, "accent")}</span>${version ? `<span class="cell-sub mono">${escapeHtml(version)}</span>` : ""}</div></td>` +
+          `<td><div class="cell-stack"><strong>${escapeHtml(resource.name)}</strong><code>${escapeHtml(resource.uid)}</code>${resource.clientReference ? `<span class="cell-sub">ref: ${escapeHtml(resource.clientReference)}</span>` : ""}</div></td>` +
+          `<td><div class="badge-group">${phaseBadge(resource.phase)}${readyBadge}${pausedBadge}${exitBadge}</div></td>` +
+          `<td>${renderPrimaryOutput(resource)}</td>` +
+          `<td class="mono"><div class="cell-stack"><span>g${resource.generation}</span>${resource.confirmed && resource.confirmed.generation !== resource.generation ? `<span class="cell-sub">conf g${resource.confirmed.generation}</span>` : ""}</div></td>` +
+          `<td>` +
+          `<div class="cell-stack">` +
+          `<details class="drawer"><summary>Inspect</summary><div class="drawer-body">${inspectParts.join("")}</div></details>` +
+          `<a class="action-link" href="${escapeHtml(opsHref)}">Operations &rarr;</a>` +
+          `</div>` +
+          `</td>` +
+          `</tr>`
+        );
+      })
+      .join("");
+
+    const firstHref = accountHref({
+      org: orgId,
+      tab: "resources",
+      form: formFilter,
+      phase: phaseFilter,
+    });
+    const nextHref = page.nextCursor
+      ? accountHref({
+          org: orgId,
+          tab: "resources",
+          form: formFilter,
+          phase: phaseFilter,
+          cursor: page.nextCursor,
+        })
+      : null;
+    const pager =
+      `<div class="pager">` +
+      `<span>Showing ${page.items.length} resource${page.items.length === 1 ? "" : "s"}</span>` +
+      `<div class="pager-links">` +
+      (usedCursor
+        ? `<a class="pill secondary sm" href="${escapeHtml(firstHref)}">&larr; First page</a>`
+        : "") +
+      (nextHref
+        ? `<a class="pill secondary sm" href="${escapeHtml(nextHref)}">Next page &rarr;</a>`
+        : "") +
+      `</div></div>`;
+
+    return (
+      `${filterBar}` +
+      `<div class="table-wrap"><table class="data-table"><thead><tr><th>Form</th><th>Resource</th><th>Phase &amp; Ready</th><th>Primary Output</th><th>Gen</th><th>Inspect</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+      `${pager}`
+    );
+  }
+
+  async function renderOperationsTab(input: {
+    readonly orgId: string;
+    readonly v1Principal: TakoformV1LoginSessionPrincipal;
+    readonly url: URL;
+    readonly warnings: string[];
+  }): Promise<string> {
+    const { orgId, v1Principal, url, warnings } = input;
+    const v1Console = options.takoformV1Console;
+    if (!v1Console) {
+      return `<div class="empty-state"><strong>Takoform v1 is not enabled on this Host.</strong><p>Configure Takoform v1 to inspect operation timelines here.</p></div>`;
+    }
+
+    const rawResource = url.searchParams.get("resource")?.trim() ?? "";
+    const rawStatus = url.searchParams.get("status")?.trim() ?? "";
+    const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
+
+    let resourceFilter: string | undefined;
+    if (rawResource) {
+      if (isIdentifierString(rawResource)) {
+        resourceFilter = rawResource;
+      } else {
+        warnings.push("Ignored invalid resource UID filter.");
+      }
+    }
+    let statusFilter: Operation["status"] | undefined;
+    if (rawStatus) {
+      if (OPERATION_STATUSES.has(rawStatus as Operation["status"])) {
+        statusFilter = rawStatus as Operation["status"];
+      } else {
+        warnings.push("Ignored invalid status filter.");
+      }
+    }
+
+    const baseQuery = {
+      limit: v1PageLimit(25),
+      ...(resourceFilter !== undefined ? { resourceUid: resourceFilter } : {}),
+      ...(statusFilter !== undefined ? { status: statusFilter } : {}),
+    };
+    let page: Page<Operation>;
+    let usedCursor = rawCursor;
+    try {
+      page = await v1Console.listOperations(v1Principal, {
+        ...baseQuery,
+        ...(rawCursor ? { cursor: rawCursor } : {}),
+      });
+    } catch (error) {
+      if (problemStatus(error) === 400 && rawCursor) {
+        warnings.push("Pagination cursor expired or invalid. Showing the first page.");
+        usedCursor = "";
+        page = await v1Console.listOperations(v1Principal, baseQuery);
+      } else {
+        throw error;
+      }
+    }
+
+    const filterBar =
+      `<form class="filter-bar" method="get" action="/account">` +
+      `<input type="hidden" name="org" value="${escapeHtml(orgId)}">` +
+      `<input type="hidden" name="tab" value="operations">` +
+      `<label>Resource UID<input class="mono" name="resource" type="text" value="${escapeHtml(resourceFilter ?? "")}" placeholder="resource-uid"></label>` +
+      `<label>Status<select name="status"><option value="">All statuses</option>${(
+        ["pending", "succeeded", "failed"] as const
+      )
+        .map(
+          (status) =>
+            `<option value="${status}"${status === statusFilter ? " selected" : ""}>${status}</option>`,
+        )
+        .join("")}</select></label>` +
+      `<button class="pill primary sm" type="submit">Filter</button>` +
+      `<a class="pill secondary sm" href="${escapeHtml(accountHref({ org: orgId, tab: "operations" }))}">Reset</a>` +
+      `</form>`;
+
+    if (page.items.length === 0) {
+      const hasFilters = Boolean(resourceFilter || statusFilter);
+      return (
+        `${filterBar}` +
+        `<div class="empty-state">` +
+        `<strong>${hasFilters ? "No operations match the current filter." : "No operations recorded yet."}</strong>` +
+        `<p>${hasFilters ? "Try clearing the active filters." : "Operations appear here whenever resources are created, updated, or deleted."}</p>` +
+        `</div>`
+      );
+    }
+
+    const rows = page.items
+      .map((op) => {
+        const resHref = accountHref({ org: orgId, tab: "operations", resource: op.resourceUid });
+        const detailBlocks: string[] = [];
+        if (op.error) {
+          detailBlocks.push(
+            `<div class="banner banner-error">` +
+              `<div><strong>${escapeHtml(op.error.code)}</strong></div>` +
+              `<p>${escapeHtml(op.error.message)}</p>` +
+              `</div>`,
+          );
+        }
+        if (op.settlement) {
+          detailBlocks.push(
+            `<dl class="kv-list">` +
+              `<div class="kv-row"><dt>Allowance</dt><dd><code>${escapeHtml(op.settlement.allowanceId)}</code></dd></div>` +
+              `<div class="kv-row"><dt>Hold</dt><dd class="mono">${escapeHtml(op.settlement.holdAmount)} (${escapeHtml(op.settlement.status)})</dd></div>` +
+              `</dl>`,
+          );
+        }
+        const diagnostics =
+          detailBlocks.length > 0
+            ? `<details class="drawer"><summary>${op.error ? "Error diagnostics" : "Settlement hold"}</summary><div class="drawer-body">${detailBlocks.join("")}</div></details>`
+            : `<span class="muted">&mdash;</span>`;
+        return (
+          `<tr>` +
+          `<td><div class="cell-stack"><span>${badge(op.action)}</span><code class="cell-sub">${escapeHtml(op.id)}</code></div></td>` +
+          `<td><a class="action-link mono" href="${escapeHtml(resHref)}">${escapeHtml(op.resourceUid)}</a></td>` +
+          `<td><div class="badge-group">${operationStatusBadge(op.status)}${operationEffectBadge(op.effect)}${op.reconciling ? badge("reconciling", "warn") : ""}</div></td>` +
+          `<td class="mono">g${op.generation}</td>` +
+          `<td class="mono"><div class="cell-stack"><span>${escapeHtml(op.createdAt)}</span><span class="cell-sub">upd ${escapeHtml(op.updatedAt)}</span></div></td>` +
+          `<td>${diagnostics}</td>` +
+          `</tr>`
+        );
+      })
+      .join("");
+
+    const firstHref = accountHref({
+      org: orgId,
+      tab: "operations",
+      resource: resourceFilter,
+      status: statusFilter,
+    });
+    const nextHref = page.nextCursor
+      ? accountHref({
+          org: orgId,
+          tab: "operations",
+          resource: resourceFilter,
+          status: statusFilter,
+          cursor: page.nextCursor,
+        })
+      : null;
+    const pager =
+      `<div class="pager">` +
+      `<span>Showing ${page.items.length} operation${page.items.length === 1 ? "" : "s"}</span>` +
+      `<div class="pager-links">` +
+      (usedCursor
+        ? `<a class="pill secondary sm" href="${escapeHtml(firstHref)}">&larr; First page</a>`
+        : "") +
+      (nextHref
+        ? `<a class="pill secondary sm" href="${escapeHtml(nextHref)}">Next page &rarr;</a>`
+        : "") +
+      `</div></div>`;
+
+    return (
+      `${filterBar}` +
+      `<div class="table-wrap"><table class="data-table"><thead><tr><th>Action &amp; ID</th><th>Resource</th><th>Status &amp; Effect</th><th>Gen</th><th>Timestamps</th><th>Diagnostics</th></tr></thead><tbody>${rows}</tbody></table></div>` +
+      `${pager}`
+    );
+  }
+
+  async function renderBillingTab(input: {
+    readonly orgId: string;
+    readonly wallet: {
+      readonly availableMicros: number;
+      readonly settledMicros: number;
+      readonly heldMicros: number;
+    };
+    readonly v1Principal: TakoformV1LoginSessionPrincipal;
+    readonly sessionBinding: string;
+    readonly url: URL;
+    readonly warnings: string[];
+  }): Promise<string> {
+    const { orgId, wallet, v1Principal, sessionBinding, url, warnings } = input;
+    const parts: string[] = [
+      await renderWalletCard({
+        orgId,
+        wallet,
+        sessionBinding,
+        showFullLink: false,
+      }),
+    ];
+
+    const v1Settlement = options.takoformV1Console?.settlement;
+    if (!v1Settlement) {
+      parts.push(
+        `<section class="panel"><div class="panel-head"><h2>Takoform v1 Settlement</h2></div><p class="secondary-text">Takoform v1 Settlement is not enabled on this Host.</p></section>`,
+      );
+      return `<div class="stack">${parts.join("")}</div>`;
+    }
+
+    let summary: BillingSummary | null = null;
+    try {
+      summary = await v1Settlement.getBillingSummary(v1Principal);
+    } catch (error) {
+      if (problemStatus(error) === 503) {
+        warnings.push("Takoform v1 billing reconciliation is in progress. Refresh shortly.");
+      } else {
+        throw error;
+      }
+    }
+
+    if (summary) {
+      const currencyRows =
+        summary.currencies.length > 0
+          ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>Asset</th><th>Estimated Spend</th><th>Billed Spend</th><th>Available Balance</th><th>Active Allowances</th></tr></thead><tbody>${summary.currencies
+              .map(
+                (entry) =>
+                  `<tr>` +
+                  `<td><code>${escapeHtml(entry.asset)}</code></td>` +
+                  `<td class="mono">${escapeHtml(entry.estimatedSpend)}</td>` +
+                  `<td class="mono">${escapeHtml(entry.billedSpend)}</td>` +
+                  `<td class="mono"><strong>${escapeHtml(entry.availableBalance)}</strong></td>` +
+                  `<td class="mono">${entry.activeAllowances}</td>` +
+                  `</tr>`,
+              )
+              .join("")}</tbody></table></div>`
+          : `<p class="secondary-text">No settlement activity recorded for this billing period.</p>`;
+
+      parts.push(
+        `<section class="panel">` +
+          `<div class="panel-head"><h2>Takoform v1 Billing Summary</h2><span class="panel-head-sub mono">${escapeHtml(summary.periodStart)} &ndash; ${escapeHtml(summary.periodEnd)}</span></div>` +
+          `${currencyRows}` +
+          `<p class="cell-sub mono">As of ${escapeHtml(summary.asOf)}</p>` +
+          `</section>`,
+      );
+    }
+
+    const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
+    let usedCursor = rawCursor;
+    let allowancesPage: Page<Allowance> | null = null;
+    try {
+      allowancesPage = await v1Settlement.listAllowances(v1Principal, {
+        limit: v1PageLimit(20),
+        ...(rawCursor ? { cursor: rawCursor } : {}),
+      });
+    } catch (error) {
+      if (problemStatus(error) === 400 && rawCursor) {
+        warnings.push("Allowance pagination cursor expired or invalid. Showing the first page.");
+        usedCursor = "";
+        allowancesPage = await v1Settlement.listAllowances(v1Principal, {
+          limit: v1PageLimit(20),
+        });
+      } else if (problemStatus(error) === 503) {
+        warnings.push("Allowances are temporarily reconciling. Refresh shortly.");
+      } else {
+        throw error;
+      }
+    }
+
+    if (allowancesPage) {
+      if (allowancesPage.items.length === 0) {
+        parts.push(
+          `<section class="panel"><div class="panel-head"><h2>Allowances</h2></div><p class="secondary-text">No allowances opened for this organization yet.</p></section>`,
+        );
+      } else {
+        const usagePages = await Promise.all(
+          allowancesPage.items.map((allowance) =>
+            v1Settlement.listAllowanceUsage(v1Principal, allowance.id, {
+              limit: v1PageLimit(10),
+            }),
+          ),
+        );
+        const closeCsrfs = await Promise.all(
+          allowancesPage.items.map((allowance) =>
+            csrfFor(sessionBinding, "takoform-v1.allowances.close", `${orgId}:${allowance.id}`),
+          ),
+        );
+
+        const allowanceRows = allowancesPage.items
+          .map((allowance, index) => {
+            const usagePage = usagePages[index] ?? { items: [], nextCursor: null };
+            const closeCsrf = closeCsrfs[index] ?? "";
+            const canClose = allowance.status !== "closed" && allowance.status !== "closing";
+            const windowLabel = allowance.windowExpiresAt
+              ? `Expires ${allowance.windowExpiresAt}`
+              : allowance.windowSeconds === null
+                ? "Standing"
+                : `${allowance.windowSeconds}s window`;
+
+            const usageTableHtml =
+              usagePage.items.length > 0
+                ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>Recorded</th><th>Kind</th><th>Resource</th><th>Meter / Component</th><th>Amount</th></tr></thead><tbody>${usagePage.items
+                    .map(
+                      (row) =>
+                        `<tr>` +
+                        `<td class="mono">${escapeHtml(row.recordedAt)}</td>` +
+                        `<td>${badge(row.kind)}</td>` +
+                        `<td><code>${escapeHtml(row.resourceUid)}</code></td>` +
+                        `<td class="mono">${
+                          row.kind === "metered"
+                            ? `${escapeHtml(shortMeterName(row.meter))} &times; ${escapeHtml(row.quantity)}`
+                            : `${escapeHtml(row.componentId)}`
+                        }</td>` +
+                        `<td class="mono">${escapeHtml(row.amount)} ${escapeHtml(row.asset)}</td>` +
+                        `</tr>`,
+                    )
+                    .join("")}</tbody></table></div>`
+                : `<p class="secondary-text">No usage records on this allowance.</p>`;
+
+            const settlementDetails = allowance.settlement
+              ? `<div class="drawer-section-label">Final Settlement</div>` +
+                `<dl class="kv-list">` +
+                `<div class="kv-row"><dt>Close Reason</dt><dd><code>${escapeHtml(allowance.settlement.closeReason)}</code></dd></div>` +
+                `<div class="kv-row"><dt>Final / Billed</dt><dd class="mono">${escapeHtml(allowance.settlement.finalAmount)} / ${escapeHtml(allowance.settlement.billedAmount)} ${escapeHtml(allowance.asset)}</dd></div>` +
+                `<div class="kv-row"><dt>Tax / Refunded</dt><dd class="mono">${escapeHtml(allowance.settlement.taxAmount)} / ${escapeHtml(allowance.settlement.refundedAmount)} ${escapeHtml(allowance.asset)}</dd></div>` +
+                `<div class="kv-row"><dt>Settled At</dt><dd class="mono">${escapeHtml(allowance.settlement.settledAt)}</dd></div>` +
+                `</dl>`
+              : "";
+
+            const receiptHref = isSafeHttpsUrl(allowance.settlement?.receiptUrl)
+              ? allowance.settlement.receiptUrl
+              : isSafeHttpsUrl(allowance.receiptUrl)
+                ? allowance.receiptUrl
+                : null;
+            const actionHtml = canClose
+              ? `<form class="inline-form" method="post" action="/account/takoform-v1/allowances/${encodeURIComponent(allowance.id)}/close">` +
+                `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
+                `<input type="hidden" name="csrf" value="${escapeHtml(closeCsrf)}">` +
+                `<button class="pill danger sm" type="submit">Close allowance</button>` +
+                `</form>`
+              : receiptHref
+                ? `<a class="action-link" href="${escapeHtml(receiptHref)}" target="_blank" rel="noopener noreferrer">Receipt &rarr;</a>`
+                : `<span class="muted">&mdash;</span>`;
+
+            return (
+              `<tr>` +
+              `<td><div class="cell-stack"><code>${escapeHtml(allowance.id)}</code><span class="cell-sub">${escapeHtml(shortPaymentMethod(allowance.method))} &middot; ${escapeHtml(allowance.billingModel)}</span>${allowance.clientReference ? `<span class="cell-sub">ref: ${escapeHtml(allowance.clientReference)}</span>` : ""}</div></td>` +
+              `<td><div class="cell-stack"><div>${allowanceStatusBadge(allowance.status)}</div><span class="cell-sub mono">${escapeHtml(windowLabel)}</span>${allowance.failureMessage ? `<span class="cell-sub">${escapeHtml(allowance.failureMessage)}</span>` : ""}</div></td>` +
+              `<td class="mono"><div class="cell-stack"><span>Avail: <strong>${escapeHtml(allowance.availableAmount)} ${escapeHtml(allowance.asset)}</strong></span><span class="cell-sub">Max ${escapeHtml(allowance.maxAmount)} &middot; Chg ${escapeHtml(allowance.chargedAmount)} &middot; Held ${escapeHtml(allowance.heldAmount)}</span></div></td>` +
+              `<td><details class="drawer"><summary>Usage (${usagePage.items.length}${usagePage.nextCursor ? "+" : ""})</summary><div class="drawer-body">${usageTableHtml}${settlementDetails}</div></details></td>` +
+              `<td>${actionHtml}</td>` +
+              `</tr>`
+            );
+          })
+          .join("");
+
+        const firstHref = accountHref({ org: orgId, tab: "billing" });
+        const nextHref = allowancesPage.nextCursor
+          ? accountHref({ org: orgId, tab: "billing", cursor: allowancesPage.nextCursor })
+          : null;
+        const pager =
+          usedCursor || nextHref
+            ? `<div class="pager"><span>Showing ${allowancesPage.items.length} allowance${allowancesPage.items.length === 1 ? "" : "s"}</span><div class="pager-links">${usedCursor ? `<a class="pill secondary sm" href="${escapeHtml(firstHref)}">&larr; First page</a>` : ""}${nextHref ? `<a class="pill secondary sm" href="${escapeHtml(nextHref)}">Next page &rarr;</a>` : ""}</div></div>`
+            : "";
+
+        parts.push(
+          `<section class="panel">` +
+            `<div class="panel-head"><h2>Allowances</h2><span class="badge">${allowancesPage.items.length} shown</span></div>` +
+            `<div class="table-wrap"><table class="data-table"><thead><tr><th>Allowance</th><th>Status &amp; Window</th><th>Amounts</th><th>Usage</th><th>Action</th></tr></thead><tbody>${allowanceRows}</tbody></table></div>` +
+            `${pager}` +
+            `</section>`,
+        );
+      }
+    }
+
+    if (summary) {
+      const receiptContent =
+        summary.latestReceipts.length > 0
+          ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>Issued</th><th>Kind</th><th>Receipt ID</th><th>Subtotal</th><th>Tax</th><th>Total</th><th>Link</th></tr></thead><tbody>${summary.latestReceipts
+              .map((receipt) => {
+                const safeUrl = isSafeHttpsUrl(receipt.url) ? receipt.url : null;
+                return (
+                  `<tr>` +
+                  `<td class="mono">${escapeHtml(receipt.issuedAt)}</td>` +
+                  `<td>${badge(receipt.kind)}</td>` +
+                  `<td><code>${escapeHtml(receipt.id)}</code></td>` +
+                  `<td class="mono">${escapeHtml(receipt.subtotal)} ${escapeHtml(receipt.asset)}</td>` +
+                  `<td class="mono">${escapeHtml(receipt.taxAmount)} ${escapeHtml(receipt.asset)}</td>` +
+                  `<td class="mono"><strong>${escapeHtml(receipt.total)} ${escapeHtml(receipt.asset)}</strong></td>` +
+                  `<td>${safeUrl ? `<a class="action-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Open &rarr;</a>` : `<span class="muted">&mdash;</span>`}</td>` +
+                  `</tr>`
+                );
+              })
+              .join("")}</tbody></table></div>`
+          : `<p class="secondary-text">No settlement receipts issued yet.</p>`;
+
+      parts.push(
+        `<section class="panel">` +
+          `<div class="panel-head"><h2>Latest Receipts</h2><span class="badge">${summary.latestReceipts.length}</span></div>` +
+          `${receiptContent}` +
+          `</section>`,
+      );
+    }
+
+    return `<div class="stack">${parts.join("")}</div>`;
+  }
+
+  async function renderAccessTab(input: {
+    readonly orgId: string;
+    readonly ownedOrgs: readonly Organization[];
+    readonly selectedOrg: Organization;
+    readonly v1Principal: TakoformV1LoginSessionPrincipal;
+    readonly apiKeys: Awaited<ReturnType<Accounts["apiKeys"]>>;
+    readonly sessionBinding: string;
+    readonly safeReturnTo: string;
+    readonly createOrgCsrf: string;
+  }): Promise<string> {
+    const cliEnvSnippet =
+      `export TAKOFORM_ENDPOINT="${publicOrigin}"\n` +
+      `export TAKOFORM_TOKEN="<approved-direct-login-token>"`;
+    const cliAuthCard =
+      `<section class="panel">` +
+      `<div class="panel-head"><h2>OpenTofu &amp; CLI Authentication</h2>${options.takoformV1Sessions?.loginEnabled ? `<a class="pill secondary sm" href="${escapeHtml(v1BasePath)}/login/approve">Approve device login</a>` : ""}</div>` +
+      `<p class="secondary-text">Authenticate OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or any <code>takoform.com/v1</code> client against organization <strong>${escapeHtml(input.selectedOrg.name)}</strong> (<code>org:${escapeHtml(input.orgId)}</code>).</p>` +
+      `<dl class="kv-list">` +
+      `<div class="kv-row"><dt>Endpoint</dt><dd><code>${escapeHtml(publicOrigin)}</code></dd></div>` +
+      `<div class="kv-row"><dt>v1 Base URL</dt><dd><code>${escapeHtml(publicOrigin)}${escapeHtml(v1BasePath)}</code></dd></div>` +
+      (options.takoformV1Sessions?.loginEnabled
+        ? `<div class="kv-row"><dt>Direct Login</dt><dd><a class="action-link mono" href="${escapeHtml(v1BasePath)}/login/approve">${escapeHtml(publicOrigin)}${escapeHtml(v1BasePath)}/login/approve</a></dd></div>`
+        : "") +
+      `</dl>` +
+      `<pre><span class="code-file">environment</span>${escapeHtml(cliEnvSnippet)}</pre>` +
+      `</section>`;
+
+    const sessionsCard = await renderSessionsCard({
+      orgId: input.orgId,
+      v1Principal: input.v1Principal,
+      sessionBinding: input.sessionBinding,
+    });
+    const apiKeysCard = await renderApiKeysCard({
+      orgId: input.orgId,
+      apiKeys: input.apiKeys,
+      sessionBinding: input.sessionBinding,
+    });
+    const orgsCard = renderOrganizationsCard({
+      ownedOrgs: input.ownedOrgs,
+      selectedOrg: input.selectedOrg,
+      safeReturnTo: input.safeReturnTo,
+      createOrgCsrf: input.createOrgCsrf,
+      currentTab: "access",
+      showDirectoryTable: true,
+    });
+
+    return `<div class="stack">${cliAuthCard}${sessionsCard}${apiKeysCard}${orgsCard}</div>`;
   }
 
   async function handleAccountGet(request: Request, url: URL): Promise<Response> {
@@ -737,7 +2022,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       selectedOrg = ownedOrgs[0] ?? null;
     }
 
+    const activeTab = parseConsoleTab(url.searchParams.get("tab"));
     const banners: string[] = [];
+    const warnings: string[] = [];
     const noticeCode = url.searchParams.get("notice");
     if (noticeCode && Object.hasOwn(NOTICES, noticeCode)) {
       const noticeMessage = NOTICES[noticeCode];
@@ -756,13 +2043,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           selectedOrg.id,
         );
         checkoutConfirmationHtml =
-          `<section aria-label="Verify Stripe Checkout payment"><h2>Verify Checkout Payment</h2>` +
+          `<section class="panel panel-muted" aria-label="Verify Stripe Checkout payment">` +
+          `<div class="panel-head"><h2>Verify Checkout Payment</h2>${badge("Action required", "warn")}</div>` +
           `<p>Confirm payment for Checkout session <code>${escapeHtml(checkoutParam)}</code> on organization <strong>${escapeHtml(selectedOrg.name)}</strong> (<code>${escapeHtml(selectedOrg.id)}</code>).</p>` +
-          `<form method="post" action="/account/billing/checkout/verify">` +
+          `<form class="action-row" method="post" action="/account/billing/checkout/verify">` +
           `<input type="hidden" name="organizationId" value="${escapeHtml(selectedOrg.id)}">` +
           `<input type="hidden" name="checkoutSessionId" value="${escapeHtml(checkoutParam)}">` +
           `<input type="hidden" name="csrf" value="${escapeHtml(verifyCsrf)}">` +
-          `<button type="submit">Confirm and credit payment</button>` +
+          `<button class="pill primary" type="submit">Confirm and credit payment</button>` +
           `</form></section>`;
       } else {
         banners.push("Payment verification is unavailable for this account.");
@@ -772,203 +2060,246 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const signoutCsrf = await csrfFor(session.sessionBinding, "signout", "");
     const createOrgCsrf = await csrfFor(session.sessionBinding, "organizations.create", "");
 
-    const sections: string[] = [
-      `<p>Same-origin zero-JS account surface for Takoform v1 (<code>takoform.com/v1</code>). Manage this Host&apos;s advertised Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or <code>/takoform/v1</code>; review live offerings, refund policy, and exit protection under <a href="/terms">Terms &amp; Policy</a>.</p>`,
-    ];
-    for (const banner of banners) {
-      sections.push(`<p role="status"><strong>${escapeHtml(banner)}</strong></p>`);
-    }
-    if (checkoutConfirmationHtml) {
-      sections.push(checkoutConfirmationHtml);
-    }
-
-    sections.push(
-      `<section><h2>Signed in</h2>` +
-        `<p>${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) — <code>${escapeHtml(principal.id)}</code></p>` +
-        `<form method="post" action="/account/signout">` +
-        `<input type="hidden" name="csrf" value="${escapeHtml(signoutCsrf)}">` +
-        `<button type="submit">Sign out</button>` +
-        `</form></section>`,
-    );
-
-    const orgSelector =
-      ownedOrgs.length > 0
-        ? `<form method="get" action="/account"><label>Active organization <select name="org">${ownedOrgs
-            .map(
-              (org) =>
-                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)} (${escapeHtml(org.id)})</option>`,
-            )
-            .join("")}</select></label> <button type="submit">Select</button></form>`
-        : `<p>You do not own any organizations yet.</p>`;
-
     const rawReturnTo = url.searchParams.get("returnTo");
     const safeReturnTo =
       rawReturnTo !== null ? sanitizeReturnTo(rawReturnTo, publicOrigin) : "/account";
-    const returnToInput =
-      safeReturnTo !== "/account"
-        ? `<input type="hidden" name="returnTo" value="${escapeHtml(safeReturnTo)}">`
-        : "";
 
-    const createOrgForm =
-      `<form method="post" action="/account/organizations">` +
-      `<input type="hidden" name="csrf" value="${escapeHtml(createOrgCsrf)}">` +
-      returnToInput +
-      `<label>New organization name <input name="name" type="text" required maxlength="128"></label> ` +
-      `<button type="submit">Create organization</button>` +
+    const headerOrgSwitcher =
+      ownedOrgs.length > 0
+        ? `<form class="org-switch" method="get" action="/account">${
+            activeTab !== "overview"
+              ? `<input type="hidden" name="tab" value="${escapeHtml(activeTab)}">`
+              : ""
+          }<select class="compact-select" name="org" aria-label="Active organization">${ownedOrgs
+            .map(
+              (org) =>
+                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)}</option>`,
+            )
+            .join(
+              "",
+            )}</select><button class="pill secondary sm" type="submit">Switch</button></form>`
+        : "";
+    const headerRightHtml =
+      `${headerOrgSwitcher}` +
+      `<span class="user-chip" title="${escapeHtml(principal.id)}">${escapeHtml(principal.displayName)} <span class="muted">(${escapeHtml(principal.email)})</span></span>` +
+      `<form class="inline-form" method="post" action="/account/signout">` +
+      `<input type="hidden" name="csrf" value="${escapeHtml(signoutCsrf)}">` +
+      `<button class="pill secondary sm" type="submit">Sign out</button>` +
       `</form>`;
 
-    sections.push(`<section><h2>Organizations</h2>${orgSelector}${createOrgForm}</section>`);
+    const tabDefinitions: readonly { readonly id: ConsoleTab; readonly label: string }[] = [
+      { id: "overview", label: "Overview" },
+      { id: "resources", label: "Resources" },
+      { id: "operations", label: "Operations" },
+      { id: "billing", label: "Billing & Usage" },
+      { id: "access", label: "Access & CLI" },
+    ];
+    const tabBar =
+      `<nav class="tabs" aria-label="Account console">` +
+      tabDefinitions
+        .map((item) => {
+          const href = accountHref({
+            org: selectedOrg?.id,
+            tab: item.id === "overview" ? null : item.id,
+          });
+          return `<a class="tab" href="${escapeHtml(href)}"${item.id === activeTab ? ' aria-current="page"' : ""}>${escapeHtml(item.label)}</a>`;
+        })
+        .join("") +
+      `</nav>`;
 
-    if (selectedOrg) {
-      const orgId = selectedOrg.id;
+    const consoleHeading =
+      `<div class="console-head">` +
+      `<div>` +
+      `<h1>${escapeHtml(selectedOrg ? selectedOrg.name : "Account")}</h1>` +
+      `<p class="console-sub">${
+        selectedOrg
+          ? `<span>Organization <code>${escapeHtml(selectedOrg.id)}</code></span><span>Principal <code>org:${escapeHtml(selectedOrg.id)}</code></span><span>Signed in as ${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
+          : `<span>${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
+      }</p>` +
+      `<p class="console-lede">Zero-JS developer console for Takoform v1 (<code>takoform.com/v1</code>). Deploy advertised Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or <code>${escapeHtml(v1BasePath)}</code>; review <a class="action-link" href="/terms">Terms &amp; Policy</a>.</p>` +
+      `</div>` +
+      `</div>`;
 
-      // Wallet & Billing
-      const wallet = options.orgBilling
-        ? await options.orgBilling.wallet(orgId)
-        : await options.ledger.wallet(orgId);
-      const billingParts: string[] = [
-        `<p>Available balance: <strong>${escapeHtml(formatUsdMicros(wallet.availableMicros))}</strong> ` +
-          `(Settled: ${escapeHtml(formatUsdMicros(wallet.settledMicros))}, Held: ${escapeHtml(formatUsdMicros(wallet.heldMicros))})</p>`,
-      ];
-
-      const checkoutAvailable = !options.hostedBilling && options.checkout !== undefined;
-      if (options.hostedBilling) {
-        billingParts.push(
-          `<p>Wallet top-ups in Hosted billing mode use the Hosted billing continuation flow.</p>`,
-        );
-      } else if (checkoutAvailable && options.checkout) {
-        const checkoutCsrf = await csrfFor(session.sessionBinding, "billing.checkout", orgId);
-        const minLabel = formatUsdMinor(options.checkout.bounds.minimumMinor);
-        const maxLabel = formatUsdMinor(options.checkout.bounds.maximumMinor);
-        const defaultUsd = formatUsdMinor(
-          Math.min(
-            Math.max(1000, options.checkout.bounds.minimumMinor),
-            options.checkout.bounds.maximumMinor,
-          ),
-        ).slice(1);
-        billingParts.push(
-          `<form method="post" action="/account/billing/checkout">` +
-            `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
-            `<input type="hidden" name="csrf" value="${escapeHtml(checkoutCsrf)}">` +
-            `<label>Top up amount (USD, ${escapeHtml(minLabel)}–${escapeHtml(maxLabel)}) ` +
-            `<input name="amountUsd" type="text" value="${escapeHtml(defaultUsd)}" required></label> ` +
-            `<button type="submit">Top up via Stripe Checkout</button>` +
-            `</form>`,
-        );
-      }
-
-      if (options.billingPortal) {
-        const customerId = await readStripeCustomerId(options.sql, orgId);
-        if (customerId) {
-          const portalCsrf = await csrfFor(session.sessionBinding, "billing.portal", orgId);
-          billingParts.push(
-            `<form method="post" action="/account/billing/portal">` +
-              `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
-              `<input type="hidden" name="csrf" value="${escapeHtml(portalCsrf)}">` +
-              `<button type="submit">Manage billing in Stripe Portal</button>` +
-              `</form>`,
-          );
-        }
-      }
-
-      sections.push(`<section><h2>Wallet &amp; Billing</h2>${billingParts.join("")}</section>`);
-
-      // Active Takoform v1 Login Sessions
-      if (options.takoformV1Sessions?.loginEnabled) {
-        const v1Principal: TakoformV1LoginSessionPrincipal = {
-          principal: `org:${orgId}`,
-          actor: session.actor.principalId,
-          label: selectedOrg.name,
-          sessionId: `account-ssr:${session.sessionBinding}`,
-        };
-        const page = await options.takoformV1Sessions.listLoginSessions(v1Principal);
-        const revokeOneCsrf = await csrfFor(session.sessionBinding, "sessions.revoke", orgId);
-        const revokeAllCsrf = await csrfFor(session.sessionBinding, "sessions.revoke-all", orgId);
-        if (page.items.length === 0) {
-          sections.push(
-            `<section><h2>Active Takoform v1 Login Sessions</h2><p>No active login sessions.</p></section>`,
-          );
-        } else {
-          const rows = page.items
-            .map(
-              (item) =>
-                `<tr>` +
-                `<td><code>${escapeHtml(item.id)}</code></td>` +
-                `<td>${escapeHtml(item.clientName ?? "Unnamed client")}</td>` +
-                `<td>${escapeHtml(item.createdAt)}</td>` +
-                `<td>${escapeHtml(item.lastUsedAt ?? "Never")}</td>` +
-                `<td>` +
-                `<form method="post" action="/account/sessions/revoke">` +
-                `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
-                `<input type="hidden" name="sessionId" value="${escapeHtml(item.id)}">` +
-                `<input type="hidden" name="csrf" value="${escapeHtml(revokeOneCsrf)}">` +
-                `<button type="submit">Revoke</button>` +
-                `</form>` +
-                `</td>` +
-                `</tr>`,
-            )
-            .join("");
-          const revokeAllForm =
-            `<form method="post" action="/account/sessions/revoke-all">` +
-            `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
-            `<input type="hidden" name="csrf" value="${escapeHtml(revokeAllCsrf)}">` +
-            `<button type="submit">Revoke all sessions</button>` +
-            `</form>`;
-          sections.push(
-            `<section><h2>Active Takoform v1 Login Sessions</h2>` +
-              `<table><thead><tr><th>Session ID</th><th>Client</th><th>Created</th><th>Last used</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>` +
-              `${revokeAllForm}</section>`,
-          );
-        }
-      }
-
-      // Legacy Org API Keys
-      const apiKeys = await options.accounts.apiKeys({
-        actor: session.actor,
-        organizationId: orgId,
+    let tabContentHtml = "";
+    if (!selectedOrg) {
+      const orgsCard = renderOrganizationsCard({
+        ownedOrgs,
+        selectedOrg: null,
+        safeReturnTo,
+        createOrgCsrf,
+        currentTab: activeTab,
+        showDirectoryTable: false,
       });
-      const revokeKeyCsrf = await csrfFor(session.sessionBinding, "api-keys.revoke", orgId);
-      if (apiKeys.length === 0) {
-        sections.push(
-          `<section><h2>Legacy Organization API Keys</h2><p>No active API keys.</p></section>`,
-        );
+      tabContentHtml = `<div class="stack">${orgsCard}${renderEndpointsQuickstartCard()}</div>`;
+    } else {
+      const orgId = selectedOrg.id;
+      const v1Principal: TakoformV1LoginSessionPrincipal = {
+        principal: `org:${orgId}`,
+        actor: session.actor.principalId,
+        label: selectedOrg.name,
+        sessionId: `account-ssr:${session.sessionBinding}`,
+      };
+
+      if (activeTab === "resources") {
+        tabContentHtml = await renderResourcesTab({ orgId, v1Principal, url, warnings });
+      } else if (activeTab === "operations") {
+        tabContentHtml = await renderOperationsTab({ orgId, v1Principal, url, warnings });
+      } else if (activeTab === "billing") {
+        const wallet = options.orgBilling
+          ? await options.orgBilling.wallet(orgId)
+          : await options.ledger.wallet(orgId);
+        tabContentHtml = await renderBillingTab({
+          orgId,
+          wallet,
+          v1Principal,
+          sessionBinding: session.sessionBinding,
+          url,
+          warnings,
+        });
+      } else if (activeTab === "access") {
+        const apiKeys = await options.accounts.apiKeys({
+          actor: session.actor,
+          organizationId: orgId,
+        });
+        tabContentHtml = await renderAccessTab({
+          orgId,
+          ownedOrgs,
+          selectedOrg,
+          v1Principal,
+          apiKeys,
+          sessionBinding: session.sessionBinding,
+          safeReturnTo,
+          createOrgCsrf,
+        });
       } else {
-        const rows = apiKeys
-          .map(
-            (key) =>
-              `<tr>` +
-              `<td>${escapeHtml(key.name)}</td>` +
-              `<td><code>${escapeHtml(key.id)}</code></td>` +
-              `<td>${escapeHtml(key.scopes.join(", "))}</td>` +
-              `<td>${escapeHtml(key.expiresAt)}</td>` +
-              `<td>` +
-              `<form method="post" action="/account/api-keys/revoke">` +
-              `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
-              `<input type="hidden" name="apiKeyId" value="${escapeHtml(key.id)}">` +
-              `<input type="hidden" name="csrf" value="${escapeHtml(revokeKeyCsrf)}">` +
-              `<button type="submit">Revoke</button>` +
-              `</form>` +
-              `</td>` +
-              `</tr>`,
-          )
-          .join("");
-        sections.push(
-          `<section><h2>Legacy Organization API Keys</h2>` +
-            `<table><thead><tr><th>Name</th><th>Key ID</th><th>Scopes</th><th>Expires</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>` +
-            `</section>`,
-        );
+        // Overview tab (default `/account` and `/account?org=<id>`):
+        // High-signal KPIs, endpoints/quickstart, recent ops, AND compact
+        // management cards preserving every existing zero-JS workflow.
+        const [wallet, apiKeys, sessionsPage, resourcesPage, recentOpsPage] = await Promise.all([
+          options.orgBilling ? options.orgBilling.wallet(orgId) : options.ledger.wallet(orgId),
+          options.accounts.apiKeys({ actor: session.actor, organizationId: orgId }),
+          options.takoformV1Sessions?.loginEnabled
+            ? options.takoformV1Sessions.listLoginSessions(v1Principal)
+            : Promise.resolve(null),
+          options.takoformV1Console
+            ? options.takoformV1Console.listResources(v1Principal, { limit: v1PageLimit(50) })
+            : Promise.resolve(null),
+          options.takoformV1Console
+            ? options.takoformV1Console.listOperations(v1Principal, { limit: v1PageLimit(5) })
+            : Promise.resolve(null),
+        ]);
+
+        const resourceItems = resourcesPage?.items ?? [];
+        const readyCount = resourceItems.filter((item) => item.observed.ready === true).length;
+        const failedCount = resourceItems.filter((item) => item.phase === "error").length;
+        const warnCount = resourceItems.filter(
+          (item) =>
+            item.phase === "pending" ||
+            item.phase === "deleting" ||
+            item.settlement?.paused === true ||
+            Boolean(item.settlement?.exitDeadline),
+        ).length;
+        const resourceCountLabel = resourcesPage
+          ? `${resourceItems.length}${resourcesPage.nextCursor ? "+" : ""}`
+          : "—";
+        const resourceSubParts: string[] = [];
+        if (resourcesPage) {
+          resourceSubParts.push(`${readyCount} ready`);
+          if (failedCount > 0) resourceSubParts.push(badge(`${failedCount} error`, "err"));
+          if (warnCount > 0) resourceSubParts.push(badge(`${warnCount} attention`, "warn"));
+        } else {
+          resourceSubParts.push("Takoform v1 disabled");
+        }
+
+        const sessionItems = sessionsPage?.items ?? [];
+        const sessionCountLabel = options.takoformV1Sessions?.loginEnabled
+          ? `${sessionItems.length}${sessionsPage?.nextCursor ? "+" : ""}`
+          : "Disabled";
+        const advertisedCount = options.takoformV1Console?.forms.length ?? 0;
+
+        const kpiGrid =
+          `<section class="kpi-grid" aria-label="Organization overview">` +
+          `<div class="kpi-card"><span class="kpi-label">Active Resources</span><span class="kpi-value">${escapeHtml(resourceCountLabel)}</span><span class="kpi-sub">${resourceSubParts.join(" ")}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "resources" }))}">Inspect resources &rarr;</a></div>` +
+          `<div class="kpi-card"><span class="kpi-label">Available Balance</span><span class="kpi-value">${escapeHtml(formatUsdMicros(wallet.availableMicros))}</span><span class="kpi-sub">Settled ${escapeHtml(formatUsdMicros(wallet.settledMicros))} &middot; Held ${escapeHtml(formatUsdMicros(wallet.heldMicros))}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "billing" }))}">Billing &amp; allowances &rarr;</a></div>` +
+          `<div class="kpi-card"><span class="kpi-label">Active CLI Sessions</span><span class="kpi-value">${escapeHtml(sessionCountLabel)}</span><span class="kpi-sub">${apiKeys.length} legacy API key${apiKeys.length === 1 ? "" : "s"}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "access" }))}">Manage access &rarr;</a></div>` +
+          `<div class="kpi-card"><span class="kpi-label">Advertised Forms</span><span class="kpi-value">${advertisedCount}</span><span class="kpi-sub"><code>takoform.com/v1</code></span><a class="kpi-link" href="${escapeHtml(v1BasePath)}/forms">GET ${escapeHtml(v1BasePath)}/forms &rarr;</a></div>` +
+          `</section>`;
+
+        const [walletCard, sessionsCard, apiKeysCard] = await Promise.all([
+          renderWalletCard({
+            orgId,
+            wallet,
+            sessionBinding: session.sessionBinding,
+            showFullLink: true,
+          }),
+          renderSessionsCard({
+            orgId,
+            v1Principal,
+            sessionBinding: session.sessionBinding,
+            ...(sessionsPage ? { preloadedSessions: sessionsPage.items } : {}),
+          }),
+          renderApiKeysCard({
+            orgId,
+            apiKeys,
+            sessionBinding: session.sessionBinding,
+          }),
+        ]);
+
+        const orgsCard = renderOrganizationsCard({
+          ownedOrgs,
+          selectedOrg,
+          safeReturnTo,
+          createOrgCsrf,
+          currentTab: "overview",
+          showDirectoryTable: false,
+        });
+
+        tabContentHtml =
+          `${kpiGrid}` +
+          `<div class="stack">` +
+          `<div class="panel-grid">${renderEndpointsQuickstartCard()}${renderRecentOperationsCard(orgId, recentOpsPage?.items ?? [])}</div>` +
+          `<div class="panel-grid">${walletCard}${orgsCard}</div>` +
+          `${sessionsCard}` +
+          `${apiKeysCard}` +
+          `</div>`;
       }
     }
 
+    const noticeHtml = banners
+      .map(
+        (banner) =>
+          `<div class="banner banner-status" role="status"><strong>${escapeHtml(banner)}</strong></div>`,
+      )
+      .join("");
+    const warningHtml = warnings
+      .map(
+        (warning) =>
+          `<div class="banner banner-warn" role="alert"><strong>${escapeHtml(warning)}</strong></div>`,
+      )
+      .join("");
+    const body = `${consoleHeading}${noticeHtml}${warningHtml}${checkoutConfirmationHtml}${tabBar}${tabContentHtml}`;
+
     const billingRedirectsEnabled =
-      (!options.hostedBilling && options.checkout !== undefined) ||
-      options.billingPortal !== undefined;
+      (activeTab === "overview" || activeTab === "billing") &&
+      ((!options.hostedBilling && options.checkout !== undefined) ||
+        options.billingPortal !== undefined);
+    const pageTitle =
+      activeTab === "resources"
+        ? "Resources"
+        : activeTab === "operations"
+          ? "Operations"
+          : activeTab === "billing"
+            ? "Billing & Usage"
+            : activeTab === "access"
+              ? "Access & CLI"
+              : "Account";
     return htmlResponse(
-      "Account",
-      sections.join(""),
+      pageTitle,
+      body,
       200,
       [],
       billingRedirectsEnabled ? ACCOUNT_BILLING_CSP : STRICT_CSP,
+      pageShell("console", headerRightHtml),
     );
   }
 
@@ -1755,11 +3086,96 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
   }
 
+  async function handleCloseAllowancePost(
+    request: Request,
+    url: URL,
+    rawAllowanceId: string,
+  ): Promise<Response> {
+    if (!passesSameOriginPostGuard(request, url)) {
+      return htmlResponse("Forbidden", "<p>Cross-origin form submission is forbidden.</p>", 403);
+    }
+    const session = await authenticateBrowserSession(request);
+    if (!session) return htmlResponse("Sign in required", "<p>Sign in to continue.</p>", 401);
+    const v1Settlement = options.takoformV1Console?.settlement;
+    if (!v1Settlement) {
+      return htmlResponse("Not found", "<p>Takoform v1 settlement is not enabled.</p>", 404);
+    }
+    let allowanceId: string;
+    try {
+      allowanceId = decodeURIComponent(rawAllowanceId);
+    } catch {
+      return htmlResponse("Invalid request", "<p>Invalid allowance ID.</p>", 400);
+    }
+    if (!isIdentifierString(allowanceId)) {
+      return htmlResponse("Invalid request", "<p>Invalid allowance ID.</p>", 400);
+    }
+    const params = await parseFormBody(request, new Set(["organizationId", "csrf"]));
+    if (!params) return htmlResponse("Invalid request", "<p>Malformed form submission.</p>", 400);
+    const organizationId = formField(params, "organizationId") ?? "";
+    const csrf = formField(params, "csrf");
+    if (!organizationId) {
+      return htmlResponse("Invalid request", "<p>Missing organization ID.</p>", 400);
+    }
+    const expected = await csrfFor(
+      session.sessionBinding,
+      "takoform-v1.allowances.close",
+      `${organizationId}:${allowanceId}`,
+    );
+    if (!csrf || !timingSafeEqualString(csrf, expected)) {
+      return htmlResponse("Forbidden", "<p>Invalid CSRF token.</p>", 403);
+    }
+    const org = await requireOwnedOrganization(session.actor, organizationId);
+    if (!org) return htmlResponse("Forbidden", "<p>Organization access denied.</p>", 403);
+    const v1Principal: TakoformV1LoginSessionPrincipal = {
+      principal: `org:${org.id}`,
+      actor: session.actor.principalId,
+      label: org.name,
+      sessionId: `account-ssr:${session.sessionBinding}`,
+    };
+    try {
+      await v1Settlement.closeAllowance(v1Principal, allowanceId);
+    } catch (error) {
+      const status = problemStatus(error);
+      if (status === 404) {
+        return htmlResponse("Not found", "<p>Allowance not found.</p>", 404);
+      }
+      if (status === 403) {
+        return htmlResponse("Forbidden", "<p>Allowance access denied.</p>", 403);
+      }
+      if (status === 409) {
+        return htmlResponse(
+          "Allowance already closing or closed",
+          "<p>This allowance is already closing or closed.</p>",
+          409,
+        );
+      }
+      if (status === 400) {
+        return htmlResponse("Invalid request", "<p>Invalid allowance close request.</p>", 400);
+      }
+      if (status === 503) {
+        return htmlResponse(
+          "Settlement temporarily unavailable",
+          "<p>Try closing this allowance again shortly.</p>",
+          503,
+        );
+      }
+      throw error;
+    }
+    return redirectResponse(
+      `/account?org=${encodeURIComponent(org.id)}&tab=billing&notice=allowance_closed`,
+    );
+  }
+
   async function dispatch(request: Request, url: URL): Promise<Response | null> {
     switch (url.pathname) {
       case "/account":
         if (request.method !== "GET") return methodNotAllowed("GET");
         return await handleAccountGet(request, url);
+      case "/account/styles.css":
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodNotAllowed("GET, HEAD");
+        }
+        return stylesCssResponse(request.method);
       case "/account/signin":
         if (request.method === "GET") return await handleSignInGet(request, url);
         if (request.method === "POST") return await handleSignInPost(request, url);
@@ -1800,8 +3216,16 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       case "/auth/google/callback":
         if (request.method !== "POST") return methodNotAllowed("POST");
         return await handleGoogleCallbackPost(request, url);
-      default:
+      default: {
+        const closeAllowanceMatch = /^\/account\/takoform-v1\/allowances\/([^/]+)\/close$/u.exec(
+          url.pathname,
+        );
+        if (closeAllowanceMatch?.[1]) {
+          if (request.method !== "POST") return methodNotAllowed("POST");
+          return await handleCloseAllowancePost(request, url, closeAllowanceMatch[1]);
+        }
         return null;
+      }
     }
   }
 

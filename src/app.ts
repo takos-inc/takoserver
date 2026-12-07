@@ -96,6 +96,7 @@ import { TakoformHostError } from "./takoform/types.ts";
 import type { TakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
 import { createTakoformV1Application, type TakoformV1HostOptions } from "./takoform-v1/host.ts";
 import { createTakoserverStripeCheckoutRailDeps } from "./takoform-v1/org-wallet-bridge.ts";
+import { canonicalDeterministicJson, sha256Hex } from "./takoform-v1/validation.ts";
 import {
   createTakoformV2Application,
   type V2OperatorArtifactSourceFactory,
@@ -1247,6 +1248,7 @@ export function buildApp(ports: AppPorts): App {
   if (!accountSsrSigningKey) {
     throw new TypeError("buildApp requires either v2 or v1 configuration");
   }
+  const v1Settlement = takoformV1Host?.settlement;
   const accountSsr = createAccountSsr({
     publicOrigin: ports.publicOrigin,
     signingKey: accountSsrSigningKey,
@@ -1270,6 +1272,39 @@ export function buildApp(ports: AppPorts): App {
               takoformV1Host.core.revokeLoginSession(principal, sessionId),
             revokeAllLoginSessions: (principal) =>
               takoformV1Host.core.revokeAllLoginSessions(principal),
+          },
+          takoformV1Console: {
+            basePath: takoformV1Host.basePath,
+            discovery: takoformV1Host.discovery,
+            forms: takoformV1Host.forms,
+            listResources: (principal, query) =>
+              takoformV1Host.core.listResources(principal, query),
+            listOperations: (principal, query) =>
+              takoformV1Host.core.listOperations(principal, query),
+            ...(v1Settlement
+              ? {
+                  settlement: {
+                    getBillingSummary: (principal, query) =>
+                      v1Settlement.getBillingSummary(principal, query),
+                    listAllowances: (principal, query) =>
+                      v1Settlement.listAllowances(principal, query),
+                    listAllowanceUsage: (principal, allowanceId, query) =>
+                      v1Settlement.listAllowanceUsage(principal, allowanceId, query),
+                    closeAllowance: async (principal, allowanceId) =>
+                      v1Settlement.closeAllowance(principal, allowanceId, {
+                        idempotencyKey: `account-ssr-close:${crypto.randomUUID()}`,
+                        requestFingerprint: {
+                          method: "POST",
+                          routePath: `/allowances/${allowanceId}/close`,
+                          queryCanonical: "",
+                          expectedGeneration: null,
+                          bodyFingerprint: await sha256Hex(canonicalDeterministicJson(null)),
+                          privateInputsHmac: "none",
+                        },
+                      }),
+                  },
+                }
+              : {}),
           },
         }
       : {}),

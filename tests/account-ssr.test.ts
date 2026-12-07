@@ -9,6 +9,7 @@ import { verifyHostedBillingFinancialRealm } from "../src/hosted-billing-realm.t
 import { compilePricingAuthoring, parseHostedPricing } from "../src/hosted-pricing.ts";
 import { resolveIdentity } from "../src/identity-setup.ts";
 import { base64UrlEncode } from "../src/json.ts";
+import { createLedger } from "../src/ledger.ts";
 import { createMemoryObjectStore } from "../src/objects-mem.ts";
 import { signOperatorAssertion } from "../src/operator-key.ts";
 import { createOrgTopUps } from "../src/org-top-up.ts";
@@ -27,6 +28,8 @@ import {
   validateStripeCheckoutSessionUrl,
 } from "../src/stripe-settlement.ts";
 import { parseTakoformV1ApplicationConfig } from "../src/takoform-v1/config.ts";
+import { EDGE_FORM_URLS, EDGE_METER_URLS } from "../src/takoform-v1/edge-catalog.ts";
+import { TAKOFORM_V1_PAYMENT_METHODS } from "../src/takoform-v1/payment-rails.ts";
 import { applyTakoformV1Schema } from "../src/takoform-v1/schema.ts";
 import { createTakosIdIdentity } from "../src/takos-id-identity.ts";
 import { migratedDatabase } from "./helpers/migrated-database.ts";
@@ -38,9 +41,9 @@ const V1_ROOT = `${ORIGIN}/takoform/v1`;
 const V1_CURSOR_KEY = Buffer.alloc(32, 0x42).toString("base64url");
 
 const EXPECTED_CSP =
-  "default-src 'none'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const EXPECTED_ACCOUNT_BILLING_CSP =
-  "default-src 'none'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com https://billing.stripe.com; base-uri 'none'; frame-ancestors 'none'";
 
 const parsedBillingConfig = parseBillingConfig(
   JSON.stringify({
@@ -87,6 +90,12 @@ function assertStrictSsrHeaders(response: Response, expectedCsp = EXPECTED_CSP):
   expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   expect(response.headers.get("access-control-allow-origin")).toBeNull();
   expect(response.headers.get("access-control-allow-credentials")).toBeNull();
+}
+
+function assertZeroJsZeroInlineStyle(html: string): void {
+  expect(html).not.toContain("<script");
+  expect(html).not.toContain("<style");
+  expect(html).not.toMatch(/\sstyle=/iu);
 }
 
 function extractSetCookiePair(response: Response, name: string): string {
@@ -137,13 +146,14 @@ async function createOperatorFixture(
     readonly stripeFetch?: (request: Request) => Promise<Response>;
     readonly disableBilling?: boolean;
     readonly v1Extra?: Record<string, unknown>;
+    readonly clock?: () => Date;
   } = {},
 ) {
   const db = migratedDatabase();
   const sql = createSqliteSql(db);
   await claimFreshStripeModeRealm(sql, "test");
   await applyTakoformV1Schema(sql);
-  const clock = () => new Date();
+  const clock = options.clock ?? (() => new Date());
 
   const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
   const publicJwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
@@ -2652,6 +2662,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(signInResponse.status).toBe(200);
       assertStrictSsrHeaders(signInResponse, EXPECTED_CSP);
       const signInHtml = await signInResponse.text();
+      expect(signInHtml).toContain('<link rel="stylesheet" href="/account/styles.css">');
       expect(signInHtml).toContain('<nav aria-label="Takoserver"><a href="/">Takoserver</a>');
       expect(signInHtml).toContain('href="/#deploy"');
       expect(signInHtml).toContain('href="/terms"');
@@ -2660,8 +2671,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(signInHtml).toContain("takos-inc/takoform");
       expect(signInHtml).not.toContain("tako0614/takoform");
       expect(signInHtml).not.toContain("all 18");
-      expect(signInHtml).not.toContain("<script");
-      expect(signInHtml).not.toContain("<style");
+      assertZeroJsZeroInlineStyle(signInHtml);
 
       const { cookie: sessionCookie } = await f.signInThroughSsr("nav-user");
       const accountResponse = await f.app.fetch(
@@ -2670,6 +2680,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(accountResponse.status).toBe(200);
       assertStrictSsrHeaders(accountResponse, EXPECTED_ACCOUNT_BILLING_CSP);
       const accountHtml = await accountResponse.text();
+      expect(accountHtml).toContain('<link rel="stylesheet" href="/account/styles.css">');
       expect(accountHtml).toContain('<nav aria-label="Takoserver"><a href="/">Takoserver</a>');
       expect(accountHtml).toContain('href="/#deploy"');
       expect(accountHtml).toContain('href="/terms"');
@@ -2677,8 +2688,607 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(accountHtml).toContain("takos-inc/edge");
       expect(accountHtml).toContain("takos-inc/takoform");
       expect(accountHtml).not.toContain("tako0614/takoform");
-      expect(accountHtml).not.toContain("<script");
-      expect(accountHtml).not.toContain("<style");
+      assertZeroJsZeroInlineStyle(accountHtml);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("serves /account/styles.css publicly with strict headers and wires it into /account, /account/signin, and /takoform/v1/login/approve", async () => {
+    const f = await createOperatorFixture();
+    try {
+      // Public GET without session cookie succeeds
+      const cssGet = await f.app.fetch(
+        new Request(`${ORIGIN}/account/styles.css`, { headers: { host: HOST } }),
+      );
+      expect(cssGet.status).toBe(200);
+      expect(cssGet.headers.get("content-type")).toBe("text/css; charset=utf-8");
+      expect(cssGet.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(cssGet.headers.get("cache-control")).toBe("public, max-age=3600");
+      expect(cssGet.headers.get("referrer-policy")).toBe("same-origin");
+      expect(cssGet.headers.get("access-control-allow-origin")).toBeNull();
+      const cssBody = await cssGet.text();
+      expect(cssBody).toContain("color-scheme: light dark");
+      expect(cssBody).toContain("--surface-0: #ffffff");
+      expect(cssBody).toContain("--surface-0: #0a0b0d");
+      expect(cssBody).toContain("--accent: #b0301f");
+      expect(cssBody).toContain(".tako-body");
+      expect(cssBody).toContain(".kpi-grid");
+      expect(cssBody).toContain(".tabs");
+
+      // Public HEAD returns empty body with identical headers
+      const cssHead = await f.app.fetch(
+        new Request(`${ORIGIN}/account/styles.css`, { method: "HEAD", headers: { host: HOST } }),
+      );
+      expect(cssHead.status).toBe(200);
+      expect(cssHead.headers.get("content-type")).toBe("text/css; charset=utf-8");
+      expect(await cssHead.text()).toBe("");
+
+      // Non-GET/HEAD methods return 405 without CORS wildcard
+      const cssPost = await f.app.fetch(
+        new Request(`${ORIGIN}/account/styles.css`, {
+          method: "POST",
+          headers: { host: HOST, origin: "https://evil.example" },
+        }),
+      );
+      expect(cssPost.status).toBe(405);
+      expect(cssPost.headers.get("allow")).toBe("GET, HEAD");
+      assertStrictSsrHeaders(cssPost);
+
+      // Login approval page also links /account/styles.css under style-src 'self' with zero inline styles/scripts
+      const { cookie } = await f.signInThroughSsr("style-owner");
+      const approveRes = await f.app.fetch(
+        new Request(`${V1_ROOT}/login/approve`, { headers: { host: HOST, cookie } }),
+      );
+      expect(approveRes.status).toBe(200);
+      assertStrictSsrHeaders(approveRes, EXPECTED_CSP);
+      const approveHtml = await approveRes.text();
+      expect(approveHtml).toContain('<link rel="stylesheet" href="/account/styles.css">');
+      expect(approveHtml).toContain('class="tako-mark"');
+      assertZeroJsZeroInlineStyle(approveHtml);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("renders Takoform v1 Overview KPIs, Resources, Operations, Billing & Usage (with allowance close), Access & CLI tabs, and enforces strict cross-org isolation", async () => {
+    let nowMs = Date.now();
+    const clock = () => new Date(nowMs);
+    const f = await createOperatorFixture({ v1Extra: { maxPageSize: 2 }, clock });
+    try {
+      const ledger = createLedger(f.sql, clock);
+
+      const createOrgAndSession = async (subject: string, orgName: string) => {
+        const { cookie } = await f.signInThroughSsr(subject);
+        const firstAccount = await f.app.fetch(
+          new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
+        );
+        const createOrgCsrf = extractFormInput(
+          await firstAccount.text(),
+          "/account/organizations",
+          "csrf",
+        );
+        const orgRes = await f.app.fetch(
+          formPost("/account/organizations", { name: orgName, csrf: createOrgCsrf }, { cookie }),
+        );
+        const orgId = must(
+          new URL(orgRes.headers.get("location") ?? "", ORIGIN).searchParams.get("org"),
+          "orgId",
+        );
+        const sessionToken = cookie.slice("__Host-takoserver_session=".length);
+        const v1Req = (path: string, init: RequestInit = {}) =>
+          f.app.fetch(
+            new Request(`${V1_ROOT}${path}`, {
+              ...init,
+              headers: {
+                authorization: `Bearer ${sessionToken}`,
+                "takoform-organization": orgId,
+                ...(init.headers as Record<string, string> | undefined),
+              },
+            }),
+          );
+        return { cookie, orgId, sessionToken, v1Req };
+      };
+
+      const orgA = await createOrgAndSession("console-alice", "Alpha Org");
+      const orgB = await createOrgAndSession("console-bob", "Beta Org");
+
+      // Fund both organizations' wallets ($50.00 each)
+      await ledger.fund({
+        organizationId: orgA.orgId,
+        fundingRef: "fund_alpha_1",
+        amountMicros: 50_000_000,
+        kind: "purchased",
+        consumptionClass: "purchased",
+      });
+      await ledger.fund({
+        organizationId: orgB.orgId,
+        fundingRef: "fund_beta_1",
+        amountMicros: 50_000_000,
+        kind: "purchased",
+        consumptionClass: "purchased",
+      });
+
+      // Fetch offerings across pages (maxPageSize is 2!)
+      const offerings: { id: string; revision: string; form: string; pricing: string }[] = [];
+      let offCursor: string | null = null;
+      do {
+        const res = await f.app.fetch(
+          new Request(
+            `${V1_ROOT}/offerings${offCursor ? `?cursor=${encodeURIComponent(offCursor)}` : ""}`,
+          ),
+        );
+        expect(res.status).toBe(200);
+        const page = (await res.json()) as {
+          items: { id: string; revision: string; form: string; pricing: string }[];
+          nextCursor: string | null;
+        };
+        offerings.push(...page.items);
+        offCursor = page.nextCursor;
+      } while (offCursor);
+
+      const offeringFor = (formUrl: string) => {
+        const found = offerings.find((item) => item.form === formUrl);
+        if (!found) throw new Error(`missing offering for ${formUrl}`);
+        return found;
+      };
+
+      // Open standing Org Wallet allowances for Org A and Org B
+      const openAllowance = async (
+        v1Req: typeof orgA.v1Req,
+        maxAmount: string,
+        clientReference: string,
+      ) => {
+        const res = await v1Req("/allowances", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+            asset: "USD",
+            maxAmount,
+            windowSeconds: null,
+            clientReference,
+          }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { id: string; status: string };
+      };
+
+      const allowanceA = await openAllowance(orgA.v1Req, "12", "alpha-prod-budget");
+      const allowanceB = await openAllowance(orgB.v1Req, "15", "beta-secret-budget");
+
+      const createV1Resource = async (
+        v1Req: typeof orgA.v1Req,
+        form: string,
+        name: string,
+        spec: Record<string, unknown>,
+        allowanceId: string | null,
+      ) => {
+        const off = offeringFor(form);
+        const res = await v1Req("/resources", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            form,
+            name,
+            spec,
+            settlement: {
+              offering: { id: off.id, revision: off.revision },
+              ...(off.pricing === "free" ? {} : { allowanceId }),
+            },
+          }),
+        });
+        const resText = await res.text();
+        expect(res.status, `${name}: ${resText}`).toBe(202);
+        const op = JSON.parse(resText) as { id: string; resourceUid: string };
+        await f.app.drainTakoformV1();
+        return op;
+      };
+
+      // Org A resources: KV, ModuleWorker + WorkerEndpoint (failed because worker has no ready deployment!), plus ready WorkerBundle -> WorkerVersion -> WorkerDeployment -> WorkerEndpoint!
+      const kvA1 = await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "alpha-cache",
+        {},
+        allowanceA.id,
+      );
+      const kvA2 = await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "alpha-sessions",
+        {},
+        allowanceA.id,
+      );
+      const workerA = await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.ModuleWorker,
+        "alpha-api",
+        {},
+        allowanceA.id,
+      );
+      // Create a ready WorkerBundle + WorkerVersion + WorkerDeployment + WorkerEndpoint so we get a clickable https://<hostname>/ output!
+      const bundleA = await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.WorkerBundle,
+        "alpha-bundle",
+        {
+          artifact: {
+            url: "https://artifacts.example.invalid/alpha-bundle.json",
+            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          },
+        },
+        allowanceA.id,
+      );
+      const versionA = await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.WorkerVersion,
+        "alpha-v1",
+        {
+          worker: { resourceUid: workerA.resourceUid },
+          bundle: { resourceUid: bundleA.resourceUid },
+          handlers: ["fetch"],
+        },
+        allowanceA.id,
+      );
+      await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.WorkerDeployment,
+        "alpha-deploy",
+        {
+          worker: { resourceUid: workerA.resourceUid },
+          versions: [{ workerVersion: { resourceUid: versionA.resourceUid }, weight: 10000 }],
+        },
+        allowanceA.id,
+      );
+      const liveEndpointA = await createV1Resource(
+        orgA.v1Req,
+        EDGE_FORM_URLS.WorkerEndpoint,
+        "alpha-live-endpoint",
+        { worker: { resourceUid: workerA.resourceUid } },
+        allowanceA.id,
+      );
+
+      // Produce a real failed operation + error resource by expiring an undispatched operation past operationTimeoutSeconds
+      const kvOff = offeringFor(EDGE_FORM_URLS.EdgeKVNamespace);
+      const timedOutRes = await orgA.v1Req("/resources", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({
+          form: EDGE_FORM_URLS.EdgeKVNamespace,
+          name: "alpha-timed-out-kv",
+          spec: {},
+          settlement: {
+            offering: { id: kvOff.id, revision: kvOff.revision },
+            allowanceId: allowanceA.id,
+          },
+        }),
+      });
+      expect(timedOutRes.status).toBe(202);
+      const failedOpA = (await timedOutRes.json()) as { id: string; resourceUid: string };
+      nowMs += 305_000;
+      await f.app.drainTakoformV1();
+
+      // Read live endpoint hostname from v1 API so we can assert the exact clickable URL in the Resources tab
+      const liveEpRes = await orgA.v1Req(`/resources/${liveEndpointA.resourceUid}`);
+      expect(liveEpRes.status).toBe(200);
+      const liveEpData = (await liveEpRes.json()) as {
+        output: { hostname?: string; url?: string };
+      };
+      const expectedEndpointUrl = must(liveEpData.output.url, "live endpoint url");
+      expect(expectedEndpointUrl).toStartWith("https://");
+
+      // Record metered usage on Org A's KV so Billing & Usage shows usage rows & estimatedSpend > 0
+      const settlementEngine = must(f.app.takoformV1Host?.settlement, "v1 settlement engine");
+      const nowIso = clock().toISOString();
+      await settlementEngine.recordMeteredUsage({
+        principal: { principal: `org:${orgA.orgId}`, label: "Alpha Org" },
+        resourceUid: kvA1.resourceUid,
+        meter: EDGE_METER_URLS["kv-reads"],
+        quantity: "2500000",
+        periodStart: nowIso,
+        periodEnd: nowIso,
+        dedupeKey: "usage-kv-alpha-1",
+      });
+
+      // Org B resources: distinct secret name so we can verify zero leakage to Org A!
+      const kvB = await createV1Resource(
+        orgB.v1Req,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "beta-confidential-kv",
+        {},
+        allowanceB.id,
+      );
+
+      // 1. Overview tab: KPIs, live endpoints, quickstart, recent ops, zero JS/inline styles
+      const overviewRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}`, {
+          headers: { host: HOST, cookie: orgA.cookie },
+        }),
+      );
+      expect(overviewRes.status).toBe(200);
+      assertStrictSsrHeaders(overviewRes, EXPECTED_ACCOUNT_BILLING_CSP);
+      const overviewHtml = await overviewRes.text();
+      assertZeroJsZeroInlineStyle(overviewHtml);
+      expect(overviewHtml).toContain("Active Resources");
+      expect(overviewHtml).toContain("Available Balance");
+      expect(overviewHtml).toContain("Active CLI Sessions");
+      expect(overviewHtml).toContain("Advertised Forms");
+      expect(overviewHtml).toContain("Live Endpoints &amp; Quickstart");
+      expect(overviewHtml).toContain("Recent Operations");
+      expect(overviewHtml).toContain(`endpoint = &quot;${ORIGIN}&quot;`);
+      expect(overviewHtml).toContain("takos-inc/edge");
+      expect(overviewHtml).toContain("takos-inc/takoform");
+      expect(overviewHtml).toContain("TAKOFORM_ENDPOINT");
+      expect(overviewHtml).toContain("$38.00 USD"); // $50 funded - $12 escrowed
+      expect(overviewHtml).toContain('aria-current="page">Overview</a>');
+      expect(overviewHtml).not.toContain("beta-confidential-kv");
+      expect(overviewHtml).not.toContain(kvB.resourceUid);
+
+      // 2. Resources tab: listing, pagination, form/phase filtering, clickable endpoint URL, inspect details
+      const resPage1 = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=resources`, {
+          headers: { host: HOST, cookie: orgA.cookie },
+        }),
+      );
+      expect(resPage1.status).toBe(200);
+      assertStrictSsrHeaders(resPage1, EXPECTED_CSP);
+      const resHtml1 = await resPage1.text();
+      assertZeroJsZeroInlineStyle(resHtml1);
+      expect(resHtml1).toContain('aria-current="page">Resources</a>');
+      expect(resHtml1).toContain("Next page &rarr;");
+      expect(resHtml1).toContain("<summary>Inspect</summary>");
+      expect(resHtml1).not.toContain("beta-confidential-kv");
+      expect(resHtml1).not.toContain(kvB.resourceUid);
+
+      // Follow Next page cursor
+      const nextCursorMatch = /tab=resources&amp;cursor=([^"&]+)/u.exec(resHtml1);
+      const nextCursor = decodeURIComponent(must(nextCursorMatch?.[1], "resources nextCursor"));
+      const resPage2 = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=resources&cursor=${encodeURIComponent(nextCursor)}`,
+          { headers: { host: HOST, cookie: orgA.cookie } },
+        ),
+      );
+      expect(resPage2.status).toBe(200);
+      const resHtml2 = await resPage2.text();
+      expect(resHtml2).toContain("&larr; First page");
+
+      // Filter by Form=WorkerEndpoint & phase=idle -> shows live clickable endpoint URL!
+      const endpointRes = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=resources&form=${encodeURIComponent(EDGE_FORM_URLS.WorkerEndpoint)}&phase=idle`,
+          { headers: { host: HOST, cookie: orgA.cookie } },
+        ),
+      );
+      expect(endpointRes.status).toBe(200);
+      const endpointHtml = await endpointRes.text();
+      expect(endpointHtml).toContain("alpha-live-endpoint");
+      expect(endpointHtml).toContain(liveEndpointA.resourceUid);
+      expect(endpointHtml).toContain(`href="${expectedEndpointUrl}"`);
+      expect(endpointHtml).not.toContain("alpha-timed-out-kv");
+      expect(endpointHtml).not.toContain("alpha-cache");
+
+      // Filter by phase=error -> shows timed-out KV with Last Error inside Inspect drawer
+      const errorResources = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=resources&phase=error`,
+          { headers: { host: HOST, cookie: orgA.cookie } },
+        ),
+      );
+      expect(errorResources.status).toBe(200);
+      const errorResHtml = await errorResources.text();
+      expect(errorResHtml).toContain("alpha-timed-out-kv");
+      expect(errorResHtml).toContain("Last Error");
+      expect(errorResHtml).toContain("execution_failed");
+
+      // Invalid cursor falls back gracefully with warning banner (200, not 500/503)
+      const badCursorRes = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=resources&cursor=not-a-valid-cursor`,
+          { headers: { host: HOST, cookie: orgA.cookie } },
+        ),
+      );
+      expect(badCursorRes.status).toBe(200);
+      expect(await badCursorRes.text()).toContain("Pagination cursor expired or invalid.");
+
+      // 3. Operations tab: listing, status/resource filtering, error diagnostics, pagination
+      const opsFailed = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=operations&resource=${encodeURIComponent(failedOpA.resourceUid)}&status=failed`,
+          { headers: { host: HOST, cookie: orgA.cookie } },
+        ),
+      );
+      expect(opsFailed.status).toBe(200);
+      assertStrictSsrHeaders(opsFailed, EXPECTED_CSP);
+      const opsFailedHtml = await opsFailed.text();
+      assertZeroJsZeroInlineStyle(opsFailedHtml);
+      expect(opsFailedHtml).toContain('aria-current="page">Operations</a>');
+      expect(opsFailedHtml).toContain(failedOpA.id);
+      expect(opsFailedHtml).toContain("Error diagnostics");
+      expect(opsFailedHtml).toContain("execution_failed");
+      expect(opsFailedHtml).not.toContain(kvA2.resourceUid);
+      expect(opsFailedHtml).not.toContain(kvB.resourceUid);
+
+      // Unfiltered operations tab paginates (maxPageSize = 2)
+      const opsPage1 = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=operations`, {
+          headers: { host: HOST, cookie: orgA.cookie },
+        }),
+      );
+      expect(opsPage1.status).toBe(200);
+      const opsHtml1 = await opsPage1.text();
+      expect(opsHtml1).toContain("Next page &rarr;");
+
+      // 4. Billing & Usage tab: v1 billing summary, allowances, usage rows, receipts, CSRF-protected close POST
+      const billingRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=billing`, {
+          headers: { host: HOST, cookie: orgA.cookie },
+        }),
+      );
+      expect(billingRes.status).toBe(200);
+      assertStrictSsrHeaders(billingRes, EXPECTED_ACCOUNT_BILLING_CSP);
+      const billingHtml = await billingRes.text();
+      assertZeroJsZeroInlineStyle(billingHtml);
+      expect(billingHtml).toContain('aria-current="page">Billing &amp; Usage</a>');
+      expect(billingHtml).toContain("Takoform v1 Billing Summary");
+      expect(billingHtml).toContain("Allowances");
+      expect(billingHtml).toContain("Latest Receipts");
+      expect(billingHtml).toContain(allowanceA.id);
+      expect(billingHtml).toContain("alpha-prod-budget");
+      expect(billingHtml).toContain("kv-reads");
+      expect(billingHtml).toContain("2500000");
+      expect(billingHtml).toContain("funding");
+      expect(billingHtml).not.toContain(allowanceB.id);
+      expect(billingHtml).not.toContain("beta-secret-budget");
+
+      const closeAction = `/account/takoform-v1/allowances/${encodeURIComponent(allowanceA.id)}/close`;
+      const closeCsrf = extractFormInput(billingHtml, closeAction, "csrf");
+
+      // Bad CSRF rejected on allowance close
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              closeAction,
+              { organizationId: orgA.orgId, csrf: "wrong-csrf" },
+              { cookie: orgA.cookie },
+            ),
+          )
+        ).status,
+      ).toBe(403);
+
+      // Cross-origin POST rejected on allowance close
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              closeAction,
+              { organizationId: orgA.orgId, csrf: closeCsrf },
+              { cookie: orgA.cookie, origin: "https://evil.example" },
+            ),
+          )
+        ).status,
+      ).toBe(403);
+
+      // Valid CSRF closes Org A's allowance and redirects to tab=billing&notice=allowance_closed
+      const closeRes = await f.app.fetch(
+        formPost(
+          closeAction,
+          { organizationId: orgA.orgId, csrf: closeCsrf },
+          { cookie: orgA.cookie },
+        ),
+      );
+      expect(closeRes.status).toBe(303);
+      assertStrictSsrHeaders(closeRes, EXPECTED_CSP);
+      expect(closeRes.headers.get("location")).toBe(
+        `/account?org=${encodeURIComponent(orgA.orgId)}&tab=billing&notice=allowance_closed`,
+      );
+
+      // Reload Billing & Usage: allowance is closed, Final Settlement & invoice receipt visible
+      const billingAfter = await f.app.fetch(
+        new Request(`${ORIGIN}${closeRes.headers.get("location")}`, {
+          headers: { host: HOST, cookie: orgA.cookie },
+        }),
+      );
+      expect(billingAfter.status).toBe(200);
+      const billingAfterHtml = await billingAfter.text();
+      expect(billingAfterHtml).toContain("Allowance close requested.");
+      expect(billingAfterHtml).toContain("Final Settlement");
+      expect(billingAfterHtml).toContain("client_requested");
+      expect(billingAfterHtml).toContain("invoice");
+
+      // Re-closing already closed allowance fails cleanly with 409
+      const reclose = await f.app.fetch(
+        formPost(
+          closeAction,
+          { organizationId: orgA.orgId, csrf: closeCsrf },
+          { cookie: orgA.cookie },
+        ),
+      );
+      expect(reclose.status).toBe(409);
+
+      // 5. Access & CLI tab
+      const accessRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgA.orgId)}&tab=access`, {
+          headers: { host: HOST, cookie: orgA.cookie },
+        }),
+      );
+      expect(accessRes.status).toBe(200);
+      assertStrictSsrHeaders(accessRes, EXPECTED_CSP);
+      const accessHtml = await accessRes.text();
+      assertZeroJsZeroInlineStyle(accessHtml);
+      expect(accessHtml).toContain('aria-current="page">Access &amp; CLI</a>');
+      expect(accessHtml).toContain("OpenTofu &amp; CLI Authentication");
+      expect(accessHtml).toContain(`export TAKOFORM_ENDPOINT=&quot;${ORIGIN}&quot;`);
+      expect(accessHtml).toContain("TAKOFORM_TOKEN");
+      expect(accessHtml).toContain("Active Takoform v1 Login Sessions");
+      expect(accessHtml).toContain("Legacy Organization API Keys");
+      expect(accessHtml).toContain("Alpha Org");
+      expect(accessHtml).not.toContain("Beta Org");
+
+      // 6. Strict cross-org isolation: Org A CANNOT view ANY tab of Org B or close Org B's allowance!
+      for (const tab of ["overview", "resources", "operations", "billing", "access"] as const) {
+        const crossOrgRead = await f.app.fetch(
+          new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgB.orgId)}&tab=${tab}`, {
+            headers: { host: HOST, cookie: orgA.cookie },
+          }),
+        );
+        expect(crossOrgRead.status).toBe(403);
+        const text = await crossOrgRead.text();
+        expect(text).not.toContain("Beta Org");
+        expect(text).not.toContain("beta-confidential-kv");
+        expect(text).not.toContain(allowanceB.id);
+      }
+
+      // Org A attempting to close Org B's allowance fails closed (403) with Org B's orgId or Org A's orgId
+      const closeOrgBAction = `/account/takoform-v1/allowances/${encodeURIComponent(allowanceB.id)}/close`;
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              closeOrgBAction,
+              { organizationId: orgB.orgId, csrf: closeCsrf },
+              { cookie: orgA.cookie },
+            ),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              closeOrgBAction,
+              { organizationId: orgA.orgId, csrf: closeCsrf },
+              { cookie: orgA.cookie },
+            ),
+          )
+        ).status,
+      ).toBe(403);
+
+      // Even if Org B's real CSRF token were leaked to Org A, Org A's session binding fails CSRF -> 403!
+      const orgBBilling = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgB.orgId)}&tab=billing`, {
+          headers: { host: HOST, cookie: orgB.cookie },
+        }),
+      );
+      const orgBCloseCsrf = extractFormInput(await orgBBilling.text(), closeOrgBAction, "csrf");
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              closeOrgBAction,
+              { organizationId: orgB.orgId, csrf: orgBCloseCsrf },
+              { cookie: orgA.cookie },
+            ),
+          )
+        ).status,
+      ).toBe(403);
+
+      // Confirm Org B's allowance is STILL active!
+      const orgBAllowanceCheck = await orgB.v1Req(`/allowances/${allowanceB.id}`);
+      expect(orgBAllowanceCheck.status).toBe(200);
+      expect(((await orgBAllowanceCheck.json()) as { status: string }).status).toBe("active");
     } finally {
       f.db.close();
     }

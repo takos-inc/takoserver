@@ -1,4 +1,5 @@
 import { type Accounts, type Actor, AuthError } from "../auth.ts";
+import { takoMarkSvg } from "../console-styles.ts";
 import type { Clock, Sql } from "../ports.ts";
 import { HTTP_SESSION_COOKIE, sessionCookieName } from "../request-authorization.ts";
 import { readBoundedRequestBody } from "../request-body.ts";
@@ -30,7 +31,7 @@ const headers = {
   "Content-Type": "text/html; charset=utf-8",
   "X-Frame-Options": "DENY",
   "Content-Security-Policy":
-    "default-src 'none'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   // Keeps the exact same-origin Origin on browser form POSTs while stripping Referer cross-origin.
   "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
@@ -55,7 +56,7 @@ function escapeHtml(value: string): string {
 
 function page(title: string, body: string, status = 200): Response {
   return new Response(
-    `<!doctype html><html lang="en"><meta charset="utf-8"><link rel="icon" href="data:,"><title>${escapeHtml(title)}</title><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><link rel="stylesheet" href="/account/styles.css"><title>${escapeHtml(title)} | Takoserver</title></head><body><div class="shell"><header class="top"><div class="top-left"><a class="brand-icon" href="/" aria-hidden="true" tabindex="-1">${takoMarkSvg(26)}</a><nav aria-label="Takoserver"><a href="/">Takoserver</a><a href="/account">Account</a><a href="/terms">Terms</a></nav></div></header><main class="auth-main"><section class="auth-card"><div class="auth-card-head">${takoMarkSvg(28)}<h1>${escapeHtml(title)}</h1></div>${body}</section></main></div></body></html>`,
     { status, headers },
   );
 }
@@ -292,13 +293,13 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       const organizationInput = options.authenticateBrowser
         ? ""
         : organizations.length
-          ? `<label>Organization <select name="organizationId">${organizations
+          ? `<div class="field"><label class="field-label" for="org-select">Organization</label><select id="org-select" name="organizationId">${organizations
               .map(
                 (organization) =>
                   `<option value="${escapeHtml(organization.id)}"${organization.id === selectedOrg ? " selected" : ""}>${escapeHtml(organization.name)}</option>`,
               )
-              .join("")}</select></label>`
-          : `<label>Organization ID <input name="organizationId" value="${escapeHtml(selectedOrg)}"></label>`;
+              .join("")}</select></div>`
+          : `<div class="field"><label class="field-label" for="org-input">Organization ID</label><input id="org-input" name="organizationId" value="${escapeHtml(selectedOrg)}"></div>`;
       if (!code) {
         if (
           actor &&
@@ -308,12 +309,12 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
         ) {
           return page(
             "Approve device login",
-            `<p>You do not own an organization yet. <a href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to enter your device code.</p>`,
+            `<p class="secondary-text">You do not own an organization yet. <a class="action-link" href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to enter your device code.</p>`,
           );
         }
         return page(
           "Approve device login",
-          `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><label>Code from your device <input name="userCode" value="${escapeHtml(code)}" required></label>${organizationInput}<button type="submit">Continue</button></form>`,
+          `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><div class="field"><label class="field-label" for="device-code-input">Code from your device</label><input id="device-code-input" class="mono" name="userCode" value="${escapeHtml(code)}" required></div>${organizationInput}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
         );
       }
       const principal = actor
@@ -323,13 +324,13 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
         if (actor && organizations.length > 0 && !selectedOrg) {
           return page(
             "Select an organization",
-            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${organizationInput}<button type="submit">Continue</button></form>`,
+            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${organizationInput}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
           );
         }
         if (actor && organizations.length === 0 && !selectedOrg && signInPath !== undefined) {
           return page(
             "Select an organization you own to continue.",
-            `<p>You do not own an organization yet. <a href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to approve your device login.</p>`,
+            `<p class="secondary-text">You do not own an organization yet. <a class="action-link" href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to approve your device login.</p>`,
             403,
           );
         }
@@ -342,7 +343,21 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       const selectedOrganization = actor ? organizationInput : "";
       return page(
         "Confirm device login",
-        `<p>Code: <strong>${escapeHtml(code)}</strong></p><p>Client: ${escapeHtml(pending.clientName || "Unnamed client")}</p><p>Confirm that this code is shown on a device you control.</p>${actor && selectedOrganization ? `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${selectedOrganization}<button type="submit">Continue with this organization</button></form>` : ""}<form method="post" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}">${actor ? `<input type="hidden" name="organizationId" value="${escapeHtml(principal.principal.slice(4))}">` : ""}<button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button></form>`,
+        `<div class="device-code-box"><span class="kpi-label">Device code</span><strong class="device-code">${escapeHtml(code)}</strong></div>` +
+          `<dl class="kv-list"><div class="kv-row"><dt>Client</dt><dd>${escapeHtml(pending.clientName || "Unnamed client")}</dd></div>` +
+          `<div class="kv-row"><dt>Principal</dt><dd><code>${escapeHtml(principal.principal)}</code>${principal.label ? ` <span class="muted">(${escapeHtml(principal.label)})</span>` : ""}</dd></div></dl>` +
+          `<p class="secondary-text">Confirm that this code is shown on a device you control.</p>` +
+          (actor && selectedOrganization
+            ? `<div class="auth-divider"><form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${selectedOrganization}<div class="action-row"><button class="pill secondary sm" type="submit">Continue with this organization</button></div></form></div>`
+            : "") +
+          `<form method="post" action="${escapeHtml(approvalUrl.pathname)}">` +
+          `<input type="hidden" name="userCode" value="${escapeHtml(code)}">` +
+          `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` +
+          (actor
+            ? `<input type="hidden" name="organizationId" value="${escapeHtml(principal.principal.slice(4))}">`
+            : "") +
+          `<div class="action-row"><button class="pill primary" type="submit" name="decision" value="approve">Approve</button><button class="pill secondary" type="submit" name="decision" value="deny">Deny</button></div>` +
+          `</form>`,
       );
     }
     const contentType = request.headers.get("content-type") ?? "";
@@ -399,7 +414,7 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
     return changed
       ? page(
           decision === "approve" ? "Login approved" : "Login denied",
-          "<p>You may close this page.</p>",
+          `<p class="secondary-text">You may close this page or open your account console.</p><div class="action-row"><a class="pill secondary" href="/account">Open account console</a></div>`,
         )
       : page("Code unavailable", "", 409);
   };
