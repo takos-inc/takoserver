@@ -48,10 +48,31 @@ export interface V2IssuedActorForwardBinding {
   readonly runtimeClassRef: NonNullable<WorkerdActorForwardBinding["runtimeClassRef"]>;
 }
 
+const V1_WORKER_VERSION_FORM_URL = "https://takoform.com/forms/WorkerVersion/1.0.0/";
+
+function v1TargetKeyFromBackendId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      parsed[0] === "v2" &&
+      typeof parsed[1] === "string" &&
+      typeof parsed[2] === "string"
+    ) {
+      return parsed[2];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * V2 publication uses the existing persisted incarnation event token and
- * resolves each forwarding grant through accepted v2 SQL before opening the
- * existing Host-owned private Actor transports.
+ * resolves each forwarding grant through accepted v2 (or v1) SQL before opening
+ * the existing Host-owned private Actor transports.
  */
 export function createV2ActorForwardBoot(options: {
   readonly sql: Sql;
@@ -61,6 +82,8 @@ export function createV2ActorForwardBoot(options: {
   readonly privateSocketDirectory: string;
   /** Shared Host restore barrier; no broker admits while any owner is unproved. */
   readonly canInvoke?: () => boolean;
+  /** SQL ledger schema to read WorkerVersion provenance from (defaults to "v2"). */
+  readonly ledgerMode?: "v1" | "v2";
 }) {
   if (
     !options.sql ||
@@ -78,6 +101,7 @@ export function createV2ActorForwardBoot(options: {
   const physical = options.physical;
   const canInvoke = options.canInvoke ?? (() => true);
   const privateRoot = options.privateSocketDirectory;
+  const ledgerMode = options.ledgerMode ?? "v2";
   return Object.freeze({
     openIncarnation(source: V2ActorForwardIncarnationIdentity) {
       const identity = { ...source };
@@ -191,43 +215,73 @@ export function createV2ActorForwardBoot(options: {
           publication.bindings.length > 64
         )
           throw new Error("Actor native publication identity unavailable");
-        const rows = await sql.query(
-          `SELECT spec_json, backend_id, generation FROM tf_v2_resources
-           WHERE uid = ? AND form_url = ? AND principal = ? AND space = ?
-             AND target_key = ? AND deleted_at IS NULL LIMIT 2`,
-          [
-            publication.workerVersionResourceUid,
-            WORKER_VERSION_FORM_URL,
-            identity.principal,
-            identity.space,
-            options.targetKey,
-          ],
-        );
+        const rows =
+          ledgerMode === "v1"
+            ? identity.principal.replace(/^org:/u, "") === identity.space
+              ? await sql.query(
+                  `SELECT spec_json, backend_id, generation FROM tf_v1_resources
+                   WHERE uid = ? AND form_url = ? AND principal = ?
+                     AND deleted_at IS NULL LIMIT 2`,
+                  [
+                    publication.workerVersionResourceUid,
+                    V1_WORKER_VERSION_FORM_URL,
+                    identity.principal,
+                  ],
+                )
+              : []
+            : await sql.query(
+                `SELECT spec_json, backend_id, generation FROM tf_v2_resources
+                 WHERE uid = ? AND form_url = ? AND principal = ? AND space = ?
+                   AND target_key = ? AND deleted_at IS NULL LIMIT 2`,
+                [
+                  publication.workerVersionResourceUid,
+                  WORKER_VERSION_FORM_URL,
+                  identity.principal,
+                  identity.space,
+                  options.targetKey,
+                ],
+              );
         const version = rows.length === 1 ? rows[0] : null;
         if (
           !version ||
           typeof version.spec_json !== "string" ||
           typeof version.backend_id !== "string" ||
-          typeof version.generation !== "number"
+          typeof version.generation !== "number" ||
+          (ledgerMode === "v1" &&
+            v1TargetKeyFromBackendId(version.backend_id) !== options.targetKey)
         )
           throw new Error("Actor Version operation unavailable");
         // The private publication records the native Version ID, not a second
         // Operation ledger. Resolve its immutable source from Core's accepted
         // operation history; current last_operation may be a same-spec PUT.
-        const sources = await sql.query(
-          `SELECT id, generation FROM tf_v2_operations
-           WHERE resource_uid = ? AND principal = ? AND target_key = ? AND backend_id = ?
-             AND action IN ('create','update') AND status = 'succeeded'
-             AND effect = 'complete' AND accepted_spec_json = ? AND generation <= ?`,
-          [
-            publication.workerVersionResourceUid,
-            identity.principal,
-            options.targetKey,
-            version.backend_id,
-            version.spec_json,
-            version.generation,
-          ],
-        );
+        const sources =
+          ledgerMode === "v1"
+            ? await sql.query(
+                `SELECT id, generation FROM tf_v1_operations
+                 WHERE resource_uid = ? AND principal = ?
+                   AND action IN ('create','update') AND status = 'succeeded'
+                   AND effect = 'complete' AND accepted_spec_json = ? AND generation <= ?`,
+                [
+                  publication.workerVersionResourceUid,
+                  identity.principal,
+                  version.spec_json,
+                  version.generation,
+                ],
+              )
+            : await sql.query(
+                `SELECT id, generation FROM tf_v2_operations
+                 WHERE resource_uid = ? AND principal = ? AND target_key = ? AND backend_id = ?
+                   AND action IN ('create','update') AND status = 'succeeded'
+                   AND effect = 'complete' AND accepted_spec_json = ? AND generation <= ?`,
+                [
+                  publication.workerVersionResourceUid,
+                  identity.principal,
+                  options.targetKey,
+                  version.backend_id,
+                  version.spec_json,
+                  version.generation,
+                ],
+              );
         let operationId: string | null = null;
         for (const source of sources) {
           if (typeof source.id !== "string" || typeof source.generation !== "number") continue;

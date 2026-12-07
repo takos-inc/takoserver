@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { ACTOR_ABI_INTERFACE_REFS } from "./actor-abi-ref.ts";
 import { bytesDigest, canonicalJson } from "./json.ts";
 import type { Clock, JsonObject, Row, Sql } from "./ports.ts";
 import {
@@ -38,6 +39,7 @@ import type {
   ActorExecutionGraph,
   ActorExecutionRealization,
   ActorGraphAuthority,
+  ActorIncarnationRetirement,
 } from "./selfhost-actor-graph-authority.ts";
 import { createSelfhostV2QueueScheduler } from "./selfhost-v2-queue-scheduler.ts";
 import { createSelfhostV2QueueWorkerCapability } from "./selfhost-v2-queue-worker-capability.ts";
@@ -114,6 +116,7 @@ import {
   type V1WorkflowRegistrationInput,
   type V1WorkflowRuntimePort,
 } from "./takoform-v1/workflow-backend.ts";
+import { createV2ActorForwardBoot } from "./takoform-v2/actor-forward-runtime.ts";
 import { parseAtLeastOnceQueueSpec } from "./takoform-v2/forms/at-least-once-queue.ts";
 import { parseQueueConsumerSpec } from "./takoform-v2/forms/queue-consumer.ts";
 import {
@@ -157,6 +160,7 @@ import type { WorkerModuleSemanticInspector } from "./worker-module-inspection-c
 import type { WorkerdPublicationIdentity } from "./workerd-runtime.ts";
 import { createWorkerdWorkerModuleInspector } from "./workerd-worker-module-inspector.ts";
 import {
+  type OpenWorkerdWorkerRuntimeOwnerOptions,
   openWorkerdWorkerRuntimeOwner,
   type WorkerdWorkerRuntimeOwner,
 } from "./workerd-worker-runtime-owner.ts";
@@ -251,6 +255,15 @@ export interface SelfhostV1ActorHostPort {
     readonly tenantId: string;
     readonly namespaceResourceUid: string;
   }): Promise<boolean>;
+  fetch?: Parameters<typeof createV2ActorForwardBoot>[0]["physical"]["fetch"];
+  reserveDuplex?: Parameters<typeof createV2ActorForwardBoot>[0]["physical"]["reserveDuplex"];
+  quiesceIncarnation?(
+    input: ActorIncarnationRetirement,
+    authorizedWithdrawal: (scope: {
+      readonly tenantId: string;
+      readonly namespaceResourceUid: string;
+    }) => Promise<boolean>,
+  ): Promise<void>;
   observeNamespaceRuntime?(
     scope: { readonly tenantId: string; readonly namespaceResourceUid: string },
     signal: AbortSignal,
@@ -267,10 +280,10 @@ export interface SelfhostV1ActorHostPort {
 }
 
 export interface SelfhostV1WorkflowHostPort {
-  registerWorkflow?(
+  registerWorkflow(
     input: V1WorkflowRegistrationInput,
   ): Promise<"registered" | "continue" | "unknown">;
-  unregisterWorkflow?(
+  unregisterWorkflow(
     input: V1WorkflowRegistrationInput,
   ): Promise<"unregistered" | "continue" | "unknown">;
   observeWorkflowInstanceCounts?(input: {
@@ -286,6 +299,13 @@ export interface SelfhostV1WorkflowHostPort {
   >;
   pollDue?(): Promise<unknown>;
   close?(): Promise<void>;
+}
+
+export interface SelfhostV1BindingPlaneCapabilities {
+  readonly kv?: boolean;
+  readonly objectBucket?: boolean;
+  readonly sqlite?: boolean;
+  readonly queueProducer?: boolean;
 }
 
 export interface SelfhostV1PrivatePlaneOptions {
@@ -339,10 +359,24 @@ export interface ComposeSelfhostV1WorkerBackendsOptions {
   readonly enableQueueConsumer?: boolean;
   /** Optional private data-plane brokers for real workerd execution. */
   readonly privatePlanes?: SelfhostV1PrivatePlaneOptions;
-  /** Optional self-host Actor execution host; enables ActorNamespace Form when provided. */
+  /**
+   * Optional explicit binding-plane capability flags (for injected test owners
+   * without starting real private-plane HTTP servers). When omitted, each
+   * binding plane is enabled strictly by the matching `privatePlanes.*` entry.
+   */
+  readonly bindingPlaneCapabilities?: SelfhostV1BindingPlaneCapabilities;
+  /** Optional self-host Actor execution host; enables ActorNamespace Form only when Actor forwarding + retirement are also wired. */
   readonly actorHost?: SelfhostV1ActorHostPort;
-  /** Optional self-host Workflow execution host; enables DurableWorkflow Form when provided. */
+  /** Private Unix socket root used to wire real v1 Actor forwarding brokers onto workerd owners. */
+  readonly actorForwardSocketDirectory?: string;
+  /** Optional explicit Actor forwarding boot (e.g. injected test double). */
+  readonly v2ActorForward?: OpenWorkerdWorkerRuntimeOwnerOptions["v2ActorForward"];
+  /** Optional explicit Actor retirement quiescer (e.g. injected test double). */
+  readonly v2ActorRetirement?: OpenWorkerdWorkerRuntimeOwnerOptions["v2ActorRetirement"];
+  /** Optional self-host Workflow execution host; enables DurableWorkflow Form only when real register/unregister + v2WorkflowForward are also wired. */
   readonly workflowHost?: SelfhostV1WorkflowHostPort;
+  /** Required alongside `workflowHost` to advertise DurableWorkflow and forward workflow bindings to workerd. */
+  readonly v2WorkflowForward?: OpenWorkerdWorkerRuntimeOwnerOptions["v2WorkflowForward"];
   /** Optional pre-built WorkerBundle custody (defaults to read-only v1 custody over sql). */
   readonly bundleCustody?: WorkerBundleCustody;
   /** Optional pre-built StaticAssetBundle custody (defaults to read-only v1 custody over sql). */
@@ -623,14 +657,16 @@ async function readV1OperationSucceeded(
   readonly id: string;
   readonly resourceUid: string;
   readonly principal: string;
+  readonly formUrl: string;
   readonly action: string;
   readonly generation: number;
   readonly acceptedSpecJson: string;
 } | null> {
   const rows = await sql.query(
-    `SELECT id, resource_uid, principal, action, generation, accepted_spec_json
-     FROM tf_v1_operations
-     WHERE id = ? AND status = 'succeeded'
+    `SELECT op.id, op.resource_uid, op.principal, r.form_url, op.action, op.generation, op.accepted_spec_json
+     FROM tf_v1_operations op
+     JOIN tf_v1_resources r ON r.uid = op.resource_uid AND r.principal = op.principal
+     WHERE op.id = ? AND op.status = 'succeeded' AND op.effect = 'complete'
      LIMIT 1`,
     [operationId],
   );
@@ -640,6 +676,7 @@ async function readV1OperationSucceeded(
     typeof row.id !== "string" ||
     typeof row.resource_uid !== "string" ||
     typeof row.principal !== "string" ||
+    typeof row.form_url !== "string" ||
     typeof row.action !== "string" ||
     typeof row.generation !== "number" ||
     typeof row.accepted_spec_json !== "string"
@@ -650,6 +687,7 @@ async function readV1OperationSucceeded(
     id: row.id,
     resourceUid: row.resource_uid,
     principal: row.principal,
+    formUrl: row.form_url,
     action: row.action,
     generation: row.generation,
     acceptedSpecJson: row.accepted_spec_json,
@@ -829,9 +867,10 @@ export function createSelfhostV1WorkerEndpointRouteReader(options: {
           `SELECT r.uid, r.principal, r.form_url, r.backend_id, r.generation,
                   r.confirmed_generation, r.phase, r.spec_json, r.confirmed_spec_json,
                   r.observed_json, r.output_json, r.last_operation, r.busy_operation,
-                  r.deleted_at, op.id AS op_id, op.action AS op_action,
-                  op.status AS op_status, op.generation AS op_generation,
-                  op.accepted_spec_json AS op_accepted_spec_json
+                  r.deleted_at, op.id AS op_id, op.resource_uid AS op_resource_uid,
+                  op.principal AS op_principal,
+                  op.action AS op_action, op.status AS op_status, op.effect AS op_effect,
+                  op.generation AS op_generation, op.accepted_spec_json AS op_accepted_spec_json
            FROM tf_v1_resources r
            JOIN tf_v1_operations op ON op.id = r.last_operation
            WHERE r.form_url = ? AND json_extract(r.output_json, '$.hostname') = ?
@@ -849,7 +888,12 @@ export function createSelfhostV1WorkerEndpointRouteReader(options: {
             typeof row.generation !== "number" ||
             !Number.isSafeInteger(row.generation) ||
             typeof row.last_operation !== "string" ||
-            row.op_id !== row.last_operation
+            row.op_id !== row.last_operation ||
+            row.op_resource_uid !== row.uid ||
+            row.op_principal !== row.principal ||
+            typeof row.spec_json !== "string" ||
+            row.op_accepted_spec_json !== row.spec_json ||
+            row.confirmed_spec_json !== row.spec_json
           ) {
             return null;
           }
@@ -860,8 +904,10 @@ export function createSelfhostV1WorkerEndpointRouteReader(options: {
           const outHostname = outputObj.hostname;
           const outUrl = outputObj.url;
           if (
+            Object.keys(outputObj).sort().join(",") !== "hostname,url" ||
             typeof outHostname !== "string" ||
             typeof outUrl !== "string" ||
+            outHostname !== hostname ||
             outHostname !== outHostname.toLowerCase() ||
             !outHostname.endsWith(`.${suffix}`) ||
             outHostname.length > 253 ||
@@ -877,6 +923,7 @@ export function createSelfhostV1WorkerEndpointRouteReader(options: {
             row.confirmed_generation === row.generation &&
             row.op_generation === row.generation &&
             row.op_status === "succeeded" &&
+            row.op_effect === "complete" &&
             (row.op_action === "create" || row.op_action === "update") &&
             observedObj?.tlsReady === true &&
             observedObj.activeDeploymentRouteReady === true;
@@ -1445,10 +1492,14 @@ export function createSelfhostV1WorkerPublicationState(options: {
         message: "Serving source Operation is not confirmed.",
       };
     }
+    const acceptedDeletedEndpoint =
+      sourceOp.action === "delete" &&
+      sourceOp.formUrl === EDGE_FORM_URLS.WorkerEndpoint &&
+      ownGet(parseJsonObject(sourceOp.acceptedSpecJson)?.worker, "resourceUid") === input.workerUid;
     const acceptedSource =
       sourceOp.resourceUid === deploymentResource.uid ||
       (endpoint !== null && sourceOp.resourceUid === endpoint.uid) ||
-      sourceOp.action === "delete";
+      acceptedDeletedEndpoint;
     if (!acceptedSource) {
       return {
         kind: "unresolved",
@@ -1570,6 +1621,10 @@ export function createSelfhostV1WorkerVersionBackend(options: {
     readonly sealed: V2WorkerVersionSealedInputs;
   }) => void;
   readonly ownerIfOpen?: (workerUid: string) => Promise<SelfhostV1WorkerRuntimeOwner | null>;
+  readonly kvEnabled?: boolean;
+  readonly objectBucketEnabled?: boolean;
+  readonly sqliteEnabled?: boolean;
+  readonly queueProducerEnabled?: boolean;
   readonly actorEnabled?: boolean;
   readonly workflowEnabled?: boolean;
   readonly backendId?: string;
@@ -1582,12 +1637,16 @@ export function createSelfhostV1WorkerVersionBackend(options: {
     configuredInputSealer,
     onSealedConfiguredInputs,
     ownerIfOpen,
+    kvEnabled = false,
+    objectBucketEnabled = false,
+    sqliteEnabled = false,
+    queueProducerEnabled = false,
     actorEnabled = false,
     workflowEnabled = false,
     backendId = SELFHOST_V1_WORKER_VERSION_BACKEND_ID,
   } = options;
 
-  async function apply(execution: V2Execution): Promise<V2BackendResult> {
+  async function apply(execution: V2Execution, isReconcile: boolean): Promise<V2BackendResult> {
     if (
       execution.form !== EDGE_FORM_URLS.WorkerVersion ||
       execution.backendId !== backendId ||
@@ -1752,6 +1811,34 @@ export function createSelfhostV1WorkerVersionBackend(options: {
     ][]) {
       const rawBindings = execution.spec[bindingKind];
       if (!Array.isArray(rawBindings) || rawBindings.length === 0) continue;
+      if (bindingKind === "kvBindings" && !kvEnabled) {
+        return {
+          kind: "no_effect",
+          code: "binding_unavailable",
+          message: "EdgeKVNamespace private binding plane is not enabled on this Host.",
+        };
+      }
+      if (bindingKind === "bucketBindings" && !objectBucketEnabled) {
+        return {
+          kind: "no_effect",
+          code: "binding_unavailable",
+          message: "ObjectBucket private binding plane is not enabled on this Host.",
+        };
+      }
+      if (bindingKind === "sqliteBindings" && !sqliteEnabled) {
+        return {
+          kind: "no_effect",
+          code: "binding_unavailable",
+          message: "SQLiteDatabase private binding plane is not enabled on this Host.",
+        };
+      }
+      if (bindingKind === "queueProducerBindings" && !queueProducerEnabled) {
+        return {
+          kind: "no_effect",
+          code: "binding_unavailable",
+          message: "AtLeastOnceQueue producer private binding plane is not enabled on this Host.",
+        };
+      }
       if (bindingKind === "actorBindings" && !actorEnabled) {
         return {
           kind: "no_effect",
@@ -1764,6 +1851,13 @@ export function createSelfhostV1WorkerVersionBackend(options: {
           kind: "no_effect",
           code: "binding_unavailable",
           message: "DurableWorkflow runtime is not enabled on this Host.",
+        };
+      }
+      if (bindingKind === "containerBindings") {
+        return {
+          kind: "no_effect",
+          code: "binding_unavailable",
+          message: "Container worker bindings are not enabled on this Host.",
         };
       }
       for (const item of rawBindings) {
@@ -1807,52 +1901,104 @@ export function createSelfhostV1WorkerVersionBackend(options: {
           message: "Runtime input sealing keyring is not configured for sensitive variables.",
         };
       }
+      const sealerContext = {
+        principal: execution.principal,
+        space: execution.space,
+        name: execution.name,
+        form: WORKER_VERSION_FORM_URL,
+        resourceUid: execution.resourceUid,
+        spec,
+      } as const;
       const privateInputs = snapshotV2WorkerPrivateInputs(execution.privateInputs);
-      if (
-        !privateInputs ||
-        Object.keys(privateInputs).length !== spec.requiredSensitiveVars.length ||
-        !spec.requiredSensitiveVars.every((name) => Object.hasOwn(privateInputs, name))
-      ) {
+      if (privateInputs !== undefined && privateInputs !== null) {
+        if (
+          Object.keys(privateInputs).length !== spec.requiredSensitiveVars.length ||
+          !spec.requiredSensitiveVars.every((name) => Object.hasOwn(privateInputs, name))
+        ) {
+          return {
+            kind: "no_effect",
+            code: "secret_unavailable",
+            message: "Required sensitive variables are missing or incomplete.",
+          };
+        }
+        const sealed = await configuredInputSealer.seal(sealerContext, privateInputs);
+        if (!sealed) {
+          return {
+            kind: "no_effect",
+            code: "secret_unavailable",
+            message: "Required sensitive variables could not be sealed.",
+          };
+        }
+        const persisted = await sealV1WorkerVersionConfiguredInputs(sql, {
+          operationId: execution.operationId,
+          resourceUid: execution.resourceUid,
+          principal: execution.principal,
+          sealedJson: canonicalJson(sealed),
+          leaseToken: execution.leaseToken,
+        });
+        if (!persisted) return { kind: "unknown" };
+        onSealedConfiguredInputs?.({
+          principal: execution.principal,
+          resourceUid: execution.resourceUid,
+          generation: execution.generation,
+          name: execution.name,
+          spec,
+          sealed,
+        });
+      } else if (isReconcile) {
+        const existingRow = await readV1WorkerVersionConfiguredInputs(sql, execution.operationId);
+        if (!existingRow) {
+          return {
+            kind: "no_effect",
+            code: "secret_unavailable",
+            message: "Sealed sensitive variables are missing for reconcile.",
+          };
+        }
+        let existingSealed: V2WorkerVersionSealedInputs;
+        try {
+          existingSealed = JSON.parse(existingRow.sealedJson) as V2WorkerVersionSealedInputs;
+        } catch {
+          return {
+            kind: "no_effect",
+            code: "secret_unavailable",
+            message: "Sealed sensitive variables are malformed for reconcile.",
+          };
+        }
+        let opened: Readonly<Record<string, string>> | null = null;
+        try {
+          opened =
+            snapshotV2WorkerPrivateInputs(
+              await configuredInputSealer.open(sealerContext, existingSealed),
+            ) ?? null;
+        } catch {
+          opened = null;
+        }
+        if (
+          !opened ||
+          Object.keys(opened).length !== spec.requiredSensitiveVars.length ||
+          !spec.requiredSensitiveVars.every((name) => Object.hasOwn(opened, name))
+        ) {
+          return {
+            kind: "no_effect",
+            code: "secret_unavailable",
+            message: "Sealed sensitive variables could not be opened for reconcile.",
+          };
+        }
+        onSealedConfiguredInputs?.({
+          principal: execution.principal,
+          resourceUid: execution.resourceUid,
+          generation: execution.generation,
+          name: execution.name,
+          spec,
+          sealed: existingSealed,
+        });
+      } else {
         return {
           kind: "no_effect",
           code: "secret_unavailable",
           message: "Required sensitive variables are missing or incomplete.",
         };
       }
-      const sealed = await configuredInputSealer.seal(
-        {
-          principal: execution.principal,
-          space: execution.space,
-          name: execution.name,
-          form: WORKER_VERSION_FORM_URL,
-          resourceUid: execution.resourceUid,
-          spec,
-        },
-        privateInputs,
-      );
-      if (!sealed) {
-        return {
-          kind: "no_effect",
-          code: "secret_unavailable",
-          message: "Required sensitive variables could not be sealed.",
-        };
-      }
-      const persisted = await sealV1WorkerVersionConfiguredInputs(sql, {
-        operationId: execution.operationId,
-        resourceUid: execution.resourceUid,
-        principal: execution.principal,
-        sealedJson: canonicalJson(sealed),
-        leaseToken: execution.leaseToken,
-      });
-      if (!persisted) return { kind: "unknown" };
-      onSealedConfiguredInputs?.({
-        principal: execution.principal,
-        resourceUid: execution.resourceUid,
-        generation: execution.generation,
-        name: execution.name,
-        spec,
-        sealed,
-      });
     }
 
     if (spec.bundle && bundleResource) {
@@ -1952,8 +2098,8 @@ export function createSelfhostV1WorkerVersionBackend(options: {
   const backend: V2Backend = {
     id: backendId,
     targetKey,
-    execute: apply,
-    reconcile: apply,
+    execute: (execution) => apply(execution, false),
+    reconcile: (execution) => apply(execution, true),
   };
 
   return {
@@ -2072,6 +2218,30 @@ export function createSelfhostV1WorkerDeploymentBackend(options: {
           message: "WorkerDeployment still has live inbound references.",
         };
       }
+      const liveAttachments = await sql.query(
+        `SELECT uid FROM tf_v1_resources
+         WHERE principal = ? AND deleted_at IS NULL
+           AND form_url IN (?, ?, ?, ?)
+           AND (json_extract(spec_json, '$.worker.resourceUid') = ?
+             OR json_extract(confirmed_spec_json, '$.worker.resourceUid') = ?)
+         LIMIT 1`,
+        [
+          execution.principal,
+          EDGE_FORM_URLS.WorkerEndpoint,
+          EDGE_FORM_URLS.WorkerCustomDomain,
+          EDGE_FORM_URLS.WorkerCronTrigger,
+          EDGE_FORM_URLS.QueueConsumer,
+          workerUid,
+          workerUid,
+        ],
+      );
+      if (liveAttachments.length > 0) {
+        return {
+          kind: "no_effect",
+          code: "dependency_conflict",
+          message: "A live Worker attachment still depends on this WorkerDeployment.",
+        };
+      }
       await fenceExpiredV1WorkerInvocations(sql, {
         principal: execution.principal,
         deploymentUid: execution.resourceUid,
@@ -2123,11 +2293,19 @@ export function createSelfhostV1WorkerDeploymentBackend(options: {
           .catch(() => ({ kind: "unknown" as const }));
         if (retired.kind === "confirmed_absent") {
           for (const effect of effects) {
-            await markV1WorkerNativeDeletionDeleted(sql, {
+            const marked = await markV1WorkerNativeDeletionDeleted(sql, {
               operationId: execution.operationId,
               nativeIdentity: effect.nativeIdentity,
               leaseToken: execution.leaseToken,
             });
+            if (!marked) return { kind: "unknown" };
+          }
+          if (
+            !(await ownsV1OperationClaim(sql, execution, {
+              expectedFormUrl: EDGE_FORM_URLS.WorkerDeployment,
+            }))
+          ) {
+            return { kind: "unknown" };
           }
           return { kind: "complete", observed: {}, output: {} };
         }
@@ -2817,22 +2995,42 @@ export async function runSelfhostV1WorkerCronTick(options: {
     ) {
       continue;
     }
-    // Verify at least the first scheduled version has a confirmed native effect row
-    // so invocation custody can be recorded cleanly.
-    const primaryVersion = deployment.versions[0];
-    if (!primaryVersion) continue;
-    const versionEffects = await listV1WorkerNativeEffectsForResource(sql, {
-      principal: row.principal,
-      resourceUid: primaryVersion.uid,
-      limit: 4,
-    });
-    const versionEffect = versionEffects.find(
-      (effect) =>
-        effect.state === "confirmed" &&
-        effect.generation === primaryVersion.generation &&
-        effect.confirmedReceipt !== null,
-    );
-    if (!versionEffect?.confirmedReceipt) continue;
+    // Verify every active weighted version has a confirmed native effect row
+    // so invocation custody protects all candidate versions while scheduled runs.
+    const versionCustodyTargets: {
+      readonly uid: string;
+      readonly generation: number;
+      readonly operationId: string;
+      readonly nativeIdentity: string;
+      readonly closureDigest: `sha256:${string}`;
+      readonly confirmedReceipt: string;
+    }[] = [];
+    for (const version of deployment.versions) {
+      const versionEffects = await listV1WorkerNativeEffectsForResource(sql, {
+        principal: row.principal,
+        resourceUid: version.uid,
+        limit: 4,
+      });
+      const versionEffect = versionEffects.find(
+        (effect) =>
+          effect.state === "confirmed" &&
+          effect.generation === version.generation &&
+          effect.confirmedReceipt !== null,
+      );
+      if (!versionEffect?.confirmedReceipt) {
+        versionCustodyTargets.length = 0;
+        break;
+      }
+      versionCustodyTargets.push({
+        uid: version.uid,
+        generation: version.generation,
+        operationId: versionEffect.operationId,
+        nativeIdentity: versionEffect.nativeIdentity,
+        closureDigest: versionEffect.closureDigest,
+        confirmedReceipt: versionEffect.confirmedReceipt,
+      });
+    }
+    if (versionCustodyTargets.length !== deployment.versions.length) continue;
 
     // Also compute nextEdgeCronMatchAt to ensure cron expression remains valid.
     if (nextEdgeCronMatchAt(cron, scheduledMinuteMs) === null) continue;
@@ -2847,41 +3045,65 @@ export async function runSelfhostV1WorkerCronTick(options: {
     });
     if (claim !== "claimed") continue;
 
-    const invocationId = crypto.randomUUID();
-    const custodyToken = randomBytes(24).toString("base64url");
-    const admitted = await admitV1WorkerInvocation(sql, {
-      invocationId,
-      custodyToken,
-      principal: row.principal,
-      targetKey,
-      workerUid,
-      deploymentUid: deployment.deploymentUid,
-      deploymentGeneration: deployment.confirmedGeneration,
-      versionUid: primaryVersion.uid,
-      versionGeneration: primaryVersion.generation,
-      versionOperationId: versionEffect.operationId,
-      nativeIdentity: versionEffect.nativeIdentity,
-      closureDigest: versionEffect.closureDigest,
-      confirmedReceipt: versionEffect.confirmedReceipt,
-      ingressKind: "cron",
-      leaseUntilMs: dbSafeNowMs + INVOCATION_LEASE_MS,
-    });
-    if (admitted === "conflict") {
-      await completeV1WorkerCronMatch(sql, {
-        triggerUid: row.uid,
-        scheduledMinuteMs,
-        leaseToken,
-        status: "failed",
-        updatedAtMs: dbSafeNowMs,
+    const admittedInvocations: {
+      readonly invocationId: string;
+      readonly custodyToken: string;
+    }[] = [];
+    const retirePreSendInvocations = async (reason: string) => {
+      const abortMs = Math.max(clock().getTime(), Date.now());
+      for (const entry of admittedInvocations) {
+        const receiptDigest = await bytesDigest(
+          new TextEncoder().encode(`cron-abort:${reason}:${entry.invocationId}`),
+        );
+        await retireV1WorkerInvocation(sql, {
+          invocationId: entry.invocationId,
+          custodyToken: entry.custodyToken,
+          retiredAtMs: abortMs,
+          retirementReceiptDigest: receiptDigest,
+          bodyState: "aborted",
+        });
+      }
+    };
+
+    let admissionOk = true;
+    for (const target of versionCustodyTargets) {
+      const invocationId = crypto.randomUUID();
+      const custodyToken = randomBytes(24).toString("base64url");
+      const admitted = await admitV1WorkerInvocation(sql, {
+        invocationId,
+        custodyToken,
+        principal: row.principal,
+        targetKey,
+        workerUid,
+        deploymentUid: deployment.deploymentUid,
+        deploymentGeneration: deployment.confirmedGeneration,
+        versionUid: target.uid,
+        versionGeneration: target.generation,
+        versionOperationId: target.operationId,
+        nativeIdentity: target.nativeIdentity,
+        closureDigest: target.closureDigest,
+        confirmedReceipt: target.confirmedReceipt,
+        ingressKind: "cron",
+        leaseUntilMs: dbSafeNowMs + INVOCATION_LEASE_MS,
       });
-      continue;
+      if (admitted === "conflict") {
+        admissionOk = false;
+        break;
+      }
+      admittedInvocations.push({ invocationId, custodyToken });
+      const authorized = await authorizeV1WorkerInvocationSend(sql, {
+        invocationId,
+        custodyToken,
+        leaseUntilMs: dbSafeNowMs + INVOCATION_LEASE_MS,
+      });
+      if (!authorized) {
+        admissionOk = false;
+        break;
+      }
     }
-    const authorized = await authorizeV1WorkerInvocationSend(sql, {
-      invocationId,
-      custodyToken,
-      leaseUntilMs: dbSafeNowMs + INVOCATION_LEASE_MS,
-    });
-    if (!authorized) {
+    const primaryInvocation = admittedInvocations[0];
+    if (!admissionOk || !primaryInvocation) {
+      await retirePreSendInvocations("admission-failed");
       await completeV1WorkerCronMatch(sql, {
         triggerUid: row.uid,
         scheduledMinuteMs,
@@ -2895,23 +3117,15 @@ export async function runSelfhostV1WorkerCronTick(options: {
       triggerUid: row.uid,
       scheduledMinuteMs,
       leaseToken,
-      invocationId,
+      invocationId: primaryInvocation.invocationId,
       updatedAtMs: dbSafeNowMs,
     });
     if (!markedDispatched) {
-      const receiptDigest = await bytesDigest(
-        new TextEncoder().encode(`cron-abort:${invocationId}`),
-      );
-      await retireV1WorkerInvocation(sql, {
-        invocationId,
-        custodyToken,
-        retirementReceiptDigest: receiptDigest,
-        bodyState: "aborted",
-      });
+      await retirePreSendInvocations("dispatch-mark-failed");
       continue;
     }
 
-    let matchStatus: "succeeded" | "failed" = "failed";
+    let confirmedOutcome: "handler_resolved" | "handler_rejected" | null = null;
     try {
       const owner = await ownerForWorkerUid(workerUid);
       const result = await owner.invokeScheduled({
@@ -2921,30 +3135,39 @@ export async function runSelfhostV1WorkerCronTick(options: {
         scheduledTime: scheduledMinuteMs,
         matchId: `${row.uid}:${scheduledMinuteMs}`,
       });
-      if (result.kind === "handler_resolved") {
-        matchStatus = "succeeded";
+      if (result.kind === "handler_resolved" || result.kind === "handler_rejected") {
+        confirmedOutcome = result.kind;
+        dispatched += 1;
       }
-      dispatched += 1;
     } catch {
-      matchStatus = "failed";
-    } finally {
+      confirmedOutcome = null;
+    }
+    // Only retire invocation custody and mark the cron match terminal on a
+    // confirmed handler outcome. On post-send "unknown" or transport error,
+    // leave invocation custody active until lease expiry so no version/deployment
+    // is deleted while an in-flight scheduled invocation may still be executing.
+    if (confirmedOutcome !== null) {
       const finishedMs = Math.max(clock().getTime(), Date.now());
-      const receiptDigest = await bytesDigest(
-        new TextEncoder().encode(`cron-retire:${invocationId}:${matchStatus}`),
-      );
-      await retireV1WorkerInvocation(sql, {
-        invocationId,
-        custodyToken,
-        retiredAtMs: finishedMs,
-        retirementReceiptDigest: receiptDigest,
-        bodyState: matchStatus === "succeeded" ? "closed" : "aborted",
-      });
+      const matchStatus: "succeeded" | "failed" =
+        confirmedOutcome === "handler_resolved" ? "succeeded" : "failed";
+      for (const entry of admittedInvocations) {
+        const receiptDigest = await bytesDigest(
+          new TextEncoder().encode(`cron-retire:${entry.invocationId}:${matchStatus}`),
+        );
+        await retireV1WorkerInvocation(sql, {
+          invocationId: entry.invocationId,
+          custodyToken: entry.custodyToken,
+          retiredAtMs: finishedMs,
+          retirementReceiptDigest: receiptDigest,
+          bodyState: matchStatus === "succeeded" ? "closed" : "aborted",
+        });
+      }
       await completeV1WorkerCronMatch(sql, {
         triggerUid: row.uid,
         scheduledMinuteMs,
         leaseToken,
         status: matchStatus,
-        invocationId,
+        invocationId: primaryInvocation.invocationId,
         updatedAtMs: finishedMs,
       });
     }
@@ -2970,11 +3193,11 @@ export function createSelfhostV1ActorRuntimePort(options: {
       if (!accepted) return "unknown";
       try {
         await actorHost.registerNamespace({
-          tenantId: input.space,
+          tenantId: input.principal,
           namespaceResourceUid: input.namespaceUid,
         });
         const present = await actorHost.hasNamespace({
-          tenantId: input.space,
+          tenantId: input.principal,
           namespaceResourceUid: input.namespaceUid,
         });
         return present ? "registered" : "unknown";
@@ -2990,7 +3213,7 @@ export function createSelfhostV1ActorRuntimePort(options: {
       );
       if (!accepted) return "unknown";
       const scope = {
-        tenantId: input.space,
+        tenantId: input.principal,
         namespaceResourceUid: input.namespaceUid,
       };
       try {
@@ -3004,7 +3227,7 @@ export function createSelfhostV1ActorRuntimePort(options: {
 
     async observeCounts(input): Promise<V1ActorNamespaceCounts | { readonly kind: "unknown" }> {
       const scope = {
-        tenantId: input.space,
+        tenantId: input.principal,
         namespaceResourceUid: input.namespaceUid,
       };
       try {
@@ -3030,6 +3253,8 @@ export function createSelfhostV1ActorRuntimePort(options: {
                 openSocketCount: live.openSocketCount,
               };
             }
+          } catch {
+            // Fall through to namespaceEmpty check; fail closed if non-empty.
           } finally {
             clearTimeout(timer);
           }
@@ -3042,12 +3267,7 @@ export function createSelfhostV1ActorRuntimePort(options: {
             openSocketCount: 0,
           };
         }
-        return {
-          ready: true,
-          activeActorCount: 0,
-          pendingAlarmCount: 0,
-          openSocketCount: 0,
-        };
+        return { kind: "unknown" };
       } catch {
         return { kind: "unknown" };
       }
@@ -3055,13 +3275,22 @@ export function createSelfhostV1ActorRuntimePort(options: {
   };
 }
 
-/** Bridge `V1WorkflowRuntimePort` onto `SelfhostWorkflowExecutionHost` + SQL workflow table. */
+/** Bridge `V1WorkflowRuntimePort` onto a real Workflow host + SQL workflow table. */
 export function createSelfhostV1WorkflowRuntimePort(options: {
   readonly sql: Sql;
   readonly targetKey: string;
   readonly workflowHost: SelfhostV1WorkflowHostPort;
 }): V1WorkflowRuntimePort {
   const { sql, workflowHost } = options;
+  if (
+    !workflowHost ||
+    typeof workflowHost.registerWorkflow !== "function" ||
+    typeof workflowHost.unregisterWorkflow !== "function"
+  ) {
+    throw new TypeError(
+      "v1 Workflow runtime port requires real registerWorkflow and unregisterWorkflow implementations",
+    );
+  }
 
   async function hasWorkflowInstancesTable(): Promise<boolean> {
     const rows = await sql.query(
@@ -3071,7 +3300,7 @@ export function createSelfhostV1WorkflowRuntimePort(options: {
   }
 
   async function queryInstanceCounts(
-    space: string,
+    principal: string,
     workflowUid: string,
   ): Promise<V1WorkflowInstanceCounts> {
     if (!(await hasWorkflowInstancesTable())) return { ...ZERO_WORKFLOW_COUNTS };
@@ -3079,7 +3308,7 @@ export function createSelfhostV1WorkflowRuntimePort(options: {
       `SELECT status, count(*) AS total FROM tf_workflow_instances
        WHERE tenant_id = ? AND workflow_resource_uid = ?
        GROUP BY status`,
-      [space, workflowUid],
+      [principal, workflowUid],
     );
     const counts = { ...ZERO_WORKFLOW_COUNTS };
     for (const row of rows) {
@@ -3095,24 +3324,19 @@ export function createSelfhostV1WorkflowRuntimePort(options: {
 
   return {
     async register(input) {
-      if (workflowHost.registerWorkflow) {
-        return await workflowHost.registerWorkflow(input);
-      }
-      return "registered";
+      return await workflowHost.registerWorkflow(input);
     },
 
     async unregister(input) {
-      if (workflowHost.unregisterWorkflow) {
-        const outcome = await workflowHost.unregisterWorkflow(input);
-        if (outcome !== "unregistered") return outcome;
-      }
+      const outcome = await workflowHost.unregisterWorkflow(input);
+      if (outcome !== "unregistered") return outcome;
       if (await hasWorkflowInstancesTable()) {
         const active = await sql.query(
           `SELECT 1 FROM tf_workflow_instances
            WHERE tenant_id = ? AND workflow_resource_uid = ?
              AND status IN ('queued', 'running', 'sleeping', 'waiting')
            LIMIT 1`,
-          [input.space, input.workflowUid],
+          [input.principal, input.workflowUid],
         );
         if (active.length > 0) return "continue";
         await sql.batch([
@@ -3122,7 +3346,7 @@ export function createSelfhostV1WorkflowRuntimePort(options: {
                     SELECT execution_id FROM tf_workflow_instances
                     WHERE tenant_id = ? AND workflow_resource_uid = ?
                   )`,
-            params: [input.space, input.workflowUid],
+            params: [input.principal, input.workflowUid],
           },
           {
             sql: `DELETE FROM tf_workflow_events
@@ -3130,12 +3354,12 @@ export function createSelfhostV1WorkflowRuntimePort(options: {
                     SELECT execution_id FROM tf_workflow_instances
                     WHERE tenant_id = ? AND workflow_resource_uid = ?
                   )`,
-            params: [input.space, input.workflowUid],
+            params: [input.principal, input.workflowUid],
           },
           {
             sql: `DELETE FROM tf_workflow_instances
                   WHERE tenant_id = ? AND workflow_resource_uid = ?`,
-            params: [input.space, input.workflowUid],
+            params: [input.principal, input.workflowUid],
           },
         ]);
       }
@@ -3147,7 +3371,7 @@ export function createSelfhostV1WorkflowRuntimePort(options: {
         return await workflowHost.observeWorkflowInstanceCounts(input);
       }
       try {
-        const instanceCounts = await queryInstanceCounts(input.space, input.workflowUid);
+        const instanceCounts = await queryInstanceCounts(input.principal, input.workflowUid);
         return { instanceCounts };
       } catch {
         return { kind: "unknown" };
@@ -3349,13 +3573,196 @@ export function composeSelfhostV1WorkerBackends(
   const owners = new Map<string, Promise<SelfhostV1WorkerRuntimeOwner>>();
   const settledOwners = new Map<string, SelfhostV1WorkerRuntimeOwner>();
   let closed = false;
+  let restorationComplete = true;
 
+  const hasQueueCapabilityAuthority = Boolean(
+    privatePlanes?.queue || typeof options.mintQueueCapability === "function",
+  );
   const queueEnabled = Boolean(
-    options.enableQueueConsumer || options.queueCustody || privatePlanes?.queue,
+    hasQueueCapabilityAuthority &&
+      (options.enableQueueConsumer || options.queueCustody || privatePlanes?.queue),
   );
   const queueCustody = queueEnabled
     ? (options.queueCustody ?? createQueueCustody({ sql, clock }))
     : undefined;
+
+  const kvPlaneEnabled = Boolean(privatePlanes?.kv || options.bindingPlaneCapabilities?.kv);
+  const objectBucketPlaneEnabled = Boolean(
+    privatePlanes?.objectBucket || options.bindingPlaneCapabilities?.objectBucket,
+  );
+  const sqlitePlaneEnabled = Boolean(
+    privatePlanes?.sqlite || options.bindingPlaneCapabilities?.sqlite,
+  );
+  const queueProducerPlaneEnabled = Boolean(
+    privatePlanes?.queueProducer || options.bindingPlaneCapabilities?.queueProducer,
+  );
+
+  // Real Actor forwarding + retirement wiring (fail closed unless both are wired).
+  const DB_NOW_MS = `(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))`;
+  const v1ActorBindingAuthority:
+    | Parameters<typeof createV2ActorForwardBoot>[0]["authority"]
+    | undefined = actorHost
+    ? {
+        async resolveCurrentBinding(claim, bindingName) {
+          if (claim.targetKey !== targetKey || claim.space !== edgeBackendSpace(claim.principal)) {
+            return null;
+          }
+          const resolved = await resolveV1BindingTarget(claim, "actorBindings", bindingName);
+          if (!resolved) return null;
+          const ns = resolved.resource;
+          const className = ownGet(ns.confirmedSpec, "className");
+          if (typeof className !== "string" || className.length === 0) return null;
+          const present = await actorHost
+            .hasNamespace({
+              tenantId: claim.principal,
+              namespaceResourceUid: ns.uid,
+            })
+            .catch(() => false);
+          if (!present) return null;
+          return {
+            tenantId: claim.principal,
+            namespaceResourceUid: ns.uid,
+            className,
+            runtimeClassRef: ACTOR_ABI_INTERFACE_REFS.v2,
+            vector: resolved.vector,
+          };
+        },
+        async recoverableBinding(claim, bindingName, binding) {
+          const resolved = await this.resolveCurrentBinding(claim, bindingName);
+          return (
+            resolved !== null &&
+            resolved.tenantId === binding.tenantId &&
+            resolved.namespaceResourceUid === binding.namespaceResourceUid &&
+            canonicalJson(resolved.runtimeClassRef) === canonicalJson(binding.runtimeClassRef)
+          );
+        },
+      }
+    : undefined;
+
+  async function hasAcceptedV1ActorIncarnationWithdrawal(
+    input: ActorIncarnationRetirement,
+    scope: { readonly tenantId: string; readonly namespaceResourceUid: string },
+  ): Promise<boolean> {
+    if (input.targetKey !== targetKey) return false;
+    const rows = await sql.query(
+      `SELECT source_resource.backend_id AS source_backend_id,
+              retirement_resource.backend_id AS retirement_backend_id,
+              namespace.backend_id AS namespace_backend_id,
+              worker.backend_id AS worker_backend_id
+       FROM tf_v1_operations AS source_op
+       JOIN tf_v1_resources AS source_resource ON source_resource.uid = source_op.resource_uid
+       JOIN tf_v1_operations AS retirement_op ON retirement_op.id = ?
+       JOIN tf_v1_resources AS retirement_resource
+         ON retirement_resource.uid = retirement_op.resource_uid
+       JOIN tf_v1_resources AS namespace ON namespace.uid = ?
+       JOIN tf_v1_resources AS worker ON worker.uid = ?
+       WHERE source_op.id = ?
+         AND source_op.principal = ?
+         AND source_op.status = 'succeeded' AND source_op.effect = 'complete'
+         AND source_resource.form_url IN (?, ?)
+         AND source_resource.principal = source_op.principal
+         AND json_extract(source_op.accepted_spec_json, '$.worker.resourceUid') = ?
+         AND retirement_op.principal = source_op.principal
+         AND retirement_op.id <> source_op.id
+         AND retirement_op.rowid > source_op.rowid
+         AND retirement_op.action IN ('create', 'update', 'delete')
+         AND (
+           (retirement_op.status = 'succeeded' AND retirement_op.effect = 'complete')
+           OR (retirement_op.status = 'pending'
+               AND retirement_op.lease_token IS NOT NULL
+               AND retirement_op.lease_until_ms > ${DB_NOW_MS}
+               AND retirement_resource.busy_operation = retirement_op.id
+               AND retirement_resource.last_operation = retirement_op.id
+               AND (? IS NULL OR retirement_op.lease_token = ?))
+         )
+         AND retirement_resource.form_url IN (?, ?)
+         AND retirement_resource.principal = retirement_op.principal
+         AND json_extract(retirement_op.accepted_spec_json, '$.worker.resourceUid') = ?
+         AND namespace.form_url = ? AND namespace.principal = ?
+         AND json_extract(namespace.spec_json, '$.worker.resourceUid') = ?
+         AND worker.form_url = ? AND worker.principal = ?
+       LIMIT 1`,
+      [
+        input.retirementOperationId,
+        scope.namespaceResourceUid,
+        input.workerResourceUid,
+        input.sourceOperationId,
+        scope.tenantId,
+        EDGE_FORM_URLS.WorkerDeployment,
+        EDGE_FORM_URLS.WorkerEndpoint,
+        input.workerResourceUid,
+        input.retirementLeaseToken ?? null,
+        input.retirementLeaseToken ?? null,
+        EDGE_FORM_URLS.WorkerDeployment,
+        EDGE_FORM_URLS.WorkerEndpoint,
+        input.workerResourceUid,
+        EDGE_FORM_URLS.ActorNamespace,
+        scope.tenantId,
+        input.workerResourceUid,
+        EDGE_FORM_URLS.ModuleWorker,
+        scope.tenantId,
+      ],
+    );
+    const row = rows[0];
+    if (!row) return false;
+    return (
+      v1TargetKeyFromBackendId(row.source_backend_id) === targetKey &&
+      v1TargetKeyFromBackendId(row.retirement_backend_id) === targetKey &&
+      v1TargetKeyFromBackendId(row.namespace_backend_id) === targetKey &&
+      v1TargetKeyFromBackendId(row.worker_backend_id) === targetKey
+    );
+  }
+
+  const builtActorForwardBoot =
+    actorHost &&
+    v1ActorBindingAuthority &&
+    typeof actorHost.fetch === "function" &&
+    typeof actorHost.reserveDuplex === "function" &&
+    typeof options.actorForwardSocketDirectory === "string" &&
+    isAbsolute(options.actorForwardSocketDirectory)
+      ? createV2ActorForwardBoot({
+          sql,
+          targetKey,
+          authority: v1ActorBindingAuthority,
+          physical: {
+            fetch: actorHost.fetch.bind(actorHost),
+            reserveDuplex: actorHost.reserveDuplex.bind(actorHost),
+          },
+          privateSocketDirectory: options.actorForwardSocketDirectory,
+          canInvoke: () => restorationComplete && !closed,
+          ledgerMode: "v1",
+        })
+      : undefined;
+
+  const builtActorRetirement: OpenWorkerdWorkerRuntimeOwnerOptions["v2ActorRetirement"] =
+    actorHost && typeof actorHost.quiesceIncarnation === "function"
+      ? {
+          async quiesceIncarnation(input) {
+            const captured = structuredClone(input);
+            if (captured.targetKey !== targetKey) {
+              throw new Error("v1 Actor retirement target mismatch");
+            }
+            await actorHost.quiesceIncarnation?.(captured, (scope) =>
+              hasAcceptedV1ActorIncarnationWithdrawal(captured, scope),
+            );
+          },
+        }
+      : undefined;
+
+  const effectiveActorRetirement = options.v2ActorRetirement ?? builtActorRetirement;
+  const actorForwardReady = Boolean(
+    (options.v2ActorForward || builtActorForwardBoot) && effectiveActorRetirement,
+  );
+  const actorRuntimeReady = Boolean(actorHost && actorForwardReady);
+
+  const effectiveWorkflowForward = options.v2WorkflowForward;
+  const workflowRuntimeReady = Boolean(
+    workflowHost &&
+      typeof workflowHost.registerWorkflow === "function" &&
+      typeof workflowHost.unregisterWorkflow === "function" &&
+      effectiveWorkflowForward &&
+      typeof effectiveWorkflowForward.openIncarnation === "function",
+  );
 
   // Resolve v1 binding targets for private data-plane brokers.
   async function resolveV1BindingTarget(
@@ -3636,6 +4043,36 @@ export function composeSelfhostV1WorkerBackends(
       if (!workerdBinary || !rootDirectory) {
         throw new Error("v1 Worker workerd runtime is not configured");
       }
+      const workerRow = await readV1ResourceByUid(sql, {
+        uid: workerUid,
+        formUrl: EDGE_FORM_URLS.ModuleWorker,
+        targetKey,
+      });
+      const workerPrincipal =
+        workerRow && typeof workerRow.principal === "string" && workerRow.principal.length > 0
+          ? workerRow.principal
+          : null;
+      const workerIdentity =
+        workerPrincipal !== null
+          ? Object.freeze({
+              principal: workerPrincipal,
+              space: edgeBackendSpace(workerPrincipal),
+            })
+          : null;
+      const actorForwardForOwner: OpenWorkerdWorkerRuntimeOwnerOptions["v2ActorForward"] =
+        actorRuntimeReady && workerRow?.deleted_at === null
+          ? (options.v2ActorForward ??
+            (builtActorForwardBoot && workerIdentity
+              ? {
+                  openIncarnation(source) {
+                    return builtActorForwardBoot.openIncarnation({
+                      ...source,
+                      ...workerIdentity,
+                    });
+                  },
+                }
+              : undefined))
+          : undefined;
       const ownerRoot = join(rootDirectory, ownerDirectoryKey(workerUid));
       await mkdir(ownerRoot, { recursive: true, mode: 0o700 });
       const opened = await openWorkerdWorkerRuntimeOwner({
@@ -3646,6 +4083,19 @@ export function composeSelfhostV1WorkerBackends(
         workerdBinary,
         listenerPortForOperation: () => unusedPrivatePort(reservedPorts),
         ...(configuredInputReader ? { configuredInputs: configuredInputReader } : {}),
+        ...(actorRuntimeReady &&
+        workerRow?.deleted_at === null &&
+        actorForwardForOwner &&
+        effectiveActorRetirement
+          ? {
+              deferActorRestoreAdmission: !restorationComplete,
+              v2ActorRetirement: effectiveActorRetirement,
+              v2ActorForward: actorForwardForOwner,
+            }
+          : {}),
+        ...(workflowRuntimeReady && workerRow?.deleted_at === null && effectiveWorkflowForward
+          ? { v2WorkflowForward: effectiveWorkflowForward }
+          : {}),
         ...(kvBroker && privatePlanes?.kv
           ? {
               v2KvBinding: {
@@ -3862,14 +4312,26 @@ export function composeSelfhostV1WorkerBackends(
     }
     const entries = await readdir(canonicalRoot, { withFileTypes: true });
     const restored: string[] = [];
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isDirectory()) continue;
-      const uid = byKey.get(entry.name);
-      if (!uid) continue;
-      await ownerForWorkerUid(uid);
-      restored.push(uid);
+    const openedRestored: SelfhostV1WorkerRuntimeOwner[] = [];
+    restorationComplete = false;
+    try {
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!entry.isDirectory()) continue;
+        const uid = byKey.get(entry.name);
+        if (!uid) continue;
+        const owner = await ownerForWorkerUid(uid);
+        openedRestored.push(owner);
+        restored.push(uid);
+      }
+      restorationComplete = true;
+      for (const owner of openedRestored) {
+        await owner.completeActorRestore?.();
+      }
+      return restored;
+    } catch (error) {
+      restorationComplete = false;
+      throw error;
     }
-    return restored;
   }
 
   // Queue capability & v1 queue batch delivery + scheduler
@@ -3941,6 +4403,26 @@ export function composeSelfhostV1WorkerBackends(
     }
     const deployment = serving.snapshot.deployment;
 
+    const mintCapability =
+      options.mintQueueCapability ??
+      (queueSettlementAuthority
+        ? queueSettlementAuthority.mint.bind(queueSettlementAuthority)
+        : undefined);
+    if (!mintCapability) return { kind: "unknown" };
+
+    // Enforce maxConcurrency against currently leased batches before claiming.
+    const activeLeaseRows = await sql.query(
+      `SELECT COUNT(DISTINCT lease_token) AS active_batches
+       FROM selfhost_queue_messages
+       WHERE queue_id = ? AND lease_consumer_id = ? AND lease_generation = ?
+         AND lease_token IS NOT NULL AND lease_expires_at_ms > ?`,
+      [queueId, consumer.uid, generation, clock().getTime()],
+    );
+    const activeBatches = Number(activeLeaseRows[0]?.active_batches ?? 0);
+    if (!Number.isSafeInteger(activeBatches) || activeBatches >= consumerSpec.maxConcurrency) {
+      return { kind: "idle" };
+    }
+
     const readiness = await queueCustody.readiness({
       queueId,
       consumerId: consumer.uid,
@@ -3963,12 +4445,8 @@ export function composeSelfhostV1WorkerBackends(
 
     let invocationId: string | null = null;
     let custodyToken: string | null = null;
+    let sendAttempted = false;
     const owner = await ownerForWorkerUid(consumerSpec.worker.resourceUid);
-    const mintCapability =
-      options.mintQueueCapability ??
-      (queueSettlementAuthority
-        ? queueSettlementAuthority.mint.bind(queueSettlementAuthority)
-        : (grant: V2QueueDispatchGrant) => `v1-queue-cap:${grant.batchId}:${grant.messageId}`);
 
     let outcome:
       | {
@@ -4038,6 +4516,7 @@ export function composeSelfhostV1WorkerBackends(
             leaseUntilMs,
           });
           if (admitted === "conflict") return "unknown";
+          sendAttempted = true;
           const authorized = await authorizeV1WorkerInvocationSend(sql, {
             invocationId: nextInvocationId,
             custodyToken: nextCustodyToken,
@@ -4078,19 +4557,30 @@ export function composeSelfhostV1WorkerBackends(
             })
             .catch(() => "unavailable");
         }
-      } else {
+      } else if (invocationId === null && !sendAttempted) {
+        // Provably pre-send: safe to release claims immediately.
         for (const claim of claims) {
           await queueCustody.release(claim).catch(() => false);
         }
       }
       return { kind: outcome.kind };
     } catch {
-      for (const claim of claims) {
-        await queueCustody.release(claim).catch(() => false);
+      if (invocationId === null && !sendAttempted) {
+        // Provably pre-send: safe to release claims immediately.
+        for (const claim of claims) {
+          await queueCustody.release(claim).catch(() => false);
+        }
       }
       return { kind: "unknown" };
     } finally {
-      if (invocationId && custodyToken) {
+      // Only retire invocation custody on a confirmed handler outcome. On
+      // post-send "unknown" or transport error, keep the invocation active
+      // until lease expiry so no deployment/version is deleted prematurely.
+      if (
+        invocationId &&
+        custodyToken &&
+        (outcome.kind === "handler_resolved" || outcome.kind === "handler_rejected")
+      ) {
         const receiptDigest = await bytesDigest(
           new TextEncoder().encode(`queue-retire:${batchId}:${outcome.kind}`),
         );
@@ -4174,8 +4664,12 @@ export function composeSelfhostV1WorkerBackends(
       });
     },
     ownerIfOpen,
-    actorEnabled: Boolean(actorHost),
-    workflowEnabled: Boolean(workflowHost),
+    kvEnabled: kvPlaneEnabled,
+    objectBucketEnabled: objectBucketPlaneEnabled,
+    sqliteEnabled: sqlitePlaneEnabled,
+    queueProducerEnabled: queueProducerPlaneEnabled,
+    actorEnabled: actorRuntimeReady,
+    workflowEnabled: workflowRuntimeReady,
   });
 
   const workerDeploymentOption = createSelfhostV1WorkerDeploymentBackend({
@@ -4205,9 +4699,10 @@ export function composeSelfhostV1WorkerBackends(
     },
   });
 
-  const actorRuntimePort = actorHost
-    ? createSelfhostV1ActorRuntimePort({ sql, targetKey, actorHost })
-    : undefined;
+  const actorRuntimePort =
+    actorRuntimeReady && actorHost
+      ? createSelfhostV1ActorRuntimePort({ sql, targetKey, actorHost })
+      : undefined;
   const actorNamespaceOption: TakoformV1CustomBackendOption | undefined = actorRuntimePort
     ? {
         backend: createV1ActorNamespaceBackend({
@@ -4234,9 +4729,10 @@ export function composeSelfhostV1WorkerBackends(
       }
     : undefined;
 
-  const workflowRuntimePort = workflowHost
-    ? createSelfhostV1WorkflowRuntimePort({ sql, targetKey, workflowHost })
-    : undefined;
+  const workflowRuntimePort =
+    workflowRuntimeReady && workflowHost
+      ? createSelfhostV1WorkflowRuntimePort({ sql, targetKey, workflowHost })
+      : undefined;
   const durableWorkflowOption: TakoformV1CustomBackendOption | undefined = workflowRuntimePort
     ? {
         backend: createV1DurableWorkflowBackend({
@@ -4350,7 +4846,7 @@ export function composeSelfhostV1WorkerBackends(
   }
 
   function pollWorkflowDue(): Promise<void> {
-    if (closed || !workflowHost?.pollDue) return Promise.resolve();
+    if (closed || !workflowRuntimeReady || !workflowHost?.pollDue) return Promise.resolve();
     if (workflowInFlight) return workflowInFlight;
     const promise = Promise.resolve()
       .then(async () => {
@@ -4394,7 +4890,7 @@ export function composeSelfhostV1WorkerBackends(
         void pollQueueDue().catch((cause: unknown) => onError("takoform-v1-queue", cause));
       }, loopOptions?.queueIntervalMs ?? DEFAULT_QUEUE_POLL_MS);
     }
-    if (workflowHost?.pollDue && !workflowTimer) {
+    if (workflowRuntimeReady && workflowHost?.pollDue && !workflowTimer) {
       workflowTimer = setInterval(() => {
         void pollWorkflowDue().catch((cause: unknown) => onError("takoform-v1-workflow", cause));
       }, loopOptions?.workflowIntervalMs ?? DEFAULT_WORKFLOW_POLL_MS);
@@ -4418,21 +4914,34 @@ export function composeSelfhostV1WorkerBackends(
         clearInterval(workflowTimer);
         workflowTimer = undefined;
       }
-      await Promise.allSettled([
+      const failures: unknown[] = [];
+      const collectSettled = (results: readonly PromiseSettledResult<unknown>[]) => {
+        for (const result of results) {
+          if (result.status === "rejected") failures.push(result.reason);
+        }
+      };
+
+      const loopResults = await Promise.allSettled([
         cronInFlight ?? Promise.resolve(),
         workflowInFlight ?? Promise.resolve(),
         queueScheduler?.close() ?? Promise.resolve(),
       ]);
+      // Queue scheduler close errors are shutdown failures.
+      if (loopResults[2]?.status === "rejected") {
+        failures.push(loopResults[2].reason);
+      }
       await fenceExpiredV1WorkerInvocations(sql).catch(() => 0);
 
       const openedOwners = await Promise.allSettled([...owners.values()]);
-      await Promise.allSettled(
+      const suspendResults = await Promise.allSettled(
         openedOwners.map(async (entry) => {
-          if (entry.status !== "fulfilled") return;
+          if (entry.status === "rejected") throw entry.reason;
           await entry.value.suspend();
         }),
       );
-      await Promise.allSettled([
+      collectSettled(suspendResults);
+
+      const hostResults = await Promise.allSettled([
         actorHost?.close?.() ?? Promise.resolve(),
         workflowHost?.close?.() ?? Promise.resolve(),
         kvServer?.stop(true) ?? Promise.resolve(),
@@ -4441,11 +4950,19 @@ export function composeSelfhostV1WorkerBackends(
         queueProducerServer?.stop(true) ?? Promise.resolve(),
         queueSettlementServer?.stop(true) ?? Promise.resolve(),
       ]);
+      collectSettled(hostResults);
       kvServer = undefined;
       objectBucketServer = undefined;
       sqliteServer = undefined;
       queueProducerServer = undefined;
       queueSettlementServer = undefined;
+
+      if (failures.length === 1) {
+        throw failures[0];
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, "v1 Worker composition close encountered errors");
+      }
     })();
     return await closingPromise;
   }
@@ -4486,17 +5003,12 @@ export function createSelfhostV1ActorGraphAuthority(options: {
   }): Promise<string | null> {
     const rows = await sql.query(
       `SELECT principal FROM tf_v1_resources
-       WHERE uid = ? AND form_url = ? AND principal IN (?, ?)
+       WHERE uid = ? AND form_url = ? AND principal = ?
        LIMIT 2`,
-      [
-        scope.namespaceResourceUid,
-        EDGE_FORM_URLS.ActorNamespace,
-        `org:${scope.tenantId}`,
-        scope.tenantId,
-      ],
+      [scope.namespaceResourceUid, EDGE_FORM_URLS.ActorNamespace, scope.tenantId],
     );
-    if (rows.length !== 1 || typeof rows[0]?.principal !== "string") return null;
-    return edgeBackendSpace(rows[0].principal) === scope.tenantId ? rows[0].principal : null;
+    if (rows.length !== 1 || rows[0]?.principal !== scope.tenantId) return null;
+    return scope.tenantId;
   }
 
   return {
@@ -4521,6 +5033,7 @@ export function createSelfhostV1ActorGraphAuthority(options: {
         scope: { ...scope },
         workerUid: graph.workerUid,
         className: graph.className,
+        runtimeClassRef: ACTOR_ABI_INTERFACE_REFS.v2,
         authorityKey: graph.authorityKey,
       };
     },

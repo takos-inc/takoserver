@@ -1,16 +1,8 @@
 import { Database } from "bun:sqlite";
-import {
-  accessSync,
-  existsSync,
-  constants as fsConstants,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createActorResourceGraphReader } from "./actor-resource-graph.ts";
 import { buildApp, createAppResourceStoreBundle } from "./app.ts";
 import { artifactBlobObjectKey } from "./artifact-blob-key.ts";
@@ -1244,13 +1236,16 @@ if (
     }
   };
   let v1ActorHost: ReturnType<typeof createSelfhostActorExecutionHost> | undefined;
+  let v1ActorSocketDirectory: string | undefined;
+  let composedWorkers: SelfhostV1WorkerComposition | undefined;
   try {
-    let composedWorkers: SelfhostV1WorkerComposition | undefined;
     if (v2RuntimeSelection?.actor) {
       const v1ActorRuntimeRoot = join(resolve(dataRoot), "takoform-v1", "actor-runtime");
       const v1ActorStorageRoot = join(resolve(dataRoot), "takoform-v1", "actor-storage");
+      v1ActorSocketDirectory = selfhostPrivateSocketRoot(resolve(dataRoot));
       mkdirSync(v1ActorRuntimeRoot, { recursive: true, mode: 0o700 });
       mkdirSync(v1ActorStorageRoot, { recursive: true, mode: 0o700 });
+      mkdirSync(v1ActorSocketDirectory, { recursive: true, mode: 0o700 });
       const v1ActorGraphAuthority = createSelfhostV1ActorGraphAuthority({
         sql,
         targetKey: takoformV1RuntimeConfig.targetKey,
@@ -1275,30 +1270,10 @@ if (
           : {}),
       });
     }
-    let v1WorkflowHost:
-      | {
-          close(): Promise<void>;
-        }
-      | undefined;
     if (v2RuntimeSelection?.workflow) {
-      const guardPath = process.env.TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY;
-      if (!guardPath || !isAbsolute(guardPath)) {
-        throw new Error(
-          "v1 DurableWorkflow runtime requires TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY",
-        );
-      }
-      const guardStat = lstatSync(guardPath);
-      if (
-        !guardStat.isFile() ||
-        guardStat.isSymbolicLink() ||
-        realpathSync(guardPath) !== guardPath
-      ) {
-        throw new Error("TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY must be a real executable");
-      }
-      accessSync(guardPath, fsConstants.X_OK);
-      v1WorkflowHost = {
-        async close() {},
-      };
+      process.stderr.write(
+        "takoform-v1 self-host DurableWorkflow/1.0.0/ is not advertised until real v1 workflow execution & forwarding is wired; refusing stub host\n",
+      );
     }
     const v1PrivatePlanes = v2PrivatePlaneBoot
       ? {
@@ -1364,8 +1339,9 @@ if (
         : {}),
       ...(v1PrivatePlanes ? { privatePlanes: v1PrivatePlanes } : {}),
       ...(v2PrivatePlaneBoot?.queue ? { enableQueueConsumer: true } : {}),
-      ...(v1ActorHost ? { actorHost: v1ActorHost } : {}),
-      ...(v1WorkflowHost ? { workflowHost: v1WorkflowHost } : {}),
+      ...(v1ActorHost && v1ActorSocketDirectory
+        ? { actorHost: v1ActorHost, actorForwardSocketDirectory: v1ActorSocketDirectory }
+        : {}),
     });
     clearV1BootKeys();
     const restoredV1WorkerUids = await composedWorkers.restoreOwners();
@@ -1375,7 +1351,7 @@ if (
     }
   } catch (error) {
     clearV1BootKeys();
-    await v1WorkerComposition?.close().catch(() => undefined);
+    await (v1WorkerComposition ?? composedWorkers)?.close().catch(() => undefined);
     await v1ActorHost?.close().catch(() => undefined);
     throw error;
   }

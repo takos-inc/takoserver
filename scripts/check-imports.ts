@@ -567,6 +567,7 @@ const LAYERS: readonly Layer[] = [
       "v2-form",
       "v2-code-validation",
       "v2-runtime",
+      "v2-actor-forward-runtime",
       "v2-selfhost-endpoint-frontend",
       "v2-selfhost-queue-worker-capability",
       "v2-selfhost-queue-scheduler",

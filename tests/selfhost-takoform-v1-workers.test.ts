@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonicalJson } from "../src/json.ts";
 import { migrateSqlite } from "../src/migrate-sqlite.ts";
 import { createMemoryObjectStore } from "../src/objects-mem.ts";
 import type { JsonObject } from "../src/ports.ts";
@@ -15,7 +16,14 @@ import {
 } from "../src/selfhost-takoform-v1-composition.ts";
 import {
   composeSelfhostV1WorkerBackends,
+  createSelfhostV1ActorGraphAuthority,
+  createSelfhostV1ActorRuntimePort,
+  createSelfhostV1WorkerDeploymentBackend,
+  createSelfhostV1WorkerEndpointRouteReader,
+  createSelfhostV1WorkerVersionBackend,
+  createSelfhostV1WorkflowRuntimePort,
   deriveSelfhostV1WorkerEndpointHostname,
+  runSelfhostV1WorkerCronTick,
   SELFHOST_V1_WORKER_DEPLOYMENT_BACKEND_ID,
   SELFHOST_V1_WORKER_ENDPOINT_BACKEND_ID,
   SELFHOST_V1_WORKER_VERSION_BACKEND_ID,
@@ -34,11 +42,15 @@ import { EDGE_FORM_URLS as forms } from "../src/takoform-v1/edge-catalog.ts";
 import { createTakoformV1Host } from "../src/takoform-v1/host.ts";
 import { v1QueueId } from "../src/takoform-v1/native-backends.ts";
 import type { Operation, Resource } from "../src/takoform-v1/types.ts";
+import { sealV1WorkerVersionConfiguredInputs } from "../src/takoform-v1/worker-native-effects.ts";
+import { createWorkerBundleCustody } from "../src/takoform-v2/forms/worker-bundle-backend.ts";
 import {
   parseWorkerDeploymentSpec,
   parseWorkerEndpointSpec,
+  parseWorkerVersionSpec,
   WORKER_DEPLOYMENT_FORM_URL,
   WORKER_ENDPOINT_FORM_URL,
+  WORKER_VERSION_FORM_URL,
 } from "../src/takoform-v2/forms/worker-specs.ts";
 import type { V2Execution } from "../src/takoform-v2/types.ts";
 import type {
@@ -46,7 +58,10 @@ import type {
   WorkerModuleInspectionResult,
   WorkerModuleSemanticInspector,
 } from "../src/worker-module-inspection-contract.ts";
-import type { V2WorkerRuntimeOwnerExecutionResult } from "../src/workerd-worker-runtime-owner.ts";
+import type {
+  OpenWorkerdWorkerRuntimeOwnerOptions,
+  V2WorkerRuntimeOwnerExecutionResult,
+} from "../src/workerd-worker-runtime-owner.ts";
 
 const OWNER = { principal: "org:alice", label: null };
 const TARGET_KEY = "selfhost-v1-workers-test";
@@ -391,6 +406,56 @@ function createFakeOwnerFactory(input: {
   };
 }
 
+function createFakeActorForwardAndRetirement(): {
+  readonly v2ActorForward: NonNullable<OpenWorkerdWorkerRuntimeOwnerOptions["v2ActorForward"]>;
+  readonly v2ActorRetirement: NonNullable<
+    OpenWorkerdWorkerRuntimeOwnerOptions["v2ActorRetirement"]
+  >;
+} {
+  return {
+    v2ActorForward: {
+      openIncarnation() {
+        return {
+          actorForwardLifecycle: {
+            prepare: async () => {},
+            reserve: async () => ({ release: async () => {} }),
+            activated: () => {},
+            uncertain: () => {},
+          },
+          actorForwardSockets: () => [],
+          issueBinding: async () => null,
+          completeRestoration: async () => {},
+          close: async () => {},
+        };
+      },
+    },
+    v2ActorRetirement: {
+      quiesceIncarnation: async () => {},
+    },
+  };
+}
+
+function createFakeWorkflowForward(): NonNullable<
+  OpenWorkerdWorkerRuntimeOwnerOptions["v2WorkflowForward"]
+> {
+  return {
+    openIncarnation() {
+      return {
+        workflowForwardLifecycle: {
+          prepare: async () => {},
+          reserve: async () => ({ release: async () => {} }),
+          activated: () => true,
+          uncertain: () => {},
+          isRestored: () => true,
+        },
+        workflowForwardSockets: () => [],
+        issueBinding: async () => null,
+        close: async () => {},
+      };
+    },
+  };
+}
+
 function createFakeActorHost(): SelfhostV1ActorHostPort & {
   readonly registered: Set<string>;
 } {
@@ -577,7 +642,35 @@ test("honest catalog filtering advertises zero Worker Forms without workerd and 
     expect(coreFormUrls).not.toContain(forms.DurableWorkflow);
     await coreWorkers.close();
 
-    // 3. Full optional capabilities (+Endpoint, +QueueConsumer, +Actor, +Workflow).
+    // 2b. Partial / incomplete optional prerequisites MUST fail closed:
+    // - enableQueueConsumer without privatePlanes.queue or mintQueueCapability -> NO QueueConsumer
+    // - actorHost without v2ActorForward/v2ActorRetirement -> NO ActorNamespace
+    // - workflowHost without v2WorkflowForward -> NO DurableWorkflow
+    const incompleteWorkers = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      moduleInspector: fakeInspector,
+      ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
+      enableQueueConsumer: true,
+      actorHost: createFakeActorHost(),
+      workflowHost: createFakeWorkflowHost(),
+    });
+    const withIncompleteWorkers = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig: baseConfig,
+      workers: incompleteWorkers.backends,
+    });
+    const incompleteFormUrls = withIncompleteWorkers.forms.map((f) => f.form);
+    expect(incompleteFormUrls).not.toContain(forms.QueueConsumer);
+    expect(incompleteFormUrls).not.toContain(forms.ActorNamespace);
+    expect(incompleteFormUrls).not.toContain(forms.DurableWorkflow);
+    await incompleteWorkers.close();
+
+    // 3. Full optional capabilities (+Endpoint, +QueueConsumer with signer, +Actor with forwarding, +Workflow with forwarding).
     const endpointPorts: SelfhostV1WorkerEndpointPorts = {
       assignHostname: ({ resourceUid }) =>
         deriveSelfhostV1WorkerEndpointHostname(resourceUid, ENDPOINT_SUFFIX),
@@ -592,8 +685,11 @@ test("honest catalog filtering advertises zero Worker Forms without workerd and 
       ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
       endpointPorts,
       enableQueueConsumer: true,
+      mintQueueCapability: (grant) => `signed-test-cap:${grant.batchId}:${grant.messageId}`,
       actorHost: createFakeActorHost(),
+      ...createFakeActorForwardAndRetirement(),
       workflowHost: createFakeWorkflowHost(),
+      v2WorkflowForward: createFakeWorkflowForward(),
     });
     const withFullWorkers = createSelfhostTakoformV1Composition({
       sql,
@@ -989,8 +1085,17 @@ test("full Takoform v1 self-host Worker lifecycle: all 8 Worker Forms, all bindi
       endpointPorts,
       queueCustody,
       enableQueueConsumer: true,
+      mintQueueCapability: (grant) => `signed-test-cap:${grant.batchId}:${grant.messageId}`,
+      bindingPlaneCapabilities: {
+        kv: true,
+        objectBucket: true,
+        sqlite: true,
+        queueProducer: true,
+      },
       actorHost,
+      ...createFakeActorForwardAndRetirement(),
       workflowHost,
+      v2WorkflowForward: createFakeWorkflowForward(),
       moduleInspector: inspector,
       ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
     });
@@ -1078,7 +1183,7 @@ test("full Takoform v1 self-host Worker lifecycle: all 8 Worker Forms, all bindi
       pendingAlarmCount: 0,
       openSocketCount: 0,
     });
-    expect(actorHost.registered.has(`alice:${actorNs.resource.uid}`)).toBe(true);
+    expect(actorHost.registered.has(`${OWNER.principal}:${actorNs.resource.uid}`)).toBe(true);
 
     const workflow = await createResource(host, forms.DurableWorkflow, "order-flow", {
       worker: { resourceUid: primaryWorker.resource.uid },
@@ -1294,7 +1399,90 @@ test("full Takoform v1 self-host Worker lifecycle: all 8 Worker Forms, all bindi
       { ingress_kind: "queue", phase: "retired" },
     ]);
 
-    // 8. Reverse-order full destroy of every single resource!
+    // 8. Live attachment guard on WorkerDeployment delete (Finding #4) + reverse-order full destroy!
+    // Core admission rejects synchronously with 409 dependency-conflict:
+    await expect(deleteResource(host, deployment.resource)).rejects.toMatchObject({
+      problemName: "dependency-conflict",
+      status: 409,
+    });
+    // And direct backend delete execution (defense-in-depth if admission is bypassed or races)
+    // must ALSO fail closed with { kind: "no_effect", code: "dependency_conflict" }!
+    {
+      const directDepOpId = crypto.randomUUID();
+      const directLease = `lease-dep-attach-${crypto.randomUUID()}`;
+      const directBackendKey = `bk-dep-attach-${crypto.randomUUID()}`;
+      const nowIso = currentTime.toISOString();
+      await sql.run(
+        `INSERT INTO tf_v1_operations
+           (id, principal, resource_uid, action, generation, status, reconciling, effect,
+            created_at, updated_at, retain_until_ms, accepted_spec_json, backend_key,
+            lease_token, lease_until_ms, dispatch_possible)
+         VALUES (?, ?, ?, 'delete', ?, 'pending', 0, 'none', ?, ?, ?, ?, ?, ?, ?, 1)`,
+        [
+          directDepOpId,
+          OWNER.principal,
+          deployment.resource.uid,
+          deployment.resource.generation + 1,
+          nowIso,
+          nowIso,
+          Date.now() + 600_000,
+          JSON.stringify(deployment.resource.spec),
+          directBackendKey,
+          directLease,
+          Date.now() + 60_000,
+        ],
+      );
+      const savedDepRow = (
+        await sql.query(
+          "SELECT generation, phase, last_operation, busy_operation FROM tf_v1_resources WHERE uid = ?",
+          [deployment.resource.uid],
+        )
+      )[0];
+      await sql.run(
+        `UPDATE tf_v1_resources
+         SET generation = ?, phase = 'deleting', last_operation = ?, busy_operation = ?
+         WHERE uid = ?`,
+        [deployment.resource.generation + 1, directDepOpId, directDepOpId, deployment.resource.uid],
+      );
+      const directDepBackend = createSelfhostV1WorkerDeploymentBackend({
+        sql,
+        targetKey: TARGET_KEY,
+        ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
+      });
+      const directBlocked = await directDepBackend.backend.execute({
+        operationId: directDepOpId,
+        resourceUid: deployment.resource.uid,
+        principal: OWNER.principal,
+        space: "alice",
+        name: deployment.resource.name,
+        form: forms.WorkerDeployment,
+        backendId: SELFHOST_V1_WORKER_DEPLOYMENT_BACKEND_ID,
+        targetKey: TARGET_KEY,
+        action: "delete",
+        generation: deployment.resource.generation + 1,
+        spec: deployment.resource.spec,
+        previousObserved: {},
+        previousOutput: {},
+        backendKey: directBackendKey,
+        leaseToken: directLease,
+      });
+      expect(directBlocked).toMatchObject({ kind: "no_effect", code: "dependency_conflict" });
+      // Restore deployment row and clean up the synthetic test operation.
+      await sql.run(
+        `UPDATE tf_v1_resources
+         SET generation = ?, phase = ?, last_operation = ?, busy_operation = ?
+         WHERE uid = ?`,
+        [
+          savedDepRow?.generation as number,
+          savedDepRow?.phase as string,
+          savedDepRow?.last_operation as string,
+          (savedDepRow?.busy_operation as string | null) ?? null,
+          deployment.resource.uid,
+        ],
+      );
+      await sql.run("DELETE FROM tf_v1_operations WHERE id = ?", [directDepOpId]);
+    }
+
     expect((await deleteResource(host, endpoint.resource)).status).toBe("succeeded");
     // Endpoint route must now be denied by the frontend.
     expect(
@@ -1306,10 +1494,24 @@ test("full Takoform v1 self-host Worker lifecycle: all 8 Worker Forms, all bindi
       }),
     ).toBe(true);
 
+    // Still blocked while cron & queue consumer exist.
+    await expect(deleteResource(host, deployment.resource)).rejects.toMatchObject({
+      problemName: "dependency-conflict",
+      status: 409,
+    });
+
     expect((await deleteResource(host, cron.resource)).status).toBe("succeeded");
+    // Still blocked while QueueConsumer exists.
+    await expect(deleteResource(host, deployment.resource)).rejects.toMatchObject({
+      problemName: "dependency-conflict",
+      status: 409,
+    });
+
     expect((await deleteResource(host, consumer.resource)).status).toBe("succeeded");
     expect((await deleteResource(host, deployment.resource)).status).toBe("succeeded");
     expect((await deleteResource(host, version.resource)).status).toBe("succeeded");
+    // Verify actorHost was keyed by principal ("org:alice"), not space ("alice").
+    expect(actorHost.registered.has(`${OWNER.principal}:${actorNs.resource.uid}`)).toBe(true);
     expect((await deleteResource(host, actorNs.resource)).status).toBe("succeeded");
     expect(actorHost.registered.size).toBe(0);
     expect((await deleteResource(host, workflow.resource)).status).toBe("succeeded");
@@ -1328,6 +1530,1055 @@ test("full Takoform v1 self-host Worker lifecycle: all 8 Worker Forms, all bindi
     expect(workersRef.observeOwnerHealth().unavailable).toBe(0);
     await workersRef.close();
     expect(ownerState.suspended).toBe(true);
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test("Findings #1 & #2: workflow port rejects stub, actor port/graph use principal as tenantId and observeCounts fails closed", async () => {
+  using db = migratedDb();
+  const sql = createSqliteSql(db);
+  await applySelfhostTakoformV1Schemas(sql);
+
+  // Finding #1: stub workflowHost missing registerWorkflow/unregisterWorkflow must throw.
+  expect(() =>
+    createSelfhostV1WorkflowRuntimePort({
+      sql,
+      targetKey: TARGET_KEY,
+      workflowHost: {
+        close: async () => {},
+      } as unknown as SelfhostV1WorkflowHostPort,
+    }),
+  ).toThrow(TypeError);
+
+  // Finding #2: actorRuntimePort uses tenantId === principal and fails closed in observeCounts.
+  const seenScopes: { readonly tenantId: string; readonly namespaceResourceUid: string }[] = [];
+  let runtimeObservationMode: "unknown" | "throw" | "confirmed" = "unknown";
+  let isEmpty = false;
+  const actorHost: SelfhostV1ActorHostPort = {
+    async registerNamespace(scope) {
+      seenScopes.push(scope);
+    },
+    async hasNamespace(scope) {
+      seenScopes.push(scope);
+      return scope.tenantId === OWNER.principal;
+    },
+    async namespaceEmpty() {
+      return isEmpty;
+    },
+    async forgetNamespace() {},
+    async namespaceAbsent() {
+      return false;
+    },
+    async observeNamespaceRuntime() {
+      if (runtimeObservationMode === "throw") throw new Error("runtime unreachable");
+      if (runtimeObservationMode === "unknown") return { kind: "unknown" };
+      return {
+        kind: "confirmed",
+        activeActorCount: 3,
+        pendingAlarmCount: 1,
+        openSocketCount: 2,
+      };
+    },
+  };
+  const actorPort = createSelfhostV1ActorRuntimePort({
+    sql,
+    targetKey: TARGET_KEY,
+    actorHost,
+  });
+
+  // Unconfirmed observeNamespaceRuntime + non-empty namespace -> must return { kind: "unknown" }!
+  const unconfirmedNonEmpty = await actorPort.observeCounts({
+    principal: OWNER.principal,
+    space: "alice",
+    namespaceUid: "ns-uid-1",
+    workerUid: "worker-uid-1",
+    className: "ChatRoom",
+    targetKey: TARGET_KEY,
+  });
+  expect(unconfirmedNonEmpty).toEqual({ kind: "unknown" });
+  expect(seenScopes[0]).toEqual({
+    tenantId: OWNER.principal,
+    namespaceResourceUid: "ns-uid-1",
+  });
+
+  // Throwing observeNamespaceRuntime + non-empty namespace -> still { kind: "unknown" }!
+  runtimeObservationMode = "throw";
+  const throwingNonEmpty = await actorPort.observeCounts({
+    principal: OWNER.principal,
+    space: "alice",
+    namespaceUid: "ns-uid-1",
+    workerUid: "worker-uid-1",
+    className: "ChatRoom",
+    targetKey: TARGET_KEY,
+  });
+  expect(throwingNonEmpty).toEqual({ kind: "unknown" });
+
+  // Empty namespace -> confirmed zeroes.
+  isEmpty = true;
+  const emptyCounts = await actorPort.observeCounts({
+    principal: OWNER.principal,
+    space: "alice",
+    namespaceUid: "ns-uid-1",
+    workerUid: "worker-uid-1",
+    className: "ChatRoom",
+    targetKey: TARGET_KEY,
+  });
+  expect(emptyCounts).toEqual({
+    ready: true,
+    activeActorCount: 0,
+    pendingAlarmCount: 0,
+    openSocketCount: 0,
+  });
+
+  // Confirmed live observation -> returns exact counts.
+  runtimeObservationMode = "confirmed";
+  const confirmedCounts = await actorPort.observeCounts({
+    principal: OWNER.principal,
+    space: "alice",
+    namespaceUid: "ns-uid-1",
+    workerUid: "worker-uid-1",
+    className: "ChatRoom",
+    targetKey: TARGET_KEY,
+  });
+  expect(confirmedCounts).toEqual({
+    ready: true,
+    activeActorCount: 3,
+    pendingAlarmCount: 1,
+    openSocketCount: 2,
+  });
+
+  // Graph authority rejects stripped space ("alice") and resolves only exact principal ("org:alice").
+  const dataRoot = mkdtempSync(join(tmpdir(), "takoserver-v1-actor-tenant-"));
+  try {
+    const objects = createMemoryObjectStore();
+    const clock = () => new Date();
+    const moduleBytes = new TextEncoder().encode(
+      'export class ChatRoom {}\nexport default { async fetch() { return new Response("ok"); } };',
+    );
+    const moduleUrl = "https://artifacts.example.test/actor-tenant/index.mjs";
+    const moduleKey = "held/actor-tenant/index.mjs";
+    await objects.put(moduleKey, moduleBytes);
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        entrypoint: "index.mjs",
+        files: [
+          {
+            path: "index.mjs",
+            url: moduleUrl,
+            sha256: sha256Hex(moduleBytes),
+            mediaType: "application/javascript+module",
+          },
+        ],
+      }),
+    );
+    const manifestUrl = "https://artifacts.example.test/actor-tenant/manifest.json";
+    const manifestKey = "held/actor-tenant/manifest.json";
+    await objects.put(manifestKey, manifestBytes);
+    const runtimeConfig = parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_TARGET_KEY: TARGET_KEY,
+      TAKOSERVER_V1_HELD_ARTIFACTS: JSON.stringify([
+        {
+          url: manifestUrl,
+          sha256: sha256Hex(manifestBytes),
+          objectKey: manifestKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+        {
+          url: moduleUrl,
+          sha256: sha256Hex(moduleBytes),
+          objectKey: moduleKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+      ]),
+    });
+    const fakeActorHost = createFakeActorHost();
+    let pubRef!: ReturnType<typeof composeSelfhostV1WorkerBackends>["endpointPublicationState"];
+    const fakeOwners = createFakeOwnerFactory({
+      targetKey: TARGET_KEY,
+      getPublicationState: () => pubRef,
+    });
+    const workers = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      actorHost: fakeActorHost,
+      ...createFakeActorForwardAndRetirement(),
+      moduleInspector: {
+        async inspect() {
+          return { outcome: "valid", exportedHandlers: ["fetch"] };
+        },
+        async inspectActorClass() {
+          return { outcome: "valid" };
+        },
+        async inspectWorkflowClass() {
+          return { outcome: "valid" };
+        },
+      },
+      ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
+    });
+    pubRef = workers.endpointPublicationState;
+    const comp = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+      workers: workers.backends,
+    });
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      clock,
+      publicOrigin: PUBLIC_ORIGIN,
+      cursorKey: CURSOR_KEY,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      auth: { authenticate: async () => OWNER, authorize: async () => true },
+      autoExecute: false,
+      ...comp,
+    });
+    const w = await createResource(host, forms.ModuleWorker, "a-worker", {});
+    const ns = await createResource(host, forms.ActorNamespace, "a-ns", {
+      worker: { resourceUid: w.resource.uid },
+      className: "ChatRoom",
+    });
+    expect(ns.op.status).toBe("succeeded");
+
+    const authority = createSelfhostV1ActorGraphAuthority({
+      sql,
+      targetKey: TARGET_KEY,
+      ownerForWorkerUid: async () => null,
+    });
+    const ac = new AbortController();
+    // Stripped space "alice" MUST NOT match "org:alice"!
+    expect(
+      await authority.hasNamespaceAuthority(
+        { tenantId: "alice", namespaceResourceUid: ns.resource.uid },
+        ac.signal,
+      ),
+    ).toBe(false);
+    expect(
+      await authority.readGraph(
+        { tenantId: "alice", namespaceResourceUid: ns.resource.uid },
+        ac.signal,
+      ),
+    ).toBeNull();
+    // Exact principal "org:alice" resolves cleanly with v2 Actor ABI ref!
+    expect(
+      await authority.hasNamespaceAuthority(
+        { tenantId: OWNER.principal, namespaceResourceUid: ns.resource.uid },
+        ac.signal,
+      ),
+    ).toBe(true);
+    const graph = await authority.readGraph(
+      { tenantId: OWNER.principal, namespaceResourceUid: ns.resource.uid },
+      ac.signal,
+    );
+    expect(graph?.workerUid).toBe(w.resource.uid);
+    expect(graph?.className).toBe("ChatRoom");
+    expect(graph?.runtimeClassRef).toBeDefined();
+    await workers.close();
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test("Findings #3 & #6: WorkerVersion refuses disabled binding planes and supports reconcile with requiredSensitiveVars", async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), "takoserver-v1-planes-reconcile-"));
+  try {
+    using db = migratedDb();
+    const sql = createSqliteSql(db);
+    await applySelfhostTakoformV1Schemas(sql);
+    const objects = createMemoryObjectStore();
+    const clock = () => new Date();
+
+    const moduleBytes = new TextEncoder().encode(
+      'export default { async fetch() { return new Response("ok"); } };',
+    );
+    const moduleUrl = "https://artifacts.example.test/plane-worker/index.mjs";
+    const moduleKey = "held/plane-worker/index.mjs";
+    await objects.put(moduleKey, moduleBytes);
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        entrypoint: "index.mjs",
+        files: [
+          {
+            path: "index.mjs",
+            url: moduleUrl,
+            sha256: sha256Hex(moduleBytes),
+            mediaType: "application/javascript+module",
+          },
+        ],
+      }),
+    );
+    const manifestUrl = "https://artifacts.example.test/plane-worker/manifest.json";
+    const manifestKey = "held/plane-worker/manifest.json";
+    await objects.put(manifestKey, manifestBytes);
+    const runtimeConfig = parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_TARGET_KEY: TARGET_KEY,
+      TAKOSERVER_V1_HELD_ARTIFACTS: JSON.stringify([
+        {
+          url: manifestUrl,
+          sha256: sha256Hex(manifestBytes),
+          objectKey: manifestKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+        {
+          url: moduleUrl,
+          sha256: sha256Hex(moduleBytes),
+          objectKey: moduleKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+      ]),
+    });
+
+    const sealer = await createTestSealer();
+    let pubRef!: ReturnType<typeof composeSelfhostV1WorkerBackends>["endpointPublicationState"];
+    const fakeOwners = createFakeOwnerFactory({
+      targetKey: TARGET_KEY,
+      getPublicationState: () => pubRef,
+    });
+    const inspector: WorkerModuleSemanticInspector = {
+      async inspect() {
+        return { outcome: "valid", exportedHandlers: ["fetch"] };
+      },
+      async inspectActorClass() {
+        return { outcome: "valid" };
+      },
+      async inspectWorkflowClass() {
+        return { outcome: "valid" };
+      },
+    };
+
+    // Compose WITHOUT any private data-plane bindings enabled!
+    const workersNoPlanes = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      configuredInputSealer: sealer,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      moduleInspector: inspector,
+      ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
+    });
+    pubRef = workersNoPlanes.endpointPublicationState;
+    const comp = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+      workers: workersNoPlanes.backends,
+    });
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      clock,
+      publicOrigin: PUBLIC_ORIGIN,
+      cursorKey: CURSOR_KEY,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      auth: { authenticate: async () => OWNER, authorize: async () => true },
+      autoExecute: false,
+      ...comp,
+    });
+
+    const kv = await createResource(host, forms.EdgeKVNamespace, "p-kv", {});
+    const bucket = await createResource(host, forms.ObjectBucket, "p-bucket", {});
+    const sqlite = await createResource(host, forms.SQLiteDatabase, "p-db", {});
+    const queue = await createResource(host, forms.AtLeastOnceQueue, "p-queue", {
+      messageRetentionSeconds: 3600,
+      deliveryDelaySeconds: 0,
+    });
+    const worker = await createResource(host, forms.ModuleWorker, "p-worker", {});
+    const bundle = await createResource(host, forms.WorkerBundle, "p-bundle", {
+      artifact: { url: manifestUrl, sha256: sha256Hex(manifestBytes) },
+    });
+
+    // Finding #3: every disabled private binding plane must refuse at WorkerVersion with binding_unavailable!
+    for (const [name, bindingSpec] of [
+      ["kv-refused", { kvBindings: [{ name: "KV", resource: { resourceUid: kv.resource.uid } }] }],
+      [
+        "bucket-refused",
+        { bucketBindings: [{ name: "B", resource: { resourceUid: bucket.resource.uid } }] },
+      ],
+      [
+        "sqlite-refused",
+        { sqliteBindings: [{ name: "DB", resource: { resourceUid: sqlite.resource.uid } }] },
+      ],
+      [
+        "queue-refused",
+        {
+          queueProducerBindings: [{ name: "Q", resource: { resourceUid: queue.resource.uid } }],
+        },
+      ],
+    ] as const) {
+      const res = await createResource(host, forms.WorkerVersion, name, {
+        worker: { resourceUid: worker.resource.uid },
+        bundle: { resourceUid: bundle.resource.uid },
+        handlers: ["fetch"],
+        ...bindingSpec,
+      });
+      expect(res.op.status).toBe("failed");
+      expect(res.op.effect).toBe("none");
+      expect(res.op.error?.code).toBe("binding_unavailable");
+    }
+
+    // Finding #6: WorkerVersion reconcile with requiredSensitiveVars and privateInputs === undefined.
+    const accepted = await host.core.createResource(
+      OWNER,
+      {
+        form: forms.WorkerVersion,
+        name: "reconcile-secret-v1",
+        spec: {
+          worker: { resourceUid: worker.resource.uid },
+          bundle: { resourceUid: bundle.resource.uid },
+          handlers: ["fetch"],
+          requiredSensitiveVars: ["API_SECRET"],
+        },
+        privateInputs: { API_SECRET: "reconcile-secret-42" },
+      },
+      { idempotencyKey: `idem-reconcile-${crypto.randomUUID()}` },
+    );
+    const opId = accepted.operation.id;
+    const resUid = accepted.operation.resourceUid;
+    const acceptedResource = await host.core.getResource(OWNER, resUid);
+    const leaseToken = `lease-reconcile-${crypto.randomUUID()}`;
+    const leaseUntilMs = Date.now() + 60_000;
+    await sql.run(
+      `UPDATE tf_v1_operations
+       SET lease_token = ?, lease_until_ms = ?, dispatch_possible = 1, reconciling = 1, effect = 'unknown'
+       WHERE id = ?`,
+      [leaseToken, leaseUntilMs, opId],
+    );
+    const opBackendKeyRows = await sql.query(
+      "SELECT backend_key FROM tf_v1_operations WHERE id = ?",
+      [opId],
+    );
+    const opBackendKey = String(opBackendKeyRows[0]?.backend_key);
+
+    const bundleCustody = createWorkerBundleCustody({
+      sql,
+      source: {
+        read: () => Promise.reject(new Error("no network")),
+      },
+      ledgerMode: "v1",
+      now: clock,
+    });
+    const versionOption = createSelfhostV1WorkerVersionBackend({
+      sql,
+      targetKey: TARGET_KEY,
+      bundleCustody,
+      moduleInspector: inspector,
+      configuredInputSealer: sealer,
+    });
+    const specForSealer = parseWorkerVersionSpec({
+      worker: { resourceUid: worker.resource.uid },
+      bundle: { resourceUid: bundle.resource.uid },
+      handlers: ["fetch"],
+      requiredSensitiveVars: ["API_SECRET"],
+    });
+    const baseReconcileExecution: V2Execution = {
+      operationId: opId,
+      resourceUid: resUid,
+      principal: OWNER.principal,
+      space: "alice",
+      name: "reconcile-secret-v1",
+      form: forms.WorkerVersion,
+      backendId: SELFHOST_V1_WORKER_VERSION_BACKEND_ID,
+      targetKey: TARGET_KEY,
+      action: "create",
+      generation: 1,
+      spec: acceptedResource.spec,
+      previousObserved: {},
+      previousOutput: {},
+      backendKey: opBackendKey,
+      leaseToken,
+    };
+
+    // Without sealed row in tf_v1_worker_version_configured_inputs -> secret_unavailable.
+    const missingSealed = await versionOption.backend.reconcile(baseReconcileExecution);
+    expect(missingSealed).toMatchObject({ kind: "no_effect", code: "secret_unavailable" });
+
+    // Persist valid sealed ciphertext for this operation (as execute() would have done pre-crash).
+    const sealed = await sealer.seal(
+      {
+        principal: OWNER.principal,
+        space: "alice",
+        name: "reconcile-secret-v1",
+        form: WORKER_VERSION_FORM_URL,
+        resourceUid: resUid,
+        spec: specForSealer,
+      },
+      { API_SECRET: "reconcile-secret-42" },
+    );
+    expect(sealed).not.toBeNull();
+    const persisted = await sealV1WorkerVersionConfiguredInputs(sql, {
+      operationId: opId,
+      resourceUid: resUid,
+      principal: OWNER.principal,
+      sealedJson: canonicalJson(sealed),
+      leaseToken,
+    });
+    expect(persisted).toBe(true);
+
+    // Now reconcile with privateInputs === undefined succeeds by verifying & opening sealed row!
+    const reconciled = await versionOption.backend.reconcile(baseReconcileExecution);
+    expect(reconciled).toMatchObject({
+      kind: "complete",
+      observed: { ready: true, resolvedBindings: true, bundleVerified: true },
+    });
+
+    await workersNoPlanes.close();
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test("Finding #5: Queue post-send unknown/maxConcurrency and Cron weighted custody/post-send unknown", async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), "takoserver-v1-queue-cron-custody-"));
+  try {
+    using db = migratedDb();
+    const sql = createSqliteSql(db);
+    await applySelfhostTakoformV1Schemas(sql);
+    const objects = createMemoryObjectStore();
+    const currentTime = new Date(Math.ceil(Date.now() / 300_000) * 300_000);
+    const clock = () => currentTime;
+    const queueCustody = createQueueCustody({ sql, clock });
+
+    const moduleBytes = new TextEncoder().encode(
+      `export default {
+        async fetch() { return new Response("ok"); },
+        async scheduled() {},
+        async queue() {},
+      };`,
+    );
+    const moduleUrl = "https://artifacts.example.test/qc-worker/index.mjs";
+    const moduleKey = "held/qc-worker/index.mjs";
+    await objects.put(moduleKey, moduleBytes);
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        entrypoint: "index.mjs",
+        files: [
+          {
+            path: "index.mjs",
+            url: moduleUrl,
+            sha256: sha256Hex(moduleBytes),
+            mediaType: "application/javascript+module",
+          },
+        ],
+      }),
+    );
+    const manifestUrl = "https://artifacts.example.test/qc-worker/manifest.json";
+    const manifestKey = "held/qc-worker/manifest.json";
+    await objects.put(manifestKey, manifestBytes);
+    const runtimeConfig = parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_TARGET_KEY: TARGET_KEY,
+      TAKOSERVER_V1_HELD_ARTIFACTS: JSON.stringify([
+        {
+          url: manifestUrl,
+          sha256: sha256Hex(manifestBytes),
+          objectKey: manifestKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+        {
+          url: moduleUrl,
+          sha256: sha256Hex(moduleBytes),
+          objectKey: moduleKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+      ]),
+    });
+
+    let queueMode: "pre_send_unknown" | "post_send_unknown" = "pre_send_unknown";
+    const cronMode: "unknown" | "resolved" = "unknown";
+    let queueInvokeCount = 0;
+
+    let workersRef!: ReturnType<typeof composeSelfhostV1WorkerBackends>;
+    const baseOwners = createFakeOwnerFactory({
+      targetKey: TARGET_KEY,
+      getPublicationState: () => workersRef.endpointPublicationState,
+    });
+    const customOwnerForWorkerUid = async (
+      workerUid: string,
+    ): Promise<SelfhostV1WorkerRuntimeOwner> => {
+      const inner = await baseOwners.ownerForWorkerUid(workerUid);
+      return {
+        ...inner,
+        async invokeQueue(call) {
+          queueInvokeCount += 1;
+          if (queueMode === "pre_send_unknown") {
+            return { kind: "unknown" };
+          }
+          const target = call.versions[0];
+          if (!target) return { kind: "unknown" };
+          const auth = await call.authorizeSend({
+            workerVersionUid: target.workerVersionUid,
+            workerVersionGeneration: target.generation,
+            incarnationOperationId: call.servingSourceOperationId,
+          });
+          expect(auth).toBe("authorized");
+          return { kind: "unknown" };
+        },
+        async invokeScheduled(call) {
+          if (cronMode === "unknown") return { kind: "unknown" };
+          return await inner.invokeScheduled(call);
+        },
+      };
+    };
+
+    workersRef = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      queueCustody,
+      enableQueueConsumer: true,
+      mintQueueCapability: (grant) => `signed-test-cap:${grant.batchId}:${grant.messageId}`,
+      moduleInspector: {
+        async inspect() {
+          return { outcome: "valid", exportedHandlers: ["fetch", "queue", "scheduled"] };
+        },
+        async inspectActorClass() {
+          return { outcome: "valid" };
+        },
+        async inspectWorkflowClass() {
+          return { outcome: "valid" };
+        },
+      },
+      ownerForWorkerUid: customOwnerForWorkerUid,
+    });
+    const comp = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+      workers: workersRef.backends,
+    });
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      clock,
+      publicOrigin: PUBLIC_ORIGIN,
+      cursorKey: CURSOR_KEY,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      auth: { authenticate: async () => OWNER, authorize: async () => true },
+      autoExecute: false,
+      ...comp,
+    });
+
+    const queue = await createResource(host, forms.AtLeastOnceQueue, "qc-q", {
+      messageRetentionSeconds: 3600,
+      deliveryDelaySeconds: 0,
+    });
+    const worker = await createResource(host, forms.ModuleWorker, "qc-w", {});
+    const bundle = await createResource(host, forms.WorkerBundle, "qc-b", {
+      artifact: { url: manifestUrl, sha256: sha256Hex(manifestBytes) },
+    });
+    const v1 = await createResource(host, forms.WorkerVersion, "qc-v1", {
+      worker: { resourceUid: worker.resource.uid },
+      bundle: { resourceUid: bundle.resource.uid },
+      handlers: ["fetch", "queue", "scheduled"],
+    });
+    const v2 = await createResource(host, forms.WorkerVersion, "qc-v2", {
+      worker: { resourceUid: worker.resource.uid },
+      bundle: { resourceUid: bundle.resource.uid },
+      handlers: ["fetch", "queue", "scheduled"],
+    });
+    // Weighted deployment across 2 versions!
+    const deploy = await createResource(host, forms.WorkerDeployment, "qc-dep", {
+      worker: { resourceUid: worker.resource.uid },
+      versions: [
+        { workerVersion: { resourceUid: v1.resource.uid }, weight: 5000 },
+        { workerVersion: { resourceUid: v2.resource.uid }, weight: 5000 },
+      ],
+    });
+    expect(deploy.op.status).toBe("succeeded");
+
+    // 1. Cron weighted custody + post-send unknown:
+    const cron = await createResource(host, forms.WorkerCronTrigger, "qc-cron", {
+      worker: { resourceUid: worker.resource.uid },
+      cron: "*/5 * * * *",
+    });
+    expect(cron.op.status).toBe("succeeded");
+    const cronDispatched = await runSelfhostV1WorkerCronTick({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      ownerForWorkerUid: customOwnerForWorkerUid,
+    });
+    expect(cronDispatched).toBe(0);
+    // BOTH weighted versions must have active send_authorized invocation rows!
+    const cronInvocations = await sql.query(
+      `SELECT version_uid, phase FROM tf_v1_worker_invocations
+       WHERE ingress_kind = 'cron' ORDER BY version_uid`,
+    );
+    expect(cronInvocations).toHaveLength(2);
+    expect(cronInvocations.map((r) => r.version_uid).sort()).toEqual(
+      [v1.resource.uid, v2.resource.uid].sort(),
+    );
+    expect(cronInvocations.every((r) => r.phase === "send_authorized")).toBe(true);
+    // Cron match must stay 'dispatched' (not marked terminal on unknown)!
+    const cronMatchRows = await sql.query(
+      "SELECT status FROM tf_v1_worker_cron_matches WHERE trigger_uid = ?",
+      [cron.resource.uid],
+    );
+    expect(cronMatchRows[0]?.status).toBe("dispatched");
+
+    // 2. Queue pre-send unknown vs post-send unknown + maxConcurrency=1:
+    const consumer = await createResource(host, forms.QueueConsumer, "qc-consumer", {
+      queue: { resourceUid: queue.resource.uid },
+      worker: { resourceUid: worker.resource.uid },
+      maxBatchSize: 1,
+      maxBatchTimeoutSeconds: 0,
+      maxRetries: 3,
+      retryDelaySeconds: 10,
+      maxConcurrency: 1,
+    });
+    expect(consumer.op.status).toBe("succeeded");
+
+    const qId = v1QueueId(queue.resource.uid);
+    const msg1 = `m1-${crypto.randomUUID()}`;
+    const msg2 = `m2-${crypto.randomUUID()}`;
+    await queueCustody.admit(
+      { queueId: qId, messageRetentionSeconds: 3600, deliveryDelaySeconds: 0 },
+      { messageId: msg1, body: new TextEncoder().encode("one") },
+    );
+    await queueCustody.admit(
+      { queueId: qId, messageRetentionSeconds: 3600, deliveryDelaySeconds: 0 },
+      { messageId: msg2, body: new TextEncoder().encode("two") },
+    );
+
+    // 2a. Pre-send unknown -> claim MUST be released (lease_token becomes NULL) and 0 queue invocations!
+    queueMode = "pre_send_unknown";
+    await workersRef.pollQueueDue();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(queueInvokeCount).toBe(1);
+    const afterPreSendLeases = await sql.query(
+      "SELECT count(*) AS leased FROM selfhost_queue_messages WHERE queue_id = ? AND lease_token IS NOT NULL",
+      [qId],
+    );
+    expect(Number(afterPreSendLeases[0]?.leased)).toBe(0);
+
+    // 2b. Post-send unknown -> claim MUST NOT be released AND invocation stays send_authorized!
+    queueMode = "post_send_unknown";
+    await workersRef.pollQueueDue();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(queueInvokeCount).toBe(2);
+    const afterPostSendLeases = await sql.query(
+      "SELECT count(*) AS leased FROM selfhost_queue_messages WHERE queue_id = ? AND lease_token IS NOT NULL",
+      [qId],
+    );
+    expect(Number(afterPostSendLeases[0]?.leased)).toBe(1);
+    const queueInvocations = await sql.query(
+      "SELECT phase FROM tf_v1_worker_invocations WHERE ingress_kind = 'queue'",
+    );
+    expect(queueInvocations).toEqual([{ phase: "send_authorized" }]);
+
+    // 2c. maxConcurrency = 1: with 1 active leased batch, another pollQueueDue MUST NOT claim msg2!
+    await workersRef.pollQueueDue();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(queueInvokeCount).toBe(2);
+    const stillOnlyOneLeased = await sql.query(
+      "SELECT count(*) AS leased FROM selfhost_queue_messages WHERE queue_id = ? AND lease_token IS NOT NULL",
+      [qId],
+    );
+    expect(Number(stillOnlyOneLeased[0]?.leased)).toBe(1);
+
+    await workersRef.close();
+  } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test("Findings #8, #9, #10: deployment delete fallback lease check, strict endpoint routeReader/captureCurrentServing, and close() error propagation", async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), "takoserver-v1-sec-misc-"));
+  try {
+    using db = migratedDb();
+    const sql = createSqliteSql(db);
+    await applySelfhostTakoformV1Schemas(sql);
+    const objects = createMemoryObjectStore();
+    const clock = () => new Date();
+
+    const moduleBytes = new TextEncoder().encode(
+      'export default { async fetch() { return new Response("ok"); } };',
+    );
+    const moduleUrl = "https://artifacts.example.test/misc-worker/index.mjs";
+    const moduleKey = "held/misc-worker/index.mjs";
+    await objects.put(moduleKey, moduleBytes);
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        entrypoint: "index.mjs",
+        files: [
+          {
+            path: "index.mjs",
+            url: moduleUrl,
+            sha256: sha256Hex(moduleBytes),
+            mediaType: "application/javascript+module",
+          },
+        ],
+      }),
+    );
+    const manifestUrl = "https://artifacts.example.test/misc-worker/manifest.json";
+    const manifestKey = "held/misc-worker/manifest.json";
+    await objects.put(manifestKey, manifestBytes);
+    const runtimeConfig = parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_TARGET_KEY: TARGET_KEY,
+      TAKOSERVER_V1_HELD_ARTIFACTS: JSON.stringify([
+        {
+          url: manifestUrl,
+          sha256: sha256Hex(manifestBytes),
+          objectKey: manifestKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+        {
+          url: moduleUrl,
+          sha256: sha256Hex(moduleBytes),
+          objectKey: moduleKey,
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+      ]),
+    });
+
+    let workersRef!: ReturnType<typeof composeSelfhostV1WorkerBackends>;
+    const fakeOwners = createFakeOwnerFactory({
+      targetKey: TARGET_KEY,
+      getPublicationState: () => workersRef.endpointPublicationState,
+    });
+    const endpointPorts: SelfhostV1WorkerEndpointPorts = {
+      assignHostname: ({ resourceUid }) =>
+        deriveSelfhostV1WorkerEndpointHostname(resourceUid, ENDPOINT_SUFFIX),
+      observeTls: async (addr) => ({ ...addr, ready: true }),
+      observeRouteAbsent: async (addr) => ({ ...addr, absent: true }),
+    };
+
+    let actorCloseCalled = false;
+    const failingActorHost: SelfhostV1ActorHostPort = {
+      ...createFakeActorHost(),
+      async close() {
+        actorCloseCalled = true;
+        throw new Error("actor host close failed");
+      },
+    };
+    const suspendingOwnerWrapper = async (
+      workerUid: string,
+    ): Promise<SelfhostV1WorkerRuntimeOwner> => {
+      const inner = await fakeOwners.ownerForWorkerUid(workerUid);
+      return {
+        ...inner,
+        async suspend() {
+          await inner.suspend();
+          throw new Error(`suspend failed for ${workerUid}`);
+        },
+      };
+    };
+
+    workersRef = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      workerEndpointSuffix: ENDPOINT_SUFFIX,
+      endpointPorts,
+      actorHost: failingActorHost,
+      ...createFakeActorForwardAndRetirement(),
+      moduleInspector: {
+        async inspect() {
+          return { outcome: "valid", exportedHandlers: ["fetch"] };
+        },
+        async inspectActorClass() {
+          return { outcome: "valid" };
+        },
+        async inspectWorkflowClass() {
+          return { outcome: "valid" };
+        },
+      },
+      ownerForWorkerUid: suspendingOwnerWrapper,
+    });
+    const comp = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+      workers: workersRef.backends,
+    });
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      clock,
+      publicOrigin: PUBLIC_ORIGIN,
+      cursorKey: CURSOR_KEY,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      auth: { authenticate: async () => OWNER, authorize: async () => true },
+      autoExecute: false,
+      ...comp,
+    });
+
+    const kvToDelete = await createResource(host, forms.EdgeKVNamespace, "unrelated-kv", {});
+    const deletedKvOp = await deleteResource(host, kvToDelete.resource);
+    expect(deletedKvOp.status).toBe("succeeded");
+
+    const worker = await createResource(host, forms.ModuleWorker, "misc-w", {});
+    const bundle = await createResource(host, forms.WorkerBundle, "misc-b", {
+      artifact: { url: manifestUrl, sha256: sha256Hex(manifestBytes) },
+    });
+    const version = await createResource(host, forms.WorkerVersion, "misc-v1", {
+      worker: { resourceUid: worker.resource.uid },
+      bundle: { resourceUid: bundle.resource.uid },
+      handlers: ["fetch"],
+    });
+    const deploy = await createResource(host, forms.WorkerDeployment, "misc-dep", {
+      worker: { resourceUid: worker.resource.uid },
+      versions: [{ workerVersion: { resourceUid: version.resource.uid }, weight: 10000 }],
+    });
+    expect(deploy.op.status).toBe("succeeded");
+
+    // Finding #9b: captureCurrentServing MUST reject an unrelated resource's delete op as sourceOperationId!
+    const badServing = await workersRef.endpointPublicationState.resolveCurrentServing({
+      workerUid: worker.resource.uid,
+      targetKey: TARGET_KEY,
+      sourceOperationId: deletedKvOp.id,
+      expectedIdentity: {
+        generation: `takoserver-v2-operation:${deletedKvOp.id}`,
+        workerResourceUid: worker.resource.uid,
+        hostnames: [],
+        versions: [
+          {
+            versionId: version.resource.uid,
+            workerVersionUid: version.resource.uid,
+            weight: 10000,
+          },
+        ],
+      },
+    });
+    expect(badServing.kind).toBe("unresolved");
+
+    // Create & delete a real Endpoint, then verify its delete op IS accepted by resolveCurrentServing.
+    const ep = await createResource(host, forms.WorkerEndpoint, "misc-ep", {
+      worker: { resourceUid: worker.resource.uid },
+    });
+    expect(ep.op.status).toBe("succeeded");
+    const epHostname = ep.resource.output.hostname as string;
+
+    // Finding #9a: routeReader rejects tampered output_json with extra keys!
+    const routeReader = createSelfhostV1WorkerEndpointRouteReader({ sql, targetKey: TARGET_KEY });
+    const cleanRoutes = await routeReader.rowsForHostname(epHostname, ENDPOINT_SUFFIX);
+    expect(cleanRoutes).toHaveLength(1);
+    expect(cleanRoutes?.[0]?.active).toBe(true);
+
+    const originalOutputRows = await sql.query(
+      "SELECT output_json FROM tf_v1_resources WHERE uid = ?",
+      [ep.resource.uid],
+    );
+    await sql.run("UPDATE tf_v1_resources SET output_json = ? WHERE uid = ?", [
+      JSON.stringify({ hostname: epHostname, url: `https://${epHostname}/`, extra: "evil" }),
+      ep.resource.uid,
+    ]);
+    expect(await routeReader.rowsForHostname(epHostname, ENDPOINT_SUFFIX)).toBeNull();
+    // Restore original output_json and verify tampered confirmed_spec_json also fails closed.
+    await sql.run("UPDATE tf_v1_resources SET output_json = ? WHERE uid = ?", [
+      String(originalOutputRows[0]?.output_json),
+      ep.resource.uid,
+    ]);
+    const originalSpecRows = await sql.query(
+      "SELECT confirmed_spec_json FROM tf_v1_resources WHERE uid = ?",
+      [ep.resource.uid],
+    );
+    await sql.run("UPDATE tf_v1_resources SET confirmed_spec_json = ? WHERE uid = ?", [
+      JSON.stringify({ worker: { resourceUid: "00000000-0000-4000-8000-000000000000" } }),
+      ep.resource.uid,
+    ]);
+    expect(await routeReader.rowsForHostname(epHostname, ENDPOINT_SUFFIX)).toBeNull();
+    await sql.run("UPDATE tf_v1_resources SET confirmed_spec_json = ? WHERE uid = ?", [
+      String(originalSpecRows[0]?.confirmed_spec_json),
+      ep.resource.uid,
+    ]);
+
+    const deletedEpOp = await deleteResource(host, ep.resource);
+    expect(deletedEpOp.status).toBe("succeeded");
+    const goodServingAfterEpDelete =
+      await workersRef.endpointPublicationState.resolveCurrentServing({
+        workerUid: worker.resource.uid,
+        targetKey: TARGET_KEY,
+        sourceOperationId: deletedEpOp.id,
+        expectedIdentity: {
+          generation: `takoserver-v2-operation:${deletedEpOp.id}`,
+          workerResourceUid: worker.resource.uid,
+          hostnames: [],
+          versions: [
+            {
+              versionId: version.resource.uid,
+              workerVersionUid: version.resource.uid,
+              weight: 10000,
+            },
+          ],
+        },
+      });
+    expect(goodServingAfterEpDelete.kind).toBe("ready");
+
+    // Finding #8: WorkerDeployment delete fallback returns { kind: "unknown" } if lease was revoked before completion!
+    const delAccepted = await host.core.deleteResource(OWNER, deploy.resource.uid, {
+      idempotencyKey: `idem-dep-fallback-${crypto.randomUUID()}`,
+      expectedGeneration: deploy.resource.generation,
+    });
+    const delLease = `lease-dep-fallback-${crypto.randomUUID()}`;
+    await sql.run(
+      "UPDATE tf_v1_operations SET lease_token = ?, lease_until_ms = ?, dispatch_possible = 1 WHERE id = ?",
+      [delLease, Date.now() + 60_000, delAccepted.operation.id],
+    );
+    const delOpKeyRows = await sql.query("SELECT backend_key FROM tf_v1_operations WHERE id = ?", [
+      delAccepted.operation.id,
+    ]);
+    const delBackendKey = String(delOpKeyRows[0]?.backend_key);
+    let fallbackOwnerExecuteCalled = false;
+    const depBackend = createSelfhostV1WorkerDeploymentBackend({
+      sql,
+      targetKey: TARGET_KEY,
+      ownerForWorkerUid: async () => {
+        const inner = await fakeOwners.ownerForWorkerUid(worker.resource.uid);
+        return {
+          ...inner,
+          async execute() {
+            fallbackOwnerExecuteCalled = true;
+            // Simulate lease rotation / fencing right before fallback marks deletion complete!
+            await sql.run("UPDATE tf_v1_operations SET lease_token = 'rotated-away' WHERE id = ?", [
+              delAccepted.operation.id,
+            ]);
+            return { kind: "not_dispatched", code: "deployment_missing" };
+          },
+          async observeRetirement() {
+            return {
+              kind: "confirmed_absent",
+              workerResourceUid: worker.resource.uid,
+              targetKey: TARGET_KEY,
+              incarnationOperationIds: [],
+            };
+          },
+        };
+      },
+    });
+    const fallbackResult = await depBackend.backend.execute({
+      operationId: delAccepted.operation.id,
+      resourceUid: deploy.resource.uid,
+      principal: OWNER.principal,
+      space: "alice",
+      name: "misc-dep",
+      form: forms.WorkerDeployment,
+      backendId: SELFHOST_V1_WORKER_DEPLOYMENT_BACKEND_ID,
+      targetKey: TARGET_KEY,
+      action: "delete",
+      generation: delAccepted.operation.generation,
+      spec: deploy.resource.spec,
+      previousObserved: {},
+      previousOutput: {},
+      backendKey: delBackendKey,
+      leaseToken: delLease,
+    });
+    expect(fallbackOwnerExecuteCalled).toBe(true);
+    expect(fallbackResult).toEqual({ kind: "unknown" });
+
+    // Finding #10: close() runs ALL cleanups AND propagates AggregateError when multiple fail!
+    await expect(workersRef.close()).rejects.toBeInstanceOf(AggregateError);
+    expect(actorCloseCalled).toBe(true);
+    expect(fakeOwners.stateFor(worker.resource.uid).suspended).toBe(true);
   } finally {
     rmSync(dataRoot, { recursive: true, force: true });
   }
