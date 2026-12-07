@@ -720,6 +720,7 @@ export interface OpenWorkerdWorkerRuntimeOwnerOptions {
       claim: QueueWorkerBindingClaim,
       binding: string,
     ): Promise<QueueWorkerBindingResolution | null>;
+    readonly queueIdForUid?: (queueUid: string) => string;
   };
   /** Parent-composed accepted-v2 Actor authority and physical host, one boot per incarnation. */
   readonly v2ActorForward?: {
@@ -2439,6 +2440,9 @@ async function openRuntimeOwner(
         resolveCurrentBinding: options.v2QueueProducerBinding.resolveCurrentBinding.bind(
           options.v2QueueProducerBinding,
         ),
+        ...(options.v2QueueProducerBinding.queueIdForUid
+          ? { queueIdForUid: options.v2QueueProducerBinding.queueIdForUid }
+          : {}),
       })
     : undefined;
   if (

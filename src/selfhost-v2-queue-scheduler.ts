@@ -14,6 +14,8 @@ export interface SelfhostV2QueueSchedulerOptions {
   /** Required with the real Queue composition: native owners restore before claims. */
   readonly workerComposition?: { restoreOwners(): Promise<readonly string[]> };
   readonly pollMillis?: number;
+  /** Ledger mode for QueueConsumer scanning. Defaults to "v2". */
+  readonly ledgerMode?: "v1" | "v2";
 }
 
 /**
@@ -36,6 +38,7 @@ export function createSelfhostV2QueueScheduler(options: SelfhostV2QueueScheduler
     custody: options.custody,
     delivery: options.composition,
     ...(options.workerComposition ? { workerComposition: options.workerComposition } : {}),
+    ...(options.ledgerMode ? { ledgerMode: options.ledgerMode } : {}),
   });
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;

@@ -13,6 +13,8 @@ type PublicationState = Pick<
 >;
 type QueueOwner = Pick<WorkerdWorkerRuntimeOwner, "observeQueueServingCapability">;
 
+const V1_WORKER_ENDPOINT_FORM_URL = "https://edge.forms.takoform.com/forms/WorkerEndpoint/1.0.0/";
+
 const unresolved = (): V2WorkerCurrentServingResolution => ({
   kind: "unresolved",
   code: "graph_unresolved",
@@ -29,6 +31,8 @@ export function createSelfhostV2QueueWorkerCapability(options: {
   readonly targetKey: string;
   readonly publicationState: PublicationState;
   readonly ownerForWorkerUid: (uid: string) => Promise<QueueOwner>;
+  /** Ledger mode for endpoint lookup. Defaults to "v2". */
+  readonly ledgerMode?: "v1" | "v2";
 }): V2QueueConsumerCapability {
   if (
     !options.sql ||
@@ -38,7 +42,7 @@ export function createSelfhostV2QueueWorkerCapability(options: {
     typeof options.ownerForWorkerUid !== "function"
   )
     throw new TypeError("Queue capability requires SQL, publication state and native owner");
-  const { sql, targetKey, publicationState, ownerForWorkerUid } = options;
+  const { sql, targetKey, publicationState, ownerForWorkerUid, ledgerMode = "v2" } = options;
 
   const observeQueueServingCapability: V2QueueConsumerCapability["observeQueueServingCapability"] =
     async (input) => {
@@ -85,19 +89,34 @@ export function createSelfhostV2QueueWorkerCapability(options: {
       // Endpoint output is only an expected native identity component. The
       // publication reader revalidates the entire accepted SQL source,
       // references, selected Versions and held bytes against it.
-      const endpoints = await sql.query(
-        `SELECT output_json FROM tf_v2_resources
-         WHERE form_url = ? AND principal = ? AND space = ? AND target_key = ?
-           AND deleted_at IS NULL
-           AND json_extract(spec_json, '$.worker.resourceUid') = ? LIMIT 2`,
-        [
-          WORKER_ENDPOINT_FORM_URL,
-          requested.principal,
-          requested.space,
-          requested.targetKey,
-          requested.workerUid,
-        ],
-      );
+      const endpoints =
+        ledgerMode === "v1"
+          ? await sql.query(
+              `SELECT output_json FROM tf_v1_resources
+               WHERE form_url = ? AND principal = ? AND json_extract(backend_id, '$[2]') = ?
+                 AND deleted_at IS NULL AND confirmed_generation IS NOT NULL
+                 AND phase <> 'deleting'
+                 AND json_extract(spec_json, '$.worker.resourceUid') = ? LIMIT 2`,
+              [
+                V1_WORKER_ENDPOINT_FORM_URL,
+                requested.principal,
+                requested.targetKey,
+                requested.workerUid,
+              ],
+            )
+          : await sql.query(
+              `SELECT output_json FROM tf_v2_resources
+               WHERE form_url = ? AND principal = ? AND space = ? AND target_key = ?
+                 AND deleted_at IS NULL
+                 AND json_extract(spec_json, '$.worker.resourceUid') = ? LIMIT 2`,
+              [
+                WORKER_ENDPOINT_FORM_URL,
+                requested.principal,
+                requested.space,
+                requested.targetKey,
+                requested.workerUid,
+              ],
+            );
       if (endpoints.length > 1) return unresolved();
       let hostnames: string[] = [];
       if (endpoints.length === 1) {

@@ -31,6 +31,10 @@ export interface SelfhostV2WorkerEndpointBootOptions {
   readonly privateKey: string;
   readonly publicationState: FrontendOptions["publicationState"];
   readonly ownerForWorkerUid: FrontendOptions["ownerForWorkerUid"];
+  /** Optional custom route reader (e.g., Takoform v1). Defaults to v2 SQL reader. */
+  readonly routeReader?: FrontendOptions["routeReader"];
+  /** Optional label prefix for assigned hostnames. Defaults to "v2-". */
+  readonly hostnamePrefix?: "v1-" | "v2-";
   /** Only the OS listener and its local TLS probe are replaceable in tests. */
   readonly factories?: SelfhostV2WorkerEndpointHttpsFactories;
 }
@@ -42,13 +46,17 @@ export interface SelfhostV2WorkerEndpointBoot {
 
 const RESOURCE_UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
-function assignedHostname(resourceUid: string, suffix: string): string {
+function assignedHostname(
+  resourceUid: string,
+  suffix: string,
+  prefix: "v1-" | "v2-" = "v2-",
+): string {
   if (!RESOURCE_UID.test(resourceUid)) {
     throw new TypeError("self-host Worker Endpoint requires a canonical Resource UID");
   }
   // Reuse the exercised native-fixture identity: the complete UUID, without
   // separators, occupies one DNS label. It is injective for canonical UUIDs.
-  const label = `v2-${resourceUid.replaceAll("-", "")}`;
+  const label = `${prefix}${resourceUid.replaceAll("-", "")}`;
   const hostname = `${label}.${suffix}`;
   if (label.length > 63 || hostname.length > 253) {
     throw new TypeError("self-host Worker Endpoint hostname exceeds DNS limits");
@@ -100,6 +108,8 @@ export async function createSelfhostV2WorkerEndpointBoot(
   const privateKey = options.privateKey;
   const publicationState = options.publicationState;
   const ownerForWorkerUid = options.ownerForWorkerUid;
+  const routeReader = options.routeReader;
+  const hostnamePrefix = options.hostnamePrefix ?? "v2-";
   const factories = options.factories ? Object.freeze({ ...options.factories }) : undefined;
 
   let frontend: ReturnType<typeof createSelfhostV2WorkerEndpointFrontend> | undefined;
@@ -134,6 +144,7 @@ export async function createSelfhostV2WorkerEndpointBoot(
       publicationState,
       ownerForWorkerUid,
       witness: listener.witness,
+      ...(routeReader ? { routeReader } : {}),
     });
   } catch (error) {
     closed = true;
@@ -158,7 +169,7 @@ export async function createSelfhostV2WorkerEndpointBoot(
       readonly name: string;
     }) {
       if (closed) throw new Error("self-host Worker Endpoint boot is closed");
-      return assignedHostname(resourceUid, configuration.workerEndpointSuffix);
+      return assignedHostname(resourceUid, configuration.workerEndpointSuffix, hostnamePrefix);
     },
     async observeTls(input: V2WorkerEndpointAddress, execution: V2Execution) {
       if (closed || !frontend) return unavailableTls(input);

@@ -264,6 +264,7 @@ export function createV2WorkerPublication(options: {
       claim: V2QueueProducerBindingGrant,
       binding: string,
     ): Promise<V2QueueProducerBindingResolution | null>;
+    readonly queueIdForUid?: (queueUid: string) => string;
   };
   /** Per-incarnation Host broker, opened before the native Version is published. */
   readonly v2ServiceBindingForward?: {
@@ -640,13 +641,16 @@ export function createV2WorkerPublication(options: {
           };
           for (const binding of queueProducerBindings) {
             const current = await binder.resolveCurrentBinding(claim, binding.name);
+            const expectedQueueId = binder.queueIdForUid
+              ? binder.queueIdForUid(binding.resourceUid)
+              : `${V2_QUEUE_ID_PREFIX}${binding.resourceUid}`;
             if (
               !current ||
               current.identity.targetKey !== claim.targetKey ||
               current.identity.principal !== claim.principal ||
               current.identity.space !== claim.space ||
               current.identity.resourceUid !== binding.resourceUid ||
-              current.target.queueId !== `${V2_QUEUE_ID_PREFIX}${binding.resourceUid}` ||
+              current.target.queueId !== expectedQueueId ||
               typeof current.vector !== "string" ||
               current.vector.length === 0
             ) {

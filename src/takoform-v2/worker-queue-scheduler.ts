@@ -2,7 +2,9 @@ import type { Sql } from "../ports.ts";
 import type { QueueCustody } from "../queue-custody.ts";
 import { isV2QueueId, V2_QUEUE_ID_PREFIX, v2QueueId } from "../queue-v2-identity.ts";
 import { AT_LEAST_ONCE_QUEUE_FORM_URL } from "./forms/at-least-once-queue.ts";
+import { v1QueueId } from "./forms/at-least-once-queue-backend.ts";
 import { parseQueueConsumerSpec, QUEUE_CONSUMER_FORM_URL } from "./forms/queue-consumer.ts";
+import { V1_QUEUE_CONSUMER_FORM_URL, V1_QUEUE_FORM_URL } from "./forms/queue-operation-claim.ts";
 import { validateQueueSchedulerComposition } from "./queue-scheduler-composition.ts";
 
 /** One SQL page; native handlers are tracked but never awaited by the scan. */
@@ -13,8 +15,21 @@ const NOTICE_PAGE = 1;
 const MAX_IN_FLIGHT = 64;
 const CHECKPOINT_SCHEMA = "takoserver.v2-queue-scheduler-checkpoint@v1" as const;
 const CONSUMER_UID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const V1_QUEUE_ID_PREFIX = "tfv1q:";
 const DB_NOW_MS =
   "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
+
+function isV1QueueId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith(V1_QUEUE_ID_PREFIX) &&
+    CONSUMER_UID.test(value.slice(V1_QUEUE_ID_PREFIX.length))
+  );
+}
+
+function v1SpaceForPrincipal(principal: string): string {
+  return principal.replace(/^org:/u, "");
+}
 
 type DeliveryKind = "idle" | "unknown" | "handler_resolved" | "handler_rejected";
 type DeliveryScope = {
@@ -58,6 +73,8 @@ export interface V2QueueSchedulerOptions {
   readonly retainDelivery?: (delivery: Promise<DeliveryKind>) => void | false;
   /** Omit only for a new scanner. Stored checkpoints are validated strictly. */
   readonly checkpoint?: V2QueueSchedulerCheckpoint;
+  /** Ledger mode for QueueConsumer scanning. Defaults to "v2". */
+  readonly ledgerMode?: "v1" | "v2";
 }
 
 function ownDataRecord(value: unknown, expectedKeys: readonly string[]): Record<string, unknown> {
@@ -83,7 +100,10 @@ function ownDataRecord(value: unknown, expectedKeys: readonly string[]): Record<
   return output;
 }
 
-function checkpointTuple(value: unknown): readonly [string, string, number, string] | null {
+function checkpointTuple(
+  value: unknown,
+  ledgerMode: "v1" | "v2",
+): readonly [string, string, number, string] | null {
   if (value === null) return null;
   if (!Array.isArray(value) || value.length !== 4 || Reflect.ownKeys(value).length !== 5)
     throw new TypeError("v2 Queue scheduler checkpoint is invalid");
@@ -95,13 +115,14 @@ function checkpointTuple(value: unknown): readonly [string, string, number, stri
     tuple.push(descriptor.value);
   }
   const [sourceQueueId, sourceConsumerId, generation, targetQueueId] = tuple;
+  const validQueueId = ledgerMode === "v1" ? isV1QueueId : isV2QueueId;
   if (
-    !isV2QueueId(sourceQueueId) ||
+    !validQueueId(sourceQueueId) ||
     typeof sourceConsumerId !== "string" ||
     !CONSUMER_UID.test(sourceConsumerId) ||
     !Number.isSafeInteger(generation) ||
     (generation as number) < 1 ||
-    !isV2QueueId(targetQueueId)
+    !validQueueId(targetQueueId)
   )
     throw new TypeError("v2 Queue scheduler checkpoint is invalid");
   return Object.freeze([
@@ -112,7 +133,7 @@ function checkpointTuple(value: unknown): readonly [string, string, number, stri
   ] as const);
 }
 
-function parseCheckpoint(value: unknown): V2QueueSchedulerCheckpoint {
+function parseCheckpoint(value: unknown, ledgerMode: "v1" | "v2"): V2QueueSchedulerCheckpoint {
   const record = ownDataRecord(value, ["schema", "consumerCursor", "noticeCursor"]);
   if (
     record.schema !== CHECKPOINT_SCHEMA ||
@@ -123,12 +144,13 @@ function parseCheckpoint(value: unknown): V2QueueSchedulerCheckpoint {
   return Object.freeze({
     schema: CHECKPOINT_SCHEMA,
     consumerCursor: record.consumerCursor,
-    noticeCursor: checkpointTuple(record.noticeCursor),
+    noticeCursor: checkpointTuple(record.noticeCursor, ledgerMode),
   });
 }
 
 function initialCheckpoint(
   options: V2QueueSchedulerOptions,
+  ledgerMode: "v1" | "v2",
 ): V2QueueSchedulerCheckpoint | undefined {
   const descriptor = Object.getOwnPropertyDescriptor(options, "checkpoint");
   if (!descriptor) {
@@ -137,7 +159,7 @@ function initialCheckpoint(
   }
   if (!("value" in descriptor) || !descriptor.enumerable)
     throw new TypeError("v2 Queue scheduler checkpoint is invalid");
-  return descriptor.value === undefined ? undefined : parseCheckpoint(descriptor.value);
+  return descriptor.value === undefined ? undefined : parseCheckpoint(descriptor.value, ledgerMode);
 }
 
 /**
@@ -150,8 +172,13 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
     () => options.delivery?.deliverOnce,
     () => options.delivery.reconcileWorkerAuthorizedAbsence,
   );
+  const ledgerMode = options.ledgerMode ?? "v2";
+  if (ledgerMode !== "v1" && ledgerMode !== "v2") {
+    throw new TypeError("Queue scheduler ledgerMode must be v1 or v2");
+  }
+  const v1 = ledgerMode === "v1";
 
-  const restoredCheckpoint = initialCheckpoint(options);
+  const restoredCheckpoint = initialCheckpoint(options, ledgerMode);
   let cursor = restoredCheckpoint?.consumerCursor ?? "";
   let noticeCursor = restoredCheckpoint?.noticeCursor ?? undefined;
   let inFlight: Promise<number> | undefined;
@@ -165,7 +192,7 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
 
   const recoverOnePage = async (): Promise<void> => {
     const reconcile = options.delivery.reconcileWorkerAuthorizedAbsence;
-    if (!reconcile) return;
+    if (!reconcile || v1) return;
     // This query includes UPDATE/DELETE Consumers and tombstones; the normal
     // active-Consumer delivery scan below intentionally does not.
     const rows = await options.sql.query(
@@ -258,37 +285,65 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
     }
     await wakeTransfers();
     if (closed) return 0;
-    const rows = await options.sql.query(
-      `SELECT resource.uid, resource.principal, resource.space, resource.target_key
-       FROM tf_v2_resources resource
-       JOIN tf_v2_operations op ON op.id = resource.last_operation
-       JOIN queue_consumer_custody custody
-         ON custody.consumer_id = resource.uid
-        AND custody.queue_id = '${V2_QUEUE_ID_PREFIX}' ||
-          json_extract(resource.spec_json, '$.queue.resourceUid')
-       WHERE resource.uid > ? AND resource.form_url = ?
-         AND resource.deleted_at IS NULL AND resource.phase = 'idle'
-         AND resource.busy_operation IS NULL
-         AND resource.generation = resource.observed_generation
-         AND json_extract(resource.observed_json, '$.consumerAttached') = 1
-         AND op.resource_uid = resource.uid AND op.principal = resource.principal
-         AND op.target_key = resource.target_key
-         AND op.backend_id = resource.backend_id
-         AND op.status = 'succeeded' AND op.effect = 'complete'
-         AND op.action IN ('create','update') AND op.generation = resource.generation
-         AND op.accepted_spec_json = resource.spec_json
-         AND custody.state = 'active'
-       ORDER BY resource.uid LIMIT ?`,
-      [cursor, QUEUE_CONSUMER_FORM_URL, PAGE],
-    );
+    const rows = v1
+      ? await options.sql.query(
+          `SELECT resource.uid, resource.principal,
+                  json_extract(resource.backend_id, '$[2]') AS target_key
+           FROM tf_v1_resources resource
+           JOIN tf_v1_operations op ON op.id = resource.last_operation
+           JOIN queue_consumer_custody custody
+             ON custody.consumer_id = resource.uid
+            AND custody.queue_id = '${V1_QUEUE_ID_PREFIX}' ||
+              json_extract(resource.spec_json, '$.queue.resourceUid')
+           WHERE resource.uid > ? AND resource.form_url = ?
+             AND resource.deleted_at IS NULL AND resource.phase = 'idle'
+             AND resource.busy_operation IS NULL
+             AND resource.confirmed_generation = resource.generation
+             AND json_extract(resource.observed_json, '$.consumerAttached') = 1
+             AND op.resource_uid = resource.uid AND op.principal = resource.principal
+             AND op.status = 'succeeded'
+             AND op.action IN ('create','update') AND op.generation = resource.generation
+             AND op.accepted_spec_json = resource.spec_json
+             AND custody.state = 'active'
+           ORDER BY resource.uid LIMIT ?`,
+          [cursor, V1_QUEUE_CONSUMER_FORM_URL, PAGE],
+        )
+      : await options.sql.query(
+          `SELECT resource.uid, resource.principal, resource.space, resource.target_key
+           FROM tf_v2_resources resource
+           JOIN tf_v2_operations op ON op.id = resource.last_operation
+           JOIN queue_consumer_custody custody
+             ON custody.consumer_id = resource.uid
+            AND custody.queue_id = '${V2_QUEUE_ID_PREFIX}' ||
+              json_extract(resource.spec_json, '$.queue.resourceUid')
+           WHERE resource.uid > ? AND resource.form_url = ?
+             AND resource.deleted_at IS NULL AND resource.phase = 'idle'
+             AND resource.busy_operation IS NULL
+             AND resource.generation = resource.observed_generation
+             AND json_extract(resource.observed_json, '$.consumerAttached') = 1
+             AND op.resource_uid = resource.uid AND op.principal = resource.principal
+             AND op.target_key = resource.target_key
+             AND op.backend_id = resource.backend_id
+             AND op.status = 'succeeded' AND op.effect = 'complete'
+             AND op.action IN ('create','update') AND op.generation = resource.generation
+             AND op.accepted_spec_json = resource.spec_json
+             AND custody.state = 'active'
+           ORDER BY resource.uid LIMIT ?`,
+          [cursor, QUEUE_CONSUMER_FORM_URL, PAGE],
+        );
     if (closed) return 0;
     let scheduled = 0;
     for (const row of rows) {
       if (closed) break;
+      const space = v1
+        ? typeof row.principal === "string"
+          ? v1SpaceForPrincipal(row.principal)
+          : undefined
+        : row.space;
       if (
         typeof row.uid !== "string" ||
         typeof row.principal !== "string" ||
-        typeof row.space !== "string" ||
+        typeof space !== "string" ||
         typeof row.target_key !== "string"
       )
         continue;
@@ -298,7 +353,7 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
         schedule({
           consumerUid: row.uid,
           principal: row.principal,
-          space: row.space,
+          space,
           targetKey: row.target_key,
         })
       )
@@ -347,74 +402,116 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
         noticeToken,
       ]);
       if (noticeWakes.has(noticeKey)) continue;
-      // Source may be retiring or soft-deleted. Its persisted v2 identity and
+      // Source may be retiring or soft-deleted. Its persisted identity and
       // accepted generation's exact Queue and dead-letter references still
       // distinguish this from legacy custody or another target Queue.
-      const sourceRows = await options.sql.query(
-        `SELECT source.principal,source.space,source.target_key
-         FROM tf_v2_resources source
-         JOIN tf_v2_operations source_op ON source_op.resource_uid = source.uid
-         WHERE source.uid = ? AND source.form_url = ?
-           AND source_op.generation = ? AND source_op.action IN ('create','update')
-           AND source_op.status = 'succeeded' AND source_op.effect = 'complete'
-           AND source_op.principal = source.principal
-           AND source_op.target_key = source.target_key
-           AND ? = '${V2_QUEUE_ID_PREFIX}' ||
-             json_extract(source_op.accepted_spec_json, '$.queue.resourceUid')
-           AND ? = '${V2_QUEUE_ID_PREFIX}' ||
-             json_extract(source_op.accepted_spec_json, '$.deadLetterQueue.resourceUid')
-         LIMIT 2`,
-        [
-          sourceConsumerId,
-          QUEUE_CONSUMER_FORM_URL,
-          sourceGeneration as number,
-          sourceQueueId,
-          targetQueueId,
-        ],
-      );
+      const sourceRows = v1
+        ? await options.sql.query(
+            `SELECT source.principal,
+                    json_extract(source.backend_id, '$[2]') AS target_key
+             FROM tf_v1_resources source
+             JOIN tf_v1_operations source_op ON source_op.resource_uid = source.uid
+             WHERE source.uid = ? AND source.form_url = ?
+               AND source_op.generation = ? AND source_op.action IN ('create','update')
+               AND source_op.status = 'succeeded'
+               AND source_op.principal = source.principal
+               AND ? = '${V1_QUEUE_ID_PREFIX}' ||
+                 json_extract(source_op.accepted_spec_json, '$.queue.resourceUid')
+               AND ? = '${V1_QUEUE_ID_PREFIX}' ||
+                 json_extract(source_op.accepted_spec_json, '$.deadLetterQueue.resourceUid')
+             LIMIT 2`,
+            [
+              sourceConsumerId,
+              V1_QUEUE_CONSUMER_FORM_URL,
+              sourceGeneration as number,
+              sourceQueueId,
+              targetQueueId,
+            ],
+          )
+        : await options.sql.query(
+            `SELECT source.principal,source.space,source.target_key
+             FROM tf_v2_resources source
+             JOIN tf_v2_operations source_op ON source_op.resource_uid = source.uid
+             WHERE source.uid = ? AND source.form_url = ?
+               AND source_op.generation = ? AND source_op.action IN ('create','update')
+               AND source_op.status = 'succeeded' AND source_op.effect = 'complete'
+               AND source_op.principal = source.principal
+               AND source_op.target_key = source.target_key
+               AND ? = '${V2_QUEUE_ID_PREFIX}' ||
+                 json_extract(source_op.accepted_spec_json, '$.queue.resourceUid')
+               AND ? = '${V2_QUEUE_ID_PREFIX}' ||
+                 json_extract(source_op.accepted_spec_json, '$.deadLetterQueue.resourceUid')
+             LIMIT 2`,
+            [
+              sourceConsumerId,
+              QUEUE_CONSUMER_FORM_URL,
+              sourceGeneration as number,
+              sourceQueueId,
+              targetQueueId,
+            ],
+          );
       const source = sourceRows.length === 1 ? sourceRows[0] : null;
+      const sourceSpaceValue = v1
+        ? typeof source?.principal === "string"
+          ? v1SpaceForPrincipal(source.principal)
+          : undefined
+        : source?.space;
       if (
         !source ||
         typeof source.principal !== "string" ||
-        typeof source.space !== "string" ||
+        typeof sourceSpaceValue !== "string" ||
         typeof source.target_key !== "string"
       )
         continue;
       const sourcePrincipal = source.principal;
-      const sourceSpace = source.space;
+      const sourceSpace = sourceSpaceValue;
       const sourceTargetKey = source.target_key;
       // A previous ordinary poll can have already settled the copied message
-      // before this notice is seen. Its immutable 0082 receipt and exact 0083
-      // authorized execution prove that this *same* copied ID was delivered.
-      // A retry leaves the target's independent delivery duty in place; only
-      // an ACK additionally proves removal. No payload digest survives ACK,
-      // so never adopt another message's or a pre-send execution's receipt.
-      const terminalCopy = await options.sql.query(
-        `SELECT 1 FROM queue_v2_batch_settlements receipt
-         JOIN queue_v2_batch_executions execution
-           ON execution.batch_id = receipt.batch_id
-          AND execution.queue_id = receipt.queue_id
-          AND execution.consumer_uid = receipt.consumer_id
-          AND execution.consumer_generation = receipt.generation
-          AND execution.lease_token = receipt.lease_token
-          AND execution.reservation_token = receipt.execution_reservation_token
-         WHERE receipt.queue_id = ? AND receipt.message_id = ?
-           AND receipt.state = 'settled' AND receipt.outcome IN ('ack','retry')
-           AND receipt.settlement_token IS NOT NULL AND receipt.settled_at_ms > 0
-           AND execution.state IN ('send_authorized','retired')
-           AND execution.principal = ? AND execution.space = ?
-           AND execution.target_key = ?
-           AND NOT EXISTS (SELECT 1 FROM selfhost_queue_messages fresh
-             WHERE fresh.queue_id = receipt.queue_id
-               AND fresh.message_id = receipt.message_id
-               AND fresh.deliveries = 0)
-           AND (receipt.outcome = 'retry' OR NOT EXISTS (
-             SELECT 1 FROM selfhost_queue_messages message
-             WHERE message.queue_id = receipt.queue_id
-               AND message.message_id = receipt.message_id))
-         LIMIT 1`,
-        [targetQueueId, noticeToken, sourcePrincipal, sourceSpace, sourceTargetKey],
-      );
+      // before this notice is seen. Its immutable 0082 receipt proves that this
+      // *same* copied ID was delivered.
+      const terminalCopy = v1
+        ? await options.sql.query(
+            `SELECT 1 FROM queue_v2_batch_settlements receipt
+             WHERE receipt.queue_id = ? AND receipt.message_id = ?
+               AND receipt.state = 'settled' AND receipt.outcome IN ('ack','retry')
+               AND receipt.settlement_token IS NOT NULL AND receipt.settled_at_ms > 0
+               AND NOT EXISTS (SELECT 1 FROM selfhost_queue_messages fresh
+                 WHERE fresh.queue_id = receipt.queue_id
+                   AND fresh.message_id = receipt.message_id
+                   AND fresh.deliveries = 0)
+               AND (receipt.outcome = 'retry' OR NOT EXISTS (
+                 SELECT 1 FROM selfhost_queue_messages message
+                 WHERE message.queue_id = receipt.queue_id
+                   AND message.message_id = receipt.message_id))
+             LIMIT 1`,
+            [targetQueueId, noticeToken],
+          )
+        : await options.sql.query(
+            `SELECT 1 FROM queue_v2_batch_settlements receipt
+             JOIN queue_v2_batch_executions execution
+               ON execution.batch_id = receipt.batch_id
+              AND execution.queue_id = receipt.queue_id
+              AND execution.consumer_uid = receipt.consumer_id
+              AND execution.consumer_generation = receipt.generation
+              AND execution.lease_token = receipt.lease_token
+              AND execution.reservation_token = receipt.execution_reservation_token
+             WHERE receipt.queue_id = ? AND receipt.message_id = ?
+               AND receipt.state = 'settled' AND receipt.outcome IN ('ack','retry')
+               AND receipt.settlement_token IS NOT NULL AND receipt.settled_at_ms > 0
+               AND execution.state IN ('send_authorized','retired')
+               AND execution.principal = ? AND execution.space = ?
+               AND execution.target_key = ?
+               AND NOT EXISTS (SELECT 1 FROM selfhost_queue_messages fresh
+                 WHERE fresh.queue_id = receipt.queue_id
+                   AND fresh.message_id = receipt.message_id
+                   AND fresh.deliveries = 0)
+               AND (receipt.outcome = 'retry' OR NOT EXISTS (
+                 SELECT 1 FROM selfhost_queue_messages message
+                 WHERE message.queue_id = receipt.queue_id
+                   AND message.message_id = receipt.message_id))
+             LIMIT 1`,
+            [targetQueueId, noticeToken, sourcePrincipal, sourceSpace, sourceTargetKey],
+          );
       if (terminalCopy.length === 1) {
         if (!closed)
           await options.custody
@@ -429,54 +526,100 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
         continue;
       }
       const readTarget = () =>
-        options.sql.query(
-          `SELECT consumer.uid,consumer.spec_json,custody.generation
-         FROM tf_v2_resources queue
-         JOIN tf_v2_operations queue_op ON queue_op.id = queue.last_operation
-         JOIN tf_v2_resources consumer
-           ON json_extract(consumer.spec_json, '$.queue.resourceUid') = queue.uid
-         JOIN tf_v2_operations consumer_op ON consumer_op.id = consumer.last_operation
-         JOIN queue_consumer_custody custody
-           ON custody.queue_id = ? AND custody.consumer_id = consumer.uid
-         WHERE ? = '${V2_QUEUE_ID_PREFIX}' || queue.uid
-           AND queue.form_url = ? AND queue.principal = ? AND queue.space = ?
-           AND queue.target_key = ? AND queue.deleted_at IS NULL
-           AND queue.phase = 'idle' AND queue.busy_operation IS NULL
-           AND queue.generation = queue.observed_generation
-           AND json_extract(queue.observed_json, '$.queueExists') = 1
-           AND queue_op.resource_uid = queue.uid
-           AND queue_op.principal = queue.principal
-           AND queue_op.target_key = queue.target_key
-           AND queue_op.backend_id = queue.backend_id
-           AND queue_op.status = 'succeeded' AND queue_op.effect = 'complete'
-           AND queue_op.action IN ('create','update')
-           AND queue_op.generation = queue.generation
-           AND queue_op.accepted_spec_json = queue.spec_json
-           AND consumer.form_url = ? AND consumer.principal = queue.principal
-           AND consumer.space = queue.space AND consumer.target_key = queue.target_key
-           AND consumer.deleted_at IS NULL AND consumer.phase = 'idle'
-           AND consumer.busy_operation IS NULL
-           AND consumer.generation = consumer.observed_generation
-           AND json_extract(consumer.observed_json, '$.consumerAttached') = 1
-           AND consumer_op.resource_uid = consumer.uid
-           AND consumer_op.principal = consumer.principal
-           AND consumer_op.target_key = consumer.target_key
-           AND consumer_op.backend_id = consumer.backend_id
-           AND consumer_op.status = 'succeeded' AND consumer_op.effect = 'complete'
-           AND consumer_op.action IN ('create','update')
-           AND consumer_op.generation = consumer.generation
-           AND consumer_op.accepted_spec_json = consumer.spec_json
-           AND custody.state = 'active' LIMIT 2`,
-          [
-            targetQueueId,
-            targetQueueId,
-            AT_LEAST_ONCE_QUEUE_FORM_URL,
-            sourcePrincipal,
-            sourceSpace,
-            sourceTargetKey,
-            QUEUE_CONSUMER_FORM_URL,
-          ],
-        );
+        v1
+          ? options.sql.query(
+              `SELECT consumer.uid,consumer.spec_json,custody.generation
+             FROM tf_v1_resources queue
+             JOIN tf_v1_operations queue_op ON queue_op.id = queue.last_operation
+             JOIN tf_v1_resources consumer
+               ON json_extract(consumer.spec_json, '$.queue.resourceUid') = queue.uid
+             JOIN tf_v1_operations consumer_op ON consumer_op.id = consumer.last_operation
+             JOIN queue_consumer_custody custody
+               ON custody.queue_id = ? AND custody.consumer_id = consumer.uid
+             WHERE ? = '${V1_QUEUE_ID_PREFIX}' || queue.uid
+               AND queue.form_url = ? AND queue.principal = ?
+               AND json_extract(queue.backend_id, '$[2]') = ?
+               AND queue.deleted_at IS NULL
+               AND queue.phase = 'idle' AND queue.busy_operation IS NULL
+               AND queue.generation = queue.confirmed_generation
+               AND json_extract(queue.observed_json, '$.queueExists') = 1
+               AND queue_op.resource_uid = queue.uid
+               AND queue_op.principal = queue.principal
+               AND queue_op.status = 'succeeded'
+               AND queue_op.action IN ('create','update')
+               AND queue_op.generation = queue.generation
+               AND queue_op.accepted_spec_json = queue.spec_json
+               AND consumer.form_url = ? AND consumer.principal = queue.principal
+               AND json_extract(consumer.backend_id, '$[2]') = ?
+               AND consumer.deleted_at IS NULL AND consumer.phase = 'idle'
+               AND consumer.busy_operation IS NULL
+               AND consumer.generation = consumer.confirmed_generation
+               AND json_extract(consumer.observed_json, '$.consumerAttached') = 1
+               AND consumer_op.resource_uid = consumer.uid
+               AND consumer_op.principal = consumer.principal
+               AND consumer_op.status = 'succeeded'
+               AND consumer_op.action IN ('create','update')
+               AND consumer_op.generation = consumer.generation
+               AND consumer_op.accepted_spec_json = consumer.spec_json
+               AND custody.state = 'active' LIMIT 2`,
+              [
+                targetQueueId,
+                targetQueueId,
+                V1_QUEUE_FORM_URL,
+                sourcePrincipal,
+                sourceTargetKey,
+                V1_QUEUE_CONSUMER_FORM_URL,
+                sourceTargetKey,
+              ],
+            )
+          : options.sql.query(
+              `SELECT consumer.uid,consumer.spec_json,custody.generation
+             FROM tf_v2_resources queue
+             JOIN tf_v2_operations queue_op ON queue_op.id = queue.last_operation
+             JOIN tf_v2_resources consumer
+               ON json_extract(consumer.spec_json, '$.queue.resourceUid') = queue.uid
+             JOIN tf_v2_operations consumer_op ON consumer_op.id = consumer.last_operation
+             JOIN queue_consumer_custody custody
+               ON custody.queue_id = ? AND custody.consumer_id = consumer.uid
+             WHERE ? = '${V2_QUEUE_ID_PREFIX}' || queue.uid
+               AND queue.form_url = ? AND queue.principal = ? AND queue.space = ?
+               AND queue.target_key = ? AND queue.deleted_at IS NULL
+               AND queue.phase = 'idle' AND queue.busy_operation IS NULL
+               AND queue.generation = queue.observed_generation
+               AND json_extract(queue.observed_json, '$.queueExists') = 1
+               AND queue_op.resource_uid = queue.uid
+               AND queue_op.principal = queue.principal
+               AND queue_op.target_key = queue.target_key
+               AND queue_op.backend_id = queue.backend_id
+               AND queue_op.status = 'succeeded' AND queue_op.effect = 'complete'
+               AND queue_op.action IN ('create','update')
+               AND queue_op.generation = queue.generation
+               AND queue_op.accepted_spec_json = queue.spec_json
+               AND consumer.form_url = ? AND consumer.principal = queue.principal
+               AND consumer.space = queue.space AND consumer.target_key = queue.target_key
+               AND consumer.deleted_at IS NULL AND consumer.phase = 'idle'
+               AND consumer.busy_operation IS NULL
+               AND consumer.generation = consumer.observed_generation
+               AND json_extract(consumer.observed_json, '$.consumerAttached') = 1
+               AND consumer_op.resource_uid = consumer.uid
+               AND consumer_op.principal = consumer.principal
+               AND consumer_op.target_key = consumer.target_key
+               AND consumer_op.backend_id = consumer.backend_id
+               AND consumer_op.status = 'succeeded' AND consumer_op.effect = 'complete'
+               AND consumer_op.action IN ('create','update')
+               AND consumer_op.generation = consumer.generation
+               AND consumer_op.accepted_spec_json = consumer.spec_json
+               AND custody.state = 'active' LIMIT 2`,
+              [
+                targetQueueId,
+                targetQueueId,
+                AT_LEAST_ONCE_QUEUE_FORM_URL,
+                sourcePrincipal,
+                sourceSpace,
+                sourceTargetKey,
+                QUEUE_CONSUMER_FORM_URL,
+              ],
+            );
       const targets = await readTarget();
       const target = targets.length === 1 ? targets[0] : null;
       if (
@@ -492,7 +635,10 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
       let spec: ReturnType<typeof parseQueueConsumerSpec>;
       try {
         spec = parseQueueConsumerSpec(JSON.parse(targetSpecJson));
-        if (v2QueueId(spec.queue.resourceUid) !== targetQueueId) continue;
+        const expectedTargetQueueId = v1
+          ? v1QueueId(spec.queue.resourceUid)
+          : v2QueueId(spec.queue.resourceUid);
+        if (expectedTargetQueueId !== targetQueueId) continue;
       } catch {
         continue;
       }
@@ -517,11 +663,19 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
         })
         .catch(() => ({ state: "inactive" as const }));
       if (readiness.state === "inactive") continue;
-      const capacity = await options.sql.query(
-        `SELECT count(*) AS occupied FROM queue_v2_batch_executions
-         WHERE consumer_uid = ? AND state IN ('reserved','registered','send_authorized')`,
-        [targetUid],
-      );
+      const readOccupied = () =>
+        v1
+          ? options.sql.query(
+              `SELECT count(DISTINCT lease_token) AS occupied FROM selfhost_queue_messages
+               WHERE lease_consumer_id = ? AND lease_token IS NOT NULL`,
+              [targetUid],
+            )
+          : options.sql.query(
+              `SELECT count(*) AS occupied FROM queue_v2_batch_executions
+               WHERE consumer_uid = ? AND state IN ('reserved','registered','send_authorized')`,
+              [targetUid],
+            );
+      const capacity = await readOccupied();
       if (
         capacity.length !== 1 ||
         typeof capacity[0]?.occupied !== "number" ||
@@ -553,11 +707,7 @@ export function createV2QueueScheduler(options: V2QueueSchedulerOptions) {
             current.spec_json !== targetSpecJson
           )
             return;
-          const currentCapacity = await options.sql.query(
-            `SELECT count(*) AS occupied FROM queue_v2_batch_executions
-         WHERE consumer_uid = ? AND state IN ('reserved','registered','send_authorized')`,
-            [targetUid],
-          );
+          const currentCapacity = await readOccupied();
           if (
             currentCapacity.length !== 1 ||
             typeof currentCapacity[0]?.occupied !== "number" ||

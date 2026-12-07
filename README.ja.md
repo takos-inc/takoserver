@@ -137,7 +137,7 @@ docker compose up -d --no-build
 
 ### 3. Linux x86-64 で Worker を公開する
 
-自分の Linux x86-64 サーバー上で固定バージョンの `workerd` を使い、Worker を独自ドメインの HTTPS で公開する場合は、[導入・初回利用手順（英語）](docs/self-host-operations.md#first-install-and-first-use) の手順 1〜9 に沿ってネイティブ構成でセットアップします（現在のセルフホスト向け `workerd` 実行構成は Host API v2 を使用します）。
+自分の Linux x86-64 サーバー上で固定バージョンの `workerd` を使い、Worker を独自ドメインの HTTPS で公開する場合は、[導入・初回利用手順（英語）](docs/self-host-operations.md#first-install-and-first-use) の手順 1〜9 に沿ってネイティブ構成でセットアップします（Takoform v1 のネイティブ Worker 構成および既存の Host API v2 構成の両方に対応しています）。
 
 必要な環境は次のとおりです。
 
@@ -158,9 +158,10 @@ Takoform の Form は、リソースの意味と仕様をバージョン付き U
 | **Bun / Docker 最小構成**（成果物取得オフ） | `EdgeKVNamespace`、`ObjectBucket`、`SQLiteDatabase`、`AtLeastOnceQueue`（4 種類） | ローカルの SQLite とファイルシステム（`<dataRoot>/takoform-v1/`）に永続保存します。 |
 | **Bun / Docker 標準構成**（`TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true` または `TAKOSERVER_V1_HELD_ARTIFACTS` を設定） | 上記に加えて `WorkerBundle`、`StaticAssetBundle`、`SQLiteMigrationSet`、`SQLiteMigrationApplication`（計 8 種類） | SHA-256 を検証した成果物保管と、ローカル `SQLiteDatabase` への SQL マイグレーション適用が動作します。 |
 | **Bun + Docker コンテナ構成**（`TAKOSERVER_SELFHOST_CONTAINER_DOCKER_SOCKET` と `TAKOSERVER_SELFHOST_CONTAINER_NETWORK` を設定） | 上記に加えて `Container`（最大 9 種類） | ダイジェスト固定のコンテナイメージを内部ネットワークで起動します（外部インターネット接続と機密環境変数は未対応として拒否されます）。 |
+| **Linux x86-64 ネイティブ `workerd` 構成**（`TAKOSERVER_WORKERD_BINARY` と成果物保管・プライベートプレーンを設定。任意で TCP 443 TLS、Actor、Workflow ガードを追加） | 上記に加えて `ModuleWorker`、`WorkerVersion`、`WorkerDeployment`、`WorkerCronTrigger`、さらに設定に応じて `WorkerEndpoint`・`QueueConsumer`・`ActorNamespace`・`DurableWorkflow`（最大 16〜17 種類） | 実際に構成された実行基盤に対応する Worker 系 Edge Forms `1.0.0` のみを厳密に公開します。 |
 | **Takoserver クラウド（`takoserver.com`）** | Worker 実行・HTTPS 公開・定期実行・Actor・Workflow を含む Edge Forms `1.0.0` 一式 | Cloudflare Workers for Platforms 上で運用されるマネージド環境で提供されます。 |
 
-セルフホストの Bun / Docker 向け Takoform v1 では、現時点でデータ・キュー・成果物・SQLite マイグレーション・オプションの Docker コンテナが有効です。セルフホストの Linux x86-64 マシン上で `workerd` による Worker 実行を行う場合は、既存の Host API v2 Worker 構成（16 種類の Form に対応、[詳細（英語）](docs/takoform-v2.md)）を利用できます。
+セルフホストの Bun / Docker 向け Takoform v1 では、`workerd` を設定しない軽量構成ではローカルの 4 / 8 / 9 種類の Form のみを公開し、Linux x86-64 上で `TAKOSERVER_WORKERD_BINARY` や必要な実行基盤（TLS・キュー・Actor・Workflow ガード等）を設定すると対応する Worker 系 Edge Forms `1.0.0` がネイティブに有効化されます。既存の Host API v2 Worker 構成（[詳細（英語）](docs/takoform-v2.md)）も引き続き利用できます。
 
 ### Takoform・Takosumi との関係
 

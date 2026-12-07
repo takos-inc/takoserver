@@ -50,6 +50,34 @@ export interface SelfhostV2WorkerEndpointFrontendWitness {
   observeRouteAbsent(input: V2WorkerEndpointAddress): Promise<V2EndpointRouteAbsenceObservation>;
 }
 
+/** Normalized route row returned by a SQL route reader (v2 default or v1 adapter). */
+export interface SelfhostWorkerEndpointRouteRecord {
+  readonly uid: string;
+  readonly principal: string;
+  readonly space: string;
+  readonly targetKey: string;
+  readonly generation: number;
+  readonly workerUid: string;
+  readonly spec: ReturnType<typeof parseWorkerEndpointSpec>;
+  readonly address: { readonly hostname: string; readonly url: string };
+  readonly operationId: string;
+  readonly active: boolean;
+}
+
+/** Optional pluggable route reader; defaults to the v2 SQL reader when omitted. */
+export interface SelfhostWorkerEndpointRouteReader {
+  readonly formUrl?: string;
+  readonly backendId?: string;
+  rowsForHostname(
+    hostname: string,
+    suffix: string,
+  ): Promise<readonly SelfhostWorkerEndpointRouteRecord[] | null>;
+  hasOtherLiveHostnameClaim(
+    hostname: string,
+    execution: Pick<V2Execution, "resourceUid" | "operationId">,
+  ): Promise<boolean | null>;
+}
+
 type PublicationState = {
   resolve(input: { execution: V2Execution }): Promise<V2WorkerPublicationResolution>;
   resolveCurrentServing(input: {
@@ -103,6 +131,7 @@ interface EndpointRouteRow {
 interface ParsedRoute {
   readonly row: EndpointRouteRow;
   readonly workerUid: string;
+  readonly spec: ReturnType<typeof parseWorkerEndpointSpec>;
   readonly address: { readonly hostname: string; readonly url: string };
   readonly operationId: string;
 }
@@ -211,8 +240,24 @@ function routeAddress(row: EndpointRouteRow, suffix: string): ParsedRoute | null
   return {
     row,
     workerUid: spec.worker.resourceUid,
+    spec,
     address: { hostname, url },
     operationId: row.operation_id,
+  };
+}
+
+function toRouteRecord(parsed: ParsedRoute): SelfhostWorkerEndpointRouteRecord {
+  return {
+    uid: parsed.row.uid as string,
+    principal: parsed.row.principal as string,
+    space: parsed.row.space as string,
+    targetKey: parsed.row.target_key as string,
+    generation: parsed.row.generation as number,
+    workerUid: parsed.workerUid,
+    spec: parsed.spec,
+    address: parsed.address,
+    operationId: parsed.operationId,
+    active: activeRoute(parsed),
   };
 }
 
@@ -355,6 +400,8 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
   readonly publicationState: PublicationState;
   readonly ownerForWorkerUid: (workerUid: string) => RuntimeOwner | Promise<RuntimeOwner>;
   readonly witness: SelfhostV2WorkerEndpointFrontendWitness;
+  /** Optional custom route reader (e.g., Takoform v1). Defaults to v2 SQL reader. */
+  readonly routeReader?: SelfhostWorkerEndpointRouteReader;
 }): {
   /** `null` is reserved for unrelated authority; reserved misses are terminal. */
   fetch(request: Request): Promise<Response | null>;
@@ -380,6 +427,8 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
   if (!options.targetKey) throw new TypeError("targetKey is required");
   const publicOrigin = canonicalPublicOrigin(options.publicOrigin);
   const suffix = canonicalSuffix(options.workerEndpointSuffix);
+  const expectedFormUrl = options.routeReader?.formUrl ?? WORKER_ENDPOINT_FORM_URL;
+  const expectedBackendId = options.routeReader?.backendId ?? WORKER_ENDPOINT_BACKEND_ID;
 
   function isReserved(hostname: string): boolean {
     return (
@@ -387,7 +436,19 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
     );
   }
 
-  async function rowsForHostname(hostname: string): Promise<readonly ParsedRoute[] | null> {
+  async function rowsForHostname(
+    hostname: string,
+  ): Promise<readonly SelfhostWorkerEndpointRouteRecord[] | null> {
+    if (options.routeReader) {
+      try {
+        const rows = await options.routeReader.rowsForHostname(hostname, suffix);
+        if (rows === null || rows.length > 1) return null;
+        if (rows.some((route) => route.targetKey !== options.targetKey)) return null;
+        return rows;
+      } catch {
+        return null;
+      }
+    }
     try {
       const rows = await options.sql.query(ROUTES_BY_HOST_SQL, [
         WORKER_ENDPOINT_FORM_URL,
@@ -397,13 +458,13 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
       const parsed = rows.map((row) => routeAddress(row as unknown as EndpointRouteRow, suffix));
       if (parsed.some((route) => route === null || route.row.target_key !== options.targetKey))
         return null;
-      return parsed as ParsedRoute[];
+      return (parsed as ParsedRoute[]).map(toRouteRecord);
     } catch {
       return null;
     }
   }
 
-  async function activePublication(parsed: ParsedRoute): Promise<{
+  async function activePublication(parsed: SelfhostWorkerEndpointRouteRecord): Promise<{
     owner: RuntimeOwner;
     serving: Extract<Awaited<ReturnType<RuntimeOwner["observeServing"]>>, { kind: "serving" }>;
     resolution: Extract<V2WorkerCurrentServingResolution, { kind: "ready" }>;
@@ -450,13 +511,13 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
     if (
       resolution.snapshot.sourceOperationId !== serving.sourceOperationId ||
       resolution.snapshot.worker.uid !== parsed.workerUid ||
-      resolution.snapshot.worker.principal !== parsed.row.principal ||
-      resolution.snapshot.worker.space !== parsed.row.space ||
+      resolution.snapshot.worker.principal !== parsed.principal ||
+      resolution.snapshot.worker.space !== parsed.space ||
       !resolution.snapshot.deployment ||
       !endpoint ||
-      endpoint.uid !== parsed.row.uid ||
-      endpoint.generation !== parsed.row.generation ||
-      canonicalJson(endpoint.spec) !== canonicalJson(objectJson(parsed.row.spec_json)) ||
+      endpoint.uid !== parsed.uid ||
+      endpoint.generation !== parsed.generation ||
+      canonicalJson(endpoint.spec) !== canonicalJson(parsed.spec) ||
       canonicalJson(endpoint.output) !== canonicalJson(parsed.address) ||
       // Only an Endpoint source operation carries an acceptedEndpointOutput.
       // A later Deployment operation retains the exact selected Endpoint, whose
@@ -477,8 +538,8 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
   ): Promise<ExecutionRoute | null> {
     if (
       execution.action !== action ||
-      execution.form !== WORKER_ENDPOINT_FORM_URL ||
-      execution.backendId !== WORKER_ENDPOINT_BACKEND_ID ||
+      execution.form !== expectedFormUrl ||
+      execution.backendId !== expectedBackendId ||
       execution.targetKey !== options.targetKey ||
       execution.resourceUid !== input.endpointUid ||
       typeof execution.operationId !== "string" ||
@@ -538,6 +599,16 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
     hostname: string,
     execution: V2Execution,
   ): Promise<boolean | null> {
+    if (options.routeReader) {
+      try {
+        return await options.routeReader.hasOtherLiveHostnameClaim(hostname, {
+          resourceUid: execution.resourceUid,
+          operationId: execution.operationId,
+        });
+      } catch {
+        return null;
+      }
+    }
     try {
       const rows = await options.sql.query(
         `SELECT r.uid FROM tf_v2_resources r
@@ -732,7 +803,7 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
     if (candidates === null) return true;
     if (candidates.length === 0) return true;
     const [candidate] = candidates;
-    if (!candidate || !activeRoute(candidate)) return true;
+    if (!candidate?.active) return true;
     // This mirrors fetch's complete current-serving authority check: a SQL
     // route is only accepting if its UID owner and publication reader agree.
     const current = await activePublication(candidate);
@@ -768,7 +839,7 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
     if (!candidates) return { kind: "denied", response: noStore(503) };
     if (candidates.length === 0) return { kind: "denied", response: noStore(404) };
     const [candidate] = candidates;
-    if (!candidate || !activeRoute(candidate)) return { kind: "denied", response: noStore(503) };
+    if (!candidate?.active) return { kind: "denied", response: noStore(503) };
     const current = await activePublication(candidate);
     if (!current) return { kind: "denied", response: noStore(503) };
     let serving: Awaited<ReturnType<RuntimeOwner["observeServing"]>>;
@@ -813,8 +884,8 @@ export function createSelfhostV2WorkerEndpointFrontend(options: {
     if (
       afterRoute?.length !== 1 ||
       !afterCandidate ||
-      afterCandidate.row.uid !== candidate.row.uid ||
-      !activeRoute(afterCandidate) ||
+      afterCandidate.uid !== candidate.uid ||
+      !afterCandidate.active ||
       !matchesServing(
         afterServing,
         exactIdentity(current.serving),

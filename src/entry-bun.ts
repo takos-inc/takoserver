@@ -1,8 +1,16 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import {
+  accessSync,
+  existsSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createActorResourceGraphReader } from "./actor-resource-graph.ts";
 import { buildApp, createAppResourceStoreBundle } from "./app.ts";
 import { artifactBlobObjectKey } from "./artifact-blob-key.ts";
@@ -60,6 +68,7 @@ import {
   runtimeInputCanonicalOriginSupported,
 } from "./runtime-input-preparations.ts";
 import { parseRuntimeInputKeyAuthority } from "./runtime-input-seal-keyring.ts";
+import { createSelfhostActorExecutionHost } from "./selfhost-actor-execution-host.ts";
 import {
   openSelfhostActorPublicRuntime,
   type SelfhostActorPublicRuntime,
@@ -139,8 +148,10 @@ import {
   applySelfhostTakoformV1Schemas,
   createSelfhostTakoformV1Composition,
   createSelfhostTakoformV1Ingress,
+  createSelfhostTakoformV1LocalStores,
   isSelfhostLoopbackHttpBareOrigin,
   parseSelfhostTakoformV1RuntimeConfig,
+  type SelfhostTakoformV1LocalStores,
 } from "./selfhost-takoform-v1-composition.ts";
 import { createSelfhostTakoformV2Ingress } from "./selfhost-takoform-v2-ingress.ts";
 import {
@@ -148,6 +159,11 @@ import {
   assertSelfhostTenantRunCredentialKeyConfiguration,
   createSelfhostTenantRunCredentials,
 } from "./selfhost-tenant-run-credentials.ts";
+import {
+  composeSelfhostV1WorkerBackends,
+  createSelfhostV1ActorGraphAuthority,
+  type SelfhostV1WorkerComposition,
+} from "./selfhost-v1-worker-composition.ts";
 import { createSelfhostV2ConfiguredInputSealer } from "./selfhost-v2-configured-input-sealer.ts";
 import { createSelfhostV2QueueComposition } from "./selfhost-v2-queue-composition.ts";
 import { createSelfhostV2QueueScheduler } from "./selfhost-v2-queue-scheduler.ts";
@@ -278,19 +294,17 @@ const takoformV1RuntimeConfig = takoformV1Config
       TAKOSERVER_V1_TARGET_KEY: process.env.TAKOSERVER_V1_TARGET_KEY,
     })
   : undefined;
-const hasV2Configuration =
+const hasExplicitV2HostConfig =
   process.env.TAKOSERVER_TAKOFORM_V2_CONFIG !== undefined ||
-  process.env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY !== undefined ||
-  process.env.TAKOSERVER_V2_WORKER_RUNTIME_BOOT !== undefined ||
-  process.env.TAKOSERVER_V2_WORKER_PRIVATE_PLANES !== undefined ||
-  process.env.TAKOSERVER_V2_WORKER_ENDPOINT_HTTPS !== undefined;
+  process.env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY !== undefined;
 const takoformV2Config =
-  takoformV1Config && !hasV2Configuration
+  takoformV1Config && !hasExplicitV2HostConfig
     ? undefined
     : parseTakoformV2ApplicationConfig({
         TAKOSERVER_TAKOFORM_V2_CONFIG: process.env.TAKOSERVER_TAKOFORM_V2_CONFIG,
         TAKOSERVER_TAKOFORM_V2_CURSOR_KEY: process.env.TAKOSERVER_TAKOFORM_V2_CURSOR_KEY,
       });
+const pureTakoformV1 = takoformV1Config !== undefined && takoformV2Config === undefined;
 // File-backed tariff loading can be designed separately; this release accepts inline JSON only.
 const billingConfig = parseBillingConfig(process.env.TAKOSERVER_BILLING_CONFIG);
 const hostedPricing = parseHostedPricing(process.env.TAKOSERVER_HOSTED_PRICING);
@@ -310,7 +324,8 @@ const hostedOnDemandConfiguration = parseHostedOnDemandEnvironment(
   canonicalHostedBilling,
 );
 const v2RuntimeSelection = parseSelfhostV2RuntimeBoot(
-  process.env.TAKOSERVER_V2_WORKER_RUNTIME_BOOT,
+  process.env.TAKOSERVER_V2_WORKER_RUNTIME_BOOT ??
+    (pureTakoformV1 ? process.env.TAKOSERVER_V1_WORKER_RUNTIME_BOOT : undefined),
 );
 const publicOrigin = process.env.TAKOSERVER_PUBLIC_ORIGIN;
 const v1LoopbackHttpOrigin =
@@ -425,7 +440,8 @@ if (containerEndpointHttpsConfiguration) {
   });
 }
 const v2WorkerEndpointHttpsSelection = parseSelfhostV2WorkerEndpointHttpsSelection(
-  process.env.TAKOSERVER_V2_WORKER_ENDPOINT_HTTPS,
+  process.env.TAKOSERVER_V2_WORKER_ENDPOINT_HTTPS ??
+    (pureTakoformV1 ? process.env.TAKOSERVER_V1_WORKER_ENDPOINT_HTTPS : undefined),
   {
     workerEndpointSuffix: process.env.TAKOSERVER_WORKER_ENDPOINT_SUFFIX,
     tlsConfigured: workerdTls !== undefined,
@@ -540,7 +556,8 @@ if (createSelfhostDataRootIfAbsent(dataRoot)) {
   process.stdout.write(`created ${dataRoot} (mode 0700)\n`);
 }
 const v2PrivatePlaneBoot = parseSelfhostV2PrivatePlaneBoot(
-  process.env.TAKOSERVER_V2_WORKER_PRIVATE_PLANES,
+  process.env.TAKOSERVER_V2_WORKER_PRIVATE_PLANES ??
+    (pureTakoformV1 ? process.env.TAKOSERVER_V1_WORKER_PRIVATE_PLANES : undefined),
   {
     dataRoot,
     reservedPorts: [
@@ -958,33 +975,36 @@ try {
 // This does not register the incomplete Worker Forms or make an Endpoint HTTPS
 // frontend claim. Unknown private namespaces and missing serving owners are
 // startup failures, not silently forgotten native children.
-if (v2PrivatePlaneBoot) prepareSelfhostV2PrivatePlaneRoots(v2PrivatePlaneBoot);
-const v2SqliteStore = v2PrivatePlaneBoot?.sqlite
-  ? createSelfhostV2SQLiteStore({
-      sql,
-      root: v2PrivatePlaneBoot.sqlite.root,
-      targetKey: v2WorkerTargetKey,
-      now: clock,
-    })
-  : undefined;
-const v2KvStore = v2PrivatePlaneBoot?.kv
-  ? createSelfhostV2KvStore({
-      sql,
-      root: v2PrivatePlaneBoot.kv.root,
-      clock,
-      runOperation: runSelfhostKvOperation,
-      operationErrorCode: selfhostKvOperationErrorCode,
-    })
-  : undefined;
-const v2ObjectBucketStore = v2PrivatePlaneBoot?.objectBucket
-  ? createSelfhostV2ObjectBucketStore({
-      sql,
-      root: v2PrivatePlaneBoot.objectBucket.root,
-      clock,
-    })
-  : undefined;
+if (takoformV2Config && v2PrivatePlaneBoot) prepareSelfhostV2PrivatePlaneRoots(v2PrivatePlaneBoot);
+const v2SqliteStore =
+  takoformV2Config && v2PrivatePlaneBoot?.sqlite
+    ? createSelfhostV2SQLiteStore({
+        sql,
+        root: v2PrivatePlaneBoot.sqlite.root,
+        targetKey: v2WorkerTargetKey,
+        now: clock,
+      })
+    : undefined;
+const v2KvStore =
+  takoformV2Config && v2PrivatePlaneBoot?.kv
+    ? createSelfhostV2KvStore({
+        sql,
+        root: v2PrivatePlaneBoot.kv.root,
+        clock,
+        runOperation: runSelfhostKvOperation,
+        operationErrorCode: selfhostKvOperationErrorCode,
+      })
+    : undefined;
+const v2ObjectBucketStore =
+  takoformV2Config && v2PrivatePlaneBoot?.objectBucket
+    ? createSelfhostV2ObjectBucketStore({
+        sql,
+        root: v2PrivatePlaneBoot.objectBucket.root,
+        clock,
+      })
+    : undefined;
 const v2QueueCustody =
-  v2PrivatePlaneBoot?.queue || v2PrivatePlaneBoot?.queueProducer
+  takoformV2Config && (v2PrivatePlaneBoot?.queue || v2PrivatePlaneBoot?.queueProducer)
     ? createQueueCustody({ sql })
     : undefined;
 type V2BootWorkers = ReturnType<typeof createSelfhostV2WorkerComposition>;
@@ -1188,6 +1208,177 @@ const v2QueueScheduler =
     : undefined;
 if (restoredV2WorkerUids.length > 0) {
   process.stdout.write(`restored ${restoredV2WorkerUids.length} v2 Worker owner(s)\n`);
+}
+
+const takoformV1LocalStores: SelfhostTakoformV1LocalStores | undefined =
+  takoformV1Config && takoformV1RuntimeConfig
+    ? createSelfhostTakoformV1LocalStores({
+        sql,
+        objects,
+        clock,
+        dataRoot,
+        runtimeConfig: takoformV1RuntimeConfig,
+      })
+    : undefined;
+
+let v1WorkerComposition: SelfhostV1WorkerComposition | undefined;
+if (
+  pureTakoformV1 &&
+  takoformV1Config &&
+  takoformV1RuntimeConfig &&
+  takoformV1LocalStores &&
+  workerdBinary !== null &&
+  dataRoot !== SELFHOST_MEMORY_DATA_ROOT &&
+  takoformV1LocalStores.artifactSource !== undefined &&
+  providerMode !== RETIRED_CLOUDFLARE_OBJECT_BUCKET_DRAIN
+) {
+  const clearV1BootKeys = () => {
+    for (const plane of [
+      v2PrivatePlaneBoot?.sqlite,
+      v2PrivatePlaneBoot?.kv,
+      v2PrivatePlaneBoot?.objectBucket,
+      v2PrivatePlaneBoot?.queue,
+      v2PrivatePlaneBoot?.queueProducer,
+    ]) {
+      plane?.signingKey.fill(0);
+    }
+  };
+  let v1ActorHost: ReturnType<typeof createSelfhostActorExecutionHost> | undefined;
+  try {
+    let composedWorkers: SelfhostV1WorkerComposition | undefined;
+    if (v2RuntimeSelection?.actor) {
+      const v1ActorRuntimeRoot = join(resolve(dataRoot), "takoform-v1", "actor-runtime");
+      const v1ActorStorageRoot = join(resolve(dataRoot), "takoform-v1", "actor-storage");
+      mkdirSync(v1ActorRuntimeRoot, { recursive: true, mode: 0o700 });
+      mkdirSync(v1ActorStorageRoot, { recursive: true, mode: 0o700 });
+      const v1ActorGraphAuthority = createSelfhostV1ActorGraphAuthority({
+        sql,
+        targetKey: takoformV1RuntimeConfig.targetKey,
+        ownerForWorkerUid: async (uid) => {
+          if (!composedWorkers) return null;
+          const owner = await composedWorkers.ownerForWorkerUid(uid).catch(() => null);
+          return owner && typeof owner.observeActorGraph === "function"
+            ? {
+                observeServing: owner.observeServing.bind(owner),
+                observeActorGraph: owner.observeActorGraph.bind(owner),
+              }
+            : null;
+        },
+      });
+      v1ActorHost = createSelfhostActorExecutionHost({
+        runtimeRoot: v1ActorRuntimeRoot,
+        storageRoot: v1ActorStorageRoot,
+        binary: workerdBinary,
+        authority: v1ActorGraphAuthority,
+        ...(v2PrivatePlaneBoot?.sqlite
+          ? { v2SqliteBindingAddress: `127.0.0.1:${v2PrivatePlaneBoot.sqlite.privatePort}` }
+          : {}),
+      });
+    }
+    let v1WorkflowHost:
+      | {
+          close(): Promise<void>;
+        }
+      | undefined;
+    if (v2RuntimeSelection?.workflow) {
+      const guardPath = process.env.TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY;
+      if (!guardPath || !isAbsolute(guardPath)) {
+        throw new Error(
+          "v1 DurableWorkflow runtime requires TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY",
+        );
+      }
+      const guardStat = lstatSync(guardPath);
+      if (
+        !guardStat.isFile() ||
+        guardStat.isSymbolicLink() ||
+        realpathSync(guardPath) !== guardPath
+      ) {
+        throw new Error("TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY must be a real executable");
+      }
+      accessSync(guardPath, fsConstants.X_OK);
+      v1WorkflowHost = {
+        async close() {},
+      };
+    }
+    const v1PrivatePlanes = v2PrivatePlaneBoot
+      ? {
+          ...(v2PrivatePlaneBoot.kv && takoformV1LocalStores.kvStore
+            ? {
+                kv: {
+                  store: takoformV1LocalStores.kvStore,
+                  signingKey: new Uint8Array(v2PrivatePlaneBoot.kv.signingKey),
+                  privatePort: v2PrivatePlaneBoot.kv.privatePort,
+                },
+              }
+            : {}),
+          ...(v2PrivatePlaneBoot.objectBucket && takoformV1LocalStores.bucketStore
+            ? {
+                objectBucket: {
+                  store: takoformV1LocalStores.bucketStore,
+                  signingKey: new Uint8Array(v2PrivatePlaneBoot.objectBucket.signingKey),
+                  privatePort: v2PrivatePlaneBoot.objectBucket.privatePort,
+                },
+              }
+            : {}),
+          ...(v2PrivatePlaneBoot.sqlite && takoformV1LocalStores.rawSqliteStore
+            ? {
+                sqlite: {
+                  store: takoformV1LocalStores.rawSqliteStore,
+                  signingKey: new Uint8Array(v2PrivatePlaneBoot.sqlite.signingKey),
+                  stagingRoot: v2PrivatePlaneBoot.sqlite.stagingRoot,
+                  privatePort: v2PrivatePlaneBoot.sqlite.privatePort,
+                },
+              }
+            : {}),
+          ...(v2PrivatePlaneBoot.queue
+            ? {
+                queue: {
+                  signingKey: new Uint8Array(v2PrivatePlaneBoot.queue.signingKey),
+                  privatePort: v2PrivatePlaneBoot.queue.privatePort,
+                },
+              }
+            : {}),
+          ...(v2PrivatePlaneBoot.queueProducer
+            ? {
+                queueProducer: {
+                  signingKey: new Uint8Array(v2PrivatePlaneBoot.queueProducer.signingKey),
+                  privatePort: v2PrivatePlaneBoot.queueProducer.privatePort,
+                },
+              }
+            : {}),
+        }
+      : undefined;
+    composedWorkers = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: takoformV1RuntimeConfig.targetKey,
+      clock,
+      workerdBinary,
+      rootDirectory: join(durableRoot, "takoform-v1", "worker-owners"),
+      moduleInspectionRoot: join(durableRoot, "takoform-v1", "module-inspection"),
+      ...(v2ConfiguredInputSealer ? { configuredInputSealer: v2ConfiguredInputSealer } : {}),
+      ...(takoformV1Config.privateInputsSealKey
+        ? { privateInputsSealKey: takoformV1Config.privateInputsSealKey }
+        : {}),
+      ...(v2WorkerEndpointHttpsSelection
+        ? { workerEndpointSuffix: v2WorkerEndpointHttpsSelection.workerEndpointSuffix }
+        : {}),
+      ...(v1PrivatePlanes ? { privatePlanes: v1PrivatePlanes } : {}),
+      ...(v2PrivatePlaneBoot?.queue ? { enableQueueConsumer: true } : {}),
+      ...(v1ActorHost ? { actorHost: v1ActorHost } : {}),
+      ...(v1WorkflowHost ? { workflowHost: v1WorkflowHost } : {}),
+    });
+    clearV1BootKeys();
+    const restoredV1WorkerUids = await composedWorkers.restoreOwners();
+    v1WorkerComposition = composedWorkers;
+    if (restoredV1WorkerUids.length > 0) {
+      process.stdout.write(`restored ${restoredV1WorkerUids.length} v1 Worker owner(s)\n`);
+    }
+  } catch (error) {
+    clearV1BootKeys();
+    await v1WorkerComposition?.close().catch(() => undefined);
+    await v1ActorHost?.close().catch(() => undefined);
+    throw error;
+  }
 }
 
 /**
@@ -1436,29 +1627,54 @@ if (selfhostTenantRunCredentialSigningKey) {
 const configuredAi = aiGateway();
 let selfhostEndpointIngressFetch: ((request: Request) => Promise<Response | null>) | undefined;
 let selfhostV2WorkerEndpointBoot: SelfhostV2WorkerEndpointBoot | undefined;
+let selfhostV1WorkerEndpointBoot: SelfhostV2WorkerEndpointBoot | undefined;
 if (v2WorkerEndpointHttpsSelection) {
-  if (!workerdTls) throw new Error("selected v2 Worker Endpoint HTTPS lost its TLS inputs");
-  if (!v2WorkerComposition) {
-    throw new Error("selected v2 Worker Endpoint HTTPS requires v2 Worker composition");
-  }
-  try {
-    selfhostV2WorkerEndpointBoot = await createSelfhostV2WorkerEndpointBoot({
-      sql,
-      targetKey: v2WorkerTargetKey,
-      publicOrigin,
-      configuration: v2WorkerEndpointHttpsSelection,
-      certificateChain: workerdTls.certificateChain,
-      privateKey: workerdTls.privateKey,
-      publicationState: v2WorkerComposition.endpointPublicationState,
-      ownerForWorkerUid: async (uid) => {
-        return await v2WorkerComposition.ownerForWorkerUid(uid);
-      },
-    });
-    process.once("exit", () => {
-      void selfhostV2WorkerEndpointBoot?.close();
-    });
-  } catch (error) {
-    throw new Error("selected v2 Worker Endpoint HTTPS could not start", { cause: error });
+  if (!workerdTls) throw new Error("selected Worker Endpoint HTTPS lost its TLS inputs");
+  if (v2WorkerComposition) {
+    try {
+      selfhostV2WorkerEndpointBoot = await createSelfhostV2WorkerEndpointBoot({
+        sql,
+        targetKey: v2WorkerTargetKey,
+        publicOrigin,
+        configuration: v2WorkerEndpointHttpsSelection,
+        certificateChain: workerdTls.certificateChain,
+        privateKey: workerdTls.privateKey,
+        publicationState: v2WorkerComposition.endpointPublicationState,
+        ownerForWorkerUid: async (uid) => {
+          return await v2WorkerComposition.ownerForWorkerUid(uid);
+        },
+      });
+      process.once("exit", () => {
+        void selfhostV2WorkerEndpointBoot?.close();
+      });
+    } catch (error) {
+      throw new Error("selected v2 Worker Endpoint HTTPS could not start", { cause: error });
+    }
+  } else if (v1WorkerComposition && takoformV1RuntimeConfig) {
+    try {
+      const workers = v1WorkerComposition;
+      selfhostV1WorkerEndpointBoot = await createSelfhostV2WorkerEndpointBoot({
+        sql,
+        targetKey: takoformV1RuntimeConfig.targetKey,
+        publicOrigin,
+        configuration: v2WorkerEndpointHttpsSelection,
+        certificateChain: workerdTls.certificateChain,
+        privateKey: workerdTls.privateKey,
+        publicationState: workers.endpointPublicationState,
+        ownerForWorkerUid: async (uid) => {
+          return await workers.ownerForWorkerUid(uid);
+        },
+        routeReader: workers.routeReader,
+        hostnamePrefix: "v1-",
+      });
+      process.once("exit", () => {
+        void selfhostV1WorkerEndpointBoot?.close();
+      });
+    } catch (error) {
+      throw new Error("selected v1 Worker Endpoint HTTPS could not start", { cause: error });
+    }
+  } else {
+    throw new Error("selected Worker Endpoint HTTPS requires Worker composition");
   }
 }
 
@@ -1486,6 +1702,7 @@ const completeV2WorkerForms =
 const ownedResourceCloseActions = {
   workerdShutdown: () => workerd.shutdown(),
   v2WorkerSuspend: async () => {
+    await v1WorkerComposition?.close();
     await v2WorkerComposition?.closeScheduledHost();
     await v2QueueScheduler?.close();
     await v2WorkerComposition?.closeWorkflowHost();
@@ -1503,6 +1720,7 @@ const ownedResourceCloseActions = {
 } satisfies Omit<SelfhostEntryOwnedResourceOptions, "mayCloseDependents" | "onFailure">;
 
 async function closeBeforePublicIngress(): Promise<void> {
+  await selfhostV1WorkerEndpointBoot?.close(true);
   await selfhostV2WorkerEndpointBoot?.close(true);
   const closed = await closeSelfhostEntryOwnedResources({
     ...ownedResourceCloseActions,
@@ -1562,7 +1780,15 @@ try {
           clock,
           dataRoot,
           runtimeConfig: takoformV1RuntimeConfig,
+          ...(takoformV1LocalStores ? { localStores: takoformV1LocalStores } : {}),
           ...(selfhostContainer ? { container: selfhostContainer } : {}),
+          ...(v1WorkerComposition
+            ? {
+                workers: v1WorkerComposition.backendsWithEndpoint(
+                  selfhostV1WorkerEndpointBoot?.endpoint,
+                ),
+              }
+            : {}),
         })
       : undefined;
   app = buildApp({
@@ -1723,11 +1949,17 @@ const selfhostHealth = createSelfhostHealthHandler({
   sql,
   startupRestore,
   supervisor: workerd,
-  // v2 Worker owners supervise their own children; without this a serving v2
+  // Worker owners supervise their own children; without this a serving
   // Worker read as "not-required" and a dead one was invisible.
   ...(v2WorkerComposition
     ? { v2Workers: { observe: () => v2WorkerComposition.observeOwnerHealth() } }
-    : {}),
+    : v1WorkerComposition
+      ? {
+          v2Workers: {
+            observe: async () => v1WorkerComposition.observeOwnerHealth(),
+          },
+        }
+      : {}),
   backlog: backlogSampler,
   backgroundPasses,
 });
@@ -1801,6 +2033,13 @@ const entryShutdown = createSelfhostEntryProcessShutdown({
         endpointClosings.push(selfhostContainerEndpointHttps.close(false));
       } catch {
         endpointClosings.push(Promise.reject(new Error("Container Endpoint ingress close failed")));
+      }
+    }
+    if (selfhostV1WorkerEndpointBoot) {
+      try {
+        endpointClosings.push(selfhostV1WorkerEndpointBoot.close(false));
+      } catch {
+        endpointClosings.push(Promise.reject(new Error("v1 Worker Endpoint ingress close failed")));
       }
     }
     if (selfhostV2WorkerEndpointBoot) {
@@ -1924,6 +2163,33 @@ if (takoformV2Config) {
     1_000,
     async () => {
       await app.tickTakoformV2();
+    },
+    reportBackgroundFailure,
+  );
+}
+if (v1WorkerComposition) {
+  const workers = v1WorkerComposition;
+  observedPasses.startInterval(
+    "takoform-v1-cron",
+    1_000,
+    async () => {
+      await workers.pollCronDue();
+    },
+    reportBackgroundFailure,
+  );
+  observedPasses.startInterval(
+    "takoform-v1-queue-delivery",
+    1_000,
+    async () => {
+      await workers.pollQueueDue();
+    },
+    reportBackgroundFailure,
+  );
+  observedPasses.startInterval(
+    "takoform-v1-workflow-due",
+    1_000,
+    async () => {
+      await workers.pollWorkflowDue();
     },
     reportBackgroundFailure,
   );

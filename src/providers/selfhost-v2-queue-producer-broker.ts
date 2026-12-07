@@ -84,6 +84,8 @@ export interface SelfhostV2QueueProducerBrokerOptions {
     grant: V2QueueProducerBindingGrant,
     binding: string,
   ) => Promise<V2QueueProducerBindingResolution | null>;
+  /** Optional Queue ID derivation from resource UID. Defaults to v2 prefix. */
+  readonly queueIdForUid?: (queueUid: string) => string;
 }
 
 /** Private-only producer endpoint. Neither URL nor bearer is a public Form interface. */
@@ -98,6 +100,8 @@ export function createSelfhostV2QueueProducerBroker(options: SelfhostV2QueueProd
   )
     throw new TypeError("private Queue producer authority is required");
   const key = Buffer.from(options.signingKey);
+  const expectedQueueIdForUid =
+    options.queueIdForUid ?? ((queueUid: string) => `${V2_QUEUE_ID_PREFIX}${queueUid}`);
 
   function issueGrant(input: V2QueueProducerBindingGrant): string {
     const grant = checkedGrant(input, options.targetKey);
@@ -159,7 +163,7 @@ export function createSelfhostV2QueueProducerBroker(options: SelfhostV2QueueProd
       resolution.identity.space !== grant.space ||
       resolution.identity.targetKey !== grant.targetKey ||
       resolution.identity.resourceUid !== selected.resourceUid ||
-      resolution.target.queueId !== `${V2_QUEUE_ID_PREFIX}${selected.resourceUid}` ||
+      resolution.target.queueId !== expectedQueueIdForUid(selected.resourceUid) ||
       typeof resolution.vector !== "string" ||
       resolution.vector.length === 0
     )

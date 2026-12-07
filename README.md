@@ -122,7 +122,8 @@ defaults `TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true`, so setting
 ### Option 3: Native Linux x86-64 with self-hosted Workers (`workerd`)
 
 To serve self-hosted Workers behind HTTPS on your own Linux x86-64 server
-(currently via the Host API v2 Worker profile), follow
+(supported natively on Takoform v1 as well as the legacy Host API v2 Worker
+profile), follow
 [First install and first use](docs/self-host-operations.md#first-install-and-first-use).
 You need:
 
@@ -160,15 +161,18 @@ live catalog (`GET /takoform/v1/forms`) before assuming a Form is enabled.
 | **Bun / Docker minimal** (durable `TAKOSERVER_DATA_ROOT`, no artifact fetch) | `EdgeKVNamespace`, `ObjectBucket`, `SQLiteDatabase`, `AtLeastOnceQueue` (4 Forms) | Backed by local SQLite and filesystem stores under `<dataRoot>/takoform-v1/`. |
 | **Bun / Docker standard** (`TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true` or `TAKOSERVER_V1_HELD_ARTIFACTS`) | Adds `WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`, `SQLiteMigrationApplication` (8 Forms) | Verified exact-SHA-256 artifact custody and real DDL execution against local `SQLiteDatabase` files. |
 | **Bun + Docker container runtime** (`TAKOSERVER_SELFHOST_CONTAINER_DOCKER_SOCKET` + `TAKOSERVER_SELFHOST_CONTAINER_NETWORK`) | Adds `Container` (up to 9 Forms) | Digest-pinned images on an operator-managed internal Docker bridge network (`outboundInternet=true` and sensitive container vars are refused cleanly with `effect: "none"`). |
+| **Linux x86-64 native `workerd` Workers** (`TAKOSERVER_WORKERD_BINARY` + artifact fetch/held artifacts + private planes; optional TCP 443 TLS + suffix, Actor host, Workflow guard) | Adds `ModuleWorker`, `WorkerVersion`, `WorkerDeployment`, `WorkerCronTrigger`, plus optional `WorkerEndpoint` (with TLS on TCP 443 + `TAKOSERVER_WORKER_ENDPOINT_SUFFIX`), `QueueConsumer` (with Queue plane), `ActorNamespace` (with Actor boot), and `DurableWorkflow` (with Workflow guard) (up to 16–17 Forms) | Full self-hosted `workerd` Worker-family Edge Forms `1.0.0` with fail-closed catalog filtering — only Forms backed by active runtime prerequisites are advertised. |
 | **Managed cloud (`takoserver.com`)** | All Edge Forms `1.0.0` for Workers, data, and async execution (`ModuleWorker`, `WorkerVersion`, `WorkerDeployment`, `WorkerEndpoint`, `WorkerCronTrigger`, `WorkerCustomDomain`, `QueueConsumer`, `ActorNamespace`, `DurableWorkflow`, plus artifacts & storage) | Backed by Cloudflare Workers for Platforms in the separately operated managed deployment. |
 
-> **Self-hosted Workers note:** On the Bun / Docker self-host entry, Takoform v1
-> currently wires local data, queue, artifact, SQLite migration, and optional
-> Docker `Container` Forms. Worker execution (`ModuleWorker`, `WorkerVersion`,
-> `WorkerDeployment`, `WorkerEndpoint`, `WorkerCronTrigger`, `QueueConsumer`,
-> `ActorNamespace`, `DurableWorkflow`) on self-hosted Linux x86-64 `workerd` is
-> currently served via the Host API v2 Worker profile below while self-host v1
-> Worker runtime composition is completed.
+> **Self-hosted Workers note:** On a pure Takoform v1 Linux x86-64 Bun Host
+> (`TAKOSERVER_TAKOFORM_V1_CONFIG` set, `TAKOSERVER_TAKOFORM_V2_CONFIG` unset),
+> configuring `TAKOSERVER_WORKERD_BINARY` plus artifacts and optional private
+> planes, TLS (`TAKOSERVER_V1_WORKER_ENDPOINT_HTTPS=1` /
+> `TAKOSERVER_V2_WORKER_ENDPOINT_HTTPS=1`), Actor/Workflow runtime boot, and
+> runtime-input sealing keyring natively enables the corresponding Worker-family
+> Edge Forms `1.0.0`. Lightweight Bun and Docker profiles without `workerd`
+> continue to advertise only their local 4 / 8 / 9 Forms. Host API v2 remains
+> retained below for existing v2 deployments.
 
 ### Host API v2 (`forms.takoform.com/v2`) — Native Linux x86-64 Worker profile
 

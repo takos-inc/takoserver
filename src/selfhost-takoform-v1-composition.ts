@@ -12,6 +12,7 @@ import type { SelfhostContainerBootstrap } from "./selfhost-container-bootstrap.
 import { runSelfhostKvOperation, selfhostKvOperationErrorCode } from "./selfhost-data-planes.ts";
 import { SELFHOST_MEMORY_DATA_ROOT } from "./selfhost-data-root.ts";
 import { createSelfhostPublicHttpsArtifactFetch } from "./selfhost-public-https-artifact-fetch.ts";
+import type { SelfhostV1WorkerBackendsSelection } from "./selfhost-v1-worker-composition.ts";
 import { parseStrictJson } from "./strict-json.ts";
 import { EDGE_FORM_URLS } from "./takoform-v1/edge-catalog.ts";
 import { edgeBackendSpace } from "./takoform-v1/edge-forms.ts";
@@ -454,19 +455,27 @@ function createSelfhostV1ContainerOptions(
   };
 }
 
+export interface SelfhostTakoformV1LocalStores {
+  readonly artifactSource?: V2ArtifactSource;
+  readonly kvStore?: ReturnType<typeof createSelfhostV2KvStore>;
+  readonly bucketStore?: ReturnType<typeof createSelfhostV2ObjectBucketStore>;
+  readonly rawSqliteStore?: ReturnType<typeof createSelfhostV2SQLiteStore>;
+  readonly sqliteStore?: TakoformV1SQLiteStore;
+  readonly sqliteMigrationApplication?: TakoformV1NativeBackendOptions["sqliteMigrationApplication"];
+}
+
 /**
- * Compose the real local self-host Takoform v1 native backends for Bun.
- * Only Forms with genuine local backing are registered and advertised.
+ * Create the local durable Takoform v1 storage handles under `<dataRoot>/takoform-v1`.
+ * Shared between storage Forms and self-host v1 `workerd` private binding brokers.
  */
-export function createSelfhostTakoformV1Composition(options: {
+export function createSelfhostTakoformV1LocalStores(options: {
   readonly sql: Sql;
   readonly objects: ObjectStore;
   readonly clock: Clock;
   readonly dataRoot: string;
   readonly runtimeConfig: SelfhostTakoformV1RuntimeConfig;
-  readonly container?: SelfhostContainerBootstrap | undefined;
-}) {
-  const { sql, objects, clock, dataRoot, runtimeConfig, container } = options;
+}): SelfhostTakoformV1LocalStores {
+  const { sql, objects, clock, dataRoot, runtimeConfig } = options;
   const targetKey = runtimeConfig.targetKey;
 
   let artifactSource: V2ArtifactSource | undefined;
@@ -483,8 +492,9 @@ export function createSelfhostTakoformV1Composition(options: {
     });
   }
 
-  let kvStore: TakoformV1NativeBackendOptions["kvStore"];
-  let bucketStore: TakoformV1NativeBackendOptions["bucketStore"];
+  let kvStore: ReturnType<typeof createSelfhostV2KvStore> | undefined;
+  let bucketStore: ReturnType<typeof createSelfhostV2ObjectBucketStore> | undefined;
+  let rawSqliteStore: ReturnType<typeof createSelfhostV2SQLiteStore> | undefined;
   let sqliteStore: TakoformV1SQLiteStore | undefined;
   let sqliteMigrationApplication: TakoformV1NativeBackendOptions["sqliteMigrationApplication"];
 
@@ -516,17 +526,18 @@ export function createSelfhostTakoformV1Composition(options: {
       SELFHOST_V1_SQLITE_BACKEND_ID,
       targetKey,
     );
-    const rawSqliteStore = createSelfhostV2SQLiteStore({
+    rawSqliteStore = createSelfhostV2SQLiteStore({
       root: sqliteRoot,
       targetKey,
       now: clock,
       proofs: sqliteProofs,
     });
+    const ownedSqlite = rawSqliteStore;
     sqliteStore = {
       targetKey,
-      ensureCreated: (input) => rawSqliteStore.ensureCreated(input),
-      inspect: (input) => rawSqliteStore.inspect(input),
-      ensureDeleted: (input) => rawSqliteStore.ensureDeleted(input),
+      ensureCreated: (input) => ownedSqlite.ensureCreated(input),
+      inspect: (input) => ownedSqlite.inspect(input),
+      ensureDeleted: (input) => ownedSqlite.ensureDeleted(input),
       async observe(identity) {
         if (
           identity.targetKey !== targetKey ||
@@ -543,7 +554,7 @@ export function createSelfhostTakoformV1Composition(options: {
           return existsSync(resourceDirectory) ? "unknown" : "absent";
         }
         try {
-          if (await rawSqliteStore.recoverOwnedDatabase(identity.resourceUid)) {
+          if (await ownedSqlite.recoverOwnedDatabase(identity.resourceUid)) {
             return "present";
           }
         } catch {
@@ -555,7 +566,7 @@ export function createSelfhostTakoformV1Composition(options: {
 
     if (artifactSource) {
       sqliteMigrationApplication = {
-        migrationPort: createSQLiteMigrationApplicationNativePort(rawSqliteStore),
+        migrationPort: createSQLiteMigrationApplicationNativePort(ownedSqlite),
         async readAppliedLedger({ principal, space, databaseUid, targetKey: requestedTargetKey }) {
           if (requestedTargetKey !== targetKey || space !== edgeBackendSpace(principal)) {
             return null;
@@ -566,7 +577,7 @@ export function createSelfhostTakoformV1Composition(options: {
           });
           if (!created || created.principal !== principal) return null;
           try {
-            return await rawSqliteStore.withAuthorizedDatabase({
+            return await ownedSqlite.withAuthorizedDatabase({
               resourceUid: databaseUid,
               stillAuthorized: async () => {
                 const current = await sqliteProofs.acceptedCreate({
@@ -590,16 +601,51 @@ export function createSelfhostTakoformV1Composition(options: {
     }
   }
 
+  return {
+    ...(artifactSource ? { artifactSource } : {}),
+    ...(kvStore ? { kvStore } : {}),
+    ...(bucketStore ? { bucketStore } : {}),
+    ...(rawSqliteStore ? { rawSqliteStore } : {}),
+    ...(sqliteStore ? { sqliteStore } : {}),
+    ...(sqliteMigrationApplication ? { sqliteMigrationApplication } : {}),
+  };
+}
+
+/**
+ * Compose the real local self-host Takoform v1 native backends for Bun.
+ * Only Forms with genuine local backing are registered and advertised.
+ */
+export function createSelfhostTakoformV1Composition(options: {
+  readonly sql: Sql;
+  readonly objects: ObjectStore;
+  readonly clock: Clock;
+  readonly dataRoot: string;
+  readonly runtimeConfig: SelfhostTakoformV1RuntimeConfig;
+  readonly localStores?: SelfhostTakoformV1LocalStores | undefined;
+  readonly container?: SelfhostContainerBootstrap | undefined;
+  readonly workers?: SelfhostV1WorkerBackendsSelection | undefined;
+}) {
+  const { sql, objects, clock, dataRoot, runtimeConfig, container, workers } = options;
+  const targetKey = runtimeConfig.targetKey;
+  const stores =
+    options.localStores ??
+    createSelfhostTakoformV1LocalStores({ sql, objects, clock, dataRoot, runtimeConfig });
+
   return createTakoformV1NativeBackends({
     sql,
     targetKey,
     clock,
-    ...(artifactSource ? { artifactSource } : {}),
-    ...(kvStore ? { kvStore } : {}),
-    ...(bucketStore ? { bucketStore } : {}),
-    ...(sqliteStore ? { sqliteStore, sqliteBackendId: SELFHOST_V1_SQLITE_BACKEND_ID } : {}),
-    ...(sqliteMigrationApplication ? { sqliteMigrationApplication } : {}),
+    ...(stores.artifactSource ? { artifactSource: stores.artifactSource } : {}),
+    ...(stores.kvStore ? { kvStore: stores.kvStore } : {}),
+    ...(stores.bucketStore ? { bucketStore: stores.bucketStore } : {}),
+    ...(stores.sqliteStore
+      ? { sqliteStore: stores.sqliteStore, sqliteBackendId: SELFHOST_V1_SQLITE_BACKEND_ID }
+      : {}),
+    ...(stores.sqliteMigrationApplication
+      ? { sqliteMigrationApplication: stores.sqliteMigrationApplication }
+      : {}),
     queueSql: true,
     ...(container ? { container: createSelfhostV1ContainerOptions(sql, container) } : {}),
+    ...(workers ? workers : {}),
   });
 }
