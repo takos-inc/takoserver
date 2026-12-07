@@ -1043,8 +1043,8 @@ function loopbackTls() {
 }
 
 test("the mounted app passes independent Core and Settlement probes over a real listener", async () => {
-  // @ts-expect-error The independent Takoform JavaScript probe does not publish declarations.
-  const probe = await import("/root/dev/takos/takoform/conformance/v1/probe.mjs");
+  const { loadTakoformV1Probe } = await import("./probe-loader.ts");
+  const probe = await loadTakoformV1Probe();
   let f: Awaited<ReturnType<typeof fixture>> | undefined;
   const background = new Set<Promise<unknown>>();
   const backgroundErrors: unknown[] = [];

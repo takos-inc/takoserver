@@ -204,9 +204,9 @@ function publisherRoot(): string {
   const configured = process.env.TAKOFORM_FORMS_ROOT;
   if (configured && existsSync(join(configured, ".git"))) return resolve(configured);
   const candidates = [
-    "/root/dev/takos/takoform-forms",
     resolve(import.meta.dir, "../../takoform-forms"),
     resolve(import.meta.dir, "../../../takoform-forms"),
+    resolve(import.meta.dir, "../../../../takoform-forms"),
   ];
   const root = candidates.find((candidate) => existsSync(join(candidate, ".git")));
   if (!root) throw new Error("canonical takoform-forms checkout is unavailable");

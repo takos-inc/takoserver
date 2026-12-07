@@ -167,6 +167,7 @@ type ContainerMutationResult =
   | Exclude<V2BackendResult, { kind: "complete" }>;
 
 export interface TakoformV1ContainerOptions {
+  readonly backendId?: string;
   readonly capacityProfile: Parameters<typeof createContainerDockerForm>[0]["capacityProfile"];
   /** The operator supplies the complete v1 runtime, including secret custody, egress enforcement,
    * health checks, drain and physical retirement. Terminal results certify the entire operation. */
@@ -399,8 +400,11 @@ function containerBackend(options: TakoformV1ContainerOptions, targetKey: string
     return { kind: "complete", ...live };
   }
 
+  const backendId = options.backendId ?? "selfhost-v1-container";
+  if (backendId.trim().length === 0)
+    throw new TypeError("Container backendId must be a non-empty string");
   const backend = versionedBackend("Container", {
-    id: "selfhost-v1-container",
+    id: backendId,
     targetKey,
     execute: (input) => invoke(input, false),
     reconcile: (input) => invoke(input, true),

@@ -3,8 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-// @ts-expect-error The independent Takoform JavaScript probe does not publish declarations.
-import * as probe from "/root/dev/takos/takoform/conformance/v1/probe.mjs";
 import pricing from "../../config/shared-hosted-pricing.json";
 import { type Actor, AuthError } from "../../src/auth.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
@@ -38,6 +36,7 @@ import {
   type UsageRecord,
 } from "../../src/takoform-v1/index.ts";
 import type { V2Execution } from "../../src/takoform-v2/types.ts";
+import { loadTakoformV1Probe } from "./probe-loader.ts";
 
 type ProbeResult = {
   ok: boolean;
@@ -353,6 +352,7 @@ describe("Takoform v1 independent protocol qualification", () => {
           if (attempt) fixture.rails.completeAttempt(attempt.attemptId);
         },
       };
+      const probe = await loadTakoformV1Probe();
       reportProbe("full Core", (await probe.runCoreConformance(options)) as ProbeResult);
       reportProbe(
         "full Settlement",
@@ -461,6 +461,7 @@ describe("Takoform v1 independent protocol qualification", () => {
   });
 
   test("Core-only profile rejects Settlement routes and passes the disposable Core probe", async () => {
+    const probe = await loadTakoformV1Probe();
     const fixture = await createV1QualificationHost("core-only");
     try {
       reportProbe(
@@ -490,6 +491,7 @@ describe("Takoform v1 independent protocol qualification", () => {
   }, 120_000);
 
   test("no-auth loopback disposable probe executes the Host and Origin guard", async () => {
+    const probe = await loadTakoformV1Probe();
     const fixture = await createV1QualificationHost("loopback-no-auth");
     try {
       const report = (await probe.runCoreConformance({

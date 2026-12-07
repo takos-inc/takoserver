@@ -65,6 +65,13 @@ jobs:
           git -C "${RUNNER_TEMP}/takoform-forms" fetch --quiet origin "${commit}" || true
           git -C "${RUNNER_TEMP}/takoform-forms" cat-file -e "${commit}^{commit}"
 
+      - name: Check out the canonical takoform v1 conformance probe
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch v1.0 https://github.com/takos-inc/takoform.git \
+            "${RUNNER_TEMP}/takoform"
+          test -f "${RUNNER_TEMP}/takoform/conformance/v1/probe.mjs"
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # pinned: v2.0.2
         with:
@@ -76,4 +83,5 @@ jobs:
       - name: Run canonical Takoserver checks
         env:
           TAKOFORM_FORMS_ROOT: ${{ runner.temp }}/takoform-forms
+          TAKOFORM_ROOT: ${{ runner.temp }}/takoform
         run: bun run check
