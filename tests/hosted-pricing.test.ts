@@ -613,4 +613,18 @@ describe("hosted pricing runtime policy", () => {
       HostedPricingError,
     );
   });
+
+  test("includes every pricing JSON imported by src/hosted-pricing.ts in Dockerfile and .dockerignore", () => {
+    const source = readFileSync(new URL("../src/hosted-pricing.ts", import.meta.url), "utf8");
+    const dockerfile = readFileSync(new URL("../Dockerfile", import.meta.url), "utf8");
+    const dockerignore = readFileSync(new URL("../.dockerignore", import.meta.url), "utf8");
+    const imports = [...source.matchAll(/from "\.\.\/(config\/[^"]+\.json)"/gu)].map(
+      (match) => match[1] as string,
+    );
+    expect(imports.length).toBeGreaterThanOrEqual(4);
+    for (const relPath of imports) {
+      expect(dockerfile).toContain(`COPY ${relPath} ./${relPath}`);
+      expect(dockerignore).toContain(`!${relPath}`);
+    }
+  });
 });

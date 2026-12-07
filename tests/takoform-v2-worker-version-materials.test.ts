@@ -285,7 +285,7 @@ test("current accepted Version reads exact held Bundle and Asset bytes without s
 
 test("unverified Version scope stages bounded held pages without aggregate reads or source access", async () => {
   const large = new Uint8Array(16 * 65_536 + 23);
-  for (let index = 0; index < large.length; index += 1) large[index] = index % 251;
+  for (let index = 0; index < large.length; index += 1) large[index] = 32 + (index % 95);
   const f = fixture({ bundleFile: large });
   try {
     const { spec } = await f.basics();

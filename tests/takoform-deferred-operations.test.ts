@@ -132,18 +132,18 @@ afterAll(() => {
 });
 
 describe("durable deferred Takoform operations", () => {
-  test("hashes raw apply bytes while retaining the historical decoded body text", async () => {
+  test("hashes raw apply bytes while retaining the decoded body text", async () => {
     const opened = persistentHarness().open();
-    const desired = desiredResource("raw-body-bom", "same-json");
+    const desired = desiredResource("raw-body-whitespace", "same-json");
     const review = await prepareReview(opened.host, desired);
     const bodyText = JSON.stringify({ ...desired, review });
-    const rawBody = `\uFEFF${bodyText}`;
-    const path = `${lane}/resources/example.forms.invalid/DeferredThing/raw-body-bom`;
+    const rawBody = `  ${bodyText}\n`;
+    const path = `${lane}/resources/example.forms.invalid/DeferredThing/raw-body-whitespace`;
     const apply = (body: string) =>
       request(path, "primary", {
         method: "PUT",
         headers: {
-          "idempotency-key": "raw-body-bom-0001",
+          "idempotency-key": "raw-body-whitespace-0001",
           "if-none-match": "*",
           "takoform-conformance-probe": "async",
         },
@@ -160,12 +160,15 @@ describe("durable deferred Takoform operations", () => {
       )
       .get(operation.id) as { request_body_json: string; fingerprint: string } | null;
     if (!stored) throw new Error("accepted deferred apply was not stored");
-    expect(stored.request_body_json).toBe(bodyText);
+    expect(stored.request_body_json).toBe(rawBody);
     expect(stored.fingerprint).toMatch(/^\{.*rawBodyDigest.*\}$/u);
 
-    // The JSON value is equal, but removing the BOM changes the raw request
+    // The JSON value is equal, but changing whitespace changes the raw request
     // bytes and therefore must not replay the accepted operation.
     expect((await opened.host.handle(apply(bodyText)))?.status).toBe(400);
+
+    // Leading UTF-8 BOM is rejected by strict JSON parsing before storing a command.
+    expect((await opened.host.handle(apply(`\uFEFF${bodyText}`)))?.status).toBe(400);
     opened.close();
   });
 

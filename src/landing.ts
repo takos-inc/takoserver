@@ -76,7 +76,7 @@ const landingMessages = {
     heroStart: "Get started",
     heroSource: "Source code",
     hereTitle: "This is a Takoserver Host",
-    hereBody: "Deploy with OpenTofu or any Takoform v1 client at this endpoint:",
+    hereBody: "Deploy with OpenTofu or any Takoform v1 (takoform.com/v1) client at this endpoint:",
     hereAccount: "Open account",
     hereDiscovery: "Discovery",
     hereForms: "Forms",
@@ -127,7 +127,7 @@ const landingMessages = {
     heroSource: "ソースコード",
     hereTitle: "ここは Takoserver の Host です",
     hereBody:
-      "OpenTofu や Takoform v1 対応クライアントから、このエンドポイントへデプロイできます。",
+      "OpenTofu や Takoform v1（takoform.com/v1）対応クライアントから、このエンドポイントへデプロイできます。",
     hereAccount: "アカウントを開く",
     hereDiscovery: "ディスカバリー",
     hereForms: "対応 Form",

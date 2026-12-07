@@ -214,6 +214,7 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
     });
 
     expect(hostPage).toContain('<section class="here"');
+    expect(hostPage).toContain("takoform.com/v1");
     expect(hostPage).toContain("<code>https://api.host.example/takoform/v1</code>");
     expect(hostPage).toContain('href="/account"');
     expect(hostPage).toContain('href="https://api.host.example/.well-known/takoform"');

@@ -2638,9 +2638,11 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       expect(rootResponse.status).toBe(200);
       const rootHtml = await rootResponse.text();
       expect(rootHtml).toContain("takoform.com/v1");
-      expect(rootHtml).toContain("registry.terraform.io/tako0614/takoform");
-      expect(rootHtml).toContain('href="/account/signin"');
+      expect(rootHtml).toContain("https://github.com/takos-inc/terraform-provider-edge");
       expect(rootHtml).toContain('href="/account"');
+      expect(rootHtml).toContain('href="/terms"');
+      expect(rootHtml).not.toContain("/account/signin");
+      expect(rootHtml).not.toContain("tako0614/takoform");
       expect(rootHtml).not.toContain("Host API v2");
       expect(rootHtml).not.toContain("Use the console");
 
@@ -2651,9 +2653,13 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       assertStrictSsrHeaders(signInResponse, EXPECTED_CSP);
       const signInHtml = await signInResponse.text();
       expect(signInHtml).toContain('<nav aria-label="Takoserver"><a href="/">Takoserver</a>');
-      expect(signInHtml).toContain('href="/#policy"');
+      expect(signInHtml).toContain('href="/#deploy"');
+      expect(signInHtml).toContain('href="/terms"');
       expect(signInHtml).toContain("takoform.com/v1");
-      expect(signInHtml).toContain("registry.terraform.io/tako0614/takoform");
+      expect(signInHtml).toContain("takos-inc/edge");
+      expect(signInHtml).toContain("takos-inc/takoform");
+      expect(signInHtml).not.toContain("tako0614/takoform");
+      expect(signInHtml).not.toContain("all 18");
       expect(signInHtml).not.toContain("<script");
       expect(signInHtml).not.toContain("<style");
 
@@ -2665,9 +2671,12 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       assertStrictSsrHeaders(accountResponse, EXPECTED_ACCOUNT_BILLING_CSP);
       const accountHtml = await accountResponse.text();
       expect(accountHtml).toContain('<nav aria-label="Takoserver"><a href="/">Takoserver</a>');
-      expect(accountHtml).toContain('href="/#policy"');
+      expect(accountHtml).toContain('href="/#deploy"');
+      expect(accountHtml).toContain('href="/terms"');
       expect(accountHtml).toContain("takoform.com/v1");
-      expect(accountHtml).toContain("registry.terraform.io/tako0614/takoform");
+      expect(accountHtml).toContain("takos-inc/edge");
+      expect(accountHtml).toContain("takos-inc/takoform");
+      expect(accountHtml).not.toContain("tako0614/takoform");
       expect(accountHtml).not.toContain("<script");
       expect(accountHtml).not.toContain("<style");
     } finally {

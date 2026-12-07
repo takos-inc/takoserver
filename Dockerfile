@@ -9,6 +9,7 @@ COPY src ./src
 COPY config/shared-hosted-pricing.json ./config/shared-hosted-pricing.json
 COPY config/shared-hosted-pricing-revisions/hosted-20261014-final-v1.json ./config/shared-hosted-pricing-revisions/hosted-20261014-final-v1.json
 COPY config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v1.json ./config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v1.json
+COPY config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json ./config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json
 COPY vendor/takoform/v2.1.1 ./vendor/takoform/v2.1.1
 COPY LICENSE ./LICENSE
 COPY scripts/operator-key.ts ./scripts/operator-key.ts

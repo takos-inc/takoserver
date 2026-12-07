@@ -214,7 +214,7 @@ test("a chunked body of exactly the budget is parsed and one byte more is refuse
 
 test("Apply preserves committed bytes separately from the parsed JSON", async () => {
   const body = { ...resourceBody(), review: { prepareDigest: FORM_REF.schemaDigest } };
-  const text = `\uFEFF${JSON.stringify(body, null, 2)}\n`;
+  const text = `  ${JSON.stringify(body, null, 2)}\n`;
   const bytes = new TextEncoder().encode(text);
   const request = new Request(`${LANE}${RESOURCE}`, {
     method: "PUT",
@@ -228,6 +228,15 @@ test("Apply preserves committed bytes separately from the parsed JSON", async ()
   expect(parsed.rawBodyText).toBe(text);
   expect(parsed.parsedBody).toEqual(body);
   expect(request.bodyUsed).toBe(true);
+
+  // Strict JSON parsing rejects leading UTF-8 BOM (RFC 8259 §8.1).
+  const bomRequest = new Request(`${LANE}${RESOURCE}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: chunked(new TextEncoder().encode(`\uFEFF${JSON.stringify(body)}`)),
+    duplex: "half",
+  } as RequestInit);
+  await expect(readApplyMutation(bomRequest)).rejects.toBeInstanceOf(TakoformHostError);
 });
 
 test("Apply uses the original body only after header and commitment decoding checks", async () => {
