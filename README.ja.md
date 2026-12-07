@@ -4,11 +4,11 @@ English: [README.md](README.md)
 
 Takoserver は、OpenTofu の定義から Web アプリ・データベース・ストレージ・バックグラウンド処理をそのまま動かせる、オープンソースの [Takoform](https://takoform.com) ネイティブ PaaS です。ベンダー独自の管理画面や設定ファイルに閉じ込められず、マネージドクラウドでも自分の Linux サーバーや Docker 環境でも、同じ OpenTofu 定義でアプリを運用できます。
 
-このリポジトリでは、AGPL-3.0 で公開しているサーバー本体とセルフホスト向けの動作環境を提供しています。標準の **Takoform v1（`takoform.com/v1`、[仕様](https://takoform.com/spec/v1/)）** と OpenTofu プロバイダー [`tako0614/takoform`](https://registry.terraform.io/providers/tako0614/takoform) v5 に対応しています。
+このリポジトリでは、AGPL-3.0 で公開しているサーバー本体とセルフホスト向けの動作環境を提供しています。標準の **Takoform v1（`takoform.com/v1`、[仕様](https://takoform.com/spec/v1/)）** と OpenTofu プロバイダー [`takos-inc/edge`](https://github.com/takos-inc/terraform-provider-edge)・[`takos-inc/takoform`](https://github.com/takos-inc/terraform-provider-takoform) に対応しています。
 
 ## できること
 
-- **OpenTofu でそのままデプロイできます。** 専用のデプロイ CLI を覚え直す必要はありません。標準の OpenTofu 定義（`tako0614/takoform` v5）や HTTP API から、計画・適用・更新・削除まで普段どおりの手順で完結します。
+- **OpenTofu でそのままデプロイできます。** 専用のデプロイ CLI を覚え直す必要はありません。標準の OpenTofu 定義（`takos-inc/edge` / `takos-inc/takoform`）や HTTP API から、計画・適用・更新・削除まで普段どおりの手順で完結します。
 - **必要なリソースをまとめて扱えます。** Worker、SQLite データベースとマイグレーション、KV ストア、オブジェクトストレージ、キュー、状態を持つ Actor、永続する Workflow、コンテナを統一された仕様（Form）で管理できます。
 - **自分のマシンでも手軽に起動できます。** Bun または Docker があれば、数分で手元のローカル環境に Takoform v1 ホストを立ち上げ、組織の作成・API キーの発行・ローカルストレージや成果物の管理を試せます。
 - **対応していない機能は偽装せず安全側に停止します。** 起動中のホストは、実際に動作する Form だけを `GET /takoform/v1/forms` で公開します。未設定の機能を見かけだけ成功させることはありません。
@@ -67,29 +67,30 @@ export TAKOFORM_TOKEN=$(curl -sS --fail-with-body -H "authorization: Bearer $SES
   "$B/v1/organizations/$ORG/api-keys" | jq -r .secret)
 ```
 
-発行した `TAKOFORM_TOKEN` を使って、OpenTofu（`tako0614/takoform` v5）で KV ストアや SQLite データベースを作成できます。
+発行した `TAKOFORM_TOKEN` を使って、OpenTofu（`takos-inc/edge`）で KV ストアや SQLite データベースを作成できます。
 
 ```hcl
 terraform {
+  required_version = ">= 1.11.0"
   required_providers {
-    takoform = {
-      source  = "registry.terraform.io/tako0614/takoform"
-      version = "~> 5.0"
+    edge = {
+      source  = "takos-inc/edge"
+      version = "~> 1.0"
     }
   }
 }
 
-provider "takoform" {
+provider "edge" {
   endpoint                = "http://127.0.0.1:8787"
   allow_insecure_loopback = true
   # 認証トークンは環境変数 TAKOFORM_TOKEN から読み込みます。
 }
 
-resource "takoform_edge_kv_namespace" "cache" {
+resource "edge_kv_namespace" "cache" {
   name = "app-cache"
 }
 
-resource "takoform_sqlite_database" "main" {
+resource "edge_sqlite_database" "main" {
   name = "app-db"
 }
 ```

@@ -5,8 +5,9 @@
 Takoserver is the open-source [Takoform](https://takoform.com)-native PaaS.
 Declare Workers, SQLite databases, KV namespaces, object buckets, queues,
 Actors, Workflows, and containers in standard OpenTofu definitions with the
-[`tako0614/takoform` v5](https://registry.terraform.io/providers/tako0614/takoform)
-provider, and run them on Takoserver Cloud or self-hosted on your own Linux
+[`takos-inc/edge`](https://github.com/takos-inc/terraform-provider-edge) and
+[`takos-inc/takoform`](https://github.com/takos-inc/terraform-provider-takoform)
+providers, and run them on Takoserver Cloud or self-hosted on your own Linux
 machine or Docker host.
 
 This repository contains the AGPL-3.0 Host and its self-host runtime. It speaks
@@ -65,29 +66,30 @@ export TAKOFORM_TOKEN=$(curl -sS --fail-with-body -H "authorization: Bearer $SES
   "$B/v1/organizations/$ORG/api-keys" | jq -r .secret)
 ```
 
-Now manage Resources with OpenTofu (`tako0614/takoform` v5) or `curl`:
+Now manage Resources with OpenTofu (`takos-inc/edge` + `takos-inc/takoform`) or `curl`:
 
 ```hcl
 terraform {
+  required_version = ">= 1.11.0"
   required_providers {
-    takoform = {
-      source  = "registry.terraform.io/tako0614/takoform"
-      version = "~> 5.0"
+    edge = {
+      source  = "takos-inc/edge"
+      version = "~> 1.0"
     }
   }
 }
 
-provider "takoform" {
+provider "edge" {
   endpoint                = "http://127.0.0.1:8787"
   allow_insecure_loopback = true
   # Reads bearer credentials from TAKOFORM_TOKEN.
 }
 
-resource "takoform_edge_kv_namespace" "cache" {
+resource "edge_kv_namespace" "cache" {
   name = "app-cache"
 }
 
-resource "takoform_sqlite_database" "main" {
+resource "edge_sqlite_database" "main" {
   name = "app-db"
 }
 ```
@@ -199,7 +201,7 @@ serves them from this machine.
 - **Discover** a Takoform v1 Host at `GET /.well-known/takoform` and inspect its
   live capabilities at `GET /takoform/v1/forms` (public when `publicForms: true`).
 - **Declare** a Resource with its exact Form URL, a name, and a spec (directly
-  with OpenTofu `tako0614/takoform` v5 or via `POST /takoform/v1/resources`).
+  with OpenTofu [`takos-inc/edge`](https://github.com/takos-inc/terraform-provider-edge) / [`takos-inc/takoform`](https://github.com/takos-inc/terraform-provider-takoform) or via `POST /takoform/v1/resources`).
   Each create, update, or delete returns an Operation (`202 Accepted`) that runs
   in the background; poll `GET /takoform/v1/operations/{id}` until `status` is
   `succeeded` or `failed`. Every mutation carries an `Idempotency-Key`, and
@@ -1223,7 +1225,7 @@ tested, and neither lane qualifies Hosted D1, Cloudflare or a deployment.
   (`scripts/conformance-takoform-v1.ts`) target the retired legacy
   `forms.takoform.com/v1` protocol (`/.well-known/takoform/v1` and Provider
   4.x), not current `takoform.com/v1` (`/.well-known/takoform` and OpenTofu
-  provider `tako0614/takoform` v5). They are kept as historical records only.
+  providers `takos-inc/edge` / `takos-inc/takoform`). They are kept as historical records only.
 
 ## Security
 

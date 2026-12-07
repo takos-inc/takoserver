@@ -63,13 +63,13 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
       expect(html).toContain('class="pill secondary external"');
       expect(html).toContain('href="https://takoform.com"');
       expect(html).toContain('href="https://github.com/takos-inc/takoserver"');
-      expect(html).toContain('href="https://registry.terraform.io/providers/tako0614/takoform"');
+      expect(html).toContain('href="https://github.com/takos-inc/terraform-provider-edge"');
       expect(html).toContain('href="#deploy"');
       expect(html).toContain('href="/terms"');
       expect(html).not.toContain("/account/signin");
       expect(html).toContain('endpoint = "https://api.takoserver.example"');
-      expect(html).toContain('resource "takoform_module_worker" "app"');
-      expect(html).toContain('resource "takoform_sqlite_database" "db"');
+      expect(html).toContain('resource "edge_module_worker" "app"');
+      expect(html).toContain('resource "edge_sqlite_database" "db"');
       expect(html).toContain("$ tofu init &amp;&amp; tofu apply");
       expect(html).toContain("AGPL-3.0");
       expect(html).not.toContain("<script src=");

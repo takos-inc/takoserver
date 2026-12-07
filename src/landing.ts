@@ -62,7 +62,7 @@ const SECURITY_POLICY = `${REPOSITORY}/blob/main/SECURITY.md`;
 const INSTALL_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-operations.md#first-install-and-first-use`;
 const DOCKER_GUIDE = `${REPOSITORY}/blob/main/docs/self-host-docker.md`;
 const TAKOFORM = "https://takoform.com";
-const PROVIDER_REGISTRY = "https://registry.terraform.io/providers/tako0614/takoform";
+const PROVIDER_REPO = "https://github.com/takos-inc/terraform-provider-edge";
 
 const landingMessages = {
   en: {
@@ -520,20 +520,20 @@ ${text("deployTitle", "h2", ' id="deploy-title"')}
 <div class="deploy-copy">
 ${text("deployBody", "p")}
 <p class="more">
-<a href="${PROVIDER_REGISTRY}" data-i18n="deployProvider">${escapeHtml(copy.deployProvider)}</a>
+<a href="${PROVIDER_REPO}" data-i18n="deployProvider">${escapeHtml(copy.deployProvider)}</a>
 <a href="${TAKOFORM}" data-i18n="deploySpec">${escapeHtml(copy.deploySpec)}</a>
 </p>
 </div>
 <div class="code">
-<pre tabindex="0"><span class="file">main.tf</span>provider "takoform" {
+<pre tabindex="0"><span class="file">main.tf</span>provider "edge" {
   endpoint = "${endpointOrigin}"
 }
 
-resource "takoform_module_worker" "app" {
+resource "edge_module_worker" "app" {
   name = "hello"
 }
 
-resource "takoform_sqlite_database" "db" {
+resource "edge_sqlite_database" "db" {
   name = "hello-db"
 }<span class="cmd">$ tofu init &amp;&amp; tofu apply</span></pre>
 </div>

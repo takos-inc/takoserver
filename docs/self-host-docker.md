@@ -4,7 +4,7 @@
 >
 > - **Time:** about 5 minutes.
 > - **What you get:** a local Takoserver Host listening on `127.0.0.1:8787` with
->   **Takoform v1 (`takoform.com/v1`)** ready for OpenTofu (`tako0614/takoform` v5)
+>   **Takoform v1 (`takoform.com/v1`)** ready for OpenTofu (`takos-inc/edge` / `takos-inc/takoform`)
 >   and HTTP clients, operator sign-in, organizations, API keys, and 8 live Edge
 >   Forms `1.0.0` (`EdgeKVNamespace`, `ObjectBucket`, `SQLiteDatabase`,
 >   `AtLeastOnceQueue`, `WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`,
@@ -191,8 +191,8 @@ curl -sS --fail-with-body -H "$H" -H "authorization: Bearer $KEY" \
 
 Poll `/takoform/v1/operations/$OPERATION` until `status` is `succeeded` or
 `failed`, then inspect the Resource at `/takoform/v1/resources/<resourceUid>`.
-To manage the same Host with OpenTofu (`tako0614/takoform` v5), export
-`TAKOFORM_TOKEN="$KEY"` and point `provider "takoform"` at your Host's
+To manage the same Host with OpenTofu (`takos-inc/edge` / `takos-inc/takoform`), export
+`TAKOFORM_TOKEN="$KEY"` and point `provider "edge"` (or `provider "takoform"`) at your Host's
 `TAKOSERVER_PUBLIC_ORIGIN` (with `allow_insecure_loopback = true` if you used
 `http://127.0.0.1:8787`).
 
