@@ -73,6 +73,10 @@ function parseVersionSpecForLedger(rawJson: string, ledgerMode: "v1" | "v2") {
     !Array.isArray(parsed) &&
     "containerBindings" in parsed
   ) {
+    const containerBindings = (parsed as Record<string, unknown>).containerBindings;
+    if (!Array.isArray(containerBindings) || containerBindings.length > 0) {
+      throw new TypeError("v1 WorkerVersion containerBindings are not supported");
+    }
     const stripped: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (key === "containerBindings") continue;

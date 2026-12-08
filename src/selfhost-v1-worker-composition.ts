@@ -4080,6 +4080,13 @@ export function composeSelfhostV1WorkerBackends(
           },
 
           async observeWorkflowInstanceCounts(input) {
+            if (
+              closed ||
+              input.targetKey !== targetKey ||
+              input.space !== edgeBackendSpace(input.principal)
+            ) {
+              return { kind: "unknown" };
+            }
             try {
               const custody = await sql.query(
                 `SELECT state FROM tf_v1_workflow_custody
@@ -5284,10 +5291,11 @@ export function composeSelfhostV1WorkerBackends(
   }
 
   let closingPromise: Promise<void> | undefined;
+  const settledShutdownOwners = new Set<string>();
   async function close(): Promise<void> {
     if (closingPromise) return await closingPromise;
     closed = true;
-    closingPromise = (async () => {
+    const run = (async () => {
       if (cronTimer) {
         clearInterval(cronTimer);
         cronTimer = undefined;
@@ -5300,94 +5308,140 @@ export function composeSelfhostV1WorkerBackends(
         clearInterval(workflowTimer);
         workflowTimer = undefined;
       }
-      const failures: unknown[] = [];
-      const collectSettled = (results: readonly PromiseSettledResult<unknown>[]) => {
+      const collect = (bucket: unknown[], results: readonly PromiseSettledResult<unknown>[]) => {
         for (const result of results) {
-          if (result.status === "rejected") failures.push(result.reason);
+          if (result.status === "rejected") bucket.push(result.reason);
         }
       };
+      const throwIfFailed = (bucket: readonly unknown[], message: string) => {
+        if (bucket.length === 1) throw bucket[0];
+        if (bucket.length > 1) throw new AggregateError(bucket, message);
+      };
 
-      const loopResults = await Promise.allSettled([
+      // Phase 1: Preempt active Workflow runs and close schedulers/hosts
+      // before touching Worker owners so held Workflow/Actor leases are
+      // released cleanly (preventing owner.suspend() deadlocks).
+      const phase1Failures: unknown[] = [];
+      const phase1Results = await Promise.allSettled([
         cronInFlight ?? Promise.resolve(),
+        effectiveWorkflowHost?.close?.() ?? Promise.resolve(),
         workflowInFlight ?? Promise.resolve(),
         queueScheduler?.close() ?? Promise.resolve(),
-      ]);
-      // Queue scheduler close errors are shutdown failures.
-      if (loopResults[2]?.status === "rejected") {
-        failures.push(loopResults[2].reason);
-      }
-      await fenceExpiredV1WorkerInvocations(sql).catch(() => 0);
-
-      // Stop guarded Workflow children and Actor hosts before suspending Worker
-      // owners so held Workflow/Actor leases are released cleanly.
-      const hostCloseResults = await Promise.allSettled([
-        effectiveWorkflowHost?.close?.() ?? Promise.resolve(),
         actorHost?.close?.() ?? Promise.resolve(),
       ]);
-      collectSettled(hostCloseResults);
+      // Background poll rejections (cronInFlight, workflowInFlight) are poll
+      // outcomes rather than host-close failures; queue/workflow/actor close
+      // rejections fail Phase 1 closed without touching owners or planes.
+      for (const index of [1, 3, 4] as const) {
+        const result = phase1Results[index];
+        if (result?.status === "rejected") phase1Failures.push(result.reason);
+      }
+      // Final idempotent Workflow host close after workflowInFlight settled
+      // SQL cleanup, in case a due poll raced with the first close().
+      if (effectiveWorkflowHost?.close && phase1Results[1]?.status === "fulfilled") {
+        const finalWfClose = await Promise.allSettled([effectiveWorkflowHost.close()]);
+        collect(phase1Failures, finalWfClose);
+      }
+      throwIfFailed(phase1Failures, "v1 Worker composition Phase 1 close encountered errors");
 
+      await fenceExpiredV1WorkerInvocations(sql).catch(() => 0);
+
+      // Phase 2: Suspend or close Worker owners fail-closed. Any failure keeps
+      // private-plane servers alive so unproven/live workerd children are never
+      // severed mid-flight.
+      const phase2Failures: unknown[] = [];
       const openedOwners = await Promise.allSettled(
-        [...owners.entries()].map(async ([uid, pending]) => ({
-          uid,
-          owner: await pending,
-        })),
+        [...owners.entries()]
+          .filter(([uid]) => !settledShutdownOwners.has(uid))
+          .map(async ([uid, pending]) => ({
+            uid,
+            owner: await pending,
+          })),
       );
-      const suspendResults = await Promise.allSettled(
+      const ownerResults = await Promise.allSettled(
         openedOwners.map(async (entry) => {
           if (entry.status === "rejected") throw entry.reason;
           const { uid, owner } = entry.value;
-          const workerRow = await readV1ResourceByUid(sql, {
-            uid,
-            formUrl: EDGE_FORM_URLS.ModuleWorker,
-            targetKey,
-          });
-          if (!workerRow || workerRow.deleted_at !== null) {
-            await owner.close();
-            return;
-          }
-          const principal = typeof workerRow.principal === "string" ? workerRow.principal : "";
-          const active = principal
-            ? await readActiveV1WorkerDeployment(sql, { principal, workerUid: uid })
-            : null;
-          if (!active?.active) {
-            await owner.close();
-            return;
-          }
+          // Always observe live native serving state first so mid-delete
+          // (`phase = 'deleting'`) or unretired deployments are suspended
+          // fail-safely rather than closed while still serving.
           const serving = await owner.observeServing({
             workerResourceUid: uid,
             targetKey,
           });
           if (serving.kind === "serving") {
             await owner.suspend();
-          } else {
-            await owner.close();
+            settledShutdownOwners.add(uid);
+            return;
           }
+          const workerRow = await readV1ResourceByUid(sql, {
+            uid,
+            formUrl: EDGE_FORM_URLS.ModuleWorker,
+            targetKey,
+          });
+          if (workerRow && workerRow.deleted_at === null) {
+            const principal = typeof workerRow.principal === "string" ? workerRow.principal : "";
+            const nonDeletedDeployments = principal
+              ? await sql.query(
+                  `SELECT 1 FROM tf_v1_resources
+                   WHERE principal = ? AND form_url = ? AND deleted_at IS NULL
+                     AND json_extract(spec_json, '$.worker.resourceUid') = ?
+                   LIMIT 1`,
+                  [principal, EDGE_FORM_URLS.WorkerDeployment, uid],
+                )
+              : [];
+            if (nonDeletedDeployments.length > 0) {
+              const retired = await owner.observeRetirement({});
+              if (retired.kind !== "confirmed_absent") {
+                throw new Error("v1 Worker serving state is uncertain during shutdown");
+              }
+            }
+          }
+          await owner.close();
+          settledShutdownOwners.add(uid);
         }),
       );
-      collectSettled(suspendResults);
+      collect(phase2Failures, ownerResults);
+      throwIfFailed(phase2Failures, "v1 Worker composition Phase 2 close encountered errors");
 
+      // Phase 3: Only after hosts and all Worker owners have cleanly settled,
+      // stop the private-plane loopback servers.
+      const phase3Failures: unknown[] = [];
+      const stopPlane = async (
+        server: ReturnType<typeof Bun.serve> | undefined,
+        clear: () => void,
+      ): Promise<void> => {
+        if (!server) return;
+        await server.stop(true);
+        clear();
+      };
       const planeResults = await Promise.allSettled([
-        kvServer?.stop(true) ?? Promise.resolve(),
-        objectBucketServer?.stop(true) ?? Promise.resolve(),
-        sqliteServer?.stop(true) ?? Promise.resolve(),
-        queueProducerServer?.stop(true) ?? Promise.resolve(),
-        queueSettlementServer?.stop(true) ?? Promise.resolve(),
+        stopPlane(kvServer, () => {
+          kvServer = undefined;
+        }),
+        stopPlane(objectBucketServer, () => {
+          objectBucketServer = undefined;
+        }),
+        stopPlane(sqliteServer, () => {
+          sqliteServer = undefined;
+        }),
+        stopPlane(queueProducerServer, () => {
+          queueProducerServer = undefined;
+        }),
+        stopPlane(queueSettlementServer, () => {
+          queueSettlementServer = undefined;
+        }),
       ]);
-      collectSettled(planeResults);
-      kvServer = undefined;
-      objectBucketServer = undefined;
-      sqliteServer = undefined;
-      queueProducerServer = undefined;
-      queueSettlementServer = undefined;
-
-      if (failures.length === 1) {
-        throw failures[0];
-      }
-      if (failures.length > 1) {
-        throw new AggregateError(failures, "v1 Worker composition close encountered errors");
-      }
+      collect(phase3Failures, planeResults);
+      throwIfFailed(phase3Failures, "v1 Worker composition Phase 3 close encountered errors");
     })();
-    return await closingPromise;
+    closingPromise = run;
+    try {
+      await run;
+    } catch (error) {
+      if (closingPromise === run) closingPromise = undefined;
+      throw error;
+    }
   }
 
   return {

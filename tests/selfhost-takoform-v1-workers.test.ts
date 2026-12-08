@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson } from "../src/json.ts";
@@ -2355,11 +2355,13 @@ test("Findings #8, #9, #10: deployment delete fallback lease check, strict endpo
     };
 
     let actorCloseCalled = false;
+    let failActorClose = true;
+    let failOwnerClose = true;
     const failingActorHost: SelfhostV1ActorHostPort = {
       ...createFakeActorHost(),
       async close() {
         actorCloseCalled = true;
-        throw new Error("actor host close failed");
+        if (failActorClose) throw new Error("actor host close failed");
       },
     };
     const suspendingOwnerWrapper = async (
@@ -2369,12 +2371,12 @@ test("Findings #8, #9, #10: deployment delete fallback lease check, strict endpo
       return {
         ...inner,
         async suspend() {
+          if (failOwnerClose) throw new Error(`suspend failed for ${workerUid}`);
           await inner.suspend();
-          throw new Error(`suspend failed for ${workerUid}`);
         },
         async close() {
+          if (failOwnerClose) throw new Error(`close failed for ${workerUid}`);
           await inner.close();
-          throw new Error(`close failed for ${workerUid}`);
         },
       };
     };
@@ -2583,9 +2585,20 @@ test("Findings #8, #9, #10: deployment delete fallback lease check, strict endpo
     expect(fallbackOwnerExecuteCalled).toBe(true);
     expect(fallbackResult).toEqual({ kind: "unknown" });
 
-    // Finding #10: close() runs ALL cleanups AND propagates AggregateError when multiple fail!
-    await expect(workersRef.close()).rejects.toBeInstanceOf(AggregateError);
+    // Finding #10 + Review #1: fail-closed phased shutdown keeps owners untouched when
+    // Phase 1 (actorHost) fails, and clears closingPromise so retry proceeds cleanly.
+    await expect(workersRef.close()).rejects.toThrow("actor host close failed");
     expect(actorCloseCalled).toBe(true);
+    expect(fakeOwners.stateFor(worker.resource.uid).suspended).toBe(false);
+
+    // Phase 1 recovers -> Phase 2 owner failure throws cleanly and remains retryable.
+    failActorClose = false;
+    await expect(workersRef.close()).rejects.toThrow(`for ${worker.resource.uid}`);
+    expect(fakeOwners.stateFor(worker.resource.uid).suspended).toBe(false);
+
+    // Phase 2 recovers -> retry succeeds and settles owner cleanly.
+    failOwnerClose = false;
+    await workersRef.close();
     expect(fakeOwners.stateFor(worker.resource.uid).suspended).toBe(true);
   } finally {
     rmSync(dataRoot, { recursive: true, force: true });
@@ -3059,6 +3072,450 @@ test("real v1 workflowBoot wiring: validation, fail-closed advertising, v1 ledge
     expect((await deleteResource(host, bundle.resource)).status).toBe("succeeded");
     await workers.close();
   } finally {
+    await workers?.close().catch(() => undefined);
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test("Review findings #1-#5: fail-closed phased shutdown, workflow preemption, mid-delete suspend, Dockerfile.workers digest pin, and defense-in-depth guards", async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), "v1rev-"));
+  const socketDir = join(dataRoot, "s");
+  mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  chmodSync(socketDir, 0o700);
+  let workers: ReturnType<typeof composeSelfhostV1WorkerBackends> | undefined;
+  let wfBootWorkers: ReturnType<typeof composeSelfhostV1WorkerBackends> | undefined;
+  try {
+    // Finding #4: Dockerfile.workers hardcodes the exact closed-graph workerd SHA-256
+    // directly in RUN (never via an overridable ARG WORKERD_SHA256).
+    const dockerfileWorkers = readFileSync(
+      new URL("../Dockerfile.workers", import.meta.url),
+      "utf8",
+    );
+    expect(dockerfileWorkers).not.toContain("ARG WORKERD_SHA256");
+    expect(dockerfileWorkers).toContain(
+      'echo "c00638f195e4a9fda4bafb07bb7b1674e4d8324d0072efbf0ea57beb0ff08e52  /out/workerd-closed-graph" | sha256sum -c -',
+    );
+
+    const db = new Database(":memory:");
+    migrateSqlite(db);
+    const sql = createSqliteSql(db);
+    await applySelfhostTakoformV1Schemas(sql);
+    const objects = createMemoryObjectStore();
+    const clock = () => new Date();
+
+    const moduleBytes = new TextEncoder().encode(
+      `export class ReviewWorkflow { async run(event) { return event.params; } }\n` +
+        `export default { fetch() { return new Response("ok"); } };`,
+    );
+    const moduleUrl = "https://artifacts.example.test/rev-worker/index.mjs";
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        entrypoint: "index.mjs",
+        files: [
+          {
+            path: "index.mjs",
+            url: moduleUrl,
+            sha256: sha256Hex(moduleBytes),
+            mediaType: "application/javascript+module",
+          },
+        ],
+      }),
+    );
+    const manifestUrl = "https://artifacts.example.test/rev-worker/manifest.json";
+    await objects.put("rev-worker/manifest.json", manifestBytes);
+    await objects.put("rev-worker/index.mjs", moduleBytes);
+
+    // Reserve an unused loopback port for a real KV private-plane server so we can prove
+    // Phase 1 and Phase 2 failures NEVER tear down private planes underneath live children.
+    const probeServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const kvPort = Number(probeServer.port);
+    await probeServer.stop(true);
+    const kvPlaneReachable = async (): Promise<boolean> => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${kvPort}/health-probe`, {
+          signal: AbortSignal.timeout(500),
+        });
+        await res.arrayBuffer();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const events: string[] = [];
+    let failActorClose = true;
+    let failWorkflowClose = true;
+    let failOwnerSuspend = true;
+    let ownerSuspendCount = 0;
+    let ownerCloseCount = 0;
+    let releaseWorkflowPoll!: () => void;
+    let pollStarted!: () => void;
+    const pollStartedPromise = new Promise<void>((resolve) => {
+      pollStarted = resolve;
+    });
+    const workflowPollGate = new Promise<void>((resolve) => {
+      releaseWorkflowPoll = resolve;
+    });
+    let workflowCloseCalls = 0;
+
+    const fakeOwners = createFakeOwnerFactory({
+      targetKey: TARGET_KEY,
+      getPublicationState: () => {
+        if (!workers) throw new Error("workers not initialized");
+        return workers.endpointPublicationState;
+      },
+    });
+    const trackedOwnerForUid = async (workerUid: string): Promise<SelfhostV1WorkerRuntimeOwner> => {
+      const inner = await fakeOwners.ownerForWorkerUid(workerUid);
+      return {
+        ...inner,
+        async suspend() {
+          ownerSuspendCount += 1;
+          events.push("owner.suspend");
+          if (failOwnerSuspend) throw new Error("transient owner suspend failure");
+          await inner.suspend();
+        },
+        async close() {
+          ownerCloseCount += 1;
+          events.push("owner.close");
+          await inner.close();
+        },
+      };
+    };
+
+    const actorHost: SelfhostV1ActorHostPort = {
+      ...createFakeActorHost(),
+      async close() {
+        events.push("actor.close");
+        if (failActorClose) throw new Error("transient actor close failure");
+      },
+    };
+    const workflowHost: SelfhostV1WorkflowHostPort = {
+      ...createFakeWorkflowHost(),
+      async pollDue() {
+        events.push("workflow.poll.start");
+        pollStarted();
+        await workflowPollGate;
+        events.push("workflow.poll.end");
+        return { examined: 0, selected: 0, outcomes: [] };
+      },
+      async close() {
+        workflowCloseCalls += 1;
+        events.push(`workflow.close.${workflowCloseCalls}`);
+        // Finding #2: Preemption unblocks the active workflowInFlight poll immediately!
+        releaseWorkflowPoll();
+        if (failWorkflowClose) throw new Error("transient workflow close failure");
+      },
+    };
+
+    const validInspector: WorkerModuleSemanticInspector = {
+      async inspect() {
+        return { outcome: "valid", exportedHandlers: ["fetch"] };
+      },
+      async inspectActorClass() {
+        return { outcome: "valid" };
+      },
+      async inspectWorkflowClass() {
+        return { outcome: "valid" };
+      },
+    };
+
+    const runtimeConfig = parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_TARGET_KEY: TARGET_KEY,
+      TAKOSERVER_V1_HELD_ARTIFACTS: JSON.stringify([
+        {
+          url: manifestUrl,
+          sha256: sha256Hex(manifestBytes),
+          objectKey: "rev-worker/manifest.json",
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+        {
+          url: moduleUrl,
+          sha256: sha256Hex(moduleBytes),
+          objectKey: "rev-worker/index.mjs",
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+      ]),
+    });
+
+    const compStores = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+    });
+    // Boot real private KV loopback server alongside injected owners/hosts.
+    const kvStore = {
+      get: async () => null,
+      put: async () => undefined,
+      delete: async () => undefined,
+      list: async () => ({ keys: [], listComplete: true as const }),
+    };
+
+    workers = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      ownerForWorkerUid: trackedOwnerForUid,
+      moduleInspector: validInspector,
+      actorHost,
+      ...createFakeActorForwardAndRetirement(),
+      workflowHost,
+      v2WorkflowForward: createFakeWorkflowForward(),
+      privatePlanes: {
+        kv: {
+          store: kvStore as unknown as NonNullable<
+            NonNullable<
+              Parameters<typeof composeSelfhostV1WorkerBackends>[0]["privatePlanes"]
+            >["kv"]
+          >["store"],
+          privatePort: kvPort,
+          signingKey: randomBytes(32),
+        },
+      },
+    });
+    await workers.restoreOwners();
+    expect(await kvPlaneReachable()).toBe(true);
+
+    const comp = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+      workers: workers.backends,
+    });
+    expect(compStores.forms.length).toBeGreaterThan(0);
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      clock,
+      publicOrigin: PUBLIC_ORIGIN,
+      cursorKey: CURSOR_KEY,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      auth: { authenticate: async () => OWNER, authorize: async () => true },
+      autoExecute: false,
+      ...comp,
+    });
+
+    const bundle = await createResource(host, forms.WorkerBundle, "rev-b", {
+      artifact: { url: manifestUrl, sha256: sha256Hex(manifestBytes) },
+    });
+    const worker = await createResource(host, forms.ModuleWorker, "rev-w", {});
+    const workflow = await createResource(host, forms.DurableWorkflow, "rev-wf", {
+      worker: { resourceUid: worker.resource.uid },
+      className: "ReviewWorkflow",
+    });
+    const version = await createResource(host, forms.WorkerVersion, "rev-v", {
+      worker: { resourceUid: worker.resource.uid },
+      bundle: { resourceUid: bundle.resource.uid },
+      handlers: ["fetch"],
+      workflowBindings: [{ name: "REV", resource: { resourceUid: workflow.resource.uid } }],
+    });
+    const deploy = await createResource(host, forms.WorkerDeployment, "rev-d", {
+      worker: { resourceUid: worker.resource.uid },
+      versions: [{ workerVersion: { resourceUid: version.resource.uid }, weight: 10_000 }],
+    });
+    expect(deploy.op.status).toBe("succeeded");
+
+    // Finding #3: Put the live WorkerDeployment in mid-delete (`phase = 'deleting'`) while
+    // the native owner is still serving. close() MUST suspend it, NEVER close() it!
+    await sql.run("UPDATE tf_v1_resources SET phase = 'deleting' WHERE uid = ?", [
+      deploy.resource.uid,
+    ]);
+
+    // Finding #2: Start an active workflow poll that blocks until workflowHost.close() runs!
+    const activePoll = workers.pollWorkflowDue();
+    await pollStartedPromise;
+
+    // Finding #1 (Phase 1 failure): Both actorHost.close() and workflowHost.close() fail.
+    // workflowHost.close() preempted activePoll BEFORE activePoll finished, threw AggregateError,
+    // did NOT touch Worker owners, and did NOT stop the KV private-plane server!
+    await expect(workers.close()).rejects.toBeInstanceOf(AggregateError);
+    await activePoll;
+    expect(events.indexOf("workflow.close.1")).toBeGreaterThan(-1);
+    expect(events.indexOf("workflow.close.1")).toBeLessThan(events.indexOf("workflow.poll.end"));
+    expect(ownerSuspendCount).toBe(0);
+    expect(ownerCloseCount).toBe(0);
+    expect(await kvPlaneReachable()).toBe(true);
+
+    // Finding #1 (Phase 1 succeeds, Phase 2 fails): Retry after hosts recover;
+    // owner.suspend() fails on the mid-delete serving deployment -> Phase 3 KV server stays up!
+    failActorClose = false;
+    failWorkflowClose = false;
+    await expect(workers.close()).rejects.toThrow("transient owner suspend failure");
+    expect(ownerSuspendCount).toBe(1);
+    expect(ownerCloseCount).toBe(0);
+    expect(await kvPlaneReachable()).toBe(true);
+    // Final idempotent workflowHost.close() also ran cleanly when Phase 1 succeeded.
+    expect(workflowCloseCalls).toBe(3);
+
+    // Finding #1 + #3 (Phase 2 recovers): Retry succeeds -> mid-delete serving deployment is
+    // suspended (never closed!), and Phase 3 stops the KV private-plane server!
+    failOwnerSuspend = false;
+    await workers.close();
+    expect(ownerSuspendCount).toBe(2);
+    expect(ownerCloseCount).toBe(0);
+    expect(await kvPlaneReachable()).toBe(false);
+
+    // Finding #5a: observeWorkflowInstanceCounts rejects mismatched targetKey, mismatched space,
+    // and closed composition fail-closed with { kind: "unknown" }.
+    wfBootWorkers = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      workerdBinary: "/usr/local/bin/workerd-fake",
+      ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
+      moduleInspector: validInspector,
+      workflowBoot: {
+        guardBinary: "/usr/local/bin/workflow-execution-guard-fake",
+        maximumRegistrations: 4,
+        privateSocketDirectory: socketDir,
+      },
+    });
+    const wfBackend = wfBootWorkers.backends.durableWorkflow;
+    expect(wfBackend).toBeDefined();
+    if (!wfBackend || !("observe" in wfBackend) || typeof wfBackend.observe !== "function") {
+      throw new Error("expected durableWorkflow observe");
+    }
+    const wfObserve = wfBackend.observe;
+    // While open, observe succeeds with live instance counts.
+    const openObs = await wfObserve({
+      sql,
+      objects,
+      clock,
+      principal: OWNER,
+      resource: workflow.resource,
+    });
+    expect(openObs.observed).toMatchObject({ ready: true });
+
+    // Finding #5b: parseVersionSpecForLedger in ledgerMode === "v1" accepts containerBindings: []
+    // and rejects non-empty or non-array containerBindings fail-closed!
+    const versionOps = await sql.query(
+      "SELECT id FROM tf_v1_operations WHERE resource_uid = ? AND action = 'create' AND status = 'succeeded' LIMIT 1",
+      [version.resource.uid],
+    );
+    const deployOps = await sql.query(
+      "SELECT id FROM tf_v1_operations WHERE resource_uid = ? AND action = 'create' AND status = 'succeeded' LIMIT 1",
+      [deploy.resource.uid],
+    );
+    const canonicalVersionId = `v2-${createHash("sha256")
+      .update(`${version.resource.uid}\u00001`)
+      .digest("hex")}`;
+    const forwardBoot = createV2WorkflowForwardBoot({
+      sql,
+      targetKey: TARGET_KEY,
+      privateSocketDirectory: socketDir,
+      ledgerMode: "v1",
+      authority: {
+        async resolveCurrentBinding(_claim, bindingName) {
+          if (bindingName !== "REV") return null;
+          return {
+            tenantId: OWNER.principal,
+            workflowResourceUid: workflow.resource.uid,
+            workerUid: worker.resource.uid,
+            vector: "rev-vec",
+          };
+        },
+      },
+      instances: {
+        create: async () => ({ id: "i1", status: "queued" }),
+        get: async () => ({ id: "i1", status: "queued" }),
+        status: async () => ({ status: "queued" }),
+        sendEvent: async () => undefined,
+        terminate: async () => undefined,
+      },
+    });
+    const inc = forwardBoot.openIncarnation({
+      workerUid: worker.resource.uid,
+      sourceOperationId: String(deployOps[0]?.id ?? ""),
+      scriptName: `worker-${worker.resource.uid}`,
+      eventToken: randomBytes(32).toString("hex"),
+    });
+    const grant = await inc.issueBinding(
+      {
+        principal: OWNER.principal,
+        space: "alice",
+        targetKey: TARGET_KEY,
+        workerUid: worker.resource.uid,
+        workerVersionUid: version.resource.uid,
+        workerVersionOperationId: String(versionOps[0]?.id ?? ""),
+        nativeVersionId: canonicalVersionId,
+        bindings: [{ name: "REV", resourceUid: workflow.resource.uid }],
+      },
+      "REV",
+    );
+    if (!grant) throw new Error("expected workflow binding grant");
+    const projected = await projectV2WorkflowForward({
+      workerUid: worker.resource.uid,
+      versionUid: version.resource.uid,
+      sourceOperationId: String(versionOps[0]?.id ?? ""),
+      nativeVersionId: canonicalVersionId,
+      principal: OWNER.principal,
+      declarations: [{ name: "REV", resource: { resourceUid: workflow.resource.uid } }],
+      grants: [grant],
+    });
+    const pub = {
+      script: `worker-${worker.resource.uid}`,
+      workerResourceUid: worker.resource.uid,
+      workerVersionResourceUid: version.resource.uid,
+      versionId: canonicalVersionId,
+      snapshotDigest: projected.snapshotDigest,
+      bindings: projected.bindings.map((binding, index) => ({
+        ...binding,
+        serviceName: `__takoserver_v2_workflow_${index}`,
+      })),
+    };
+    const origSpecRow = await sql.query(
+      "SELECT confirmed_spec_json FROM tf_v1_resources WHERE uid = ?",
+      [version.resource.uid],
+    );
+    const origSpec = JSON.parse(String(origSpecRow[0]?.confirmed_spec_json ?? "{}")) as Record<
+      string,
+      unknown
+    >;
+
+    // Non-empty containerBindings must be rejected fail-closed!
+    await sql.run("UPDATE tf_v1_resources SET confirmed_spec_json = ? WHERE uid = ?", [
+      JSON.stringify({
+        ...origSpec,
+        containerBindings: [{ name: "BOX", resource: { resourceUid: "ctr-1" } }],
+      }),
+      version.resource.uid,
+    ]);
+    await expect(inc.workflowForwardLifecycle.reserve([pub])).rejects.toThrow();
+
+    // Non-array containerBindings must also be rejected fail-closed!
+    await sql.run("UPDATE tf_v1_resources SET confirmed_spec_json = ? WHERE uid = ?", [
+      JSON.stringify({ ...origSpec, containerBindings: "invalid" }),
+      version.resource.uid,
+    ]);
+    await expect(inc.workflowForwardLifecycle.reserve([pub])).rejects.toThrow();
+
+    // Explicit empty containerBindings: [] is accepted cleanly!
+    await sql.run("UPDATE tf_v1_resources SET confirmed_spec_json = ? WHERE uid = ?", [
+      JSON.stringify({ ...origSpec, containerBindings: [] }),
+      version.resource.uid,
+    ]);
+    const lease = await inc.workflowForwardLifecycle.reserve([pub]);
+    await lease.release();
+    await inc.close();
+
+    // After closing wfBootWorkers, observeWorkflowInstanceCounts returns { kind: "unknown" }
+    // causing observeV1DurableWorkflow to fail closed!
+    await wfBootWorkers.close();
+    await expect(
+      wfObserve({
+        sql,
+        objects,
+        clock,
+        principal: OWNER,
+        resource: workflow.resource,
+      }),
+    ).rejects.toThrow(/unavailable/iu);
+  } finally {
+    await wfBootWorkers?.close().catch(() => undefined);
     await workers?.close().catch(() => undefined);
     rmSync(dataRoot, { recursive: true, force: true });
   }
