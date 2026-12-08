@@ -588,6 +588,11 @@ export function buildApp(ports: AppPorts): App {
       throw new TypeError("Worker request selection must be an own data property");
     const selected: AppPorts["workerRequest"] = selectionSlot.value;
     if (selected === undefined) return undefined;
+    const maxOrgsSlot = Object.getOwnPropertyDescriptor(ports, "maxOrganizationsPerPrincipal");
+    if (maxOrgsSlot !== undefined && !("value" in maxOrgsSlot))
+      throw new TypeError("maxOrganizationsPerPrincipal must be an own data property");
+    if (maxOrgsSlot?.value !== undefined)
+      throw new TypeError("maxOrganizationsPerPrincipal is not supported with workerRequest");
     const originalSlot = Object.getOwnPropertyDescriptor(selected, "originalConsumers");
     if (originalSlot !== undefined && !("value" in originalSlot))
       throw new TypeError("original Worker request graph must be an own data property");
@@ -605,9 +610,6 @@ export function buildApp(ports: AppPorts): App {
         randomId,
         publicOrigin: ports.publicOrigin,
         consoleOrigin: ports.consoleOrigin,
-        ...(ports.maxOrganizationsPerPrincipal === undefined
-          ? {}
-          : { maxOrganizationsPerPrincipal: ports.maxOrganizationsPerPrincipal }),
       });
     const connectionSlot = Object.getOwnPropertyDescriptor(selected, "connection");
     const clientSlot = Object.getOwnPropertyDescriptor(selected, "client");
@@ -616,7 +618,6 @@ export function buildApp(ports: AppPorts): App {
     const clockSlot = Object.getOwnPropertyDescriptor(ports, "clock");
     const publicOriginSlot = Object.getOwnPropertyDescriptor(ports, "publicOrigin");
     const consoleOriginSlot = Object.getOwnPropertyDescriptor(ports, "consoleOrigin");
-    const maxOrgsSlot = Object.getOwnPropertyDescriptor(ports, "maxOrganizationsPerPrincipal");
     if (
       !connectionSlot ||
       !("value" in connectionSlot) ||
@@ -631,8 +632,7 @@ export function buildApp(ports: AppPorts): App {
       !publicOriginSlot ||
       !("value" in publicOriginSlot) ||
       !consoleOriginSlot ||
-      !("value" in consoleOriginSlot) ||
-      (maxOrgsSlot !== undefined && !("value" in maxOrgsSlot))
+      !("value" in consoleOriginSlot)
     )
       throw new TypeError("original Worker request inputs must be own data properties");
     const connection: WorkerRequestAppInputs["connection"] = connectionSlot.value;
@@ -647,7 +647,6 @@ export function buildApp(ports: AppPorts): App {
       original.sql !== sql ||
       original.client !== client ||
       original.realm !== realm ||
-      original.maxOrganizationsPerPrincipal !== maxOrgsSlot?.value ||
       inputs.sql !== sql ||
       inputs.client !== client ||
       inputs.realm !== realm ||

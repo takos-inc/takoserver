@@ -160,16 +160,7 @@ async function fixture() {
       fetch: (request) => issuer.send(request),
     });
 
-    async function requestScope(options?: {
-      readonly maxOrganizationsPerPrincipal?: number;
-      readonly identity?: {
-        verify(input: { readonly assertion: string }): Promise<{
-          readonly providerSubject: string;
-          readonly email: string;
-          readonly displayName: string;
-        }>;
-      };
-    }) {
+    async function requestScope() {
       const trace: NativeTrace = { primaryCalls: 0, armed: false, reads: [], batches: [] };
       const observed: WorkerRequestDatabase = {
         prepare() {
@@ -244,7 +235,7 @@ async function fixture() {
         client,
         realm,
         sharedAuth: profile,
-        identity: options?.identity ?? {
+        identity: {
           async verify(): Promise<never> {
             throw new Error("no local identity grant");
           },
@@ -253,9 +244,6 @@ async function fixture() {
         randomId: () => crypto.randomUUID(),
         publicOrigin: SESSION_TEST_CONFIG.publicOrigin,
         consoleOrigin: SESSION_TEST_CONSOLE,
-        ...(options?.maxOrganizationsPerPrincipal === undefined
-          ? {}
-          : { maxOrganizationsPerPrincipal: options.maxOrganizationsPerPrincipal }),
       });
       expect(readWorkerRequestConsumers(connection)).toBe(consumers);
       expect(consumers.sql).toBe(connection.sql);
@@ -460,38 +448,18 @@ test("native incompatible payload or health race permits one reload and no retou
   }
 }, 60_000);
 
-test("[P1] workerRequest consumers enforce maxOrganizationsPerPrincipal and buildApp fails closed on mismatch", async () => {
+test("[P1] buildApp fails closed when maxOrganizationsPerPrincipal is combined with workerRequest", async () => {
   const f = await fixture();
   try {
-    const identity = {
-      async verify(input: { readonly assertion: string }) {
-        return {
-          providerSubject: input.assertion,
-          email: `${input.assertion}@example.test`,
-          displayName: "Worker Request Cap User",
-        };
-      },
-    };
-    const scope = await f.requestScope({ maxOrganizationsPerPrincipal: 1, identity });
-    expect(scope.consumers.maxOrganizationsPerPrincipal).toBe(1);
-
-    const signed = await scope.consumers.accounts.signIn({
-      provider: "google",
-      assertion: "worker-req-cap-sub",
-    });
-    const actor = await scope.consumers.accounts.authenticate(`Bearer ${signed.sessionToken}`);
-    if (!actor) throw new Error("expected actor");
-    await scope.consumers.accounts.createPersonalOrganization({ actor });
-    await expect(
-      scope.consumers.accounts.createOrganization({ actor, name: "Second Org Blocked" }),
-    ).rejects.toMatchObject({ name: "AuthError", code: "permission_denied" });
-    expect(await scope.consumers.accounts.organizations(signed.principal.id)).toHaveLength(1);
-
-    // Passing originalConsumers to buildApp with a mismatched maxOrganizationsPerPrincipal fails closed
+    const scope = await f.requestScope();
     const baseAppPorts = {
       sql: scope.connection.sql,
       objects: createMemoryObjectStore(),
-      identity,
+      identity: {
+        async verify(): Promise<never> {
+          throw new Error("no local identity grant");
+        },
+      },
       settlement: {
         async verify(): Promise<never> {
           throw new Error("no settlement");
@@ -504,27 +472,48 @@ test("[P1] workerRequest consumers enforce maxOrganizationsPerPrincipal and buil
       offerings: [],
       v2: TEST_TAKOFORM_V2_CONFIG,
       clock: scope.clock,
-      workerRequest: {
-        connection: scope.connection,
-        sharedAuth: scope.profile,
-        client: scope.client,
-        realm: scope.realm,
-        originalConsumers: scope.consumers,
-      },
     };
+
+    // Fails closed with originalConsumers present
     expect(() =>
       buildApp({
         ...baseAppPorts,
-        maxOrganizationsPerPrincipal: 2,
+        maxOrganizationsPerPrincipal: 1,
+        workerRequest: {
+          connection: scope.connection,
+          sharedAuth: scope.profile,
+          client: scope.client,
+          realm: scope.realm,
+          originalConsumers: scope.consumers,
+        },
       }),
-    ).toThrow("original Worker request graph differs from this App");
-    expect(() => buildApp(baseAppPorts)).toThrow(
-      "original Worker request graph differs from this App",
-    );
-    expect(
+    ).toThrow("maxOrganizationsPerPrincipal is not supported with workerRequest");
+
+    // Fails closed without originalConsumers as well (before calling createWorkerRequestConsumers)
+    expect(() =>
       buildApp({
         ...baseAppPorts,
         maxOrganizationsPerPrincipal: 1,
+        workerRequest: {
+          connection: scope.connection,
+          sharedAuth: scope.profile,
+          client: scope.client,
+          realm: scope.realm,
+        },
+      }),
+    ).toThrow("maxOrganizationsPerPrincipal is not supported with workerRequest");
+
+    // Omitting maxOrganizationsPerPrincipal with originalConsumers succeeds cleanly
+    expect(
+      buildApp({
+        ...baseAppPorts,
+        workerRequest: {
+          connection: scope.connection,
+          sharedAuth: scope.profile,
+          client: scope.client,
+          realm: scope.realm,
+          originalConsumers: scope.consumers,
+        },
       }),
     ).toBeDefined();
   } finally {

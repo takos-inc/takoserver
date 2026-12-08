@@ -1348,9 +1348,6 @@ export function prepareWorkerRequestOriginalRpConsumerOptions(
   const selected = Object.fromEntries(
     fields.map((name) => [name, ownOption(options, name)]),
   ) as unknown as typeof options;
-  const maxOrganizationsPerPrincipal = ownOption(options, "maxOrganizationsPerPrincipal", true) as
-    | number
-    | undefined;
   assertWorkerRequestBackingOrigin(selected.connection);
   const shared = selected.sharedAuth;
   const kind = ownOption(shared, "kind");
@@ -1361,7 +1358,6 @@ export function prepareWorkerRequestOriginalRpConsumerOptions(
   const fetch = ownOption(shared, "fetch", true) as typeof shared.fetch;
   return Object.freeze({
     ...selected,
-    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
     sharedAuth: captureWorkerSharedAuthStaging({
       kind,
       clientSecret,

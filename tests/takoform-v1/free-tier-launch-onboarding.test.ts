@@ -1,20 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import pricing from "../../config/shared-hosted-pricing.json";
 import { buildApp } from "../../src/app.ts";
-import {
-  AuthError,
-  createAccounts,
-  createAccountsWithLocalIssuerStorage,
-  parseMaxOrganizationsPerPrincipal,
-} from "../../src/auth.ts";
-import { additiveAuthDDL } from "../../src/auth-authority-schema-plan.ts";
+import { AuthError, createAccounts, parseMaxOrganizationsPerPrincipal } from "../../src/auth.ts";
 import { type BillingConfig, parseBillingConfig } from "../../src/billing-config.ts";
 import { createGoogleIdentity } from "../../src/google-identity.ts";
-import { resolveIdentity } from "../../src/identity-setup.ts";
 import { base64UrlEncode } from "../../src/json.ts";
 import { createLedger } from "../../src/ledger.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
-import { signOperatorAssertion } from "../../src/operator-key.ts";
 import { type Sql, SqlError } from "../../src/ports.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
 import {
@@ -28,7 +20,6 @@ import {
 } from "../../src/takoform-v1/payment-rails.ts";
 import { applyTakoformV1Schema } from "../../src/takoform-v1/schema.ts";
 import { migratedDatabase } from "../helpers/migrated-database.ts";
-import { SHARED_AUTH_TEST_ONLY_DDL } from "../helpers/shared-auth-session-fixture.ts";
 import { TEST_TAKOFORM_V2_CONFIG } from "../helpers/takoform-v2-config.ts";
 
 const ORIGIN = "https://api.takoserver.test";
@@ -1594,85 +1585,6 @@ describe("Free-tier-only launch onboarding ($1.50/month Google personal-org + Ta
       expect(await unlimitedHost.app.drainTakoformV1()).toBeGreaterThanOrEqual(4);
     } finally {
       unlimitedHost.db.close();
-    }
-  });
-
-  test("[P1] createAccountsWithLocalIssuerStorage enforces maxOrganizationsPerPrincipal", async () => {
-    const db = migratedDatabase();
-    try {
-      for (const ddl of SHARED_AUTH_TEST_ONLY_DDL) db.exec(ddl);
-      db.exec(additiveAuthDDL);
-      const sql = createSqliteSql(db);
-      const now = new Date();
-      const clock = () => now;
-      const keyPair = (await crypto.subtle.generateKey("Ed25519", true, [
-        "sign",
-        "verify",
-      ])) as CryptoKeyPair;
-      const pub = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as {
-        kty: string;
-        crv: string;
-        x: string;
-      };
-      const priv = (await crypto.subtle.exportKey("jwk", keyPair.privateKey)) as {
-        kty: string;
-        crv: string;
-        x: string;
-        d: string;
-      };
-      const setup = resolveIdentity({
-        operatorPublicKeyJwk: pub,
-        operatorAudience: ORIGIN,
-        clock,
-      });
-
-      const localAccounts = createAccountsWithLocalIssuerStorage(
-        {
-          sql,
-          clock,
-          identity: setup.verifier,
-          maxOrganizationsPerPrincipal: 2,
-        },
-        {
-          targetRef: "test:local-issuer-cap",
-          sql,
-          currentness: { sql: "1 = 1", params: [] },
-        },
-      );
-
-      const assertion = await signOperatorAssertion({
-        privateJwk: JSON.stringify(priv),
-        claims: {
-          purpose: "sign-in",
-          aud: ORIGIN,
-          provider: "google",
-          subject: "local-issuer-cap-user",
-          email: "local-cap@example.test",
-          displayName: "Local Cap",
-        },
-        nowSeconds: Math.floor(now.getTime() / 1000),
-        lifetimeSeconds: 300,
-      });
-      const signed = await localAccounts.signIn({
-        provider: "google",
-        assertion,
-        method: "operator-assertion",
-        audience: ORIGIN,
-      });
-      const actor = must(
-        await localAccounts.authenticate(`Bearer ${signed.sessionToken}`),
-        "local actor",
-      );
-
-      // Personal org (#1) + 1 generic org (#2) succeed; #3 is rejected with permission_denied
-      await localAccounts.createPersonalOrganization({ actor });
-      await localAccounts.createOrganization({ actor, name: "Local Org 2" });
-      await expect(
-        localAccounts.createOrganization({ actor, name: "Local Org 3" }),
-      ).rejects.toMatchObject({ name: "AuthError", code: "permission_denied" });
-      expect(await localAccounts.organizations(signed.principal.id)).toHaveLength(2);
-    } finally {
-      db.close();
     }
   });
 

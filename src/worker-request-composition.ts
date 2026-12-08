@@ -364,7 +364,6 @@ export interface WorkerRequestConsumers {
   readonly accounts: Accounts & AuthTokenCaptureReader;
   readonly apiKeyAdministration: ApiKeyAdministration;
   readonly sharedAuth: SharedAuthSession;
-  readonly maxOrganizationsPerPrincipal?: number;
 }
 
 const requestConsumers = new WeakMap<WorkerRequestSql, WorkerRequestConsumers>();
@@ -1347,7 +1346,6 @@ type WorkerRequestConsumerOptions = WorkerRequestAppInputs & {
   readonly randomId: () => string;
   readonly publicOrigin: string;
   readonly consoleOrigin: string | undefined;
-  readonly maxOrganizationsPerPrincipal?: number;
 };
 
 const nativeConsumerOptionKeys = [
@@ -1382,30 +1380,17 @@ function ownNativeInitializationOption(receiver: object, key: string): unknown {
   return d.value;
 }
 
-function optionalOwnMaxOrganizationsOption(receiver: object): number | undefined {
-  const d = Object.getOwnPropertyDescriptor(receiver, "maxOrganizationsPerPrincipal");
-  if (d === undefined) return undefined;
-  if (!("value" in d)) throw new TypeError("Worker request native initialization inputs differ");
-  if (d.value === undefined) return undefined;
-  if (typeof d.value !== "number" || !Number.isSafeInteger(d.value) || d.value < 1) {
-    throw new TypeError("maxOrganizationsPerPrincipal must be a positive safe integer");
-  }
-  return d.value;
-}
-
 /**
  * Capture the actual original constructor inputs BEFORE its one Accounts/RP
  * construction. This is DATA origin, not installed/native/source permission;
  * the separate native owner must authenticate the real platform registration.
  */
 export function initializeWorkerRequestNativeInputs(options: WorkerRequestConsumerOptions): void {
-  const maxOrganizationsPerPrincipal = optionalOwnMaxOrganizationsOption(options);
-  const selected = Object.freeze({
-    ...Object.fromEntries(
+  const selected = Object.freeze(
+    Object.fromEntries(
       nativeConsumerOptionKeys.map((key) => [key, ownNativeInitializationOption(options, key)]),
     ),
-    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
-  }) as unknown as WorkerRequestConsumerOptions;
+  ) as unknown as WorkerRequestConsumerOptions;
   const origin = assertWorkerRequestBacking(selected.connection);
   if (
     (origin.purpose !== "shared-auth-staging" &&
@@ -1507,20 +1492,17 @@ export async function createWorkerRequestConsumersWithQualifiedLocalIssuer(
   },
   nativeOrigin: Auth103NativeRequestOrigin,
 ): Promise<WorkerRequestConsumers> {
-  const maxOrganizationsPerPrincipal = optionalOwnMaxOrganizationsOption(options);
-  const selected = Object.freeze({
-    ...Object.fromEntries(
+  const selected = Object.freeze(
+    Object.fromEntries(
       nativeConsumerOptionKeys.map((key) => [key, ownNativeInitializationOption(options, key)]),
     ),
-    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
-  }) as unknown as typeof options;
+  ) as unknown as typeof options;
   const inputs = readWorkerRequestNativeInitializationInputs(selected.connection);
   const held = nativeInitializations.get(selected.connection);
   if (
     held?.phase !== "prepared" ||
     requestConsumers.has(selected.connection) ||
-    nativeConsumerOptionKeys.some((key) => selected[key] !== held.options[key]) ||
-    selected.maxOrganizationsPerPrincipal !== held.options.maxOrganizationsPerPrincipal
+    nativeConsumerOptionKeys.some((key) => selected[key] !== held.options[key])
   )
     throw new TypeError("Worker request qualified construction differs");
   assertIdentityVerificationCaptureReader(selected.identity);
@@ -1535,9 +1517,6 @@ export async function createWorkerRequestConsumersWithQualifiedLocalIssuer(
   const accounts = await createAccountsWithQualifiedLocalIssuer(selected.connection, nativeOrigin, {
     identity: selected.identity,
     apiKeyAdministration,
-    ...(selected.maxOrganizationsPerPrincipal === undefined
-      ? {}
-      : { maxOrganizationsPerPrincipal: selected.maxOrganizationsPerPrincipal }),
   });
   const financialProof = await captureAuth103NativeFinancialProofReceiver(
     nativeOrigin,
@@ -1605,7 +1584,6 @@ function constructWorkerRequestConsumers(
   });
   if (requestConsumers.has(options.connection))
     throw new TypeError("Worker request consumers are already constructed");
-  const maxOrganizationsPerPrincipal = optionalOwnMaxOrganizationsOption(options);
   const initialization = nativeInitializations.get(options.connection);
   if (initialization) {
     readWorkerRequestNativeInitializationInputs(options.connection);
@@ -1616,8 +1594,7 @@ function constructWorkerRequestConsumers(
           initialization.construction !== qualified.construction) ||
       nativeConsumerOptionKeys.some(
         (key) => ownNativeInitializationOption(options, key) !== initialization.options[key],
-      ) ||
-      maxOrganizationsPerPrincipal !== initialization.options.maxOrganizationsPerPrincipal
+      )
     )
       throw new TypeError("Worker request constructor differs from original initialization");
     // One constructor only. A constructor exception is not permission to retry.
@@ -1637,7 +1614,6 @@ function constructWorkerRequestConsumers(
     clock,
     randomId,
     apiKeyAdministration,
-    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
   };
   const accounts =
     qualified?.accounts ??
@@ -1705,7 +1681,6 @@ function constructWorkerRequestConsumers(
     accounts,
     apiKeyAdministration,
     sharedAuth,
-    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
   });
   requestConsumers.set(options.connection, consumers);
   requestFinancialInputs.set(

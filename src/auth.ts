@@ -771,7 +771,6 @@ export function createAccountsWithLocalIssuerStorage(
     readonly clock: Clock;
     readonly identity: ExternalIdentityVerifier & IdentityVerificationCaptureReader;
     readonly apiKeyAdministration?: ApiKeyAdministration;
-    readonly maxOrganizationsPerPrincipal?: number;
   },
   storage: LocalIssuerStorage,
 ): Accounts & RetainedDirectOwnerSessionReader & VerifiedLocalPrincipalIssuanceReader {
@@ -779,7 +778,6 @@ export function createAccountsWithLocalIssuerStorage(
   const selectedSql = Object.getOwnPropertyDescriptor(options, "sql");
   const selectedClock = Object.getOwnPropertyDescriptor(options, "clock");
   const administration = Object.getOwnPropertyDescriptor(options, "apiKeyAdministration");
-  const maxOrgs = Object.getOwnPropertyDescriptor(options, "maxOrganizationsPerPrincipal");
   if (
     !selected ||
     !("value" in selected) ||
@@ -788,8 +786,7 @@ export function createAccountsWithLocalIssuerStorage(
     !selectedClock ||
     !("value" in selectedClock) ||
     typeof selectedClock.value !== "function" ||
-    (administration && !("value" in administration)) ||
-    (maxOrgs && !("value" in maxOrgs))
+    (administration && !("value" in administration))
   )
     throw new AuthError("invalid");
   const identity = selected.value;
@@ -811,9 +808,6 @@ export function createAccountsWithLocalIssuerStorage(
       clock: selectedClock.value,
       identity,
       ...(administration ? { apiKeyAdministration: administration.value } : {}),
-      ...(maxOrgs && maxOrgs.value !== undefined
-        ? { maxOrganizationsPerPrincipal: maxOrgs.value }
-        : {}),
     },
     Object.freeze({
       receiver: identity,

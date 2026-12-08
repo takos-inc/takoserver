@@ -1453,6 +1453,11 @@ async function composeApp(
   let workerRequest: AppPorts["workerRequest"];
   const selectedSharedAuth = request?.sharedAuth;
   if (request !== undefined && selectedSharedAuth !== undefined) {
+    if (maxOrganizationsPerPrincipal !== undefined)
+      throw new WorkerStartupError(
+        "runtime-configuration",
+        new TypeError("maxOrganizationsPerPrincipal is not supported with workerRequest"),
+      );
     if (!canonicalHostedInputs || !hostedRealm || !hostedBilling)
       throw new WorkerStartupError(
         "runtime-configuration",
@@ -1474,7 +1479,6 @@ async function composeApp(
             randomId: requestRandomId,
             publicOrigin: origin,
             consoleOrigin: env.TAKOSERVER_CONSOLE_ORIGIN,
-            ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
           },
           clock,
         );
