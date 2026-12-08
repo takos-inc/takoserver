@@ -9,9 +9,12 @@
 >   Forms `1.0.0` (`EdgeKVNamespace`, `ObjectBucket`, `SQLiteDatabase`,
 >   `AtLeastOnceQueue`, `WorkerBundle`, `StaticAssetBundle`, `SQLiteMigrationSet`,
 >   and `SQLiteMigrationApplication`), backed by a persistent Docker volume.
-> - **What it does not include:** running Workers (`workerd`), the Workflow
->   execution guard, or TCP 443 Worker Endpoints. Those require managed cloud or
->   the native Linux x86-64 setup in
+> - **What the default `Dockerfile` does not include:** running Workers (`workerd`),
+>   the Workflow execution guard, or TCP 443 Worker Endpoints. For a full-Workers
+>   Linux x86-64 container image with the pinned closed-graph `workerd` binary and
+>   `workflow-execution-guard`, see
+>   [Full-Workers Docker image (`Dockerfile.workers`, Linux x86-64)](#full-workers-docker-image-dockerfileworkers-linux-x86-64)
+>   below, or follow the native host setup in
 >   [First install and first use](self-host-operations.md#first-install-and-first-use).
 
 This runs the Host's Takoform v1 API, operator sign-in, organizations, API keys,
@@ -206,6 +209,65 @@ and create the Resource by the manifest URL and SHA-256; the Host fetches and
 verifies the bytes itself when `TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true`.
 Once a `SQLiteDatabase/1.0.0/` and a `SQLiteMigrationSet/1.0.0/` exist, you can
 apply the SQL migrations directly with `SQLiteMigrationApplication/1.0.0/`.
+
+## Full-Workers Docker image (`Dockerfile.workers`, Linux x86-64)
+
+The default `Dockerfile` intentionally stays lightweight and omits `workerd` and
+`workflow-execution-guard`. When you want to run self-hosted Workers in Docker on
+Linux x86-64 — including `ModuleWorker/1.0.0/`, `WorkerVersion/1.0.0/`,
+`WorkerDeployment/1.0.0/`, `WorkerCronTrigger/1.0.0/`, `QueueConsumer/1.0.0/`,
+`ActorNamespace/1.0.0/`, `DurableWorkflow/1.0.0/`, and optional TCP 443
+`WorkerEndpoint/1.0.0/` — build the separate `Dockerfile.workers` image instead.
+
+`Dockerfile.workers`:
+
+- Compiles `services/workflow-execution-guard` from this checkout using the
+  pinned Go 1.26.11 toolchain (`CGO_ENABLED=0`, Linux x86-64) and installs it at
+  `/usr/local/bin/workflow-execution-guard` (`0755`, root-owned).
+- Downloads the pinned closed-graph `workerd-closed-graph-2026-08-11-linux-x64`
+  binary from GitHub Release `v2.0.0-rc.1`, verifies its exact SHA-256 digest
+  (`c00638f195e4a9fda4bafb07bb7b1674e4d8324d0072efbf0ea57beb0ff08e52`), and
+  installs it at `/usr/local/bin/workerd-closed-graph` (`0755`, root-owned).
+- Keeps the same pinned Bun 1.4.3 runtime base, non-root `bun` user (UID 1000),
+  and `0700` `/var/lib/takoserver` data root, while setting
+  `TAKOSERVER_WORKERD_BINARY=/usr/local/bin/workerd-closed-graph` and
+  `TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY=/usr/local/bin/workflow-execution-guard`.
+
+Build directly (downloading and verifying `workerd` during build):
+
+```sh
+docker build -f Dockerfile.workers -t takoserver-selfhost-workers:local .
+```
+
+Or reuse an already-downloaded local `workerd-closed-graph-2026-08-11-linux-x64`
+binary via BuildKit's `--build-context` (the `workerd-verify` stage still checks
+its exact SHA-256 before copying it into the final image):
+
+```sh
+docker build -f Dockerfile.workers \
+  --build-context workerd-artifact=/path/to/tools \
+  -t takoserver-selfhost-workers:local .
+```
+
+At runtime, the container still applies strict fail-closed Form catalog
+filtering:
+
+- With `TAKOSERVER_TAKOFORM_V1_CONFIG` + `TAKOSERVER_TAKOFORM_V1_CURSOR_KEY`,
+  `workerd` automatically enables `ModuleWorker`, `WorkerVersion`,
+  `WorkerDeployment`, and `WorkerCronTrigger` alongside the 8 base storage,
+  queue, artifact, and SQLite migration Forms (12 Forms).
+- Add `TAKOSERVER_V2_WORKER_PRIVATE_PLANES` (five fixed loopback ports + private
+  signing key files mounted or stored inside `/var/lib/takoserver` with mode
+  `0600`) to enable KV, ObjectBucket, SQLite, and QueueProducer Worker bindings
+  plus `QueueConsumer/1.0.0/`.
+- Add `TAKOSERVER_V2_WORKER_RUNTIME_BOOT={"actor":true,"workflow":{"maximumRegistrations":64}}`
+  to enable `ActorNamespace/1.0.0/` and `DurableWorkflow/1.0.0/` (using the
+  bundled `workflow-execution-guard`).
+- Optionally add `TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING` to enable sealed
+  `WorkerVersion` `privateInputs`, and add `TAKOSERVER_V1_WORKER_ENDPOINT_HTTPS=1`,
+  `TAKOSERVER_WORKER_ENDPOINT_SUFFIX`, TLS cert/key, and `-p 443:443` (with
+  `--cap-add NET_BIND_SERVICE` if binding port 443 as non-root `bun`) to enable
+  `WorkerEndpoint/1.0.0/`.
 
 ## Legacy Host API v2 mode
 

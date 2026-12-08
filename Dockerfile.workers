@@ -1,0 +1,73 @@
+# Optional full-Workers self-host image (Linux x86-64).
+# Keeps the default lightweight Dockerfile untouched and fast; build this image
+# when you want self-hosted closed-graph workerd + workflow-execution-guard
+# inside Docker for Takoform v1 / v2 Worker Forms (ModuleWorker, WorkerVersion,
+# WorkerDeployment, WorkerCronTrigger, QueueConsumer, ActorNamespace,
+# DurableWorkflow, and optional TCP 443 WorkerEndpoint).
+#
+# By default, the `workerd-artifact` stage downloads the exact pinned closed-graph
+# workerd binary from GitHub Release v2.0.0-rc.1 and `workerd-verify` proves its
+# SHA-256 digest. Operators who already downloaded the binary locally can avoid
+# re-downloading it by overriding that stage with BuildKit's --build-context:
+#   docker build -f Dockerfile.workers \
+#     --build-context workerd-artifact=/path/to/tools \
+#     -t takoserver-selfhost-workers:local .
+# where /path/to/tools contains `workerd-closed-graph-2026-08-11-linux-x64`.
+
+FROM golang:1.26.11-alpine3.23@sha256:23f198931d4bd83b4f5a613bd75656257ae8bf832dcbc2db80e1050b5219ca2a AS guard-builder
+# The digest selects the image; this proves it carries the audited toolchain.
+RUN test "$(go env GOVERSION)" = "go1.26.11"
+WORKDIR /src/services/workflow-execution-guard
+COPY services/workflow-execution-guard ./
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 \
+    go build -trimpath -o /out/workflow-execution-guard ./cmd/workflow-execution-guard \
+    && chmod 0755 /out/workflow-execution-guard
+
+# Match .bun-version; retain the verified multi-platform image digest.
+FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598 AS workerd-artifact
+ARG WORKERD_FILENAME=workerd-closed-graph-2026-08-11-linux-x64
+ARG WORKERD_URL=https://github.com/takos-inc/takoserver/releases/download/v2.0.0-rc.1/workerd-closed-graph-2026-08-11-linux-x64
+RUN WORKERD_URL="${WORKERD_URL}" WORKERD_OUT="/${WORKERD_FILENAME}" \
+    bun --no-env-file -e 'const r = await fetch(process.env.WORKERD_URL!); if (!r.ok) throw new Error(`workerd download failed: HTTP ${r.status}`); await Bun.write(process.env.WORKERD_OUT!, r);'
+
+FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598 AS workerd-verify
+ARG WORKERD_FILENAME=workerd-closed-graph-2026-08-11-linux-x64
+ARG WORKERD_SHA256=c00638f195e4a9fda4bafb07bb7b1674e4d8324d0072efbf0ea57beb0ff08e52
+COPY --from=workerd-artifact /${WORKERD_FILENAME} /out/workerd-closed-graph
+RUN echo "${WORKERD_SHA256}  /out/workerd-closed-graph" | sha256sum -c - \
+    && chmod 0755 /out/workerd-closed-graph
+
+# Match .bun-version; retain the verified multi-platform image digest.
+FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598
+
+WORKDIR /opt/takoserver
+COPY package.json bun.lock ./
+# Hono is currently a devDependency but is also used by the Bun HTTP entry.
+RUN bun install --frozen-lockfile
+COPY src ./src
+COPY config/shared-hosted-pricing.json ./config/shared-hosted-pricing.json
+COPY config/shared-hosted-pricing-revisions/hosted-20261014-final-v1.json ./config/shared-hosted-pricing-revisions/hosted-20261014-final-v1.json
+COPY config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v1.json ./config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v1.json
+COPY config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json ./config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json
+COPY vendor/takoform/v2.1.1 ./vendor/takoform/v2.1.1
+COPY LICENSE ./LICENSE
+COPY scripts/operator-key.ts ./scripts/operator-key.ts
+COPY scripts/selfhost-artifact.ts ./scripts/selfhost-artifact.ts
+COPY --from=workerd-verify --chmod=0755 /out/workerd-closed-graph /usr/local/bin/workerd-closed-graph
+COPY --from=guard-builder --chmod=0755 /out/workflow-execution-guard /usr/local/bin/workflow-execution-guard
+
+RUN mkdir -p /var/lib/takoserver \
+    && chmod -R u=rwX,go=rX /opt/takoserver \
+    && chown bun:bun /var/lib/takoserver \
+    && chmod 0700 /var/lib/takoserver
+ENV TAKOSERVER_DATA_ROOT=/var/lib/takoserver \
+    TAKOSERVER_LISTEN_HOST=0.0.0.0 \
+    PORT=8787 \
+    TAKOSERVER_V1_PUBLIC_ARTIFACT_FETCH_ENABLED=true \
+    TAKOSERVER_WORKERD_BINARY=/usr/local/bin/workerd-closed-graph \
+    TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY=/usr/local/bin/workflow-execution-guard
+USER bun
+EXPOSE 8787/tcp
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
+    CMD bun --no-env-file -e 'const r = await fetch(`http://127.0.0.1:${process.env.PORT ?? 8787}/_takoserver/health/ready`, {signal: AbortSignal.timeout(4000)}); await r.arrayBuffer(); process.exit(r.status === 200 ? 0 : 1)'
+ENTRYPOINT ["bun", "--no-env-file", "src/entry-bun.ts"]

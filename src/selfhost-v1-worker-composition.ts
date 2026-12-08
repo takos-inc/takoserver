@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { ACTOR_ABI_INTERFACE_REFS } from "./actor-abi-ref.ts";
 import { bytesDigest, canonicalJson } from "./json.ts";
 import type { Clock, JsonObject, Row, Sql } from "./ports.ts";
@@ -156,6 +157,10 @@ import type {
   createV2WorkerVersionConfiguredInputSealer,
   V2WorkerVersionSealedInputs,
 } from "./takoform-v2/worker-version-configured-inputs.ts";
+import type { V2WorkflowBindingClaim } from "./takoform-v2/workflow-binding-authority.ts";
+import { createV2WorkflowForwardBoot } from "./takoform-v2/workflow-binding-boot.ts";
+import { createV2WorkflowForwardRuntime } from "./takoform-v2/workflow-forward-runtime.ts";
+import { createV2WorkflowNativeSelection } from "./takoform-v2/workflow-native-selection.ts";
 import type { WorkerModuleSemanticInspector } from "./worker-module-inspection-contract.ts";
 import type { WorkerdPublicationIdentity } from "./workerd-runtime.ts";
 import { createWorkerdWorkerModuleInspector } from "./workerd-worker-module-inspector.ts";
@@ -164,6 +169,10 @@ import {
   openWorkerdWorkerRuntimeOwner,
   type WorkerdWorkerRuntimeOwner,
 } from "./workerd-worker-runtime-owner.ts";
+import { createWorkflowDueScheduler } from "./workflow/workflow-due-scheduler.ts";
+import { createWorkflowRuntime, type WorkflowRunOutcome } from "./workflow/workflow-execution.ts";
+import { createV2WorkflowResourceAuthority } from "./workflow/workflow-v2-resource-authority.ts";
+import { createWorkerdWorkflowExecutionHost } from "./workflow-runtime-workerd.ts";
 
 export const SELFHOST_V1_WORKER_VERSION_BACKEND_ID = "selfhost-v1-worker-version-workerd-v1";
 export const SELFHOST_V1_WORKER_DEPLOYMENT_BACKEND_ID = "selfhost-v1-worker-deployment-workerd-v1";
@@ -215,6 +224,8 @@ export type SelfhostV1WorkerRuntimeOwner = Pick<
       | "dispatchServiceBinding"
       | "acquireServiceBindingRequest"
       | "observeActorGraph"
+      | "acquireActorVersionPrivateBindings"
+      | "selectWorkflowExecution"
     >
   >;
 
@@ -301,6 +312,18 @@ export interface SelfhostV1WorkflowHostPort {
   close?(): Promise<void>;
 }
 
+/** Real guarded Workflow execution + Unix-socket forwarding boot configuration for v1 self-host. */
+export interface SelfhostV1WorkflowBootConfig {
+  readonly guardBinary: string;
+  readonly maximumRegistrations: number;
+  readonly privateSocketDirectory: string;
+  readonly temporaryRoot?: string;
+  readonly leaseMs?: number;
+  readonly dataPlaneAddress?: () => string;
+  readonly randomId?: () => string;
+  readonly waitUntil?: (epochMs: number, signal: AbortSignal) => Promise<void>;
+}
+
 export interface SelfhostV1BindingPlaneCapabilities {
   readonly kv?: boolean;
   readonly objectBucket?: boolean;
@@ -377,6 +400,14 @@ export interface ComposeSelfhostV1WorkerBackendsOptions {
   readonly workflowHost?: SelfhostV1WorkflowHostPort;
   /** Required alongside `workflowHost` to advertise DurableWorkflow and forward workflow bindings to workerd. */
   readonly v2WorkflowForward?: OpenWorkerdWorkerRuntimeOwnerOptions["v2WorkflowForward"];
+  /**
+   * Optional real guarded Workflow boot config (guardBinary + socket root + workerdBinary).
+   * Builds BOTH the real `SelfhostWorkflowExecutionHost` (`registerWorkflow`, `unregisterWorkflow`,
+   * `observeWorkflowInstanceCounts`, `pollDue`, `close`) AND the real `v2WorkflowForward`
+   * Unix-socket broker bound to Takoform v1 SQL custody. Mutually exclusive with injected
+   * `workflowHost` / `v2WorkflowForward`.
+   */
+  readonly workflowBoot?: SelfhostV1WorkflowBootConfig;
   /** Optional pre-built WorkerBundle custody (defaults to read-only v1 custody over sql). */
   readonly bundleCustody?: WorkerBundleCustody;
   /** Optional pre-built StaticAssetBundle custody (defaults to read-only v1 custody over sql). */
@@ -422,6 +453,10 @@ export interface SelfhostV1WorkerComposition {
   pollCronDue(): Promise<number>;
   pollQueueDue(): Promise<number>;
   pollWorkflowDue(): Promise<void>;
+  runWorkflowOnce?(
+    scope: { readonly tenantId: string; readonly workflowResourceUid: string },
+    instanceId: string,
+  ): Promise<WorkflowRunOutcome>;
   observeOwnerHealth(): SelfhostV1WorkerOwnerHealth;
   startBackgroundLoops(options?: {
     readonly cronIntervalMs?: number;
@@ -3755,11 +3790,357 @@ export function composeSelfhostV1WorkerBackends(
   );
   const actorRuntimeReady = Boolean(actorHost && actorForwardReady);
 
-  const effectiveWorkflowForward = options.v2WorkflowForward;
+  // Real guarded Workflow execution + Unix-socket forwarding boot (fail closed unless complete).
+  const workflowBootConfig = options.workflowBoot;
+  if (workflowBootConfig && (workflowHost || options.v2WorkflowForward)) {
+    throw new TypeError(
+      "v1 Worker composition cannot combine workflowBoot with injected workflowHost or v2WorkflowForward",
+    );
+  }
+  const builtWorkflow = workflowBootConfig
+    ? (() => {
+        if (
+          !workerdBinary ||
+          !isAbsolute(workerdBinary) ||
+          !isAbsolute(workflowBootConfig.guardBinary) ||
+          !isAbsolute(workflowBootConfig.privateSocketDirectory) ||
+          !Number.isSafeInteger(workflowBootConfig.maximumRegistrations) ||
+          workflowBootConfig.maximumRegistrations < 1 ||
+          workflowBootConfig.maximumRegistrations > 64 ||
+          (workflowBootConfig.temporaryRoot !== undefined &&
+            !isAbsolute(workflowBootConfig.temporaryRoot)) ||
+          typeof moduleInspector.inspectWorkflowClass !== "function"
+        ) {
+          throw new TypeError(
+            "v1 Workflow boot requires absolute workerdBinary, guardBinary, privateSocketDirectory, inspector, and maximumRegistrations in 1..64",
+          );
+        }
+        const inspectWorkflowClass = moduleInspector.inspectWorkflowClass.bind(moduleInspector);
+        const v1WorkflowBindingAuthority = {
+          async resolveCurrentBinding(claim: V2WorkflowBindingClaim, bindingName: string) {
+            if (
+              claim.targetKey !== targetKey ||
+              claim.space !== edgeBackendSpace(claim.principal)
+            ) {
+              return null;
+            }
+            const resolved = await resolveV1BindingTarget(claim, "workflowBindings", bindingName);
+            if (!resolved) return null;
+            const wf = resolved.resource;
+            const workerUid = ownGet(wf.confirmedSpec.worker, "resourceUid");
+            const className = ownGet(wf.confirmedSpec, "className");
+            if (typeof workerUid !== "string" || typeof className !== "string" || !className) {
+              return null;
+            }
+            const custody = await sql.query(
+              `SELECT 1 FROM tf_v1_workflow_custody
+               WHERE workflow_uid = ? AND principal = ? AND worker_uid = ? AND class_name = ?
+                 AND state = 'registered'
+               LIMIT 1`,
+              [wf.uid, claim.principal, workerUid, className],
+            );
+            if (custody.length !== 1) return null;
+            return {
+              tenantId: claim.principal,
+              workflowResourceUid: wf.uid,
+              workerUid,
+              vector: resolved.vector,
+            };
+          },
+        };
+        const workflowSelect = createV2WorkflowNativeSelection({
+          sql,
+          targetKey,
+          ledgerMode: "v1",
+          ownerForWorkerUid: async (uid) => {
+            const owner = await ownerForWorkerUid(uid);
+            if (typeof owner.selectWorkflowExecution !== "function") {
+              throw new Error("v1 Workflow native Worker owner lacks selectWorkflowExecution");
+            }
+            return {
+              observeServing: owner.observeServing.bind(owner),
+              selectWorkflowExecution: owner.selectWorkflowExecution.bind(owner),
+            };
+          },
+          publicationState,
+          inspector: { inspectWorkflowClass },
+        });
+        const workflowDataPlaneAddress =
+          workflowBootConfig.dataPlaneAddress ??
+          (privatePlanes?.sqlite
+            ? () => `127.0.0.1:${privatePlanes.sqlite?.privatePort}`
+            : undefined);
+        const workflowPrepare = createV2WorkflowForwardRuntime({
+          select: workflowSelect,
+          ...(workflowBootConfig.temporaryRoot === undefined
+            ? {}
+            : { temporaryRoot: workflowBootConfig.temporaryRoot }),
+          ...(workflowDataPlaneAddress === undefined
+            ? {}
+            : { dataPlaneAddress: workflowDataPlaneAddress }),
+        });
+        const executionHost = createWorkerdWorkflowExecutionHost({
+          guardBinary: workflowBootConfig.guardBinary,
+          workerdBinary,
+          maximumRegistrations: workflowBootConfig.maximumRegistrations,
+          prepare: workflowPrepare,
+        });
+        const workflowRuntime = createWorkflowRuntime({
+          sql,
+          clock,
+          randomId: workflowBootConfig.randomId ?? (() => crypto.randomUUID()),
+          waitUntil:
+            workflowBootConfig.waitUntil ??
+            (async (epochMs, signal) => {
+              while (Date.now() < epochMs) {
+                await delay(Math.min(epochMs - Date.now(), 60_000), undefined, { signal });
+              }
+              if (signal.aborted) throw signal.reason;
+            }),
+          host: executionHost,
+          v2ResourceAuthority: createV2WorkflowResourceAuthority(sql, { ledgerMode: "v1" }),
+          ...(workflowBootConfig.leaseMs === undefined
+            ? {}
+            : { leaseMs: workflowBootConfig.leaseMs }),
+        });
+        const dueScheduler = createWorkflowDueScheduler({
+          sql,
+          clock,
+          runtime: workflowRuntime,
+          acceptedV2TargetKey: targetKey,
+          ledgerMode: "v1",
+        });
+        const forwardBoot = createV2WorkflowForwardBoot({
+          sql,
+          targetKey,
+          authority: v1WorkflowBindingAuthority,
+          instances: workflowRuntime.instances,
+          privateSocketDirectory: workflowBootConfig.privateSocketDirectory,
+          ledgerMode: "v1",
+        });
+
+        const deleteClaimSql = `EXISTS (
+          SELECT 1 FROM tf_v1_resources AS workflow_resource
+          JOIN tf_v1_operations AS workflow_op ON workflow_op.id = workflow_resource.busy_operation
+          WHERE workflow_resource.uid = ? AND workflow_resource.principal = ?
+            AND workflow_resource.form_url = ? AND workflow_resource.deleted_at IS NULL
+            AND workflow_resource.phase = 'deleting'
+            AND workflow_resource.generation = ? AND workflow_resource.last_operation = ?
+            AND json_valid(workflow_resource.backend_id)
+            AND json_array_length(workflow_resource.backend_id) = 3
+            AND json_extract(workflow_resource.backend_id, '$[0]') = 'v2'
+            AND json_extract(workflow_resource.backend_id, '$[2]') = ?
+            AND workflow_op.id = ? AND workflow_op.resource_uid = workflow_resource.uid
+            AND workflow_op.principal = workflow_resource.principal
+            AND workflow_op.generation = workflow_resource.generation
+            AND workflow_op.action = 'delete' AND workflow_op.status = 'pending'
+            AND workflow_op.dispatch_possible = 1
+            AND workflow_op.lease_token = ? AND workflow_op.lease_until_ms > ${DB_NOW_MS}
+        )`;
+        const deleteClaimParams = (input: V1WorkflowRegistrationInput) => [
+          input.workflowUid,
+          input.principal,
+          EDGE_FORM_URLS.DurableWorkflow,
+          input.generation,
+          input.operationId,
+          targetKey,
+          input.operationId,
+          input.leaseToken,
+        ];
+        const ownsDeleteClaim = async (input: V1WorkflowRegistrationInput): Promise<boolean> => {
+          const rows = await sql.query(
+            `SELECT 1 AS claimed WHERE ${deleteClaimSql}`,
+            deleteClaimParams(input),
+          );
+          return rows.length === 1;
+        };
+
+        const host: SelfhostV1WorkflowHostPort = {
+          async registerWorkflow(input) {
+            if (
+              closed ||
+              input.targetKey !== targetKey ||
+              input.space !== edgeBackendSpace(input.principal)
+            ) {
+              return "unknown";
+            }
+            // If an active WorkerDeployment already serves this ModuleWorker, prove every
+            // active version's held WorkerBundle exports the declared Workflow class.
+            const active = await readActiveV1WorkerDeployment(sql, {
+              principal: input.principal,
+              workerUid: input.workerUid,
+            });
+            if (active?.active && active.ready && active.versions.length > 0) {
+              for (const version of active.versions) {
+                const bundleUid = ownGet(version.spec.bundle, "resourceUid");
+                if (typeof bundleUid !== "string") return "unknown";
+                const bundleResource = await readConfirmedV1ResourceForTarget(sql, {
+                  principal: input.principal,
+                  targetKey,
+                  uid: bundleUid,
+                  formUrl: EDGE_FORM_URLS.WorkerBundle,
+                });
+                if (!bundleResource) return "unknown";
+                try {
+                  const held = await bundleCustody.readHeldVerified({
+                    targetResourceUid: bundleResource.uid,
+                    principal: input.principal,
+                    space: input.space,
+                    expectedSpec: bundleResource.confirmedSpec,
+                    expectedObserved: bundleResource.observed,
+                    stillAuthorized: async () => !closed,
+                  });
+                  const verdict = await inspectWorkflowClass({
+                    mainModule: held.manifest.entrypoint,
+                    modules: held.manifest.files.map((file, index) => ({
+                      name: file.path,
+                      mediaType: file.mediaType,
+                      digest: `sha256:${file.sha256}` as const,
+                      bytes: new Uint8Array(held.files[index] ?? []),
+                    })),
+                    className: input.className,
+                  });
+                  if (verdict.outcome !== "valid") return "unknown";
+                } catch {
+                  return "unknown";
+                }
+              }
+            }
+            return "registered";
+          },
+
+          async unregisterWorkflow(input) {
+            if (
+              closed ||
+              input.targetKey !== targetKey ||
+              input.space !== edgeBackendSpace(input.principal)
+            ) {
+              return "unknown";
+            }
+            const scope = { tenantId: input.principal, workflowResourceUid: input.workflowUid };
+            try {
+              if (!(await ownsDeleteClaim(input))) return "unknown";
+              const rows = await sql.query(
+                `SELECT instance_id, retention_until FROM tf_workflow_instances
+                 WHERE tenant_id = ? AND workflow_resource_uid = ?
+                 ORDER BY instance_id LIMIT 64`,
+                [scope.tenantId, scope.workflowResourceUid],
+              );
+              if (rows.length > 64) return "unknown";
+              if (rows.length === 0) {
+                return (await ownsDeleteClaim(input)) ? "unregistered" : "unknown";
+              }
+              const nowMs = clock().getTime();
+              for (const row of rows) {
+                if (
+                  typeof row.instance_id !== "string" ||
+                  typeof row.retention_until !== "number" ||
+                  !Number.isSafeInteger(row.retention_until) ||
+                  !(await ownsDeleteClaim(input))
+                ) {
+                  return "unknown";
+                }
+                if (row.retention_until <= nowMs) {
+                  await workflowRuntime.retireExpiredForResourceDelete(scope, row.instance_id);
+                } else {
+                  await workflowRuntime.instances.terminate(scope, row.instance_id);
+                }
+              }
+              if (!(await ownsDeleteClaim(input))) return "unknown";
+              const ids = rows.map((row) => row.instance_id as string);
+              const slots = ids.map(() => "?").join(", ");
+              const guardParams = deleteClaimParams(input);
+              const parent = `tenant_id = ? AND workflow_resource_uid = ? AND instance_id IN (${slots})
+                AND (status IN ('complete','errored','terminated') OR retention_until <= ?)
+                AND run_owner IS NULL AND run_lease_until IS NULL`;
+              const parentParams = [
+                scope.tenantId,
+                scope.workflowResourceUid,
+                ...ids,
+                clock().getTime(),
+              ];
+              const statements = [
+                "tf_workflow_steps",
+                "tf_workflow_events",
+                "tf_workflow_instances",
+              ].map((table) => ({
+                sql: `DELETE FROM ${table} WHERE ${
+                  table === "tf_workflow_instances"
+                    ? parent
+                    : `execution_id IN (SELECT execution_id FROM tf_workflow_instances WHERE ${parent})`
+                } AND ${deleteClaimSql}`,
+                params: [...parentParams, ...guardParams],
+              }));
+              const deleted = await sql.batch(statements);
+              if (deleted.length !== 3 || deleted[2]?.changes !== rows.length) return "unknown";
+              return "continue";
+            } catch {
+              return "unknown";
+            }
+          },
+
+          async observeWorkflowInstanceCounts(input) {
+            try {
+              const custody = await sql.query(
+                `SELECT state FROM tf_v1_workflow_custody
+                 WHERE workflow_uid = ? AND principal = ? AND worker_uid = ? AND class_name = ?
+                 LIMIT 1`,
+                [input.workflowUid, input.principal, input.workerUid, input.className],
+              );
+              const counts = { ...ZERO_WORKFLOW_COUNTS };
+              const rows = await sql.query(
+                `SELECT status, count(*) AS total FROM tf_workflow_instances
+                 WHERE tenant_id = ? AND workflow_resource_uid = ?
+                 GROUP BY status`,
+                [input.principal, input.workflowUid],
+              );
+              for (const row of rows) {
+                const status = String(row.status);
+                const total = Number(row.total ?? 0);
+                if (!Number.isSafeInteger(total) || total < 0) continue;
+                if (status in counts) {
+                  counts[status as keyof V1WorkflowInstanceCounts] = total;
+                }
+              }
+              return {
+                ready: custody[0]?.state === "registered",
+                instanceCounts: counts,
+              };
+            } catch {
+              return { kind: "unknown" };
+            }
+          },
+
+          async pollDue() {
+            if (closed) return { examined: 0, selected: 0, outcomes: [] };
+            return await dueScheduler.pollDue();
+          },
+
+          async close() {
+            await executionHost.close();
+          },
+        };
+
+        return {
+          host,
+          forwardBoot,
+          runOne: (
+            scope: { readonly tenantId: string; readonly workflowResourceUid: string },
+            instanceId: string,
+          ) => {
+            if (closed) return Promise.reject(new Error("v1 Workflow execution is unavailable"));
+            return workflowRuntime.runOne(scope, instanceId);
+          },
+        };
+      })()
+    : undefined;
+
+  const effectiveWorkflowHost = workflowHost ?? builtWorkflow?.host;
+  const effectiveWorkflowForward = options.v2WorkflowForward ?? builtWorkflow?.forwardBoot;
   const workflowRuntimeReady = Boolean(
-    workflowHost &&
-      typeof workflowHost.registerWorkflow === "function" &&
-      typeof workflowHost.unregisterWorkflow === "function" &&
+    effectiveWorkflowHost &&
+      typeof effectiveWorkflowHost.registerWorkflow === "function" &&
+      typeof effectiveWorkflowHost.unregisterWorkflow === "function" &&
       effectiveWorkflowForward &&
       typeof effectiveWorkflowForward.openIncarnation === "function",
   );
@@ -4730,8 +5111,12 @@ export function composeSelfhostV1WorkerBackends(
     : undefined;
 
   const workflowRuntimePort =
-    workflowRuntimeReady && workflowHost
-      ? createSelfhostV1WorkflowRuntimePort({ sql, targetKey, workflowHost })
+    workflowRuntimeReady && effectiveWorkflowHost
+      ? createSelfhostV1WorkflowRuntimePort({
+          sql,
+          targetKey,
+          workflowHost: effectiveWorkflowHost,
+        })
       : undefined;
   const durableWorkflowOption: TakoformV1CustomBackendOption | undefined = workflowRuntimePort
     ? {
@@ -4846,11 +5231,12 @@ export function composeSelfhostV1WorkerBackends(
   }
 
   function pollWorkflowDue(): Promise<void> {
-    if (closed || !workflowRuntimeReady || !workflowHost?.pollDue) return Promise.resolve();
+    if (closed || !workflowRuntimeReady || !effectiveWorkflowHost?.pollDue)
+      return Promise.resolve();
     if (workflowInFlight) return workflowInFlight;
     const promise = Promise.resolve()
       .then(async () => {
-        await workflowHost.pollDue?.();
+        await effectiveWorkflowHost.pollDue?.();
       })
       .finally(() => {
         if (workflowInFlight === promise) workflowInFlight = undefined;
@@ -4890,7 +5276,7 @@ export function composeSelfhostV1WorkerBackends(
         void pollQueueDue().catch((cause: unknown) => onError("takoform-v1-queue", cause));
       }, loopOptions?.queueIntervalMs ?? DEFAULT_QUEUE_POLL_MS);
     }
-    if (workflowRuntimeReady && workflowHost?.pollDue && !workflowTimer) {
+    if (workflowRuntimeReady && effectiveWorkflowHost?.pollDue && !workflowTimer) {
       workflowTimer = setInterval(() => {
         void pollWorkflowDue().catch((cause: unknown) => onError("takoform-v1-workflow", cause));
       }, loopOptions?.workflowIntervalMs ?? DEFAULT_WORKFLOW_POLL_MS);
@@ -4932,25 +5318,62 @@ export function composeSelfhostV1WorkerBackends(
       }
       await fenceExpiredV1WorkerInvocations(sql).catch(() => 0);
 
-      const openedOwners = await Promise.allSettled([...owners.values()]);
+      // Stop guarded Workflow children and Actor hosts before suspending Worker
+      // owners so held Workflow/Actor leases are released cleanly.
+      const hostCloseResults = await Promise.allSettled([
+        effectiveWorkflowHost?.close?.() ?? Promise.resolve(),
+        actorHost?.close?.() ?? Promise.resolve(),
+      ]);
+      collectSettled(hostCloseResults);
+
+      const openedOwners = await Promise.allSettled(
+        [...owners.entries()].map(async ([uid, pending]) => ({
+          uid,
+          owner: await pending,
+        })),
+      );
       const suspendResults = await Promise.allSettled(
         openedOwners.map(async (entry) => {
           if (entry.status === "rejected") throw entry.reason;
-          await entry.value.suspend();
+          const { uid, owner } = entry.value;
+          const workerRow = await readV1ResourceByUid(sql, {
+            uid,
+            formUrl: EDGE_FORM_URLS.ModuleWorker,
+            targetKey,
+          });
+          if (!workerRow || workerRow.deleted_at !== null) {
+            await owner.close();
+            return;
+          }
+          const principal = typeof workerRow.principal === "string" ? workerRow.principal : "";
+          const active = principal
+            ? await readActiveV1WorkerDeployment(sql, { principal, workerUid: uid })
+            : null;
+          if (!active?.active) {
+            await owner.close();
+            return;
+          }
+          const serving = await owner.observeServing({
+            workerResourceUid: uid,
+            targetKey,
+          });
+          if (serving.kind === "serving") {
+            await owner.suspend();
+          } else {
+            await owner.close();
+          }
         }),
       );
       collectSettled(suspendResults);
 
-      const hostResults = await Promise.allSettled([
-        actorHost?.close?.() ?? Promise.resolve(),
-        workflowHost?.close?.() ?? Promise.resolve(),
+      const planeResults = await Promise.allSettled([
         kvServer?.stop(true) ?? Promise.resolve(),
         objectBucketServer?.stop(true) ?? Promise.resolve(),
         sqliteServer?.stop(true) ?? Promise.resolve(),
         queueProducerServer?.stop(true) ?? Promise.resolve(),
         queueSettlementServer?.stop(true) ?? Promise.resolve(),
       ]);
-      collectSettled(hostResults);
+      collectSettled(planeResults);
       kvServer = undefined;
       objectBucketServer = undefined;
       sqliteServer = undefined;
@@ -4977,6 +5400,7 @@ export function composeSelfhostV1WorkerBackends(
     pollCronDue,
     pollQueueDue,
     pollWorkflowDue,
+    ...(builtWorkflow ? { runWorkflowOnce: builtWorkflow.runOne } : {}),
     observeOwnerHealth,
     startBackgroundLoops,
     close,
@@ -4992,7 +5416,11 @@ export function createSelfhostV1ActorGraphAuthority(options: {
   readonly targetKey: string;
   readonly ownerForWorkerUid: (
     workerUid: string,
-  ) => Promise<Pick<WorkerdWorkerRuntimeOwner, "observeServing" | "observeActorGraph"> | null>;
+  ) => Promise<
+    | (Pick<WorkerdWorkerRuntimeOwner, "observeServing" | "observeActorGraph"> &
+        Partial<Pick<WorkerdWorkerRuntimeOwner, "acquireActorVersionPrivateBindings">>)
+    | null
+  >;
 }): ActorGraphAuthority {
   const { sql, targetKey, ownerForWorkerUid } = options;
   const reader = createV1ActorNamespaceSqlGraphReader({ sql, targetKey });
@@ -5091,6 +5519,44 @@ export function createSelfhostV1ActorGraphAuthority(options: {
         scope: { principal, namespaceUid: graph.scope.namespaceResourceUid },
         authorityKey: graph.authorityKey,
       });
+    },
+
+    async acquireVersionPrivateBindings(graph, realization, version, stillAuthorized, signal) {
+      signal.throwIfAborted();
+      if (
+        !realization.sourceOperationId ||
+        !realization.incarnationId ||
+        realization.graph.workerResourceUid !== graph.workerUid ||
+        !realization.graph.versions.some(
+          (entry) =>
+            entry.versionId === version.versionId &&
+            entry.workerVersionUid === version.workerVersionUid &&
+            entry.weight === version.weight,
+        ) ||
+        !(await stillAuthorized(signal))
+      ) {
+        return null;
+      }
+      const owner = await ownerForWorkerUid(graph.workerUid).catch(() => null);
+      if (!owner?.acquireActorVersionPrivateBindings) return null;
+      const acquired = await owner.acquireActorVersionPrivateBindings(
+        {
+          workerResourceUid: graph.workerUid,
+          targetKey,
+          sourceOperationId: realization.sourceOperationId,
+          incarnationId: realization.incarnationId,
+          generationKey: realization.graph.generationKey,
+          versions: realization.graph.versions.map(({ versionId, workerVersionUid, weight }) => ({
+            versionId,
+            workerVersionUid,
+            weight,
+          })),
+          versionId: version.versionId,
+          workerVersionUid: version.workerVersionUid,
+        },
+        signal,
+      );
+      return acquired.kind === "ready" ? acquired : null;
     },
 
     async selectVersion(_graph, realization: ActorExecutionRealization, basisPoint) {

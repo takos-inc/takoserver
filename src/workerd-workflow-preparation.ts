@@ -317,9 +317,13 @@ export async function prepareWorkerdWorkflowExecution(
           site: {
             ...site,
             hostEntrypoint: entrypoint,
-            hostModules: [...hostModules.keys()].filter(
-              (name) => name !== entrypoint && name !== site.dataPlane?.module,
-            ),
+            // Keep implicit private plane modules implicit (matching Actor preparation),
+            // while still stripping dataPlane.module if a caller included it in site.hostModules.
+            hostModules: [
+              ...(site.hostModules ?? []),
+              ...(site.hostModules?.includes(wrapper) ? [] : [wrapper]),
+              helper,
+            ].filter((name) => name !== entrypoint && name !== site.dataPlane?.module),
           },
           modules,
           hostModules,

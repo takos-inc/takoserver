@@ -37,11 +37,51 @@ type Authority = {
 
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const V2_SCHEMA = "takoserver.v2-workflow-binding-forward@1";
+const V1_WORKER_VERSION_FORM_URL = "https://edge.forms.takoform.com/forms/WorkerVersion/1.0.0/";
 // WorkerDeployment 0.4.0 selects at most eight Versions; WorkerVersion 0.5.0
 // declares at most 64 Workflow bindings per Version. A fenced replacement may
 // hold the prior complete graph while the next complete graph is reserved.
 const MAX_CURRENT_WORKFLOW_BINDINGS = 8 * 64;
 const MAX_RESERVED_WORKFLOW_BROKERS = 2 * MAX_CURRENT_WORKFLOW_BINDINGS;
+
+function v1TargetKeyFromBackendId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      parsed[0] === "v2" &&
+      typeof parsed[1] === "string" &&
+      typeof parsed[2] === "string" &&
+      parsed[2].length > 0
+    ) {
+      return parsed[2];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseVersionSpecForLedger(rawJson: string, ledgerMode: "v1" | "v2") {
+  const parsed: unknown = JSON.parse(rawJson);
+  if (
+    ledgerMode === "v1" &&
+    parsed !== null &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    "containerBindings" in parsed
+  ) {
+    const stripped: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key === "containerBindings") continue;
+      stripped[key] = value;
+    }
+    return parseWorkerVersionSpec(stripped);
+  }
+  return parseWorkerVersionSpec(parsed);
+}
 
 export interface V2WorkflowForwardIncarnation {
   readonly workerUid: string;
@@ -57,10 +97,14 @@ export function createV2WorkflowForwardBoot(options: {
   readonly authority: Authority;
   readonly instances: Instances;
   readonly privateSocketDirectory: string;
+  /** SQL ledger schema to read WorkerVersion provenance from (defaults to "v2"). */
+  readonly ledgerMode?: "v1" | "v2";
 }) {
+  const ledgerMode = options.ledgerMode ?? "v2";
   if (
     !options.sql ||
     !options.targetKey ||
+    (ledgerMode !== "v1" && ledgerMode !== "v2") ||
     typeof options.authority?.resolveCurrentBinding !== "function" ||
     !options.instances ||
     ["create", "get", "status", "sendEvent", "terminate"].some(
@@ -180,37 +224,72 @@ export function createV2WorkflowForwardBoot(options: {
         ) {
           throw new Error("v2 Workflow native publication unavailable");
         }
-        const rows = await sql.query(
-          `SELECT spec_json, backend_id, generation, principal, space FROM tf_v2_resources
-           WHERE uid = ? AND form_url = ? AND target_key = ? AND deleted_at IS NULL LIMIT 2`,
-          [publication.workerVersionResourceUid, WORKER_VERSION_FORM_URL, options.targetKey],
-        );
+        const rows =
+          ledgerMode === "v1"
+            ? await sql.query(
+                `SELECT confirmed_spec_json AS spec_json, backend_id,
+                        confirmed_generation AS generation, principal
+                 FROM tf_v1_resources
+                 WHERE uid = ? AND form_url = ? AND deleted_at IS NULL
+                   AND confirmed_generation IS NOT NULL LIMIT 2`,
+                [publication.workerVersionResourceUid, V1_WORKER_VERSION_FORM_URL],
+              )
+            : await sql.query(
+                `SELECT spec_json, backend_id, generation, principal, space FROM tf_v2_resources
+                 WHERE uid = ? AND form_url = ? AND target_key = ? AND deleted_at IS NULL LIMIT 2`,
+                [publication.workerVersionResourceUid, WORKER_VERSION_FORM_URL, options.targetKey],
+              );
         const version = rows.length === 1 ? rows[0] : null;
+        const versionSpace =
+          ledgerMode === "v1"
+            ? typeof version?.principal === "string"
+              ? version.principal.replace(/^org:/u, "")
+              : null
+            : typeof version?.space === "string"
+              ? version.space
+              : null;
         if (
           !version ||
           typeof version.spec_json !== "string" ||
           typeof version.backend_id !== "string" ||
           typeof version.generation !== "number" ||
           typeof version.principal !== "string" ||
-          typeof version.space !== "string"
+          typeof versionSpace !== "string" ||
+          versionSpace.length === 0 ||
+          (ledgerMode === "v1" &&
+            v1TargetKeyFromBackendId(version.backend_id) !== options.targetKey)
         ) {
           throw new Error("v2 Workflow Version source unavailable");
         }
-        const spec = parseWorkerVersionSpec(JSON.parse(version.spec_json));
-        const sources = await sql.query(
-          `SELECT id, generation FROM tf_v2_operations
-           WHERE resource_uid = ? AND principal = ? AND target_key = ? AND backend_id = ?
-             AND action IN ('create','update') AND status = 'succeeded' AND effect = 'complete'
-             AND accepted_spec_json = ? AND generation <= ?`,
-          [
-            publication.workerVersionResourceUid,
-            version.principal,
-            options.targetKey,
-            version.backend_id,
-            version.spec_json,
-            version.generation,
-          ],
-        );
+        const spec = parseVersionSpecForLedger(version.spec_json, ledgerMode);
+        const sources =
+          ledgerMode === "v1"
+            ? await sql.query(
+                `SELECT id, generation FROM tf_v1_operations
+                 WHERE resource_uid = ? AND principal = ?
+                   AND action IN ('create','update') AND status = 'succeeded' AND effect = 'complete'
+                   AND accepted_spec_json = ? AND generation <= ?`,
+                [
+                  publication.workerVersionResourceUid,
+                  version.principal,
+                  version.spec_json,
+                  version.generation,
+                ],
+              )
+            : await sql.query(
+                `SELECT id, generation FROM tf_v2_operations
+                 WHERE resource_uid = ? AND principal = ? AND target_key = ? AND backend_id = ?
+                   AND action IN ('create','update') AND status = 'succeeded' AND effect = 'complete'
+                   AND accepted_spec_json = ? AND generation <= ?`,
+                [
+                  publication.workerVersionResourceUid,
+                  version.principal,
+                  options.targetKey,
+                  version.backend_id,
+                  version.spec_json,
+                  version.generation,
+                ],
+              );
         const matched = sources.filter(
           (row) =>
             typeof row.id === "string" &&
@@ -224,7 +303,7 @@ export function createV2WorkflowForwardBoot(options: {
           throw new Error("v2 Workflow Version source unavailable");
         const claim: V2WorkflowBindingClaim = {
           principal: version.principal,
-          space: version.space,
+          space: versionSpace,
           targetKey: options.targetKey,
           workerUid: identity.workerUid,
           workerVersionUid: publication.workerVersionResourceUid,

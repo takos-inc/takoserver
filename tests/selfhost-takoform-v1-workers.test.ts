@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson } from "../src/json.ts";
@@ -53,6 +53,9 @@ import {
   WORKER_VERSION_FORM_URL,
 } from "../src/takoform-v2/forms/worker-specs.ts";
 import type { V2Execution } from "../src/takoform-v2/types.ts";
+import { createV2WorkflowForwardBoot } from "../src/takoform-v2/workflow-binding-boot.ts";
+import { projectV2WorkflowForward } from "../src/takoform-v2/workflow-binding-projection.ts";
+import { createV2WorkflowSelectedMaterials } from "../src/takoform-v2/workflow-selected-materials.ts";
 import type {
   WorkerModuleInspectionInput,
   WorkerModuleInspectionResult,
@@ -62,6 +65,7 @@ import type {
   OpenWorkerdWorkerRuntimeOwnerOptions,
   V2WorkerRuntimeOwnerExecutionResult,
 } from "../src/workerd-worker-runtime-owner.ts";
+import { createWorkflowDueScheduler } from "../src/workflow/workflow-due-scheduler.ts";
 
 const OWNER = { principal: "org:alice", label: null };
 const TARGET_KEY = "selfhost-v1-workers-test";
@@ -2368,6 +2372,10 @@ test("Findings #8, #9, #10: deployment delete fallback lease check, strict endpo
           await inner.suspend();
           throw new Error(`suspend failed for ${workerUid}`);
         },
+        async close() {
+          await inner.close();
+          throw new Error(`close failed for ${workerUid}`);
+        },
       };
     };
 
@@ -2580,6 +2588,478 @@ test("Findings #8, #9, #10: deployment delete fallback lease check, strict endpo
     expect(actorCloseCalled).toBe(true);
     expect(fakeOwners.stateFor(worker.resource.uid).suspended).toBe(true);
   } finally {
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
+});
+
+test("real v1 workflowBoot wiring: validation, fail-closed advertising, v1 ledger forwarding/due-poll, instanceCounts, and deletion guards", async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), "v1wf-"));
+  const socketDir = join(dataRoot, "s");
+  mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  chmodSync(socketDir, 0o700);
+  let workers: ReturnType<typeof composeSelfhostV1WorkerBackends> | undefined;
+  try {
+    const db = new Database(":memory:");
+    migrateSqlite(db);
+    const sql = createSqliteSql(db);
+    await applySelfhostTakoformV1Schemas(sql);
+    const objects = createMemoryObjectStore();
+    const clock = () => new Date();
+
+    // 1. Fail-closed validation of workflowBoot options.
+    const validInspector: WorkerModuleSemanticInspector = {
+      async inspect() {
+        return { outcome: "valid", exportedHandlers: ["fetch"] };
+      },
+      async inspectActorClass() {
+        return { outcome: "valid" };
+      },
+      async inspectWorkflowClass(input) {
+        return input.className === "BillingWorkflow"
+          ? { outcome: "valid" }
+          : { outcome: "invalid", error: "workflow_class_invalid" };
+      },
+    };
+    expect(() =>
+      composeSelfhostV1WorkerBackends({
+        sql,
+        targetKey: TARGET_KEY,
+        clock,
+        workerdBinary: "relative/workerd",
+        moduleInspector: validInspector,
+        workflowBoot: {
+          guardBinary: "/usr/local/bin/guard",
+          maximumRegistrations: 4,
+          privateSocketDirectory: socketDir,
+        },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      composeSelfhostV1WorkerBackends({
+        sql,
+        targetKey: TARGET_KEY,
+        clock,
+        workerdBinary: "/usr/local/bin/workerd",
+        moduleInspector: validInspector,
+        workflowBoot: {
+          guardBinary: "relative/guard",
+          maximumRegistrations: 4,
+          privateSocketDirectory: socketDir,
+        },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      composeSelfhostV1WorkerBackends({
+        sql,
+        targetKey: TARGET_KEY,
+        clock,
+        workerdBinary: "/usr/local/bin/workerd",
+        moduleInspector: validInspector,
+        workflowBoot: {
+          guardBinary: "/usr/local/bin/guard",
+          maximumRegistrations: 4,
+          privateSocketDirectory: "relative/sockets",
+        },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      composeSelfhostV1WorkerBackends({
+        sql,
+        targetKey: TARGET_KEY,
+        clock,
+        workerdBinary: "/usr/local/bin/workerd",
+        moduleInspector: validInspector,
+        workflowBoot: {
+          guardBinary: "/usr/local/bin/guard",
+          maximumRegistrations: 0,
+          privateSocketDirectory: socketDir,
+        },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      composeSelfhostV1WorkerBackends({
+        sql,
+        targetKey: TARGET_KEY,
+        clock,
+        workerdBinary: "/usr/local/bin/workerd",
+        moduleInspector: {
+          async inspect() {
+            return { outcome: "valid", exportedHandlers: ["fetch"] };
+          },
+        } as unknown as WorkerModuleSemanticInspector,
+        workflowBoot: {
+          guardBinary: "/usr/local/bin/guard",
+          maximumRegistrations: 4,
+          privateSocketDirectory: socketDir,
+        },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      composeSelfhostV1WorkerBackends({
+        sql,
+        targetKey: TARGET_KEY,
+        clock,
+        workerdBinary: "/usr/local/bin/workerd",
+        moduleInspector: validInspector,
+        workflowHost: createFakeWorkflowHost(),
+        workflowBoot: {
+          guardBinary: "/usr/local/bin/guard",
+          maximumRegistrations: 4,
+          privateSocketDirectory: socketDir,
+        },
+      }),
+    ).toThrow(TypeError);
+
+    // 2. Real workflowBoot composition (without starting a real workerd child)
+    // advertises DurableWorkflow/1.0.0/, wires v1 ledger forwarding/selection/due-poll,
+    // observes real tf_workflow_instances counts, and enforces deletion guards + drain.
+    const moduleBytes = new TextEncoder().encode(
+      `export class BillingWorkflow { async run(event, step) { return event.params; } }\n` +
+        `export default { fetch() { return new Response("ok"); } };`,
+    );
+    const moduleUrl = "https://artifacts.example.test/wf-boot/index.mjs";
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        entrypoint: "index.mjs",
+        files: [
+          {
+            path: "index.mjs",
+            url: moduleUrl,
+            sha256: sha256Hex(moduleBytes),
+            mediaType: "application/javascript+module",
+          },
+        ],
+      }),
+    );
+    const manifestUrl = "https://artifacts.example.test/wf-boot/manifest.json";
+    await objects.put("wf-boot/manifest.json", manifestBytes);
+    await objects.put("wf-boot/index.mjs", moduleBytes);
+
+    const fakeOwners = createFakeOwnerFactory({
+      targetKey: TARGET_KEY,
+      getPublicationState: () => {
+        if (!workers) throw new Error("workers not initialized");
+        return workers.endpointPublicationState;
+      },
+    });
+    workers = composeSelfhostV1WorkerBackends({
+      sql,
+      targetKey: TARGET_KEY,
+      clock,
+      workerdBinary: "/usr/local/bin/workerd-fake",
+      ownerForWorkerUid: fakeOwners.ownerForWorkerUid,
+      moduleInspector: validInspector,
+      workflowBoot: {
+        guardBinary: "/usr/local/bin/workflow-execution-guard-fake",
+        maximumRegistrations: 8,
+        privateSocketDirectory: socketDir,
+      },
+    });
+    expect(workers.backends.durableWorkflow).toBeDefined();
+    expect(typeof workers.runWorkflowOnce).toBe("function");
+
+    const runtimeConfig = parseSelfhostTakoformV1RuntimeConfig({
+      TAKOSERVER_V1_TARGET_KEY: TARGET_KEY,
+      TAKOSERVER_V1_HELD_ARTIFACTS: JSON.stringify([
+        {
+          url: manifestUrl,
+          sha256: sha256Hex(manifestBytes),
+          objectKey: "wf-boot/manifest.json",
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+        {
+          url: moduleUrl,
+          sha256: sha256Hex(moduleBytes),
+          objectKey: "wf-boot/index.mjs",
+          grants: [{ principal: OWNER.principal, space: "alice" }],
+        },
+      ]),
+    });
+    const comp = createSelfhostTakoformV1Composition({
+      sql,
+      objects,
+      clock,
+      dataRoot,
+      runtimeConfig,
+      workers: workers.backends,
+    });
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      clock,
+      publicOrigin: PUBLIC_ORIGIN,
+      cursorKey: CURSOR_KEY,
+      privateInputsSealKey: PRIVATE_INPUTS_KEY,
+      auth: { authenticate: async () => OWNER, authorize: async () => true },
+      autoExecute: false,
+      ...comp,
+    });
+    expect(comp.forms.map((entry) => entry.form)).toContain(forms.DurableWorkflow);
+
+    const bundle = await createResource(host, forms.WorkerBundle, "wf-bundle", {
+      artifact: { url: manifestUrl, sha256: sha256Hex(manifestBytes) },
+    });
+    expect(bundle.op.status).toBe("succeeded");
+    const worker = await createResource(host, forms.ModuleWorker, "wf-worker", {});
+    expect(worker.op.status).toBe("succeeded");
+    const workflow = await createResource(host, forms.DurableWorkflow, "billing-wf", {
+      worker: { resourceUid: worker.resource.uid },
+      className: "BillingWorkflow",
+    });
+    expect(workflow.op.status).toBe("succeeded");
+    expect(workflow.resource.observed).toMatchObject({
+      ready: true,
+      instanceCounts: {
+        queued: 0,
+        running: 0,
+        sleeping: 0,
+        waiting: 0,
+        complete: 0,
+        errored: 0,
+        terminated: 0,
+      },
+    });
+
+    const version = await createResource(host, forms.WorkerVersion, "wf-v1", {
+      worker: { resourceUid: worker.resource.uid },
+      bundle: { resourceUid: bundle.resource.uid },
+      handlers: ["fetch"],
+      workflowBindings: [{ name: "BILLING", resource: { resourceUid: workflow.resource.uid } }],
+    });
+    expect(version.op.status).toBe("succeeded");
+    const deploy = await createResource(host, forms.WorkerDeployment, "wf-deploy", {
+      worker: { resourceUid: worker.resource.uid },
+      versions: [{ workerVersion: { resourceUid: version.resource.uid }, weight: 10_000 }],
+    });
+    expect(deploy.op.status).toBe("succeeded");
+
+    // Verify v1 ledgerMode helpers: workflow-selected-materials, workflow-binding-boot, and due-scheduler.
+    const selectMaterials = createV2WorkflowSelectedMaterials({
+      sql,
+      targetKey: TARGET_KEY,
+      publicationState: workers.endpointPublicationState,
+      inspector: validInspector,
+      ledgerMode: "v1",
+    });
+    const selectNow = Date.now();
+    const selected = await selectMaterials(
+      {
+        scope: { tenantId: OWNER.principal, workflowResourceUid: workflow.resource.uid },
+        instanceId: "inst-select-check",
+        executionId: "exec-select-check",
+        createdAt: selectNow,
+        epoch: 1,
+        owner: "test-owner",
+        deadlineAt: selectNow + 60_000,
+      },
+      new AbortController().signal,
+      async (workerUid, tk) => {
+        const owner = await fakeOwners.ownerForWorkerUid(workerUid);
+        const obs = await owner.observeServing({ workerResourceUid: workerUid, targetKey: tk });
+        return obs.kind === "serving" ? obs : { kind: "unknown" };
+      },
+      0,
+    );
+    expect(selected.resource.principal).toBe(OWNER.principal);
+    expect(selected.resource.space).toBe("alice");
+    expect(selected.resource.workerUid).toBe(worker.resource.uid);
+    expect(selected.resource.className).toBe("BillingWorkflow");
+    expect(selected.version.uid).toBe(version.resource.uid);
+    expect(await selected.stillCurrent()).toBe(true);
+
+    const forwardBoot = createV2WorkflowForwardBoot({
+      sql,
+      targetKey: TARGET_KEY,
+      privateSocketDirectory: socketDir,
+      ledgerMode: "v1",
+      authority: {
+        async resolveCurrentBinding(_claim, bindingName) {
+          if (bindingName !== "BILLING") return null;
+          return {
+            tenantId: OWNER.principal,
+            workflowResourceUid: workflow.resource.uid,
+            workerUid: worker.resource.uid,
+            vector: "v1-wf-vec",
+          };
+        },
+      },
+      instances: {
+        create: async () => ({ id: "i1", status: "queued" }),
+        get: async () => ({ id: "i1", status: "queued" }),
+        status: async () => ({ status: "queued" }),
+        sendEvent: async () => undefined,
+        terminate: async () => undefined,
+      },
+    });
+    const deployOps = await sql.query(
+      "SELECT id FROM tf_v1_operations WHERE resource_uid = ? AND action = 'create' AND status = 'succeeded' LIMIT 1",
+      [deploy.resource.uid],
+    );
+    const versionOps = await sql.query(
+      "SELECT id FROM tf_v1_operations WHERE resource_uid = ? AND action = 'create' AND status = 'succeeded' LIMIT 1",
+      [version.resource.uid],
+    );
+    const forwardInc = forwardBoot.openIncarnation({
+      workerUid: worker.resource.uid,
+      sourceOperationId: String(deployOps[0]?.id ?? ""),
+      scriptName: `worker-${worker.resource.uid}`,
+      eventToken: randomBytes(32).toString("hex"),
+    });
+    const canonicalVersionId = `v2-${createHash("sha256")
+      .update(`${version.resource.uid}\u00001`)
+      .digest("hex")}`;
+    const bindingGrant = await forwardInc.issueBinding(
+      {
+        principal: OWNER.principal,
+        space: "alice",
+        targetKey: TARGET_KEY,
+        workerUid: worker.resource.uid,
+        workerVersionUid: version.resource.uid,
+        workerVersionOperationId: String(versionOps[0]?.id ?? ""),
+        nativeVersionId: canonicalVersionId,
+        bindings: [{ name: "BILLING", resourceUid: workflow.resource.uid }],
+      },
+      "BILLING",
+    );
+    expect(bindingGrant).toMatchObject({
+      publicName: "BILLING",
+      tenantId: OWNER.principal,
+      workflowResourceUid: workflow.resource.uid,
+    });
+    if (!bindingGrant) throw new Error("expected workflow binding grant");
+    const projected = await projectV2WorkflowForward({
+      workerUid: worker.resource.uid,
+      versionUid: version.resource.uid,
+      sourceOperationId: String(versionOps[0]?.id ?? ""),
+      nativeVersionId: canonicalVersionId,
+      principal: OWNER.principal,
+      declarations: [{ name: "BILLING", resource: { resourceUid: workflow.resource.uid } }],
+      grants: [bindingGrant],
+    });
+    const pub = {
+      script: `worker-${worker.resource.uid}`,
+      workerResourceUid: worker.resource.uid,
+      workerVersionResourceUid: version.resource.uid,
+      versionId: canonicalVersionId,
+      snapshotDigest: projected.snapshotDigest,
+      bindings: projected.bindings.map((binding, index) => ({
+        ...binding,
+        serviceName: `__takoserver_v2_workflow_${index}`,
+      })),
+    };
+    const lease = await forwardInc.workflowForwardLifecycle.reserve([pub]);
+    expect(forwardInc.workflowForwardLifecycle.activated([pub])).toBe(true);
+    expect(forwardInc.workflowForwardSockets([pub])).toHaveLength(1);
+    await lease.release();
+    await forwardInc.close();
+
+    // Seed real tf_workflow_instances + steps + events rows to verify live
+    // observeWorkflowInstanceCounts, v1 due-scheduler selection, and bounded delete drain.
+    const nowMs = Date.now();
+    const deadlineMs = nowMs + 600_000;
+    const retentionMs = nowMs + 1_200_000;
+    await sql.run(
+      `INSERT INTO tf_workflow_instances
+         (tenant_id, workflow_resource_uid, instance_id, execution_id, params_json, status,
+          created_at, updated_at, deadline_at, retention_until, revision, wake_at)
+       VALUES (?, ?, 'inst-queued', 'exec-queued', '{}', 'queued', ?, ?, ?, ?, 1, ?)`,
+      [
+        OWNER.principal,
+        workflow.resource.uid,
+        nowMs,
+        nowMs,
+        deadlineMs,
+        retentionMs,
+        nowMs - 1_000,
+      ],
+    );
+    await sql.run(
+      `INSERT INTO tf_workflow_instances
+         (tenant_id, workflow_resource_uid, instance_id, execution_id, params_json, status,
+          output_json, created_at, updated_at, deadline_at, retention_until, revision)
+       VALUES (?, ?, 'inst-done', 'exec-done', '{}', 'complete', '{"ok":true}', ?, ?, ?, ?, 1)`,
+      [OWNER.principal, workflow.resource.uid, nowMs, nowMs, deadlineMs, retentionMs],
+    );
+    await sql.run(
+      `INSERT INTO tf_workflow_steps
+         (tenant_id, workflow_resource_uid, instance_id, execution_id, execution_created_at,
+          name, kind, state, created_at, updated_at, revision)
+       VALUES (?, ?, 'inst-done', 'exec-done', ?, 'step-0', 'do', 'complete', ?, ?, 1)`,
+      [OWNER.principal, workflow.resource.uid, nowMs, nowMs, nowMs],
+    );
+    await sql.run(
+      `INSERT INTO tf_workflow_events
+         (tenant_id, workflow_resource_uid, instance_id, execution_id, type, payload_json, created_at)
+       VALUES (?, ?, 'inst-done', 'exec-done', 'ping', '{}', ?)`,
+      [OWNER.principal, workflow.resource.uid, nowMs],
+    );
+
+    const refreshed = await host.core.getResource(OWNER, workflow.resource.uid, { refresh: true });
+    expect(refreshed.observed).toEqual({
+      ready: true,
+      instanceCounts: {
+        queued: 1,
+        running: 0,
+        sleeping: 0,
+        waiting: 0,
+        complete: 1,
+        errored: 0,
+        terminated: 0,
+      },
+    });
+
+    // v1 due-scheduler selects the due queued instance scoped to TARGET_KEY!
+    const dispatchedIds: string[] = [];
+    const dueScheduler = createWorkflowDueScheduler({
+      sql,
+      clock,
+      acceptedV2TargetKey: TARGET_KEY,
+      ledgerMode: "v1",
+      runtime: {
+        runOne: async (_scope, id) => {
+          dispatchedIds.push(id);
+          return { kind: "stale" };
+        },
+      },
+    });
+    const polled = await dueScheduler.pollDue();
+    expect(polled.selected).toBe(1);
+    expect(dispatchedIds).toEqual(["inst-queued"]);
+
+    // Deletion guard: DurableWorkflow cannot be deleted while referenced by WorkerVersion.
+    await expect(
+      host.core.deleteResource(OWNER, workflow.resource.uid, {
+        expectedGeneration: workflow.resource.generation,
+        idempotencyKey: `del-wf-blocked-${crypto.randomUUID()}`,
+      }),
+    ).rejects.toThrow();
+
+    // Delete deployment & version first, then delete DurableWorkflow -> drains all workflow rows!
+    expect((await deleteResource(host, deploy.resource)).status).toBe("succeeded");
+    expect((await deleteResource(host, version.resource)).status).toBe("succeeded");
+    expect((await deleteResource(host, workflow.resource)).status).toBe("succeeded");
+
+    expect(
+      await sql.query("SELECT 1 FROM tf_workflow_instances WHERE workflow_resource_uid = ?", [
+        workflow.resource.uid,
+      ]),
+    ).toHaveLength(0);
+    expect(
+      await sql.query("SELECT 1 FROM tf_workflow_steps WHERE workflow_resource_uid = ?", [
+        workflow.resource.uid,
+      ]),
+    ).toHaveLength(0);
+    expect(
+      await sql.query("SELECT 1 FROM tf_workflow_events WHERE workflow_resource_uid = ?", [
+        workflow.resource.uid,
+      ]),
+    ).toHaveLength(0);
+
+    expect((await deleteResource(host, worker.resource)).status).toBe("succeeded");
+    expect((await deleteResource(host, bundle.resource)).status).toBe("succeeded");
+    await workers.close();
+  } finally {
+    await workers?.close().catch(() => undefined);
     rmSync(dataRoot, { recursive: true, force: true });
   }
 });

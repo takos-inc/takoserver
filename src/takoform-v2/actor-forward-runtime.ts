@@ -48,7 +48,7 @@ export interface V2IssuedActorForwardBinding {
   readonly runtimeClassRef: NonNullable<WorkerdActorForwardBinding["runtimeClassRef"]>;
 }
 
-const V1_WORKER_VERSION_FORM_URL = "https://takoform.com/forms/WorkerVersion/1.0.0/";
+const V1_WORKER_VERSION_FORM_URL = "https://edge.forms.takoform.com/forms/WorkerVersion/1.0.0/";
 
 function v1TargetKeyFromBackendId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;

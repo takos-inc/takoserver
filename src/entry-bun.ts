@@ -1,8 +1,16 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import {
+  accessSync,
+  existsSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createActorResourceGraphReader } from "./actor-resource-graph.ts";
 import { buildApp, createAppResourceStoreBundle } from "./app.ts";
 import { artifactBlobObjectKey } from "./artifact-blob-key.ts";
@@ -155,6 +163,7 @@ import {
   composeSelfhostV1WorkerBackends,
   createSelfhostV1ActorGraphAuthority,
   type SelfhostV1WorkerComposition,
+  type SelfhostV1WorkflowBootConfig,
 } from "./selfhost-v1-worker-composition.ts";
 import { createSelfhostV2ConfiguredInputSealer } from "./selfhost-v2-configured-input-sealer.ts";
 import { createSelfhostV2QueueComposition } from "./selfhost-v2-queue-composition.ts";
@@ -1256,6 +1265,12 @@ if (
             ? {
                 observeServing: owner.observeServing.bind(owner),
                 observeActorGraph: owner.observeActorGraph.bind(owner),
+                ...(typeof owner.acquireActorVersionPrivateBindings === "function"
+                  ? {
+                      acquireActorVersionPrivateBindings:
+                        owner.acquireActorVersionPrivateBindings.bind(owner),
+                    }
+                  : {}),
               }
             : null;
         },
@@ -1270,10 +1285,37 @@ if (
           : {}),
       });
     }
+    let v1WorkflowBoot: SelfhostV1WorkflowBootConfig | undefined;
     if (v2RuntimeSelection?.workflow) {
-      process.stderr.write(
-        "takoform-v1 self-host DurableWorkflow/1.0.0/ is not advertised until real v1 workflow execution & forwarding is wired; refusing stub host\n",
-      );
+      const guardPath = process.env.TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY;
+      if (!guardPath || !isAbsolute(guardPath)) {
+        throw new TypeError(
+          "TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY must be a selected absolute executable for v1 Workflow boot",
+        );
+      }
+      const guardStat = lstatSync(guardPath);
+      if (
+        !guardStat.isFile() ||
+        guardStat.isSymbolicLink() ||
+        realpathSync(guardPath) !== guardPath
+      ) {
+        throw new TypeError(
+          "TAKOSERVER_WORKFLOW_EXECUTION_GUARD_BINARY must be a real executable for v1 Workflow boot",
+        );
+      }
+      accessSync(guardPath, fsConstants.X_OK);
+      const v1WorkflowSocketDirectory = selfhostPrivateSocketRoot(resolve(dataRoot));
+      mkdirSync(v1WorkflowSocketDirectory, { recursive: true, mode: 0o700 });
+      const workflowDataPlaneAddress = v2PrivatePlaneBoot?.sqlite
+        ? `127.0.0.1:${v2PrivatePlaneBoot.sqlite.privatePort}`
+        : dataPlanes?.address;
+      v1WorkflowBoot = {
+        guardBinary: guardPath,
+        maximumRegistrations: v2RuntimeSelection.workflow.maximumRegistrations,
+        privateSocketDirectory: v1WorkflowSocketDirectory,
+        temporaryRoot: v1WorkflowSocketDirectory,
+        ...(workflowDataPlaneAddress ? { dataPlaneAddress: () => workflowDataPlaneAddress } : {}),
+      };
     }
     const v1PrivatePlanes = v2PrivatePlaneBoot
       ? {
@@ -1342,6 +1384,7 @@ if (
       ...(v1ActorHost && v1ActorSocketDirectory
         ? { actorHost: v1ActorHost, actorForwardSocketDirectory: v1ActorSocketDirectory }
         : {}),
+      ...(v1WorkflowBoot ? { workflowBoot: v1WorkflowBoot } : {}),
     });
     clearV1BootKeys();
     const restoredV1WorkerUids = await composedWorkers.restoreOwners();

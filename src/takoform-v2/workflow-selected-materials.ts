@@ -34,6 +34,120 @@ export type V2WorkflowAcceptedResource = {
 };
 
 const unavailable = () => new WorkflowRuntimeError("host_unavailable");
+const V1_DURABLE_WORKFLOW_FORM_URL = "https://edge.forms.takoform.com/forms/DurableWorkflow/1.0.0/";
+const V1_MODULE_WORKER_FORM_URL = "https://edge.forms.takoform.com/forms/ModuleWorker/1.0.0/";
+
+function v1TargetKeyFromBackendId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      parsed[0] === "v2" &&
+      typeof parsed[1] === "string" &&
+      typeof parsed[2] === "string" &&
+      parsed[2].length > 0
+    ) {
+      return parsed[2];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read from the accepted Takoform v1 Resource/Custody ledger. */
+async function captureV1Resource(
+  sql: Sql,
+  targetKey: string,
+  scope: WorkflowScope,
+): Promise<V2WorkflowAcceptedResource> {
+  const rows = await sql.query("SELECT * FROM tf_v1_resources WHERE uid = ? LIMIT 2", [
+    scope.workflowResourceUid,
+  ]);
+  const row = rows.length === 1 ? rows[0] : undefined;
+  if (
+    !row ||
+    row.uid !== scope.workflowResourceUid ||
+    row.principal !== scope.tenantId ||
+    v1TargetKeyFromBackendId(row.backend_id) !== targetKey ||
+    row.form_url !== V1_DURABLE_WORKFLOW_FORM_URL ||
+    row.deleted_at !== null ||
+    !["idle", "pending"].includes(String(row.phase)) ||
+    typeof row.confirmed_generation !== "number" ||
+    row.confirmed_generation < 1 ||
+    typeof row.confirmed_spec_json !== "string" ||
+    typeof row.observed_json !== "string"
+  ) {
+    throw unavailable();
+  }
+  let spec: ReturnType<typeof parseDurableWorkflowSpec>;
+  try {
+    const observed: unknown = JSON.parse(row.observed_json);
+    if (
+      !observed ||
+      typeof observed !== "object" ||
+      Array.isArray(observed) ||
+      !("ready" in observed) ||
+      observed.ready !== true
+    ) {
+      throw unavailable();
+    }
+    spec = parseDurableWorkflowSpec(JSON.parse(row.confirmed_spec_json));
+  } catch {
+    throw unavailable();
+  }
+  const [custodyRows, edges, workers] = await Promise.all([
+    sql.query(
+      `SELECT workflow_uid, principal, worker_uid, class_name, state, generation
+       FROM tf_v1_workflow_custody
+       WHERE workflow_uid = ? AND principal = ? LIMIT 2`,
+      [row.uid as string, row.principal as string],
+    ),
+    sql.query(
+      `SELECT principal, source_uid, target_uid, ref_set
+       FROM tf_v1_resource_references
+       WHERE principal = ? AND source_uid = ? AND target_uid = ? AND ref_set = 'confirmed' LIMIT 2`,
+      [row.principal as string, row.uid as string, spec.worker.resourceUid],
+    ),
+    sql.query("SELECT * FROM tf_v1_resources WHERE uid = ? LIMIT 2", [spec.worker.resourceUid]),
+  ]);
+  const custody = custodyRows.length === 1 ? custodyRows[0] : undefined;
+  const edge = edges.length === 1 ? edges[0] : undefined;
+  const worker = workers.length === 1 ? workers[0] : undefined;
+  if (
+    custody?.state !== "registered" ||
+    custody.worker_uid !== spec.worker.resourceUid ||
+    custody.class_name !== spec.className ||
+    !edge ||
+    !worker ||
+    worker.form_url !== V1_MODULE_WORKER_FORM_URL ||
+    worker.principal !== row.principal ||
+    v1TargetKeyFromBackendId(worker.backend_id) !== targetKey ||
+    worker.deleted_at !== null ||
+    !["idle", "pending"].includes(String(worker.phase)) ||
+    typeof worker.confirmed_generation !== "number" ||
+    worker.confirmed_generation < 1
+  ) {
+    throw unavailable();
+  }
+  const principal = row.principal as string;
+  const space = principal.replace(/^org:/u, "");
+  if (!space) throw unavailable();
+  return {
+    principal,
+    space,
+    workerUid: spec.worker.resourceUid,
+    className: spec.className,
+    vector: canonicalJson({
+      resource: row as JsonObject,
+      custody: custody as JsonObject,
+      edge: edge as JsonObject,
+      worker: worker as JsonObject,
+    }),
+  };
+}
 
 /** Read from the accepted Resource/Operation ledger, never v1 tf_resources. */
 async function captureResource(
@@ -196,16 +310,24 @@ export function createV2WorkflowSelectedMaterials(options: {
   readonly targetKey: string;
   readonly publicationState: PublicationState;
   readonly inspector: Pick<WorkerModuleSemanticInspector, "inspectWorkflowClass">;
+  /** SQL ledger schema to read DurableWorkflow/ModuleWorker provenance from (defaults to "v2"). */
+  readonly ledgerMode?: "v1" | "v2";
 }) {
+  const ledgerMode = options.ledgerMode ?? "v2";
   if (
     !options.sql ||
     typeof options.sql.query !== "function" ||
     !options.targetKey ||
+    (ledgerMode !== "v1" && ledgerMode !== "v2") ||
     typeof options.publicationState?.resolveCurrentServing !== "function" ||
     typeof options.inspector?.inspectWorkflowClass !== "function"
   ) {
     throw new TypeError("v2 Workflow selected materials need accepted SQL and held-byte ports");
   }
+  const readResource = (scope: WorkflowScope) =>
+    ledgerMode === "v1"
+      ? captureV1Resource(options.sql, options.targetKey, scope)
+      : captureResource(options.sql, options.targetKey, scope);
 
   return async (
     identity: WorkflowRunIdentity,
@@ -236,7 +358,7 @@ export function createV2WorkflowSelectedMaterials(options: {
       tenantId: identity.scope.tenantId,
       workflowResourceUid: identity.scope.workflowResourceUid,
     };
-    const resource = await captureResource(options.sql, options.targetKey, scope).catch(() => {
+    const resource = await readResource(scope).catch(() => {
       throw unavailable();
     });
     const observed = await observeServing(resource.workerUid, options.targetKey).catch(() => {
@@ -322,7 +444,7 @@ export function createV2WorkflowSelectedMaterials(options: {
       if (signal.aborted) return false;
       try {
         const [latest, latestServing] = await Promise.all([
-          captureResource(options.sql, options.targetKey, scope),
+          readResource(scope),
           observeServing(resource.workerUid, options.targetKey),
         ]);
         return (

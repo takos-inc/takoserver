@@ -2,7 +2,7 @@ import type { Clock, Row, Sql } from "../ports.ts";
 import { WorkflowRuntimeError } from "../workflow-driver.ts";
 import type { WorkflowRunOutcome, WorkflowRuntime } from "./workflow-execution.ts";
 import type { WorkflowScope } from "./workflow-instances.ts";
-import { v2WorkflowLiveSql } from "./workflow-v2-resource-authority.ts";
+import { v1WorkflowLiveSql, v2WorkflowLiveSql } from "./workflow-v2-resource-authority.ts";
 
 /**
  * Private, one-shot SQL caller. It does not claim rows, select an executable
@@ -17,8 +17,10 @@ export interface WorkflowDueSchedulerOptions {
   readonly concurrency?: number;
   /** Maximum primary-key rows fetched by one poll, including rows not due. */
   readonly scanLimit?: number;
-  /** Host-selected v2 target; absent retains the legacy private scheduler contract. */
+  /** Host-selected v2 (or v1) target; absent retains the legacy private scheduler contract. */
   readonly acceptedV2TargetKey?: string;
+  /** SQL ledger schema for accepted target filtering (defaults to "v2"). */
+  readonly ledgerMode?: "v1" | "v2";
 }
 
 export interface WorkflowDuePollResult {
@@ -46,6 +48,7 @@ export function createWorkflowDueScheduler(
   const batchSize = options.batchSize ?? 64;
   const concurrency = options.concurrency ?? Math.min(4, batchSize);
   const scanLimit = options.scanLimit ?? Math.max(256, batchSize);
+  const ledgerMode = options.ledgerMode ?? "v2";
   if (
     !Number.isSafeInteger(batchSize) ||
     batchSize < 1 ||
@@ -56,6 +59,7 @@ export function createWorkflowDueScheduler(
     !Number.isSafeInteger(scanLimit) ||
     scanLimit < batchSize ||
     scanLimit > 1_024 ||
+    (ledgerMode !== "v1" && ledgerMode !== "v2") ||
     typeof options.sql?.query !== "function" ||
     typeof options.clock !== "function" ||
     typeof options.runtime?.runOne !== "function" ||
@@ -93,16 +97,29 @@ export function createWorkflowDueScheduler(
       // The selector is computed per row, not placed in WHERE: foreign/v1
       // rows consume the finite scan budget and advance the keyset cursor.
       // runOne repeats the accepted SQL and native fencing before any effect.
-      const rows = await sql.query(
-        `SELECT ${key}, instance.status, instance.deadline_at, instance.retention_until, ` +
-          "instance.termination_requested, instance.run_owner, instance.run_lease_until, " +
-          "instance.wake_at, " +
-          `CASE WHEN ${v2WorkflowLiveSql("instance.tenant_id", "instance.workflow_resource_uid")}
+      const acceptedClause =
+        ledgerMode === "v1"
+          ? `${v1WorkflowLiveSql("instance.tenant_id", "instance.workflow_resource_uid")}
+            AND EXISTS (
+              SELECT 1 FROM tf_v1_resources AS selected_target
+              WHERE selected_target.uid = instance.workflow_resource_uid
+                AND selected_target.principal = instance.tenant_id
+                AND json_valid(selected_target.backend_id)
+                AND json_array_length(selected_target.backend_id) = 3
+                AND json_extract(selected_target.backend_id, '$[0]') = 'v2'
+                AND json_extract(selected_target.backend_id, '$[2]') = ?
+            )`
+          : `${v2WorkflowLiveSql("instance.tenant_id", "instance.workflow_resource_uid")}
             AND EXISTS (
               SELECT 1 FROM tf_v2_resources AS selected_target
               WHERE selected_target.uid = instance.workflow_resource_uid
                 AND selected_target.target_key = ?
-            ) THEN 1 ELSE 0 END AS accepted_v2
+            )`;
+      const rows = await sql.query(
+        `SELECT ${key}, instance.status, instance.deadline_at, instance.retention_until, ` +
+          "instance.termination_requested, instance.run_owner, instance.run_lease_until, " +
+          "instance.wake_at, " +
+          `CASE WHEN ${acceptedClause} THEN 1 ELSE 0 END AS accepted_v2
            FROM tf_workflow_instances AS instance ${keyFilter}
            ORDER BY ${key} LIMIT ?`,
         [acceptedV2TargetKey, ...(after ?? []), limit],

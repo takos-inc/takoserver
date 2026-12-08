@@ -83,6 +83,8 @@ export function createV2WorkflowNativeSelection(options: {
   readonly publicationState: PublicationState;
   readonly inspector: Pick<WorkerModuleSemanticInspector, "inspectWorkflowClass">;
   readonly basisPoint?: () => number;
+  /** SQL ledger schema to read DurableWorkflow/ModuleWorker provenance from (defaults to "v2"). */
+  readonly ledgerMode?: "v1" | "v2";
 }) {
   if (
     !options.sql ||

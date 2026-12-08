@@ -1,0 +1,25 @@
+# BuildKit context allowlist for Dockerfile.workers only.
+# Keeps the default .dockerignore untouched for the lightweight Dockerfile.
+**
+!Dockerfile.workers
+!package.json
+!bun.lock
+!LICENSE
+!src/
+!src/**
+!config/
+!config/shared-hosted-pricing.json
+!config/shared-hosted-pricing-revisions/
+!config/shared-hosted-pricing-revisions/hosted-20261014-final-v1.json
+!config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v1.json
+!config/shared-hosted-pricing-revisions/hosted-20261015-container-proposed-v2.json
+!vendor/
+!vendor/takoform/
+!vendor/takoform/v2.1.1/
+!vendor/takoform/v2.1.1/**
+!scripts/
+!scripts/operator-key.ts
+!scripts/selfhost-artifact.ts
+!services/
+!services/workflow-execution-guard/
+!services/workflow-execution-guard/**
