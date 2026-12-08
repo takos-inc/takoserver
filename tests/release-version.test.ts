@@ -98,7 +98,7 @@ test("release notes point repository-relative links at the version's tag", () =>
       "2.0.0-rc.1",
     ),
   ).toBe(
-    "[a](https://github.com/tako0614/takoserver/blob/v2.0.0-rc.1/docs/release.md#x) " +
+    "[a](https://github.com/takos-inc/takoserver/blob/v2.0.0-rc.1/docs/release.md#x) " +
       "[b](https://semver.org/) [c](#local) [d](mailto:x@example.com)",
   );
   const notes = releaseNotes(changelog, manifest.version, { allowUnreleased: true });

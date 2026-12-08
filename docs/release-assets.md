@@ -179,7 +179,7 @@ patch header lists every changed file. Behaviour is unchanged when a Worker
 does not set modulePolicy.
 
 Corresponding Source:
-- https://github.com/tako0614/takoserver/tree/<tag> (commit <commit>):
+- https://github.com/takos-inc/takoserver/tree/<tag> (commit <commit>):
   workerd/patches/, scripts/build-workerd.ts, workerd/README.md and
   src/workerd-artifact.ts, which pins every input digest;
 - https://github.com/cloudflare/workerd/archive/0129b1e7aaf9afbc21cba79d215723d9839eb7a0.tar.gz,

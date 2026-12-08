@@ -2323,7 +2323,7 @@ export const openApiDocument = {
   openapi: "3.1.0",
   info: {
     title: "Takoserver API",
-    version: "2.0.0-rc.1",
+    version: "2.0.0",
     summary: "An independent prepaid platform for Takoform-declared resources.",
   },
   servers: [{ url: "https://api.takoserver.com" }],

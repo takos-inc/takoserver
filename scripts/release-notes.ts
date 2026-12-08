@@ -26,7 +26,7 @@ export interface ChangelogSection {
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
 const SECTION_HEADING = /^## \[([^\]]+)\] - (Unreleased|\d{4}-\d{2}-\d{2})$/u;
 const PENDING_MARKER = "<!-- pending:";
-const REPOSITORY = "https://github.com/tako0614/takoserver";
+const REPOSITORY = "https://github.com/takos-inc/takoserver";
 const RELATIVE_LINK = /\]\((?![a-z][a-z0-9+.-]*:|#|\/)([^)\s]+)\)/giu;
 
 /** Points repository-relative Markdown link targets at the tag `v<version>`. */
