@@ -62,6 +62,8 @@ export interface OrgUsageSummaryReadInput {
   readonly hostedCreditProvenance?: boolean;
   /** Qualified read source selected by the async runtime; omission preserves legacy pure callers. */
   readonly refundSource?: LedgerRefundSource | null;
+  /** When true, an ineligible org's frozen `$0` free-grant snapshot is valid alongside a positive monthly tariff. */
+  readonly allowZeroFreeGrantSnapshot?: boolean;
 }
 
 export async function readOrgUsageSummary(
@@ -192,10 +194,13 @@ export function parseOrgUsageSummaryRows(
   )
     return unavailable();
   const paidCurrent = micros(row, "paid_count") === 1;
+  const snapshotAmount = micros(row, "snapshot_amount");
+  const tariffAmount = micros(row, "tariff_amount");
   if (
     row.snapshot_ref !== freeRef ||
     row.snapshot_policy !== "usd-micros-v2" ||
-    micros(row, "snapshot_amount") !== micros(row, "tariff_amount") ||
+    (snapshotAmount !== tariffAmount &&
+      !(input.allowZeroFreeGrantSnapshot === true && snapshotAmount === 0)) ||
     row.snapshot_revision !== row.tariff_revision ||
     canonicalTime(row.snapshot_end) !== monthEnd ||
     canonicalTime(row.tariff_end) !== monthEnd

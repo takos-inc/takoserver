@@ -1069,6 +1069,84 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
   }
 
+  interface WalletCreditClassBreakdown {
+    readonly freeAvailableMicros: number;
+    readonly freeExpiresAt: string | null;
+    readonly subscriptionAvailableMicros: number;
+    readonly subscriptionExpiresAt: string | null;
+    readonly purchasedAvailableMicros: number;
+  }
+
+  async function readWalletCreditBreakdown(
+    orgId: string,
+  ): Promise<WalletCreditClassBreakdown | null> {
+    if (!options.orgBilling) return null;
+    let freeAvailableMicros = 0;
+    let freeExpiresAt: string | null = null;
+    let subscriptionAvailableMicros = 0;
+    let subscriptionExpiresAt: string | null = null;
+    let purchasedAvailableMicros = 0;
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
+      const page = await options.orgBilling.lots(orgId, 100, cursor);
+      for (const lot of page.lots) {
+        if (lot.availableMicros <= 0) continue;
+        if (lot.consumptionClass === "free") {
+          freeAvailableMicros += lot.availableMicros;
+          if (lot.expiresAt !== null && (freeExpiresAt === null || lot.expiresAt < freeExpiresAt)) {
+            freeExpiresAt = lot.expiresAt;
+          }
+        } else if (lot.consumptionClass === "subscription") {
+          subscriptionAvailableMicros += lot.availableMicros;
+          if (
+            lot.expiresAt !== null &&
+            (subscriptionExpiresAt === null || lot.expiresAt < subscriptionExpiresAt)
+          ) {
+            subscriptionExpiresAt = lot.expiresAt;
+          }
+        } else {
+          purchasedAvailableMicros += lot.availableMicros;
+        }
+      }
+      if (!page.cursor) break;
+      cursor = page.cursor;
+    }
+    if (
+      freeAvailableMicros === 0 &&
+      subscriptionAvailableMicros === 0 &&
+      purchasedAvailableMicros === 0
+    ) {
+      return null;
+    }
+    return {
+      freeAvailableMicros,
+      freeExpiresAt,
+      subscriptionAvailableMicros,
+      subscriptionExpiresAt,
+      purchasedAvailableMicros,
+    };
+  }
+
+  function renderCreditClassBreakdownHtml(breakdown: WalletCreditClassBreakdown): string {
+    const rows: string[] = [];
+    if (breakdown.freeAvailableMicros > 0) {
+      rows.push(
+        `<div class="kv-row"><dt>Monthly Free</dt><dd class="mono">${escapeHtml(formatUsdMicros(breakdown.freeAvailableMicros))}${breakdown.freeExpiresAt ? ` <span class="muted">(expires ${escapeHtml(breakdown.freeExpiresAt)})</span>` : ""}</dd></div>`,
+      );
+    }
+    if (breakdown.subscriptionAvailableMicros > 0) {
+      rows.push(
+        `<div class="kv-row"><dt>Subscription</dt><dd class="mono">${escapeHtml(formatUsdMicros(breakdown.subscriptionAvailableMicros))}${breakdown.subscriptionExpiresAt ? ` <span class="muted">(expires ${escapeHtml(breakdown.subscriptionExpiresAt)})</span>` : ""}</dd></div>`,
+      );
+    }
+    if (breakdown.purchasedAvailableMicros > 0) {
+      rows.push(
+        `<div class="kv-row"><dt>Purchased</dt><dd class="mono">${escapeHtml(formatUsdMicros(breakdown.purchasedAvailableMicros))}</dd></div>`,
+      );
+    }
+    return rows.length > 0 ? `<dl class="kv-list">${rows.join("")}</dl>` : "";
+  }
+
   async function renderWalletCard(input: {
     readonly orgId: string;
     readonly wallet: {
@@ -1076,14 +1154,19 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       readonly settledMicros: number;
       readonly heldMicros: number;
     };
+    readonly creditBreakdown?: WalletCreditClassBreakdown | null;
     readonly sessionBinding: string;
     readonly showFullLink: boolean;
   }): Promise<string> {
-    const { orgId, wallet, sessionBinding, showFullLink } = input;
+    const { orgId, wallet, creditBreakdown, sessionBinding, showFullLink } = input;
     const billingParts: string[] = [
       `<p class="wallet-balance-line">Available balance: <strong>${escapeHtml(formatUsdMicros(wallet.availableMicros))}</strong> ` +
         `<span class="muted">(Settled: ${escapeHtml(formatUsdMicros(wallet.settledMicros))}, Held: ${escapeHtml(formatUsdMicros(wallet.heldMicros))})</span></p>`,
     ];
+    if (creditBreakdown) {
+      const breakdownHtml = renderCreditClassBreakdownHtml(creditBreakdown);
+      if (breakdownHtml) billingParts.push(breakdownHtml);
+    }
 
     const checkoutAvailable = !options.hostedBilling && options.checkout !== undefined;
     if (options.hostedBilling) {
@@ -1725,16 +1808,18 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       readonly settledMicros: number;
       readonly heldMicros: number;
     };
+    readonly creditBreakdown?: WalletCreditClassBreakdown | null;
     readonly v1Principal: TakoformV1LoginSessionPrincipal;
     readonly sessionBinding: string;
     readonly url: URL;
     readonly warnings: string[];
   }): Promise<string> {
-    const { orgId, wallet, v1Principal, sessionBinding, url, warnings } = input;
+    const { orgId, wallet, creditBreakdown, v1Principal, sessionBinding, url, warnings } = input;
     const parts: string[] = [
       await renderWalletCard({
         orgId,
         wallet,
+        creditBreakdown: creditBreakdown ?? null,
         sessionBinding,
         showFullLink: false,
       }),
@@ -2148,9 +2233,11 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         const wallet = options.orgBilling
           ? await options.orgBilling.wallet(orgId)
           : await options.ledger.wallet(orgId);
+        const creditBreakdown = await readWalletCreditBreakdown(orgId);
         tabContentHtml = await renderBillingTab({
           orgId,
           wallet,
+          creditBreakdown,
           v1Principal,
           sessionBinding: session.sessionBinding,
           url,
@@ -2216,11 +2303,39 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           ? `${sessionItems.length}${sessionsPage?.nextCursor ? "+" : ""}`
           : "Disabled";
         const advertisedCount = options.takoformV1Console?.forms.length ?? 0;
+        const creditBreakdown = await readWalletCreditBreakdown(orgId);
+        const walletKpiParts: string[] = [
+          `Settled ${escapeHtml(formatUsdMicros(wallet.settledMicros))} &middot; Held ${escapeHtml(formatUsdMicros(wallet.heldMicros))}`,
+        ];
+        if (
+          creditBreakdown &&
+          (creditBreakdown.freeAvailableMicros > 0 ||
+            creditBreakdown.subscriptionAvailableMicros > 0)
+        ) {
+          if (creditBreakdown.freeAvailableMicros > 0) {
+            walletKpiParts.push(
+              badge(`Free ${formatUsdMicros(creditBreakdown.freeAvailableMicros)}`, "ok"),
+            );
+          }
+          if (creditBreakdown.subscriptionAvailableMicros > 0) {
+            walletKpiParts.push(
+              badge(
+                `Plan ${formatUsdMicros(creditBreakdown.subscriptionAvailableMicros)}`,
+                "accent",
+              ),
+            );
+          }
+          if (creditBreakdown.purchasedAvailableMicros > 0) {
+            walletKpiParts.push(
+              badge(`Purchased ${formatUsdMicros(creditBreakdown.purchasedAvailableMicros)}`),
+            );
+          }
+        }
 
         const kpiGrid =
           `<section class="kpi-grid" aria-label="Organization overview">` +
           `<div class="kpi-card"><span class="kpi-label">Active Resources</span><span class="kpi-value">${escapeHtml(resourceCountLabel)}</span><span class="kpi-sub">${resourceSubParts.join(" ")}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "resources" }))}">Inspect resources &rarr;</a></div>` +
-          `<div class="kpi-card"><span class="kpi-label">Available Balance</span><span class="kpi-value">${escapeHtml(formatUsdMicros(wallet.availableMicros))}</span><span class="kpi-sub">Settled ${escapeHtml(formatUsdMicros(wallet.settledMicros))} &middot; Held ${escapeHtml(formatUsdMicros(wallet.heldMicros))}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "billing" }))}">Billing &amp; allowances &rarr;</a></div>` +
+          `<div class="kpi-card"><span class="kpi-label">Available Balance</span><span class="kpi-value">${escapeHtml(formatUsdMicros(wallet.availableMicros))}</span><span class="kpi-sub">${walletKpiParts.join(" ")}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "billing" }))}">Billing &amp; allowances &rarr;</a></div>` +
           `<div class="kpi-card"><span class="kpi-label">Active CLI Sessions</span><span class="kpi-value">${escapeHtml(sessionCountLabel)}</span><span class="kpi-sub">${apiKeys.length} legacy API key${apiKeys.length === 1 ? "" : "s"}</span><a class="kpi-link" href="${escapeHtml(accountHref({ org: orgId, tab: "access" }))}">Manage access &rarr;</a></div>` +
           `<div class="kpi-card"><span class="kpi-label">Advertised Forms</span><span class="kpi-value">${advertisedCount}</span><span class="kpi-sub"><code>takoform.com/v1</code></span><a class="kpi-link" href="${escapeHtml(v1BasePath)}/forms">GET ${escapeHtml(v1BasePath)}/forms &rarr;</a></div>` +
           `</section>`;
@@ -2229,6 +2344,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           renderWalletCard({
             orgId,
             wallet,
+            creditBreakdown,
             sessionBinding: session.sessionBinding,
             showFullLink: true,
           }),

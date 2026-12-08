@@ -1,6 +1,7 @@
 import committedSharedHostedPricingSource from "../config/shared-hosted-pricing.json" with {
   type: "json",
 };
+import type { IdentityProvider } from "./auth-contract.ts";
 import {
   BILLING_CONFIG_SCHEMA_VERSION,
   type BillingConfig,
@@ -8,6 +9,7 @@ import {
   type BillingMeter,
   type BillingPlan,
   DEFAULT_HOLD_TTL_SECONDS,
+  type FreeCreditEligibility,
   type PurchaseCreditExpiry,
   parseBillingConfig,
 } from "./billing-config.ts";
@@ -278,11 +280,13 @@ export interface TakoserverBillingConfigFromHostedPricingOptions {
   /** Hold TTL in seconds (60..604800). Defaults to `DEFAULT_HOLD_TTL_SECONDS` (86400). */
   readonly holdTtlSeconds?: number;
   /**
-   * Monthly free entitlement in USD cents. Defaults to `0` so Takoform v1
-   * Organization Wallet holds (`org-wallet-bridge.ts`) are never allocated from
-   * expiring free lots, which are ineligible for prepaid escrow settlement.
+   * Monthly free entitlement in USD cents. Defaults to `0`.
    */
   readonly freeIncludedMinor?: number;
+  /** Optional eligibility policy for monthly free credit grants; omitted defaults to `"all"`. */
+  readonly freeCreditEligibility?: FreeCreditEligibility;
+  /** Optional identity provider allowlist when `freeCreditEligibility` is `"personal-org-only"`. */
+  readonly freeCreditProviders?: readonly IdentityProvider[];
   /** Optional subscription plan bindings; defaults to `{}` (pure prepaid wallet). */
   readonly plans?: Readonly<Record<string, BillingPlan>>;
   /** Optional purchase credit expiry; defaults to `{ kind: "none" }`. */
@@ -321,6 +325,12 @@ export function buildTakoserverBillingConfigFromHostedPricing(
     currency: compiled.currency,
     holdTtlSeconds: options.holdTtlSeconds ?? DEFAULT_HOLD_TTL_SECONDS,
     freeIncludedMinor: options.freeIncludedMinor ?? 0,
+    ...(options.freeCreditEligibility !== undefined
+      ? { freeCreditEligibility: options.freeCreditEligibility }
+      : {}),
+    ...(options.freeCreditProviders !== undefined
+      ? { freeCreditProviders: options.freeCreditProviders }
+      : {}),
     purchaseCreditExpiry: options.purchaseCreditExpiry ?? { kind: "none" },
     plans: options.plans ?? {},
     meters,

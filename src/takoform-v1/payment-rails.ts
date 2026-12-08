@@ -1,6 +1,6 @@
 /** Host-owned Payment Method adapters for the Settlement Profile. */
 import type { HoldReceipt, OrgBilling } from "../org-billing.ts";
-import type { JsonObject } from "../ports.ts";
+import type { Clock, JsonObject } from "../ports.ts";
 import { formatDecimalAmount, parseAllowanceAmount } from "./money.ts";
 import type {
   Allowance,
@@ -34,6 +34,20 @@ export const TAKOFORM_V1_PAYMENT_METHODS = Object.freeze({
 export const ORG_WALLET_HOLD_TTL_PRECONDITION =
   "A finite organization-wallet hold must outlive the funding window and settlement drain margin; standing funding requires prepaid escrow or a genuinely non-expiring hold. Expired holds never confirm funding.";
 
+export interface EscrowCreditSlice {
+  readonly kind: "plan-included" | "purchased";
+  readonly consumptionClass: "free" | "subscription" | "purchased";
+  readonly expiresAt: string | null;
+  readonly amountMicros: number;
+}
+
+export interface EscrowCreditSliceAggregate {
+  readonly kind: "plan-included" | "purchased";
+  readonly consumptionClass: "free" | "subscription" | "purchased";
+  readonly expiresAt: string | null;
+  readonly amountMicros: string;
+}
+
 export interface PaymentRailJournal {
   /** A strong read after write from durable storage. */
   read(key: string): Promise<JsonObject | null>;
@@ -47,12 +61,18 @@ export interface PaymentRailJournal {
     limit: number,
   ): Promise<readonly { readonly key: string; readonly value: JsonObject }[]>;
   /** Stamp one attempt without replacing a concurrent journal update. */
-  resolveEscrow?(key: string, capturedMicros: number): Promise<void>;
+  resolveEscrow?(
+    key: string,
+    capturedMicros: number,
+    creditSlices?: readonly EscrowCreditSlice[],
+  ): Promise<void>;
   /** Persist and return an exact, attempt-deduplicated escrow total. */
   summarizeEscrow?(
     prefix: string,
     summaryKey: string,
   ): Promise<{ readonly depositsMicros: string; readonly unresolvedCount: number }>;
+  /** Aggregate captured escrow lot provenance across all confirmed escrow attempts. */
+  summarizeEscrowSlices?(prefix: string): Promise<readonly EscrowCreditSliceAggregate[]>;
   /** Exclude historical escrow records from the close's live-hold pass. */
   listWalletHolds?(
     prefix: string,
@@ -66,13 +86,24 @@ export interface OrgWalletRailDependencies {
   readonly journal: PaymentRailJournal;
   /** Current org-wallet tariff revision required by the existing hold contract. */
   readonly pricingRevision: string;
+  /** Clock used to enforce expiry boundaries when returning unused included credit on close. */
+  readonly clock?: Clock;
   /** Required drain/reconciliation margin beyond a finite funding window. */
   readonly settlementBufferSeconds?: number;
+  /** Reads exact captured source credit lot slices for one escrow hold reference. */
+  readonly readCapturedCreditSlices?: (
+    organizationId: string,
+    reference: string,
+    expectedMicros: number,
+  ) => Promise<readonly EscrowCreditSlice[]>;
   /** Durable prepaid escrow for allowances that outlive the org-wallet hold TTL. */
   readonly credit?: (input: {
     readonly organizationId: string;
     readonly amountMicros: number;
     readonly idempotencyKey: string;
+    readonly kind?: "plan-included" | "purchased";
+    readonly consumptionClass?: "free" | "subscription" | "purchased";
+    readonly expiresAt?: string | null;
   }) => Promise<void>;
 }
 
@@ -318,6 +349,235 @@ async function holdReference(
   return `tf1-${(await digestHex(`${kind}\u0000${org}\u0000${allowanceId}\u0000${attemptId}`)).slice(0, 64)}`;
 }
 
+const CANONICAL_ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+
+export function isCanonicalIsoDateTime(value: unknown): value is string {
+  if (typeof value !== "string" || !CANONICAL_ISO_DATETIME.test(value)) return false;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+}
+
+export function isValidEscrowCreditSliceClassification(
+  kind: unknown,
+  consumptionClass: unknown,
+  expiresAt: unknown,
+): boolean {
+  if (kind === "purchased") {
+    return consumptionClass === "purchased" && expiresAt === null;
+  }
+  if (kind === "plan-included") {
+    return (
+      (consumptionClass === "free" || consumptionClass === "subscription") &&
+      (expiresAt === null || isCanonicalIsoDateTime(expiresAt))
+    );
+  }
+  return false;
+}
+
+function creditClassSpendRank(consumptionClass: EscrowCreditSlice["consumptionClass"]): number {
+  switch (consumptionClass) {
+    case "free":
+      return 0;
+    case "subscription":
+      return 1;
+    case "purchased":
+      return 2;
+  }
+}
+
+interface BigIntEscrowSlice {
+  readonly kind: "plan-included" | "purchased";
+  readonly consumptionClass: "free" | "subscription" | "purchased";
+  readonly expiresAt: string | null;
+  readonly amountMicros: bigint;
+}
+
+interface PlannedEscrowRefundSlice {
+  readonly kind: "plan-included" | "purchased";
+  readonly consumptionClass: "free" | "subscription" | "purchased";
+  readonly expiresAt: string | null;
+  readonly amountMicros: number;
+  readonly idempotencyKey: string;
+}
+
+interface PlannedEscrowRefund {
+  readonly slices: readonly PlannedEscrowRefundSlice[];
+  readonly refundedAmount?: string;
+}
+
+function compareEscrowSlices(
+  left: Pick<BigIntEscrowSlice, "kind" | "consumptionClass" | "expiresAt">,
+  right: Pick<BigIntEscrowSlice, "kind" | "consumptionClass" | "expiresAt">,
+): number {
+  const classDiff =
+    creditClassSpendRank(left.consumptionClass) - creditClassSpendRank(right.consumptionClass);
+  if (classDiff !== 0) return classDiff;
+  const leftNull = left.expiresAt === null ? 1 : 0;
+  const rightNull = right.expiresAt === null ? 1 : 0;
+  if (leftNull !== rightNull) return leftNull - rightNull;
+  if (left.expiresAt !== null && right.expiresAt !== null && left.expiresAt !== right.expiresAt) {
+    return left.expiresAt < right.expiresAt ? -1 : 1;
+  }
+  if (left.kind !== right.kind) return left.kind < right.kind ? -1 : 1;
+  return 0;
+}
+
+function mergeAndSortEscrowSlices(slices: readonly BigIntEscrowSlice[]): BigIntEscrowSlice[] {
+  const grouped = new Map<string, BigIntEscrowSlice>();
+  for (const slice of slices) {
+    if (slice.amountMicros <= 0n) {
+      throw new TypeError("Escrow credit slice amount must be positive");
+    }
+    if (
+      !isValidEscrowCreditSliceClassification(slice.kind, slice.consumptionClass, slice.expiresAt)
+    ) {
+      throw new TypeError("Invalid escrow credit slice classification");
+    }
+    const key = `${slice.kind}\u0000${slice.consumptionClass}\u0000${slice.expiresAt ?? ""}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      grouped.set(key, {
+        ...existing,
+        amountMicros: existing.amountMicros + slice.amountMicros,
+      });
+    } else {
+      grouped.set(key, slice);
+    }
+  }
+  return [...grouped.values()].sort(compareEscrowSlices);
+}
+
+function parseEscrowSlices(raw: unknown, expectedTotal: bigint | null = null): BigIntEscrowSlice[] {
+  if (!Array.isArray(raw)) throw new TypeError("Invalid escrow credit slices");
+  const parsed: BigIntEscrowSlice[] = [];
+  let sum = 0n;
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new TypeError("Invalid escrow credit slice entry");
+    }
+    const row = entry as Record<string, unknown>;
+    if (!isValidEscrowCreditSliceClassification(row.kind, row.consumptionClass, row.expiresAt)) {
+      throw new TypeError("Invalid escrow credit slice classification");
+    }
+    let amount: bigint;
+    if (typeof row.amountMicros === "number") {
+      if (!Number.isSafeInteger(row.amountMicros) || row.amountMicros <= 0) {
+        throw new TypeError("Invalid escrow credit slice amount");
+      }
+      amount = BigInt(row.amountMicros);
+    } else if (typeof row.amountMicros === "string" && /^[1-9]\d*$/u.test(row.amountMicros)) {
+      amount = BigInt(row.amountMicros);
+    } else {
+      throw new TypeError("Invalid escrow credit slice amount");
+    }
+    sum += amount;
+    parsed.push({
+      kind: row.kind as EscrowCreditSlice["kind"],
+      consumptionClass: row.consumptionClass as EscrowCreditSlice["consumptionClass"],
+      expiresAt: row.expiresAt === null ? null : String(row.expiresAt),
+      amountMicros: amount,
+    });
+  }
+  if (expectedTotal !== null && sum !== expectedTotal) {
+    throw new TypeError("Escrow credit slices do not sum to captured total");
+  }
+  return mergeAndSortEscrowSlices(parsed);
+}
+
+function parseFrozenRefundPlan(raw: unknown): PlannedEscrowRefund | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const plan = raw as Record<string, unknown>;
+  if (!Array.isArray(plan.slices)) return null;
+  if (plan.refundedAmount !== undefined && typeof plan.refundedAmount !== "string") return null;
+  const slices: PlannedEscrowRefundSlice[] = [];
+  for (const entry of plan.slices) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return null;
+    const row = entry as Record<string, unknown>;
+    if (
+      !isValidEscrowCreditSliceClassification(row.kind, row.consumptionClass, row.expiresAt) ||
+      typeof row.amountMicros !== "number" ||
+      !Number.isSafeInteger(row.amountMicros) ||
+      row.amountMicros <= 0 ||
+      typeof row.idempotencyKey !== "string" ||
+      row.idempotencyKey.length === 0
+    )
+      return null;
+    slices.push({
+      kind: row.kind as EscrowCreditSlice["kind"],
+      consumptionClass: row.consumptionClass as EscrowCreditSlice["consumptionClass"],
+      expiresAt: row.expiresAt === null ? null : String(row.expiresAt),
+      amountMicros: row.amountMicros,
+      idempotencyKey: row.idempotencyKey,
+    });
+  }
+  return {
+    slices,
+    ...(plan.refundedAmount !== undefined ? { refundedAmount: plan.refundedAmount } : {}),
+  };
+}
+
+async function buildEscrowRefundPlan(input: {
+  readonly org: string;
+  readonly allowanceId: string;
+  readonly deposits: bigint;
+  readonly targetMicros: bigint;
+  readonly capturedSlices: readonly BigIntEscrowSlice[];
+  readonly closeNowIso: string;
+}): Promise<PlannedEscrowRefund | null> {
+  const sorted = mergeAndSortEscrowSlices(input.capturedSlices);
+  const totalCaptured = sorted.reduce((acc, slice) => acc + slice.amountMicros, 0n);
+  if (totalCaptured !== input.deposits) {
+    throw new TypeError("Captured escrow slices do not match total deposits");
+  }
+  let spendRemaining = input.targetMicros;
+  const unusedSlices: BigIntEscrowSlice[] = [];
+  for (const slice of sorted) {
+    const consumed = spendRemaining < slice.amountMicros ? spendRemaining : slice.amountMicros;
+    spendRemaining -= consumed;
+    const unused = slice.amountMicros - consumed;
+    if (unused > 0n) {
+      unusedSlices.push({ ...slice, amountMicros: unused });
+    }
+  }
+  if (spendRemaining !== 0n) {
+    throw new TypeError("Escrow spend allocation invariant violated");
+  }
+  const legacySinglePurchased =
+    unusedSlices.length === 1 &&
+    unusedSlices[0]?.kind === "purchased" &&
+    unusedSlices[0]?.consumptionClass === "purchased" &&
+    unusedSlices[0]?.expiresAt === null;
+  const slices: PlannedEscrowRefundSlice[] = [];
+  let creditedTotal = 0n;
+  let droppedTotal = 0n;
+  for (let index = 0; index < unusedSlices.length; index++) {
+    const slice = unusedSlices[index];
+    if (!slice) continue;
+    if (slice.expiresAt !== null && slice.expiresAt <= input.closeNowIso) {
+      droppedTotal += slice.amountMicros;
+      continue;
+    }
+    if (slice.amountMicros > MAX_SAFE_MICROS) return null;
+    const idempotencyKey = legacySinglePurchased
+      ? await holdReference("escrow-close", input.org, input.allowanceId, "credit")
+      : await holdReference("escrow-close", input.org, input.allowanceId, `credit:${index}`);
+    slices.push({
+      kind: slice.kind,
+      consumptionClass: slice.consumptionClass,
+      expiresAt: slice.expiresAt,
+      amountMicros: Number(slice.amountMicros),
+      idempotencyKey,
+    });
+    creditedTotal += slice.amountMicros;
+  }
+  return {
+    slices,
+    ...(droppedTotal > 0n
+      ? { refundedAmount: formatDecimalAmount(creditedTotal * USD_MICRO_SCALE) }
+      : {}),
+  };
+}
+
 function assertJournalRecord(record: Record<string, unknown>, kind: string, amount: string): void {
   if (record.kind !== kind || record.amount !== amount)
     throw new PaymentInputError("Payment attempt identity conflict");
@@ -418,6 +678,24 @@ export function createOrgWalletPaymentRailAdapter(
       mode === "escrow"
         ? receipt.status === "captured" && receipt.capturedMicros === micros
         : receipt.status === "live";
+    let creditSlices: readonly EscrowCreditSlice[] | undefined;
+    if (
+      mode === "escrow" &&
+      receipt.status === "captured" &&
+      receipt.capturedMicros > 0 &&
+      deps.readCapturedCreditSlices
+    ) {
+      try {
+        creditSlices = await deps.readCapturedCreditSlices(
+          org,
+          String(record.reference),
+          receipt.capturedMicros,
+        );
+        parseEscrowSlices(creditSlices, BigInt(receipt.capturedMicros));
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+    }
     await deps.journal.write(
       key,
       jsonRecord({
@@ -425,7 +703,10 @@ export function createOrgWalletPaymentRailAdapter(
         mode,
         receiptStatus: receipt.status,
         ...(mode === "escrow" && receipt.status === "captured"
-          ? { capturedMicros: receipt.capturedMicros }
+          ? {
+              capturedMicros: receipt.capturedMicros,
+              ...(creditSlices !== undefined ? { creditSlices } : {}),
+            }
           : {}),
       }),
     );
@@ -559,7 +840,15 @@ export function createOrgWalletPaymentRailAdapter(
         : suppliedMicros;
     if (priorClose && String(priorClose.targetMicros) !== String(targetMicros))
       return paymentFailure("Close attempt does not match its durable settlement amount");
-    if (priorClose?.status === "confirmed") return { status: "confirmed", receiptUrl: null };
+    if (priorClose?.status === "confirmed") {
+      return {
+        status: "confirmed",
+        receiptUrl: null,
+        ...(typeof priorClose.refundedAmount === "string"
+          ? { refundedAmount: priorClose.refundedAmount }
+          : {}),
+      };
+    }
     if (!priorClose) {
       await deps.journal.write(
         closeKey,
@@ -589,10 +878,21 @@ export function createOrgWalletPaymentRailAdapter(
           return { status: "pending", nextAction: null };
         }
         if (receipt.status === "live") return { status: "pending", nextAction: null };
-        await deps.journal.resolveEscrow(
-          key,
-          receipt.status === "captured" ? receipt.capturedMicros : 0,
-        );
+        const capturedMicros = receipt.status === "captured" ? receipt.capturedMicros : 0;
+        let creditSlices: readonly EscrowCreditSlice[] | undefined;
+        if (capturedMicros > 0 && deps.readCapturedCreditSlices) {
+          try {
+            creditSlices = await deps.readCapturedCreditSlices(
+              org,
+              value.reference,
+              capturedMicros,
+            );
+            parseEscrowSlices(creditSlices, BigInt(capturedMicros));
+          } catch {
+            return { status: "pending", nextAction: null };
+          }
+        }
+        await deps.journal.resolveEscrow(key, capturedMicros, creditSlices);
       }
     }
     let deposits = 0n;
@@ -606,6 +906,7 @@ export function createOrgWalletPaymentRailAdapter(
       ? await deps.journal.listWalletHolds(prefix)
       : await deps.journal.list(prefix);
     const holds: HoldReceipt[] = [];
+    const fallbackCapturedSlices: BigIntEscrowSlice[] = [];
     for (const { value } of [...rows].sort((a, b) =>
       a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
     )) {
@@ -622,7 +923,38 @@ export function createOrgWalletPaymentRailAdapter(
       }
       if (record.mode === "escrow") {
         if (receipt.status === "live") return { status: "pending", nextAction: null };
-        if (receipt.status === "captured") deposits += BigInt(receipt.capturedMicros);
+        if (receipt.status === "captured" && receipt.capturedMicros > 0) {
+          deposits += BigInt(receipt.capturedMicros);
+          if (record.creditSlices !== undefined) {
+            try {
+              fallbackCapturedSlices.push(
+                ...parseEscrowSlices(record.creditSlices, BigInt(receipt.capturedMicros)),
+              );
+            } catch {
+              return { status: "pending", nextAction: null };
+            }
+          } else if (deps.readCapturedCreditSlices) {
+            try {
+              const slices = await deps.readCapturedCreditSlices(
+                org,
+                record.reference,
+                receipt.capturedMicros,
+              );
+              fallbackCapturedSlices.push(
+                ...parseEscrowSlices(slices, BigInt(receipt.capturedMicros)),
+              );
+            } catch {
+              return { status: "pending", nextAction: null };
+            }
+          } else {
+            fallbackCapturedSlices.push({
+              kind: "purchased",
+              consumptionClass: "purchased",
+              expiresAt: null,
+              amountMicros: BigInt(receipt.capturedMicros),
+            });
+          }
+        }
       } else holds.push(receipt);
     }
     let remaining = targetMicros > deposits ? targetMicros - deposits : 0n;
@@ -662,21 +994,94 @@ export function createOrgWalletPaymentRailAdapter(
     }
     if (remaining > 0n)
       return paymentFailure("Organization wallet holds do not cover the billed amount");
+    let refundPlan: PlannedEscrowRefund | undefined;
     if (deposits > targetMicros) {
-      const credit = Number(deposits - targetMicros);
-      if (!Number.isSafeInteger(credit))
-        return paymentFailure("Wallet credit exceeds exact USD micros range.");
-      if (!deps.credit) return { status: "pending", nextAction: null };
-      try {
-        await deps.credit({
-          organizationId: org,
-          amountMicros: credit,
-          idempotencyKey: await holdReference("escrow-close", org, allowance.id, "credit"),
-        });
-      } catch {
+      const existingPlan = parseFrozenRefundPlan(priorClose?.refundPlan);
+      if (existingPlan) {
+        refundPlan = existingPlan;
+      } else {
+        let capturedSlices: readonly BigIntEscrowSlice[];
+        if (deps.journal.summarizeEscrowSlices) {
+          try {
+            capturedSlices = parseEscrowSlices(
+              await deps.journal.summarizeEscrowSlices(prefix),
+              deposits,
+            );
+          } catch {
+            return { status: "pending", nextAction: null };
+          }
+        } else if (deps.journal.summarizeEscrow) {
+          capturedSlices = [
+            {
+              kind: "purchased",
+              consumptionClass: "purchased",
+              expiresAt: null,
+              amountMicros: deposits,
+            },
+          ];
+        } else {
+          capturedSlices = fallbackCapturedSlices;
+        }
+        const closeNowIso = (deps.clock ?? (() => new Date()))().toISOString();
+        let computed: PlannedEscrowRefund | null;
+        try {
+          computed = await buildEscrowRefundPlan({
+            org,
+            allowanceId: allowance.id,
+            deposits,
+            targetMicros,
+            capturedSlices,
+            closeNowIso,
+          });
+        } catch {
+          return { status: "pending", nextAction: null };
+        }
+        if (computed === null) {
+          return paymentFailure("Wallet credit exceeds exact USD micros range.");
+        }
+        refundPlan = computed;
+        await deps.journal.write(
+          closeKey,
+          jsonRecord({
+            kind: "close",
+            org,
+            allowanceId: allowance.id,
+            attemptId: context.attemptId,
+            idempotencyKey: context.idempotencyKey,
+            targetMicros: targetMicros.toString(),
+            status: "settling",
+            refundPlan,
+          }),
+        );
+      }
+      if (refundPlan.slices.length > 0 && !deps.credit) {
         return { status: "pending", nextAction: null };
       }
+      for (const slice of refundPlan.slices) {
+        if (!deps.credit) return { status: "pending", nextAction: null };
+        const isDefaultPurchased =
+          slice.kind === "purchased" &&
+          slice.consumptionClass === "purchased" &&
+          slice.expiresAt === null;
+        try {
+          await deps.credit({
+            organizationId: org,
+            amountMicros: slice.amountMicros,
+            idempotencyKey: slice.idempotencyKey,
+            ...(isDefaultPurchased
+              ? {}
+              : {
+                  kind: slice.kind,
+                  consumptionClass: slice.consumptionClass,
+                  expiresAt: slice.expiresAt,
+                }),
+          });
+        } catch {
+          return { status: "pending", nextAction: null };
+        }
+      }
     }
+    const refundedAmount = refundPlan?.refundedAmount;
     await deps.journal.write(
       closeKey,
       jsonRecord({
@@ -687,9 +1092,15 @@ export function createOrgWalletPaymentRailAdapter(
         idempotencyKey: context.idempotencyKey,
         targetMicros: targetMicros.toString(),
         status: "confirmed",
+        ...(refundPlan ? { refundPlan } : {}),
+        ...(refundedAmount !== undefined ? { refundedAmount } : {}),
       }),
     );
-    return { status: "confirmed", receiptUrl: null };
+    return {
+      status: "confirmed",
+      receiptUrl: null,
+      ...(refundedAmount !== undefined ? { refundedAmount } : {}),
+    };
   }
 
   return {

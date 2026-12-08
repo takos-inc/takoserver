@@ -1,3 +1,4 @@
+import type { IdentityProvider } from "./auth-contract.ts";
 import { parseStrictJson } from "./strict-json.ts";
 
 /**
@@ -65,6 +66,10 @@ export type PurchaseCreditExpiry =
   | { readonly kind: "none" }
   | { readonly kind: "fixed-duration"; readonly seconds: number };
 
+export type FreeCreditEligibility = "all" | "personal-org-only";
+
+const FREE_CREDIT_PROVIDERS: readonly IdentityProvider[] = ["takos-id", "google", "github"];
+
 export interface BillingConfig {
   readonly schemaVersion: 1;
   readonly revision: string;
@@ -73,6 +78,10 @@ export interface BillingConfig {
   readonly holdTtlSeconds: number;
   /** Monthly free entitlement per eligible Organization in USD cents. */
   readonly freeIncludedMinor: number;
+  /** Optional eligibility policy for monthly free credit grants; omitted defaults to `"all"`. */
+  readonly freeCreditEligibility?: FreeCreditEligibility;
+  /** Optional identity provider allowlist applied when `freeCreditEligibility` is `"personal-org-only"`. */
+  readonly freeCreditProviders?: readonly IdentityProvider[];
   readonly purchaseCreditExpiry: PurchaseCreditExpiry;
   readonly plans: Readonly<Record<string, BillingPlan>>;
   readonly meters: Readonly<Record<string, BillingMeter>>;
@@ -110,6 +119,8 @@ export function parseBillingConfig(raw: string | undefined): BillingConfig | und
     "currency",
     "holdTtlSeconds",
     "freeIncludedMinor",
+    "freeCreditEligibility",
+    "freeCreditProviders",
     "purchaseCreditExpiry",
     "plans",
     "meters",
@@ -140,6 +151,8 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
     "currency",
     "holdTtlSeconds",
     "freeIncludedMinor",
+    "freeCreditEligibility",
+    "freeCreditProviders",
     "purchaseCreditExpiry",
     "plans",
     "meters",
@@ -161,6 +174,8 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
     MAX_HOLD_TTL_SECONDS,
   );
   const freeIncludedMinor = safeInteger(root.freeIncludedMinor, `${path}.freeIncludedMinor`, 0);
+  const freeCreditEligibility = parseFreeCreditEligibility(root.freeCreditEligibility, path);
+  const freeCreditProviders = parseFreeCreditProviders(root.freeCreditProviders, path);
   const purchaseCreditExpiry = parsePurchaseCreditExpiry(root.purchaseCreditExpiry, path);
   const plans = parsePlans(root.plans, path);
   const meters = parseMeters(root.meters, path);
@@ -180,6 +195,8 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
     currency: "USD",
     holdTtlSeconds,
     freeIncludedMinor,
+    ...(freeCreditEligibility === undefined ? {} : { freeCreditEligibility }),
+    ...(freeCreditProviders === undefined ? {} : { freeCreditProviders }),
     purchaseCreditExpiry,
     plans,
     meters,
@@ -259,6 +276,46 @@ export function computeMeterAmountMicros(
     (microsNumerator + microsDenominator - 1n) / microsDenominator,
     "meter amountMicros",
   );
+}
+
+function parseFreeCreditEligibility(
+  value: unknown,
+  path: string,
+): FreeCreditEligibility | undefined {
+  if (value === undefined) return undefined;
+  if (value === "all" || value === "personal-org-only") return value;
+  throw new BillingConfigError(`${path}.freeCreditEligibility`, "must be all or personal-org-only");
+}
+
+function parseFreeCreditProviders(
+  value: unknown,
+  path: string,
+): readonly IdentityProvider[] | undefined {
+  if (value === undefined) return undefined;
+  const providersPath = `${path}.freeCreditProviders`;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new BillingConfigError(providersPath, "must be a non-empty array of identity providers");
+  }
+  const seen = new Set<IdentityProvider>();
+  const output: IdentityProvider[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (
+      typeof entry !== "string" ||
+      !(FREE_CREDIT_PROVIDERS as readonly string[]).includes(entry)
+    ) {
+      throw new BillingConfigError(
+        `${providersPath}[${index}]`,
+        "must be takos-id, google, or github",
+      );
+    }
+    const provider = entry as IdentityProvider;
+    if (seen.has(provider)) {
+      throw new BillingConfigError(`${providersPath}[${index}]`, "duplicate identity provider");
+    }
+    seen.add(provider);
+    output.push(provider);
+  }
+  return output;
 }
 
 function parsePurchaseCreditExpiry(value: unknown, path: string): PurchaseCreditExpiry {

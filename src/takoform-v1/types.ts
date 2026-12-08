@@ -570,5 +570,7 @@ export type TakoformV1PaymentRailResult =
       readonly receiptUrl: SafeBrowserUrl | null;
       /** Latest inclusive confirmation time supported by the remaining backing period. */
       readonly activationDeadline?: string;
+      /** Actual refunded principal returned to reusable balance on close when expired included credit was not re-minted. */
+      readonly refundedAmount?: DecimalAmount;
     }
   | { readonly status: "failed"; readonly detail: string };

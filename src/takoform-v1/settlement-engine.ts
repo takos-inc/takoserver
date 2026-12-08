@@ -1122,6 +1122,16 @@ export class TakoformV1SettlementEngine {
     }
     if (result.receiptUrl !== null && !isSafeBrowserUrl(result.receiptUrl))
       throw temporarilyUnavailable();
+    let finalRefunded = refunded;
+    if (
+      result.refundedAmount !== undefined &&
+      a.billingModel === "prepaid" &&
+      row.refund_policy !== "none"
+    ) {
+      const reported = parseDecimalAmount(result.refundedAmount);
+      if (reported > refunded) throw invalidSpec();
+      finalRefunded = reported;
+    }
     const settledAt = this.clock().toISOString();
     const settlement: AllowanceSettlement = {
       settledAt,
@@ -1129,7 +1139,7 @@ export class TakoformV1SettlementEngine {
       finalAmount: a.chargedAmount,
       taxAmount,
       billedAmount: a.chargedAmount,
-      refundedAmount: formatDecimalAmount(refunded),
+      refundedAmount: formatDecimalAmount(finalRefunded),
       receiptUrl: result.receiptUrl,
     };
     try {

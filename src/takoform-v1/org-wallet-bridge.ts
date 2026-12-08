@@ -3,11 +3,15 @@ import type { Ledger } from "../ledger.ts";
 import type { HoldReceipt, OrgBilling } from "../org-billing.ts";
 import type { Clock, JsonObject, Sql } from "../ports.ts";
 import { parseAllowanceAmount } from "./money.ts";
-import type {
-  OrgWalletRailDependencies,
-  PaymentRailJournal,
-  StripeCheckoutClient,
-  StripeCheckoutRailDependencies,
+import {
+  type EscrowCreditSlice,
+  type EscrowCreditSliceAggregate,
+  isCanonicalIsoDateTime,
+  isValidEscrowCreditSliceClassification,
+  type OrgWalletRailDependencies,
+  type PaymentRailJournal,
+  type StripeCheckoutClient,
+  type StripeCheckoutRailDependencies,
 } from "./payment-rails.ts";
 import type { PrincipalInfo } from "./types.ts";
 import { isIdempotencyKey, isIdentifier, isSafeBrowserUrl } from "./validation.ts";
@@ -107,16 +111,46 @@ export function createSqlPaymentRailJournal(
       );
       return rows.map(parseRow);
     },
-    async resolveEscrow(key, capturedMicros) {
+    async resolveEscrow(key, capturedMicros, creditSlices) {
       if (!Number.isSafeInteger(capturedMicros) || capturedMicros < 0)
         throw new TypeError("Invalid captured escrow amount");
+      const nowIso = clock().toISOString();
+      if (creditSlices !== undefined) {
+        let sum = 0n;
+        for (const slice of creditSlices) {
+          if (
+            !isValidEscrowCreditSliceClassification(
+              slice.kind,
+              slice.consumptionClass,
+              slice.expiresAt,
+            ) ||
+            !Number.isSafeInteger(slice.amountMicros) ||
+            slice.amountMicros <= 0
+          ) {
+            throw new TypeError("Invalid captured escrow credit slice");
+          }
+          sum += BigInt(slice.amountMicros);
+        }
+        if (sum !== BigInt(capturedMicros)) {
+          throw new TypeError("Captured escrow credit slices do not sum to captured amount");
+        }
+        await sql.run(
+          `UPDATE tf_v1_payment_rail_journal
+           SET value_json = json_set(value_json, '$.capturedMicros', ?, '$.creditSlices', json(?)), updated_at = ?
+           WHERE key = ? AND json_extract(value_json, '$.mode') = 'escrow'
+             AND json_extract(value_json, '$.kind') IN ('open', 'fund')
+             AND json_type(value_json, '$.capturedMicros') IS NULL`,
+          [capturedMicros, JSON.stringify(creditSlices), nowIso, key],
+        );
+        return;
+      }
       await sql.run(
         `UPDATE tf_v1_payment_rail_journal
          SET value_json = json_set(value_json, '$.capturedMicros', ?), updated_at = ?
          WHERE key = ? AND json_extract(value_json, '$.mode') = 'escrow'
            AND json_extract(value_json, '$.kind') IN ('open', 'fund')
            AND json_type(value_json, '$.capturedMicros') IS NULL`,
-        [capturedMicros, clock().toISOString(), key],
+        [capturedMicros, nowIso, key],
       );
     },
     async summarizeEscrow(prefix, summaryKey) {
@@ -170,6 +204,90 @@ export function createSqlPaymentRailJournal(
       const depositsMicros = BigInt(row.depositsMicros).toString();
       return { depositsMicros, unresolvedCount };
     },
+    async summarizeEscrowSlices(prefix) {
+      const range = prefixClause(prefix);
+      const rows = await sql.query(
+        `WITH escrow_rows AS (
+           SELECT value_json
+           FROM tf_v1_payment_rail_journal
+           WHERE ${range.sql}
+             AND json_extract(value_json, '$.mode') = 'escrow'
+             AND json_extract(value_json, '$.kind') IN ('open', 'fund')
+             AND json_type(value_json, '$.terminalDetail') IS NULL
+             AND json_type(value_json, '$.capturedMicros') IS NOT NULL
+             AND CAST(json_extract(value_json, '$.capturedMicros') AS INTEGER) > 0
+         ),
+         slices AS (
+           SELECT
+             json_extract(s.value, '$.kind') AS kind,
+             json_extract(s.value, '$.consumptionClass') AS consumption_class,
+             json_extract(s.value, '$.expiresAt') AS expires_at,
+             json_type(s.value, '$.amountMicros') AS amount_type,
+             json_extract(s.value, '$.amountMicros') AS amount_raw
+           FROM (
+             SELECT value_json FROM escrow_rows
+             WHERE json_type(value_json, '$.creditSlices') = 'array'
+           ) r, json_each(r.value_json, '$.creditSlices') s
+           UNION ALL
+           SELECT
+             'purchased' AS kind,
+             'purchased' AS consumption_class,
+             NULL AS expires_at,
+             json_type(r.value_json, '$.capturedMicros') AS amount_type,
+             json_extract(r.value_json, '$.capturedMicros') AS amount_raw
+           FROM escrow_rows r
+           WHERE json_type(r.value_json, '$.creditSlices') IS NULL
+         ),
+         grouped AS (
+           SELECT
+             kind,
+             consumption_class,
+             expires_at,
+             SUM(CASE WHEN amount_type <> 'integer' OR amount_raw <= 0 OR amount_raw > 9007199254740991 THEN 1 ELSE 0 END) AS invalid_count,
+             SUM(CAST(amount_raw AS INTEGER) / 1000000) AS high,
+             SUM(CAST(amount_raw AS INTEGER) % 1000000) AS low
+           FROM slices
+           GROUP BY kind, consumption_class, expires_at
+         )
+         SELECT
+           kind,
+           consumption_class,
+           expires_at,
+           invalid_count,
+           CASE WHEN COALESCE(high, 0) = 0 AND COALESCE(low, 0) = 0 THEN '0'
+             ELSE CAST(COALESCE(high, 0) + COALESCE(low, 0) / 1000000 AS TEXT)
+                  || printf('%06d', COALESCE(low, 0) % 1000000) END AS amount_micros
+         FROM grouped
+         ORDER BY
+           CASE consumption_class WHEN 'free' THEN 0 WHEN 'subscription' THEN 1 ELSE 2 END,
+           CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END,
+           expires_at,
+           kind`,
+        [...range.params],
+      );
+      const output: EscrowCreditSliceAggregate[] = [];
+      for (const row of rows) {
+        if (Number(row.invalid_count) !== 0) {
+          throw new TypeError("Invalid escrow credit slice amount");
+        }
+        const expiresAt = row.expires_at === null ? null : String(row.expires_at);
+        if (!isValidEscrowCreditSliceClassification(row.kind, row.consumption_class, expiresAt)) {
+          throw new TypeError("Invalid escrow credit slice classification");
+        }
+        if (typeof row.amount_micros !== "string" || !/^\d+$/u.test(row.amount_micros)) {
+          throw new TypeError("Invalid escrow credit slice summary amount");
+        }
+        const normalized = BigInt(row.amount_micros);
+        if (normalized <= 0n) throw new TypeError("Escrow credit slice amount must be positive");
+        output.push({
+          kind: row.kind as EscrowCreditSlice["kind"],
+          consumptionClass: row.consumption_class as EscrowCreditSlice["consumptionClass"],
+          expiresAt,
+          amountMicros: normalized.toString(),
+        });
+      }
+      return output;
+    },
     async listWalletHolds(prefix) {
       const range = prefixClause(prefix);
       const rows = await sql.query(
@@ -207,49 +325,85 @@ export function createTakoserverOrgWalletRailDeps(
   )
     throw new TypeError("Invalid organization wallet settlement buffer");
 
-  // OrgBilling allocates ordinary holds from all eligible wallet lots. An
-  // escrow capture can only be returned as purchased credit when every source
-  // lot was itself purchased, non-expiring credit. Check the precise ledger
-  // allocation, including after capture/replay; wallet totals cannot prove it.
-  async function qualifiedAllocation(
+  // OrgBilling allocates ordinary holds from all eligible wallet lots.
+  // Escrow holds accept non-expiring purchased/direct-purchased lots AND
+  // plan-included (`free` / `subscription`) lots whose exact lot provenance
+  // (kind, consumptionClass, expiresAt) is recorded so unused credit is never
+  // promoted to purchased credit or resurrected past expiry on close.
+  // Expiring purchased credit and direct free/subscription credit remain rejected.
+  async function readQualifiedAllocation(
     organizationId: string,
     reference: string,
     debitType: "hold" | "capture",
     expectedMicros: number,
-  ): Promise<boolean> {
+  ): Promise<readonly EscrowCreditSlice[] | null> {
+    if (!Number.isSafeInteger(expectedMicros) || expectedMicros <= 0) return null;
     const rows = await options.sql.query(
       `SELECT a.amount_micros, l.kind, l.consumption_class, l.expires_at
        FROM wallet_credit_allocations a
        LEFT JOIN wallet_credit_lots l ON l.org_id = a.org_id AND l.ref = a.lot_ref
-       WHERE a.org_id = ? AND a.debit_type = ? AND a.debit_ref = ?`,
+       WHERE a.org_id = ? AND a.debit_type = ? AND a.debit_ref = ?
+       ORDER BY CASE l.consumption_class WHEN 'free' THEN 0 WHEN 'subscription' THEN 1 ELSE 2 END,
+         CASE WHEN l.expires_at IS NULL THEN 1 ELSE 0 END, l.expires_at, l.created_at, l.ref`,
       [organizationId, debitType, `org-hold:${reference}`],
     );
-    if (!rows.length) return false;
+    if (!rows.length) return null;
     let total = 0n;
+    const grouped = new Map<string, EscrowCreditSlice>();
     for (const row of rows) {
       const amount = Number(row.amount_micros);
+      if (!Number.isSafeInteger(amount) || amount <= 0) return null;
+      let normalizedKind: EscrowCreditSlice["kind"];
+      let consumptionClass: EscrowCreditSlice["consumptionClass"];
+      let expiresAt: string | null;
       if (
-        !Number.isSafeInteger(amount) ||
-        amount <= 0 ||
-        (row.kind !== "direct" && row.kind !== "purchased") ||
-        row.consumption_class !== "purchased" ||
-        row.expires_at !== null
-      )
-        return false;
+        (row.kind === "direct" || row.kind === "purchased") &&
+        row.consumption_class === "purchased" &&
+        row.expires_at === null
+      ) {
+        normalizedKind = "purchased";
+        consumptionClass = "purchased";
+        expiresAt = null;
+      } else if (
+        row.kind === "plan-included" &&
+        (row.consumption_class === "free" || row.consumption_class === "subscription") &&
+        (row.expires_at === null || isCanonicalIsoDateTime(row.expires_at))
+      ) {
+        normalizedKind = "plan-included";
+        consumptionClass = row.consumption_class;
+        expiresAt = row.expires_at === null ? null : String(row.expires_at);
+      } else {
+        return null;
+      }
       total += BigInt(amount);
+      const key = `${normalizedKind}\u0000${consumptionClass}\u0000${expiresAt ?? ""}`;
+      const existing = grouped.get(key);
+      if (existing) {
+        const merged = existing.amountMicros + amount;
+        if (!Number.isSafeInteger(merged)) return null;
+        grouped.set(key, { ...existing, amountMicros: merged });
+      } else {
+        grouped.set(key, {
+          kind: normalizedKind,
+          consumptionClass,
+          expiresAt,
+          amountMicros: amount,
+        });
+      }
     }
-    return total === BigInt(expectedMicros);
+    if (total !== BigInt(expectedMicros)) return null;
+    return [...grouped.values()];
   }
 
   async function qualifiedReceipt(receipt: HoldReceipt): Promise<HoldReceipt> {
     if (receipt.status === "live") {
       if (
-        await qualifiedAllocation(
+        (await readQualifiedAllocation(
           receipt.organizationId,
           receipt.reference,
           "hold",
           receipt.amountMicros,
-        )
+        )) !== null
       )
         return receipt;
       // A rejected, still-live hold must be returned before the rail sees it.
@@ -259,12 +413,12 @@ export function createTakoserverOrgWalletRailDeps(
     }
     if (
       receipt.status === "captured" &&
-      !(await qualifiedAllocation(
+      (await readQualifiedAllocation(
         receipt.organizationId,
         receipt.reference,
         "capture",
         receipt.capturedMicros,
-      ))
+      )) === null
     )
       throw new TypeError("Captured wallet escrow has ineligible source credit");
     return receipt;
@@ -287,19 +441,41 @@ export function createTakoserverOrgWalletRailDeps(
     billing,
     journal: createSqlPaymentRailJournal(options.sql, options.clock),
     pricingRevision: options.pricingRevision,
+    ...(options.clock !== undefined && { clock: options.clock }),
     ...(options.settlementBufferSeconds !== undefined && {
       settlementBufferSeconds: options.settlementBufferSeconds,
     }),
     organizationId: organizationIdFromPrincipal,
-    async credit({ organizationId, amountMicros, idempotencyKey }) {
+    async readCapturedCreditSlices(organizationId, reference, expectedMicros) {
+      if (expectedMicros === 0) return [];
+      const slices = await readQualifiedAllocation(
+        organizationId,
+        reference,
+        "capture",
+        expectedMicros,
+      );
+      if (!slices) throw new TypeError("Captured wallet escrow has ineligible source credit");
+      return slices;
+    },
+    async credit({
+      organizationId,
+      amountMicros,
+      idempotencyKey,
+      kind = "purchased",
+      consumptionClass = "purchased",
+      expiresAt = null,
+    }) {
       if (!isIdentifier(organizationId) || !Number.isSafeInteger(amountMicros) || amountMicros <= 0)
         throw new TypeError("Invalid organization wallet escrow credit");
+      if (!isValidEscrowCreditSliceClassification(kind, consumptionClass, expiresAt))
+        throw new TypeError("Invalid organization wallet escrow credit classification");
       await options.ledger.fund({
         organizationId,
         fundingRef: creditFundingRef("escrow", idempotencyKey),
         amountMicros,
-        kind: "purchased",
-        consumptionClass: "purchased",
+        kind,
+        consumptionClass,
+        expiresAt,
       });
     },
   };

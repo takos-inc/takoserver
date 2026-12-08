@@ -376,6 +376,7 @@ export async function readOrgWorkspaceUsage(input: {
   readonly hostedPaidFreeExclusion: boolean;
   readonly hostedCreditProvenance?: boolean;
   readonly refundSource?: LedgerRefundSource | null;
+  readonly allowZeroFreeGrantSnapshot?: boolean;
   readonly options?: WorkspaceUsageOptions;
 }): Promise<OrgWorkspaceUsagePage> {
   const { sql, organizationId: org, instant } = input;
@@ -481,6 +482,7 @@ export async function readOrgWorkspaceUsage(input: {
       organizationId: org,
       instant: String(header.snapshot_at),
       hostedPaidFreeExclusion: input.hostedPaidFreeExclusion,
+      ...(input.allowZeroFreeGrantSnapshot === true ? { allowZeroFreeGrantSnapshot: true } : {}),
     });
     if (summary.periodStart !== header.period_start || summary.periodEnd !== header.period_end)
       fail("billing_unavailable", 503);

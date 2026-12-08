@@ -1,7 +1,9 @@
+import type { IdentityProvider } from "./auth-contract.ts";
 import {
   type BillingConfig,
   BillingConfigError,
   computeMeterAmountMicros,
+  type FreeCreditEligibility,
   parseBillingConfig,
 } from "./billing-config.ts";
 import { base64UrlDecode, base64UrlEncode, canonicalDigest, canonicalJson } from "./json.ts";
@@ -350,17 +352,15 @@ async function registerTariffs(sql: Sql, config: BillingConfig, instant: string)
   }
 }
 
-/**
- * Organization wallet lifecycle. Reads are advisory; every money write shares
- * one SQL batch with a durable lifecycle fence. D1 and SQLite both roll back
- * the entire batch when a CHECK/unique guard fails. No network side effect is
- * hidden inside this transaction.
- */
-export function createOrgBilling(options: {
+export interface OrgBillingOptions {
   readonly sql: Sql;
   readonly clock: Clock;
   readonly ledger: Ledger;
   readonly config: BillingConfig;
+  /** Optional default eligibility policy for monthly free grants when omitted on the tariff revision. */
+  readonly freeCreditEligibility?: FreeCreditEligibility;
+  /** Optional default identity provider allowlist when `freeCreditEligibility` is `"personal-org-only"`. */
+  readonly freeCreditProviders?: readonly IdentityProvider[];
   readonly hostedPaidFreeExclusion?: boolean;
   /** Hosted composition requires explicit attribution for new admissions; old receipts still replay. */
   readonly requireWorkspaceAttribution?: boolean;
@@ -375,13 +375,44 @@ export function createOrgBilling(options: {
     OrgLimitPolicy,
     "prepareAdmission" | "observeUsageSummary" | "warningStatements"
   >;
-}): OrgBilling {
+}
+
+const VALID_FREE_CREDIT_PROVIDERS: readonly IdentityProvider[] = ["takos-id", "google", "github"];
+
+/**
+ * Organization wallet lifecycle. Reads are advisory; every money write shares
+ * one SQL batch with a durable lifecycle fence. D1 and SQLite both roll back
+ * the entire batch when a CHECK/unique guard fails. No network side effect is
+ * hidden inside this transaction.
+ */
+export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
   const { sql, clock, ledger, config, admissionFunding, sharedWorkspaceAuthority } = options;
   if (
     sharedWorkspaceAuthority !== undefined &&
     (typeof sharedWorkspaceAuthority !== "string" || sharedWorkspaceAuthority.length === 0)
   )
     throw new TypeError("Shared Workspace authority must be a billing authority");
+  if (
+    options.freeCreditEligibility !== undefined &&
+    options.freeCreditEligibility !== "all" &&
+    options.freeCreditEligibility !== "personal-org-only"
+  )
+    throw new TypeError("freeCreditEligibility must be all or personal-org-only");
+  if (options.freeCreditProviders !== undefined) {
+    if (!Array.isArray(options.freeCreditProviders) || options.freeCreditProviders.length === 0) {
+      throw new TypeError("freeCreditProviders must be a non-empty array");
+    }
+    const seen = new Set<string>();
+    for (const provider of options.freeCreditProviders) {
+      if (
+        !(VALID_FREE_CREDIT_PROVIDERS as readonly string[]).includes(provider) ||
+        seen.has(provider)
+      ) {
+        throw new TypeError("freeCreditProviders must contain unique valid identity providers");
+      }
+      seen.add(provider);
+    }
+  }
   if (admissionFunding)
     assertStripeOnDemandService(admissionFunding, { sql, clock, billingConfig: config });
   const hostedPaidFreeExclusion = options.hostedPaidFreeExclusion === true;
@@ -413,6 +444,50 @@ export function createOrgBilling(options: {
       )
     )[0];
     return row ? parseBillingConfig(String(row.config_json)) : undefined;
+  }
+
+  function freeEligibilityFor(monthly: BillingConfig | undefined): {
+    readonly eligibility: FreeCreditEligibility;
+    readonly providers: readonly IdentityProvider[] | undefined;
+  } {
+    return {
+      eligibility: monthly?.freeCreditEligibility ?? options.freeCreditEligibility ?? "all",
+      providers: monthly?.freeCreditProviders ?? options.freeCreditProviders,
+    };
+  }
+
+  async function allowZeroFreeGrantSnapshotAt(instant: string): Promise<boolean> {
+    const monthStart = `${instant.slice(0, 7)}-01T00:00:00.000Z`;
+    const monthly = await tariffAt(monthStart);
+    return freeEligibilityFor(monthly).eligibility === "personal-org-only";
+  }
+
+  async function isEligibleForFreeGrant(
+    org: string,
+    monthly: BillingConfig | undefined,
+  ): Promise<boolean> {
+    const { eligibility, providers } = freeEligibilityFor(monthly);
+    if (eligibility !== "personal-org-only") return true;
+    let rows: readonly Row[];
+    try {
+      rows = await sql.query(
+        `SELECT p.provider
+         FROM personal_organizations po
+         JOIN principals p ON p.id = po.principal_id
+         WHERE po.org_id = ?
+         LIMIT 1`,
+        [org],
+      );
+    } catch (error) {
+      if (error instanceof SqlError) orgBillingFail("billing_schema_not_ready", 503);
+      throw error;
+    }
+    const row = rows[0];
+    if (!row || typeof row.provider !== "string") return false;
+    if (providers !== undefined) {
+      return providers.includes(row.provider as IdentityProvider);
+    }
+    return true;
   }
 
   async function sweep(limit: number, cutoff: string, org?: string): Promise<number> {
@@ -463,13 +538,18 @@ export function createOrgBilling(options: {
     )[0];
     if (!policy) orgBillingFail("billing_unavailable", 503);
     const ref = `free:${org}:${month}`;
+    const policyAmountMicros = Number(policy.amount_micros);
+    const grantAmountMicros =
+      policyAmountMicros > 0 && (await isEligibleForFreeGrant(org, monthly))
+        ? policyAmountMicros
+        : 0;
     await sql.run(
       `INSERT OR IGNORE INTO org_wallet_grant_snapshots (org_id, ref, pricing_revision, amount_micros, expires_at, created_at, money_policy) VALUES (?, ?, ?, ?, ?, ?, 'usd-micros-v2')`,
       [
         org,
         ref,
         String(policy.pricing_revision),
-        Number(policy.amount_micros),
+        grantAmountMicros,
         String(policy.expires_at),
         instant,
       ],
@@ -937,16 +1017,18 @@ export function createOrgBilling(options: {
         const currentTariff = await tariffAt(now());
         if (!currentTariff || currentTariff.revision !== input.pricingRevision)
           orgBillingFail("pricing_revision_unavailable", 409);
+        const summaryInstant = now();
         const summary =
           admission?.onLimit === "on-demand" && admissionFunding
             ? await workspaceOperation(
                 readOrgUsageSummary({
                   sql,
                   organizationId: input.organizationId,
-                  instant: now(),
+                  instant: summaryInstant,
                   hostedPaidFreeExclusion,
                   hostedCreditProvenance: true,
                   refundSource,
+                  allowZeroFreeGrantSnapshot: await allowZeroFreeGrantSnapshotAt(summaryInstant),
                 }),
               )
             : undefined;
@@ -1338,13 +1420,15 @@ export function createOrgBilling(options: {
     async usageSummary(org) {
       try {
         await prepare(org);
+        const instant = now();
         const summary = await readOrgUsageSummary({
           sql,
           organizationId: org,
-          instant: now(),
+          instant,
           hostedPaidFreeExclusion,
           hostedCreditProvenance: options.limitPolicy !== undefined,
           refundSource: await refundsSource(),
+          allowZeroFreeGrantSnapshot: await allowZeroFreeGrantSnapshotAt(instant),
         });
         if (options.limitPolicy)
           await workspaceOperation(options.limitPolicy.observeUsageSummary(summary));
@@ -1364,14 +1448,16 @@ export function createOrgBilling(options: {
       const refundSource = await refundsSource();
       // Continuations read durable rows without sweeping or opening a new period.
       if (query?.cursor === undefined) await prepare(org);
+      const instant = now();
       return workspaceOperation(
         readOrgWorkspaceUsage({
           sql,
           organizationId: org,
-          instant: now(),
+          instant,
           hostedPaidFreeExclusion,
           hostedCreditProvenance: options.limitPolicy !== undefined,
           refundSource,
+          allowZeroFreeGrantSnapshot: await allowZeroFreeGrantSnapshotAt(instant),
           ...(query === undefined ? {} : { options: query }),
         }),
       );
