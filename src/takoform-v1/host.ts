@@ -46,7 +46,7 @@ type AccountAccess = Pick<Accounts, "authenticate" | "requireOwner"> &
   Partial<Pick<Accounts, "organizations">>;
 type OrgBillingBridge = {
   readonly billing: Pick<OrgBilling, "hold" | "readHold" | "capture" | "release">;
-  readonly ledger: Pick<Ledger, "fund">;
+  readonly ledger: Pick<Ledger, "fund"> & Partial<Pick<Ledger, "hasFunding">>;
   readonly pricingRevision: string;
   readonly settlementBufferSeconds?: number;
 };

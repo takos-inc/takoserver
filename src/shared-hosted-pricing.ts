@@ -1,7 +1,6 @@
 import committedSharedHostedPricingSource from "../config/shared-hosted-pricing.json" with {
   type: "json",
 };
-import type { IdentityProvider } from "./auth-contract.ts";
 import {
   BILLING_CONFIG_SCHEMA_VERSION,
   type BillingConfig,
@@ -10,6 +9,7 @@ import {
   type BillingPlan,
   DEFAULT_HOLD_TTL_SECONDS,
   type FreeCreditEligibility,
+  type FreeCreditProvider,
   type PurchaseCreditExpiry,
   parseBillingConfig,
 } from "./billing-config.ts";
@@ -286,7 +286,7 @@ export interface TakoserverBillingConfigFromHostedPricingOptions {
   /** Optional eligibility policy for monthly free credit grants; omitted defaults to `"all"`. */
   readonly freeCreditEligibility?: FreeCreditEligibility;
   /** Optional identity provider allowlist when `freeCreditEligibility` is `"personal-org-only"`. */
-  readonly freeCreditProviders?: readonly IdentityProvider[];
+  readonly freeCreditProviders?: readonly FreeCreditProvider[];
   /** Optional subscription plan bindings; defaults to `{}` (pure prepaid wallet). */
   readonly plans?: Readonly<Record<string, BillingPlan>>;
   /** Optional purchase credit expiry; defaults to `{ kind: "none" }`. */

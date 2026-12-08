@@ -61,13 +61,16 @@ export function createSqlPaymentRailJournal(
   sql: Sql,
   clock: Clock = () => new Date(),
 ): PaymentRailJournal {
-  const parseRow = (row: Record<string, unknown>) => {
-    if (typeof row.key !== "string" || typeof row.value_json !== "string")
-      throw new TypeError("Invalid payment rail journal row");
-    const parsed: unknown = JSON.parse(row.value_json);
+  const parseValueJson = (raw: unknown): JsonObject => {
+    if (typeof raw !== "string") throw new TypeError("Invalid payment rail journal value");
+    const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
       throw new TypeError("Invalid payment rail journal value");
-    return { key: row.key, value: parsed as JsonObject };
+    return parsed as JsonObject;
+  };
+  const parseRow = (row: Record<string, unknown>) => {
+    if (typeof row.key !== "string") throw new TypeError("Invalid payment rail journal row");
+    return { key: row.key, value: parseValueJson(row.value_json) };
   };
   return {
     async read(key) {
@@ -77,17 +80,71 @@ export function createSqlPaymentRailJournal(
       );
       const raw = rows[0]?.value_json;
       if (raw === undefined) return null;
-      if (typeof raw !== "string") throw new TypeError("Invalid payment rail journal value");
-      const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-        throw new TypeError("Invalid payment rail journal value");
-      return parsed as JsonObject;
+      return parseValueJson(raw);
     },
     async write(key, value) {
       await sql.run(
         "INSERT OR REPLACE INTO tf_v1_payment_rail_journal (key, value_json, updated_at) VALUES (?, ?, ?)",
         [key, JSON.stringify(value), clock().toISOString()],
       );
+    },
+    async writeIfAbsent(key, value) {
+      const [, selected] = await sql.batch([
+        {
+          sql: "INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at) VALUES (?, ?, ?)",
+          params: [key, JSON.stringify(value), clock().toISOString()],
+        },
+        {
+          sql: "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key = ?",
+          params: [key],
+        },
+      ]);
+      return parseValueJson(selected?.rows[0]?.value_json);
+    },
+    async freezeClosePlan(key, candidateRecord, refundPlan) {
+      const nowIso = clock().toISOString();
+      const [, , selected] = await sql.batch([
+        {
+          sql: "INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at) VALUES (?, ?, ?)",
+          params: [key, JSON.stringify(candidateRecord), nowIso],
+        },
+        {
+          sql: `UPDATE tf_v1_payment_rail_journal
+                SET value_json = json_set(value_json, '$.refundPlan', json(?)), updated_at = ?
+                WHERE key = ?
+                  AND json_extract(value_json, '$.kind') = 'close'
+                  AND json_extract(value_json, '$.status') <> 'confirmed'
+                  AND json_type(value_json, '$.refundPlan') IS NULL`,
+          params: [JSON.stringify(refundPlan), nowIso, key],
+        },
+        {
+          sql: "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key = ?",
+          params: [key],
+        },
+      ]);
+      return parseValueJson(selected?.rows[0]?.value_json);
+    },
+    async confirmClose(key, confirmedRecord) {
+      const nowIso = clock().toISOString();
+      const [, , selected] = await sql.batch([
+        {
+          sql: "INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at) VALUES (?, ?, ?)",
+          params: [key, JSON.stringify(confirmedRecord), nowIso],
+        },
+        {
+          sql: `UPDATE tf_v1_payment_rail_journal
+                SET value_json = ?, updated_at = ?
+                WHERE key = ?
+                  AND json_extract(value_json, '$.kind') = 'close'
+                  AND json_extract(value_json, '$.status') <> 'confirmed'`,
+          params: [JSON.stringify(confirmedRecord), nowIso, key],
+        },
+        {
+          sql: "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key = ?",
+          params: [key],
+        },
+      ]);
+      return parseValueJson(selected?.rows[0]?.value_json);
     },
     async list(prefix) {
       const range = prefixClause(prefix);
@@ -308,7 +365,7 @@ export interface TakoserverOrgWalletRailBridgeOptions {
   readonly sql: Sql;
   readonly clock?: Clock;
   readonly orgBilling: Pick<OrgBilling, "hold" | "readHold" | "capture" | "release">;
-  readonly ledger: Pick<Ledger, "fund">;
+  readonly ledger: Pick<Ledger, "fund"> & Partial<Pick<Ledger, "hasFunding">>;
   readonly pricingRevision: string;
   readonly settlementBufferSeconds?: number;
 }
@@ -446,6 +503,17 @@ export function createTakoserverOrgWalletRailDeps(
       settlementBufferSeconds: options.settlementBufferSeconds,
     }),
     organizationId: organizationIdFromPrincipal,
+    async readHoldCreditSlices(organizationId, reference, expectedMicros) {
+      if (expectedMicros === 0) return [];
+      const slices = await readQualifiedAllocation(
+        organizationId,
+        reference,
+        "hold",
+        expectedMicros,
+      );
+      if (!slices) throw new TypeError("Live wallet hold has ineligible source credit");
+      return slices;
+    },
     async readCapturedCreditSlices(organizationId, reference, expectedMicros) {
       if (expectedMicros === 0) return [];
       const slices = await readQualifiedAllocation(
@@ -469,14 +537,24 @@ export function createTakoserverOrgWalletRailDeps(
         throw new TypeError("Invalid organization wallet escrow credit");
       if (!isValidEscrowCreditSliceClassification(kind, consumptionClass, expiresAt))
         throw new TypeError("Invalid organization wallet escrow credit classification");
+      const fundingRef = creditFundingRef("escrow", idempotencyKey);
       await options.ledger.fund({
         organizationId,
-        fundingRef: creditFundingRef("escrow", idempotencyKey),
+        fundingRef,
         amountMicros,
         kind,
         consumptionClass,
         expiresAt,
       });
+      const persisted = options.ledger.hasFunding
+        ? await options.ledger.hasFunding({ organizationId, fundingRef })
+        : (
+            await options.sql.query(
+              "SELECT 1 FROM ledger WHERE org_id = ? AND type = 'funding' AND ref = ? LIMIT 1",
+              [organizationId, fundingRef],
+            )
+          ).length === 1;
+      return persisted ? amountMicros : 0;
     },
   };
 }

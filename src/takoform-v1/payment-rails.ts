@@ -34,6 +34,10 @@ export const TAKOFORM_V1_PAYMENT_METHODS = Object.freeze({
 export const ORG_WALLET_HOLD_TTL_PRECONDITION =
   "A finite organization-wallet hold must outlive the funding window and settlement drain margin; standing funding requires prepaid escrow or a genuinely non-expiring hold. Expired holds never confirm funding.";
 
+/** Anti-hoarding condition: expiring included wallet credit can only back a finite window ending on or before the credit expiry. */
+export const ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION =
+  "Expiring included organization-wallet credit requires a finite Allowance window ending on or before the credit expiry.";
+
 export interface EscrowCreditSlice {
   readonly kind: "plan-included" | "purchased";
   readonly consumptionClass: "free" | "subscription" | "purchased";
@@ -53,6 +57,16 @@ export interface PaymentRailJournal {
   read(key: string): Promise<JsonObject | null>;
   /** Durable per-key replacement; callers must preserve their own idempotency keys. */
   write(key: string, value: JsonObject): Promise<void>;
+  /** Insert only when absent and return the winning durable record. */
+  writeIfAbsent?(key: string, value: JsonObject): Promise<JsonObject>;
+  /** Atomically freeze the close refund plan once on a settling close record and return the winning record. */
+  freezeClosePlan?(
+    key: string,
+    candidateRecord: JsonObject,
+    refundPlan: JsonObject,
+  ): Promise<JsonObject>;
+  /** Atomically transition a non-confirmed close record to confirmed and return the winning record. */
+  confirmClose?(key: string, confirmedRecord: JsonObject): Promise<JsonObject>;
   /** Return every committed intent in the Allowance prefix with strong read-after-write consistency. */
   list(prefix: string): Promise<readonly { readonly key: string; readonly value: JsonObject }[]>;
   /** Bounded legacy escrow rows which predate captured amount journaling. */
@@ -86,17 +100,23 @@ export interface OrgWalletRailDependencies {
   readonly journal: PaymentRailJournal;
   /** Current org-wallet tariff revision required by the existing hold contract. */
   readonly pricingRevision: string;
-  /** Clock used to enforce expiry boundaries when returning unused included credit on close. */
+  /** Clock used to enforce expiry boundaries on funding and when returning unused included credit on close. */
   readonly clock?: Clock;
   /** Required drain/reconciliation margin beyond a finite funding window. */
   readonly settlementBufferSeconds?: number;
+  /** Reads exact hold-allocated source credit lot slices before capturing an escrow hold. */
+  readonly readHoldCreditSlices?: (
+    organizationId: string,
+    reference: string,
+    expectedMicros: number,
+  ) => Promise<readonly EscrowCreditSlice[]>;
   /** Reads exact captured source credit lot slices for one escrow hold reference. */
   readonly readCapturedCreditSlices?: (
     organizationId: string,
     reference: string,
     expectedMicros: number,
   ) => Promise<readonly EscrowCreditSlice[]>;
-  /** Durable prepaid escrow for allowances that outlive the org-wallet hold TTL. */
+  /** Durable prepaid escrow for allowances that outlive the org-wallet hold TTL. Returns actual credited micros when known. */
   readonly credit?: (input: {
     readonly organizationId: string;
     readonly amountMicros: number;
@@ -104,7 +124,7 @@ export interface OrgWalletRailDependencies {
     readonly kind?: "plan-included" | "purchased";
     readonly consumptionClass?: "free" | "subscription" | "purchased";
     readonly expiresAt?: string | null;
-  }) => Promise<void>;
+  }) => Promise<number> | Promise<void>;
 }
 
 export interface StripeCheckoutSession {
@@ -578,6 +598,27 @@ async function buildEscrowRefundPlan(input: {
   };
 }
 
+function earliestSliceExpiryMs(
+  slices: readonly Pick<EscrowCreditSlice, "expiresAt">[],
+): number | null {
+  let earliest: number | null = null;
+  for (const slice of slices) {
+    if (slice.expiresAt === null) continue;
+    const ms = Date.parse(slice.expiresAt);
+    if (!Number.isFinite(ms)) throw new TypeError("Invalid escrow credit slice expiry");
+    if (earliest === null || ms < earliest) earliest = ms;
+  }
+  return earliest;
+}
+
+function tightenActivationDeadline(current: string | undefined, candidateMs: number): string {
+  const bounded = Math.max(-8_640_000_000_000_000, candidateMs);
+  const candidateIso = new Date(bounded).toISOString();
+  if (current === undefined) return candidateIso;
+  const currentMs = Date.parse(current);
+  return Number.isFinite(currentMs) && currentMs <= bounded ? current : candidateIso;
+}
+
 function assertJournalRecord(record: Record<string, unknown>, kind: string, amount: string): void {
   if (record.kind !== kind || record.amount !== amount)
     throw new PaymentInputError("Payment attempt identity conflict");
@@ -592,6 +633,15 @@ export function createOrgWalletPaymentRailAdapter(
     (!Number.isSafeInteger(deps.settlementBufferSeconds) || deps.settlementBufferSeconds < 0)
   )
     throw new RangeError("Wallet settlementBufferSeconds must be a nonnegative integer.");
+  if (
+    deps.readCapturedCreditSlices &&
+    deps.journal.summarizeEscrow &&
+    !deps.journal.summarizeEscrowSlices
+  ) {
+    throw new TypeError(
+      "Organization wallet escrow journal requires summarizeEscrowSlices when readCapturedCreditSlices is enabled.",
+    );
+  }
   const orgFor = async (context: TakoformV1PaymentAttemptContext) => {
     const org = await deps.organizationId(context.principal);
     if (!org) throw new PaymentInputError("Organization billing identity is required");
@@ -654,6 +704,69 @@ export function createOrgWalletPaymentRailAdapter(
         return paymentFailure(ORG_WALLET_HOLD_TTL_PRECONDITION);
       }
     }
+    if (receipt.status === "live" && receipt.amountMicros > 0 && deps.readHoldCreditSlices) {
+      let holdSlices: readonly EscrowCreditSlice[];
+      try {
+        holdSlices = await deps.readHoldCreditSlices(
+          org,
+          String(record.reference),
+          receipt.amountMicros,
+        );
+        parseEscrowSlices(holdSlices, BigInt(receipt.amountMicros));
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+      const earliestExpiryMs = earliestSliceExpiryMs(holdSlices);
+      if (earliestExpiryMs !== null) {
+        const nowMs = (deps.clock ?? (() => new Date()))().getTime();
+        const windowEndMs =
+          typeof record.windowEndMs === "number"
+            ? record.windowEndMs
+            : typeof record.requiredUntil === "number" && typeof record.bufferSeconds === "number"
+              ? record.requiredUntil - record.bufferSeconds * 1000
+              : null;
+        const openExceedsExpiry =
+          record.kind === "open" &&
+          (requiredWindowSeconds === null ||
+            earliestExpiryMs <= nowMs ||
+            nowMs + requiredWindowSeconds * 1000 > earliestExpiryMs);
+        const fundExceedsExpiry =
+          record.kind === "fund" &&
+          (requiredWindowSeconds === null ||
+            windowEndMs === null ||
+            !Number.isFinite(windowEndMs) ||
+            earliestExpiryMs <= nowMs ||
+            windowEndMs > earliestExpiryMs);
+        const canReleaseLiveHold =
+          mode === "escrow" ||
+          record.kind === "fund" ||
+          requiredWindowSeconds === null ||
+          record.receiptStatus === undefined;
+        if ((openExceedsExpiry || fundExceedsExpiry) && canReleaseLiveHold) {
+          try {
+            await deps.billing.release(org, String(record.reference));
+          } catch {
+            return { status: "pending", nextAction: null };
+          }
+          await deps.journal.write(
+            key,
+            jsonRecord({
+              ...record,
+              mode,
+              receiptStatus: "released",
+              terminalDetail: ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION,
+            }),
+          );
+          return paymentFailure(ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION);
+        }
+        if (record.kind === "open" && requiredWindowSeconds !== null) {
+          activationDeadline = tightenActivationDeadline(
+            activationDeadline,
+            earliestExpiryMs - requiredWindowSeconds * 1000,
+          );
+        }
+      }
+    }
     if (mode === "escrow" && receipt.status === "live") {
       try {
         receipt = await deps.billing.capture({
@@ -694,6 +807,16 @@ export function createOrgWalletPaymentRailAdapter(
         parseEscrowSlices(creditSlices, BigInt(receipt.capturedMicros));
       } catch {
         return { status: "pending", nextAction: null };
+      }
+      const capturedEarliestExpiryMs = earliestSliceExpiryMs(creditSlices);
+      if (capturedEarliestExpiryMs !== null && record.kind === "open") {
+        activationDeadline =
+          requiredWindowSeconds === null
+            ? new Date(-8_640_000_000_000_000).toISOString()
+            : tightenActivationDeadline(
+                activationDeadline,
+                capturedEarliestExpiryMs - requiredWindowSeconds * 1000,
+              );
       }
     }
     await deps.journal.write(
@@ -754,6 +877,7 @@ export function createOrgWalletPaymentRailAdapter(
       requiredWindowSeconds,
       bufferSeconds: existing?.bufferSeconds ?? deps.settlementBufferSeconds ?? null,
       requiredUntil: existing?.requiredUntil ?? requiredUntil,
+      windowEndMs: existing?.windowEndMs ?? windowEnd,
       pricingRevision: existing?.pricingRevision ?? deps.pricingRevision,
     };
     await deps.journal.write(key, jsonRecord(record));
@@ -807,16 +931,49 @@ export function createOrgWalletPaymentRailAdapter(
       )
         continue;
       const receipt = await deps.billing.readHold(org, value.reference);
-      if (value.mode === "escrow" && receipt.status === "captured")
+      if (value.mode === "escrow" && receipt.status === "captured") {
+        if (receipt.capturedMicros > 0) {
+          let slices: readonly BigIntEscrowSlice[] | null = null;
+          if (value.creditSlices !== undefined) {
+            slices = parseEscrowSlices(value.creditSlices, BigInt(receipt.capturedMicros));
+          } else if (deps.readCapturedCreditSlices) {
+            const rawSlices = await deps.readCapturedCreditSlices(
+              org,
+              value.reference,
+              receipt.capturedMicros,
+            );
+            slices = parseEscrowSlices(rawSlices, BigInt(receipt.capturedMicros));
+          }
+          if (slices !== null) {
+            const earliest = earliestSliceExpiryMs(slices);
+            if (earliest !== null && end > earliest) {
+              throw new PaymentInputError(ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION);
+            }
+          }
+        }
         backed += BigInt(receipt.capturedMicros);
-      else if (
+      } else if (
         value.mode !== "escrow" &&
         receipt.status === "live" &&
         (receipt.expiresAt === null ||
           (deps.settlementBufferSeconds !== undefined &&
             Date.parse(receipt.expiresAt) >= end + deps.settlementBufferSeconds * 1000))
-      )
+      ) {
+        if (receipt.amountMicros > 0 && deps.readHoldCreditSlices) {
+          const holdSlices = await deps.readHoldCreditSlices(
+            org,
+            value.reference,
+            receipt.amountMicros,
+          );
+          const earliest = earliestSliceExpiryMs(
+            parseEscrowSlices(holdSlices, BigInt(receipt.amountMicros)),
+          );
+          if (earliest !== null && end > earliest) {
+            throw new PaymentInputError(ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION);
+          }
+        }
         backed += BigInt(receipt.amountMicros);
+      }
     }
     if (backed * USD_MICRO_SCALE < parseAllowanceAmount(allowance.maxAmount))
       throw new PaymentInputError(ORG_WALLET_HOLD_TTL_PRECONDITION);
@@ -838,30 +995,34 @@ export function createOrgWalletPaymentRailAdapter(
       replay && typeof priorClose?.targetMicros === "string"
         ? BigInt(priorClose.targetMicros)
         : suppliedMicros;
-    if (priorClose && String(priorClose.targetMicros) !== String(targetMicros))
+    const initialCloseRecord = jsonRecord({
+      kind: "close",
+      org,
+      allowanceId: allowance.id,
+      attemptId: context.attemptId,
+      idempotencyKey: context.idempotencyKey,
+      targetMicros: targetMicros.toString(),
+      status: "settling",
+    });
+    let currentClose: Record<string, unknown>;
+    if (priorClose) {
+      currentClose = priorClose;
+    } else if (deps.journal.writeIfAbsent) {
+      currentClose = { ...(await deps.journal.writeIfAbsent(closeKey, initialCloseRecord)) };
+    } else {
+      await deps.journal.write(closeKey, initialCloseRecord);
+      currentClose = { ...initialCloseRecord };
+    }
+    if (String(currentClose.targetMicros) !== String(targetMicros))
       return paymentFailure("Close attempt does not match its durable settlement amount");
-    if (priorClose?.status === "confirmed") {
+    if (currentClose.status === "confirmed") {
       return {
         status: "confirmed",
         receiptUrl: null,
-        ...(typeof priorClose.refundedAmount === "string"
-          ? { refundedAmount: priorClose.refundedAmount }
+        ...(typeof currentClose.refundedAmount === "string"
+          ? { refundedAmount: currentClose.refundedAmount }
           : {}),
       };
-    }
-    if (!priorClose) {
-      await deps.journal.write(
-        closeKey,
-        jsonRecord({
-          kind: "close",
-          org,
-          allowanceId: allowance.id,
-          attemptId: context.attemptId,
-          idempotencyKey: context.idempotencyKey,
-          targetMicros: targetMicros.toString(),
-          status: "settling",
-        }),
-      );
     }
     // Current escrow funding records its captured amount under its unique
     // attempt key. Older records are reconciled in a fixed batch per replay.
@@ -995,8 +1156,9 @@ export function createOrgWalletPaymentRailAdapter(
     if (remaining > 0n)
       return paymentFailure("Organization wallet holds do not cover the billed amount");
     let refundPlan: PlannedEscrowRefund | undefined;
+    let actualRefundedAmount: string | undefined;
     if (deposits > targetMicros) {
-      const existingPlan = parseFrozenRefundPlan(priorClose?.refundPlan);
+      const existingPlan = parseFrozenRefundPlan(currentClose.refundPlan);
       if (existingPlan) {
         refundPlan = existingPlan;
       } else {
@@ -1011,6 +1173,9 @@ export function createOrgWalletPaymentRailAdapter(
             return { status: "pending", nextAction: null };
           }
         } else if (deps.journal.summarizeEscrow) {
+          if (deps.readCapturedCreditSlices) {
+            return { status: "pending", nextAction: null };
+          }
           capturedSlices = [
             {
               kind: "purchased",
@@ -1039,24 +1204,44 @@ export function createOrgWalletPaymentRailAdapter(
         if (computed === null) {
           return paymentFailure("Wallet credit exceeds exact USD micros range.");
         }
-        refundPlan = computed;
-        await deps.journal.write(
-          closeKey,
-          jsonRecord({
-            kind: "close",
-            org,
-            allowanceId: allowance.id,
-            attemptId: context.attemptId,
-            idempotencyKey: context.idempotencyKey,
-            targetMicros: targetMicros.toString(),
-            status: "settling",
-            refundPlan,
-          }),
-        );
+        const candidateRecord = jsonRecord({
+          kind: "close",
+          org,
+          allowanceId: allowance.id,
+          attemptId: context.attemptId,
+          idempotencyKey: context.idempotencyKey,
+          targetMicros: targetMicros.toString(),
+          status: "settling",
+          refundPlan: computed,
+        });
+        if (deps.journal.freezeClosePlan) {
+          const frozenRow = await deps.journal.freezeClosePlan(
+            closeKey,
+            candidateRecord,
+            jsonRecord(computed as unknown as Record<string, unknown>),
+          );
+          currentClose = { ...frozenRow };
+          if (currentClose.status === "confirmed") {
+            return {
+              status: "confirmed",
+              receiptUrl: null,
+              ...(typeof currentClose.refundedAmount === "string"
+                ? { refundedAmount: currentClose.refundedAmount }
+                : {}),
+            };
+          }
+          const winningPlan = parseFrozenRefundPlan(currentClose.refundPlan);
+          if (!winningPlan) return { status: "pending", nextAction: null };
+          refundPlan = winningPlan;
+        } else {
+          await deps.journal.write(closeKey, candidateRecord);
+          refundPlan = computed;
+        }
       }
       if (refundPlan.slices.length > 0 && !deps.credit) {
         return { status: "pending", nextAction: null };
       }
+      let actualCreditedMicros = 0n;
       for (const slice of refundPlan.slices) {
         if (!deps.credit) return { status: "pending", nextAction: null };
         const isDefaultPurchased =
@@ -1064,7 +1249,7 @@ export function createOrgWalletPaymentRailAdapter(
           slice.consumptionClass === "purchased" &&
           slice.expiresAt === null;
         try {
-          await deps.credit({
+          const credited = await deps.credit({
             organizationId: org,
             amountMicros: slice.amountMicros,
             idempotencyKey: slice.idempotencyKey,
@@ -1076,30 +1261,47 @@ export function createOrgWalletPaymentRailAdapter(
                   expiresAt: slice.expiresAt,
                 }),
           });
+          if (credited !== undefined) {
+            if (!Number.isSafeInteger(credited) || credited < 0 || credited > slice.amountMicros) {
+              return { status: "pending", nextAction: null };
+            }
+            actualCreditedMicros += BigInt(credited);
+          } else {
+            actualCreditedMicros += BigInt(slice.amountMicros);
+          }
         } catch {
           return { status: "pending", nextAction: null };
         }
       }
+      const nominalRefundMicros = deposits - targetMicros;
+      if (actualCreditedMicros < nominalRefundMicros) {
+        actualRefundedAmount = formatDecimalAmount(actualCreditedMicros * USD_MICRO_SCALE);
+      }
     }
-    const refundedAmount = refundPlan?.refundedAmount;
-    await deps.journal.write(
-      closeKey,
-      jsonRecord({
-        kind: "close",
-        org,
-        allowanceId: allowance.id,
-        attemptId: context.attemptId,
-        idempotencyKey: context.idempotencyKey,
-        targetMicros: targetMicros.toString(),
-        status: "confirmed",
-        ...(refundPlan ? { refundPlan } : {}),
-        ...(refundedAmount !== undefined ? { refundedAmount } : {}),
-      }),
-    );
+    const confirmedRecord = jsonRecord({
+      kind: "close",
+      org,
+      allowanceId: allowance.id,
+      attemptId: context.attemptId,
+      idempotencyKey: context.idempotencyKey,
+      targetMicros: targetMicros.toString(),
+      status: "confirmed",
+      ...(refundPlan ? { refundPlan } : {}),
+      ...(actualRefundedAmount !== undefined ? { refundedAmount: actualRefundedAmount } : {}),
+    });
+    let finalClose: Record<string, unknown>;
+    if (deps.journal.confirmClose) {
+      finalClose = { ...(await deps.journal.confirmClose(closeKey, confirmedRecord)) };
+    } else {
+      await deps.journal.write(closeKey, confirmedRecord);
+      finalClose = { ...confirmedRecord };
+    }
     return {
       status: "confirmed",
       receiptUrl: null,
-      ...(refundedAmount !== undefined ? { refundedAmount } : {}),
+      ...(typeof finalClose.refundedAmount === "string"
+        ? { refundedAmount: finalClose.refundedAmount }
+        : {}),
     };
   }
 
@@ -1193,6 +1395,7 @@ export function createOrgWalletPaymentRailAdapter(
               record.amount,
               record.kind,
               requiredWindowSeconds,
+              typeof record.windowEndMs === "number" ? record.windowEndMs : null,
             );
           } catch (cause) {
             return attemptError(cause);

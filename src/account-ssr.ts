@@ -10,7 +10,7 @@ import { CONSOLE_STYLES_CSS, takoMarkSvg } from "./console-styles.ts";
 import { base64UrlDecode, base64UrlEncode } from "./json.ts";
 import type { FundingSettlementVerifier, Ledger } from "./ledger.ts";
 import { minorToMicros } from "./money.ts";
-import type { OrgBilling } from "./org-billing.ts";
+import type { OrgBilling, WalletCreditBreakdown } from "./org-billing.ts";
 import type { Checkout } from "./payment-checkout-port.ts";
 import type { PaymentEvents } from "./payment-events.ts";
 import type { Clock, Sql } from "./ports.ts";
@@ -1069,65 +1069,20 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
   }
 
-  interface WalletCreditClassBreakdown {
-    readonly freeAvailableMicros: number;
-    readonly freeExpiresAt: string | null;
-    readonly subscriptionAvailableMicros: number;
-    readonly subscriptionExpiresAt: string | null;
-    readonly purchasedAvailableMicros: number;
-  }
-
-  async function readWalletCreditBreakdown(
-    orgId: string,
-  ): Promise<WalletCreditClassBreakdown | null> {
+  async function readWalletCreditBreakdown(orgId: string): Promise<WalletCreditBreakdown | null> {
     if (!options.orgBilling) return null;
-    let freeAvailableMicros = 0;
-    let freeExpiresAt: string | null = null;
-    let subscriptionAvailableMicros = 0;
-    let subscriptionExpiresAt: string | null = null;
-    let purchasedAvailableMicros = 0;
-    let cursor: string | undefined;
-    for (let pageIndex = 0; pageIndex < 5; pageIndex++) {
-      const page = await options.orgBilling.lots(orgId, 100, cursor);
-      for (const lot of page.lots) {
-        if (lot.availableMicros <= 0) continue;
-        if (lot.consumptionClass === "free") {
-          freeAvailableMicros += lot.availableMicros;
-          if (lot.expiresAt !== null && (freeExpiresAt === null || lot.expiresAt < freeExpiresAt)) {
-            freeExpiresAt = lot.expiresAt;
-          }
-        } else if (lot.consumptionClass === "subscription") {
-          subscriptionAvailableMicros += lot.availableMicros;
-          if (
-            lot.expiresAt !== null &&
-            (subscriptionExpiresAt === null || lot.expiresAt < subscriptionExpiresAt)
-          ) {
-            subscriptionExpiresAt = lot.expiresAt;
-          }
-        } else {
-          purchasedAvailableMicros += lot.availableMicros;
-        }
-      }
-      if (!page.cursor) break;
-      cursor = page.cursor;
-    }
+    const breakdown = await options.orgBilling.creditBreakdown(orgId);
     if (
-      freeAvailableMicros === 0 &&
-      subscriptionAvailableMicros === 0 &&
-      purchasedAvailableMicros === 0
+      breakdown.freeAvailableMicros === 0 &&
+      breakdown.subscriptionAvailableMicros === 0 &&
+      breakdown.purchasedAvailableMicros === 0
     ) {
       return null;
     }
-    return {
-      freeAvailableMicros,
-      freeExpiresAt,
-      subscriptionAvailableMicros,
-      subscriptionExpiresAt,
-      purchasedAvailableMicros,
-    };
+    return breakdown;
   }
 
-  function renderCreditClassBreakdownHtml(breakdown: WalletCreditClassBreakdown): string {
+  function renderCreditClassBreakdownHtml(breakdown: WalletCreditBreakdown): string {
     const rows: string[] = [];
     if (breakdown.freeAvailableMicros > 0) {
       rows.push(
@@ -1154,7 +1109,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       readonly settledMicros: number;
       readonly heldMicros: number;
     };
-    readonly creditBreakdown?: WalletCreditClassBreakdown | null;
+    readonly creditBreakdown?: WalletCreditBreakdown | null;
     readonly sessionBinding: string;
     readonly showFullLink: boolean;
   }): Promise<string> {
@@ -1808,7 +1763,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       readonly settledMicros: number;
       readonly heldMicros: number;
     };
-    readonly creditBreakdown?: WalletCreditClassBreakdown | null;
+    readonly creditBreakdown?: WalletCreditBreakdown | null;
     readonly v1Principal: TakoformV1LoginSessionPrincipal;
     readonly sessionBinding: string;
     readonly url: URL;

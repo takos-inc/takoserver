@@ -15,7 +15,11 @@ import {
   grants,
   type IdentityProviderDescriptor,
 } from "./auth.ts";
-import type { BillingConfig } from "./billing-config.ts";
+import {
+  type BillingConfig,
+  parseBillingConfig,
+  selectCurrentBillingConfig,
+} from "./billing-config.ts";
 import { createCatalog, type Offering } from "./catalog.ts";
 import { CONTAINER_CONTRACT, V2_CONTAINER_F2_FORM } from "./container-contract.ts";
 import { type Checkout, createControlRoutes } from "./control.ts";
@@ -734,18 +738,35 @@ export function buildApp(ports: AppPorts): App {
       ? ports.hostedBilling.dispatchWarnings.bind(ports.hostedBilling)
       : undefined;
   const usageWarnings: UsageWarningPreparer | undefined = warningPolicy
-    ? async ({ organizationId, instant }) =>
-        warningPolicy.warningStatements({
+    ? async ({ organizationId, instant }) => {
+        const monthStart = `${instant.slice(0, 7)}-01T00:00:00.000Z`;
+        const revisionRow = (
+          await warningSql.query(
+            "SELECT config_json FROM org_wallet_pricing_revisions WHERE effective_at <= ? ORDER BY effective_at DESC LIMIT 1",
+            [monthStart],
+          )
+        )[0];
+        const monthlyTariff = revisionRow
+          ? parseBillingConfig(String(revisionRow.config_json))
+          : ports.billingConfig
+            ? selectCurrentBillingConfig([ports.billingConfig], monthStart)
+            : undefined;
+        const allowZeroFreeGrantSnapshot =
+          monthlyTariff?.freeCreditEligibility === "personal-org-only";
+        return warningPolicy.warningStatements({
           organizationId,
           instant,
+          ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
           summaryRead: orgUsageSummaryReadStatement({
             organizationId,
             instant,
             hostedPaidFreeExclusion: true,
             hostedCreditProvenance: true,
             refundSource: await stripeRefundSource(warningSql),
+            ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
           }),
-        })
+        });
+      }
     : undefined;
   const ledger = createLedger(ports.sql, clock, {
     hostedPaidFreeExclusion:

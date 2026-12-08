@@ -1,9 +1,10 @@
-import type { IdentityProvider } from "./auth-contract.ts";
 import {
   type BillingConfig,
   BillingConfigError,
   computeMeterAmountMicros,
   type FreeCreditEligibility,
+  type FreeCreditProvider,
+  PERSONAL_ORG_FREE_CREDIT_PROVIDERS,
   parseBillingConfig,
 } from "./billing-config.ts";
 import { base64UrlDecode, base64UrlEncode, canonicalDigest, canonicalJson } from "./json.ts";
@@ -236,8 +237,17 @@ export interface LotPage {
   readonly cursor: string | null;
 }
 
+export interface WalletCreditBreakdown {
+  readonly freeAvailableMicros: number;
+  readonly freeExpiresAt: string | null;
+  readonly subscriptionAvailableMicros: number;
+  readonly subscriptionExpiresAt: string | null;
+  readonly purchasedAvailableMicros: number;
+}
+
 export interface OrgBilling {
   wallet(organizationId: string): Promise<Wallet>;
+  creditBreakdown(organizationId: string): Promise<WalletCreditBreakdown>;
   usageSummary(organizationId: string): Promise<OrgUsageSummary>;
   workspaceUsage(
     organizationId: string,
@@ -360,7 +370,7 @@ export interface OrgBillingOptions {
   /** Optional default eligibility policy for monthly free grants when omitted on the tariff revision. */
   readonly freeCreditEligibility?: FreeCreditEligibility;
   /** Optional default identity provider allowlist when `freeCreditEligibility` is `"personal-org-only"`. */
-  readonly freeCreditProviders?: readonly IdentityProvider[];
+  readonly freeCreditProviders?: readonly FreeCreditProvider[];
   readonly hostedPaidFreeExclusion?: boolean;
   /** Hosted composition requires explicit attribution for new admissions; old receipts still replay. */
   readonly requireWorkspaceAttribution?: boolean;
@@ -376,8 +386,6 @@ export interface OrgBillingOptions {
     "prepareAdmission" | "observeUsageSummary" | "warningStatements"
   >;
 }
-
-const VALID_FREE_CREDIT_PROVIDERS: readonly IdentityProvider[] = ["takos-id", "google", "github"];
 
 /**
  * Organization wallet lifecycle. Reads are advisory; every money write shares
@@ -399,16 +407,21 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
   )
     throw new TypeError("freeCreditEligibility must be all or personal-org-only");
   if (options.freeCreditProviders !== undefined) {
+    if (options.freeCreditEligibility !== "personal-org-only") {
+      throw new TypeError(
+        "freeCreditProviders requires freeCreditEligibility to be personal-org-only",
+      );
+    }
     if (!Array.isArray(options.freeCreditProviders) || options.freeCreditProviders.length === 0) {
       throw new TypeError("freeCreditProviders must be a non-empty array");
     }
     const seen = new Set<string>();
     for (const provider of options.freeCreditProviders) {
       if (
-        !(VALID_FREE_CREDIT_PROVIDERS as readonly string[]).includes(provider) ||
+        !(PERSONAL_ORG_FREE_CREDIT_PROVIDERS as readonly string[]).includes(provider) ||
         seen.has(provider)
       ) {
-        throw new TypeError("freeCreditProviders must contain unique valid identity providers");
+        throw new TypeError("freeCreditProviders must contain unique valid personal-org providers");
       }
       seen.add(provider);
     }
@@ -448,11 +461,18 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
 
   function freeEligibilityFor(monthly: BillingConfig | undefined): {
     readonly eligibility: FreeCreditEligibility;
-    readonly providers: readonly IdentityProvider[] | undefined;
+    readonly providers: readonly FreeCreditProvider[] | undefined;
   } {
+    if (monthly?.freeCreditEligibility !== undefined) {
+      return {
+        eligibility: monthly.freeCreditEligibility,
+        providers: monthly.freeCreditProviders,
+      };
+    }
+    const eligibility = options.freeCreditEligibility ?? "all";
     return {
-      eligibility: monthly?.freeCreditEligibility ?? options.freeCreditEligibility ?? "all",
-      providers: monthly?.freeCreditProviders ?? options.freeCreditProviders,
+      eligibility,
+      providers: eligibility === "personal-org-only" ? options.freeCreditProviders : undefined,
     };
   }
 
@@ -485,7 +505,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
     const row = rows[0];
     if (!row || typeof row.provider !== "string") return false;
     if (providers !== undefined) {
-      return providers.includes(row.provider as IdentityProvider);
+      return (providers as readonly string[]).includes(row.provider);
     }
     return true;
   }
@@ -572,24 +592,26 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
       });
   }
 
-  function usageWarningStatements(
+  async function usageWarningStatements(
     org: string,
     instant: string,
     refundSource: LedgerRefundSource | null,
-  ): readonly SqlStatement[] {
-    return (
-      options.limitPolicy?.warningStatements({
+  ): Promise<readonly SqlStatement[]> {
+    if (!options.limitPolicy) return [];
+    const allowZeroFreeGrantSnapshot = await allowZeroFreeGrantSnapshotAt(instant);
+    return options.limitPolicy.warningStatements({
+      organizationId: org,
+      instant,
+      ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+      summaryRead: orgUsageSummaryReadStatement({
         organizationId: org,
         instant,
-        summaryRead: orgUsageSummaryReadStatement({
-          organizationId: org,
-          instant,
-          hostedPaidFreeExclusion,
-          hostedCreditProvenance: true,
-          refundSource,
-        }),
-      }) ?? []
-    );
+        hostedPaidFreeExclusion,
+        hostedCreditProvenance: true,
+        refundSource,
+        ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+      }),
+    });
   }
 
   async function close(
@@ -679,7 +701,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
     if (captured > 0) guards.push(entry(org, "capture", ledgerRef, -captured, -captured, instant));
     if (amount > captured)
       guards.push(entry(org, "release", ledgerRef, 0, captured - amount, instant));
-    guards.push(...usageWarningStatements(org, instant, refundSource));
+    guards.push(...(await usageWarningStatements(org, instant, refundSource)));
     guards.push({
       sql: `DELETE FROM wallet_allocation_guards WHERE id IN (${captured > 0 && refundSchema ? "?, ?, ?" : "?, ?"})`,
       params:
@@ -969,7 +991,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
             : [input.organizationId, input.organizationId, ledgerRef],
         ),
         ...allocation,
-        ...usageWarningStatements(input.organizationId, instant, refundSource),
+        ...(await usageWarningStatements(input.organizationId, instant, refundSource)),
         { sql: "DELETE FROM wallet_allocation_guards WHERE id = ?", params: [admissionGuard] },
         ...(admission && input.amountMicros === 0 ? [admission.cleanup] : []),
       ]);
@@ -1375,7 +1397,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
           refundSchema ? [input.organizationId] : [],
         ),
         ...allocation,
-        ...usageWarningStatements(input.organizationId, instant, refundSource),
+        ...(await usageWarningStatements(input.organizationId, instant, refundSource)),
         { sql: "DELETE FROM wallet_allocation_guards WHERE id = ?", params: [guardId] },
         ...(pinnedAdmission && amount === 0 ? [pinnedAdmission.cleanup] : []),
       ]);
@@ -1417,6 +1439,88 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
       await prepare(org);
       return ledger.wallet(org);
     },
+    async creditBreakdown(org) {
+      const refundSource = await refundsSource();
+      const refundSchema = refundSource !== null;
+      const invoiceGrantsReady = await stripeInvoiceGrantSchemaReady(sql);
+      await prepare(org);
+      const instant = now();
+      const paidFreeBlockedSql = hostedPaidFreeBlockedForRefundSourceSql(
+        refundSource ?? "stripe_billing_refunds",
+      );
+      const rows = await sql.query(
+        `WITH lot_balances AS (
+           SELECT
+             l.consumption_class,
+             l.expires_at,
+             l.amount_micros
+               - COALESCE((SELECT SUM(a.amount_micros) FROM wallet_credit_allocations a
+                           WHERE a.org_id = l.org_id AND a.lot_ref = l.ref
+                             AND a.debit_type IN ('capture', 'usage_debit', 'hold')), 0)
+               - ${
+                 refundSchema
+                   ? `COALESCE((SELECT SUM(r.debit_micros + r.expired_micros)
+                                FROM ${refundSource} r
+                                WHERE r.org_id = l.org_id AND r.funding_ref = l.ref), 0)`
+                   : "0"
+} AS available_micros
+           FROM wallet_credit_lots l
+           WHERE l.org_id = ?
+             AND (l.expires_at IS NULL OR l.expires_at > ?)
+             ${invoiceGrantsReady ? `AND ${invoiceCreditPeriodEligibleSql}` : ""}
+             ${
+               refundSchema
+                 ? `AND NOT EXISTS (SELECT 1 FROM stripe_billing_fences f
+                                    WHERE f.org_id = l.org_id AND f.funding_ref = l.ref AND f.active = 1)`
+                 : ""
+}
+             ${
+               hostedPaidFreeExclusion
+                 ? `AND NOT (l.consumption_class = 'free' AND ${paidFreeBlockedSql})`
+                 : ""
+}
+         )
+         SELECT
+           consumption_class,
+           COALESCE(SUM(available_micros), 0) AS available_micros,
+           MIN(expires_at) AS earliest_expires_at
+         FROM lot_balances
+         WHERE available_micros > 0
+         GROUP BY consumption_class`,
+        [
+          org,
+          instant,
+          ...(invoiceGrantsReady ? invoiceCreditPeriodEligibleParams(instant) : []),
+          ...(hostedPaidFreeExclusion ? hostedPaidFreeBlockedParams(org, instant) : []),
+        ],
+      );
+      let freeAvailableMicros = 0;
+      let freeExpiresAt: string | null = null;
+      let subscriptionAvailableMicros = 0;
+      let subscriptionExpiresAt: string | null = null;
+      let purchasedAvailableMicros = 0;
+      for (const row of rows) {
+        const available = Number(row.available_micros);
+        if (!Number.isSafeInteger(available) || available <= 0) continue;
+        const earliest = nullable(row.earliest_expires_at);
+        if (row.consumption_class === "free") {
+          freeAvailableMicros = available;
+          freeExpiresAt = earliest;
+        } else if (row.consumption_class === "subscription") {
+          subscriptionAvailableMicros = available;
+          subscriptionExpiresAt = earliest;
+        } else if (row.consumption_class === "purchased") {
+          purchasedAvailableMicros = available;
+        }
+      }
+      return {
+        freeAvailableMicros,
+        freeExpiresAt,
+        subscriptionAvailableMicros,
+        subscriptionExpiresAt,
+        purchasedAvailableMicros,
+      };
+    },
     async usageSummary(org) {
       try {
         await prepare(org);
@@ -1457,7 +1561,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
           hostedPaidFreeExclusion,
           hostedCreditProvenance: options.limitPolicy !== undefined,
           refundSource,
-          allowZeroFreeGrantSnapshot: await allowZeroFreeGrantSnapshotAt(instant),
+          allowZeroFreeGrantSnapshotAt,
           ...(query === undefined ? {} : { options: query }),
         }),
       );

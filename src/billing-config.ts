@@ -68,7 +68,13 @@ export type PurchaseCreditExpiry =
 
 export type FreeCreditEligibility = "all" | "personal-org-only";
 
-const FREE_CREDIT_PROVIDERS: readonly IdentityProvider[] = ["takos-id", "google", "github"];
+/** Identity providers currently permitted by `personal_organizations_owner_insert`. */
+export type FreeCreditProvider = Extract<IdentityProvider, "google" | "github">;
+
+export const PERSONAL_ORG_FREE_CREDIT_PROVIDERS: readonly FreeCreditProvider[] = [
+  "google",
+  "github",
+];
 
 export interface BillingConfig {
   readonly schemaVersion: 1;
@@ -81,7 +87,7 @@ export interface BillingConfig {
   /** Optional eligibility policy for monthly free credit grants; omitted defaults to `"all"`. */
   readonly freeCreditEligibility?: FreeCreditEligibility;
   /** Optional identity provider allowlist applied when `freeCreditEligibility` is `"personal-org-only"`. */
-  readonly freeCreditProviders?: readonly IdentityProvider[];
+  readonly freeCreditProviders?: readonly FreeCreditProvider[];
   readonly purchaseCreditExpiry: PurchaseCreditExpiry;
   readonly plans: Readonly<Record<string, BillingPlan>>;
   readonly meters: Readonly<Record<string, BillingMeter>>;
@@ -175,7 +181,11 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
   );
   const freeIncludedMinor = safeInteger(root.freeIncludedMinor, `${path}.freeIncludedMinor`, 0);
   const freeCreditEligibility = parseFreeCreditEligibility(root.freeCreditEligibility, path);
-  const freeCreditProviders = parseFreeCreditProviders(root.freeCreditProviders, path);
+  const freeCreditProviders = parseFreeCreditProviders(
+    root.freeCreditProviders,
+    freeCreditEligibility,
+    path,
+  );
   const purchaseCreditExpiry = parsePurchaseCreditExpiry(root.purchaseCreditExpiry, path);
   const plans = parsePlans(root.plans, path);
   const meters = parseMeters(root.meters, path);
@@ -289,26 +299,30 @@ function parseFreeCreditEligibility(
 
 function parseFreeCreditProviders(
   value: unknown,
+  eligibility: FreeCreditEligibility | undefined,
   path: string,
-): readonly IdentityProvider[] | undefined {
+): readonly FreeCreditProvider[] | undefined {
   if (value === undefined) return undefined;
   const providersPath = `${path}.freeCreditProviders`;
+  if (eligibility !== "personal-org-only") {
+    throw new BillingConfigError(
+      providersPath,
+      "requires freeCreditEligibility to be personal-org-only",
+    );
+  }
   if (!Array.isArray(value) || value.length === 0) {
     throw new BillingConfigError(providersPath, "must be a non-empty array of identity providers");
   }
-  const seen = new Set<IdentityProvider>();
-  const output: IdentityProvider[] = [];
+  const seen = new Set<FreeCreditProvider>();
+  const output: FreeCreditProvider[] = [];
   for (const [index, entry] of value.entries()) {
     if (
       typeof entry !== "string" ||
-      !(FREE_CREDIT_PROVIDERS as readonly string[]).includes(entry)
+      !(PERSONAL_ORG_FREE_CREDIT_PROVIDERS as readonly string[]).includes(entry)
     ) {
-      throw new BillingConfigError(
-        `${providersPath}[${index}]`,
-        "must be takos-id, google, or github",
-      );
+      throw new BillingConfigError(`${providersPath}[${index}]`, "must be google or github");
     }
-    const provider = entry as IdentityProvider;
+    const provider = entry as FreeCreditProvider;
     if (seen.has(provider)) {
       throw new BillingConfigError(`${providersPath}[${index}]`, "duplicate identity provider");
     }
