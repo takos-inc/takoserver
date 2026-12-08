@@ -15,6 +15,11 @@ import {
   temporarilyUnavailable,
   unauthenticated,
 } from "./problem.ts";
+import {
+  type NormalizedTakoformV1ResourceQuotas,
+  normalizeTakoformV1ResourceQuotas,
+  type TakoformV1ResourceQuotas,
+} from "./resource-quotas.ts";
 import { checkResourceSpecSize, maxSpecBytes, resourceSnapshotFits } from "./resource-size.ts";
 import type { TakoformV1SettlementEngine } from "./settlement-engine.ts";
 import {
@@ -132,6 +137,8 @@ export interface TakoformV1CoreEngineOptions {
   scheduleExecution?: (work: Promise<void>) => void;
   /** Install a recovery wake before a new operation becomes durable. */
   beforeOperation?: () => Promise<void>;
+  /** Optional operator-configured per-Principal resource creation caps. */
+  resourceQuotas?: TakoformV1ResourceQuotas;
 }
 function object(input: unknown, allowed: readonly string[]): JsonObject {
   if (!isPlainObject(input) || Object.keys(input).some((k) => !allowed.includes(k)))
@@ -282,6 +289,7 @@ export class TakoformV1CoreEngine {
   private readonly limits: Discovery["limits"];
   private readonly verificationUrl: string;
   private readonly leaseMs: number;
+  private readonly resourceQuotas: NormalizedTakoformV1ResourceQuotas | undefined;
   constructor(private readonly options: TakoformV1CoreEngineOptions) {
     const o = options;
     this.clock = o.clock ?? (() => new Date());
@@ -296,6 +304,7 @@ export class TakoformV1CoreEngine {
       operationTimeoutSeconds: 300,
       ...o.limits,
     };
+    this.resourceQuotas = normalizeTakoformV1ResourceQuotas(o.resourceQuotas);
     // A public artifact read may take 30 seconds. Keep its first lease alive
     // through that deadline, then renew it while the backend is still working.
     this.leaseMs = o.leaseMs ?? 35000;
@@ -734,6 +743,25 @@ export class TakoformV1CoreEngine {
             "The requested form URL is not offered by this Host. Query GET /forms for supported exact Form URLs (including any trailing slash).",
         });
       }
+      const maxFormResourcesPerPrincipal = this.resourceQuotas?.maxResourcesByForm.get(formUrl);
+      const maxTotalResourcesPerPrincipal = this.resourceQuotas?.maxTotalResourcesPerPrincipal;
+      if (maxFormResourcesPerPrincipal === 0) {
+        throw forbidden({
+          detail: `Creating resources of Form ${formUrl} is not permitted under this Host's resource quota.`,
+        });
+      }
+      if (maxTotalResourcesPerPrincipal === 0) {
+        throw forbidden({
+          detail: "Creating resources is not permitted under this Host's resource quota.",
+        });
+      }
+      const quota =
+        maxFormResourcesPerPrincipal !== undefined || maxTotalResourcesPerPrincipal !== undefined
+          ? {
+              ...(maxFormResourcesPerPrincipal !== undefined && { maxFormResourcesPerPrincipal }),
+              ...(maxTotalResourcesPerPrincipal !== undefined && { maxTotalResourcesPerPrincipal }),
+            }
+          : undefined;
       const spec = form.normalizeSpec(rawSpec as JsonObject);
       checkResourceSpecSize(spec);
       await this.inputs(p, form, spec, inputs);
@@ -758,6 +786,7 @@ export class TakoformV1CoreEngine {
         ...(inputs !== undefined && { privateInputs: inputs }),
         ...(binding && { billing: binding.billing }),
         ...(binding?.hold && { hold: binding.hold }),
+        ...(quota && { quota }),
         nowIso: this.clock().toISOString(),
         retainUntilMs: record.retainUntilMs,
         idempotency: record,

@@ -3,7 +3,14 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { base64UrlDecode } from "../json.ts";
 import { parseStrictJson } from "../strict-json.ts";
 import { parseDecimalAmount } from "./money.ts";
+import {
+  normalizeTakoformV1ResourceQuotas,
+  serializeTakoformV1ResourceQuotas,
+  type TakoformV1ResourceQuotas,
+} from "./resource-quotas.ts";
 import { isSafeBrowserUrl } from "./validation.ts";
+
+export type { TakoformV1ResourceQuotas } from "./resource-quotas.ts";
 
 const MAX_CONFIG_BYTES = 64 * 1024;
 const DEFAULT_BASE_PATH = "/takoform/v1";
@@ -38,6 +45,7 @@ export interface TakoformV1ApplicationConfig {
   readonly reconcileLimitSeconds?: number;
   readonly usageDelayLimitSeconds?: number;
   readonly exitGraceSeconds?: number;
+  readonly resourceQuotas?: TakoformV1ResourceQuotas;
 }
 
 const CONFIG_KEYS = new Set([
@@ -60,6 +68,7 @@ const CONFIG_KEYS = new Set([
   "reconcileLimitSeconds",
   "usageDelayLimitSeconds",
   "exitGraceSeconds",
+  "resourceQuotas",
 ]);
 
 function invalid(): never {
@@ -225,6 +234,17 @@ export function parseTakoformV1ApplicationConfig(
     allowedOrigins = [...origins];
   }
 
+  let resourceQuotas: TakoformV1ResourceQuotas | undefined;
+  if (Object.hasOwn(config, "resourceQuotas")) {
+    try {
+      resourceQuotas = serializeTakoformV1ResourceQuotas(
+        normalizeTakoformV1ResourceQuotas(config.resourceQuotas),
+      );
+    } catch {
+      return invalid();
+    }
+  }
+
   if (privateInputs && !privateInputsSealKey) return invalid();
 
   return {
@@ -242,6 +262,7 @@ export function parseTakoformV1ApplicationConfig(
     taxMode,
     ...(taxRate !== undefined && { taxRate }),
     ...(allowedOrigins !== undefined && { allowedOrigins }),
+    ...(resourceQuotas !== undefined && { resourceQuotas }),
     ...optionalNumberFields(config),
   };
 }

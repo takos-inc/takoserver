@@ -5,7 +5,14 @@ import {
   type IdentityProvider,
   type IdentityProviderDescriptor,
   type Organization,
+  PersonalOrganizationError,
 } from "./auth.ts";
+import {
+  type BillingConfig,
+  type FreeCreditEligibility,
+  type FreeCreditProvider,
+  selectCurrentBillingConfig,
+} from "./billing-config.ts";
 import { CONSOLE_STYLES_CSS, takoMarkSvg } from "./console-styles.ts";
 import { base64UrlDecode, base64UrlEncode } from "./json.ts";
 import type { FundingSettlementVerifier, Ledger } from "./ledger.ts";
@@ -13,7 +20,7 @@ import { minorToMicros } from "./money.ts";
 import type { OrgBilling, WalletCreditBreakdown } from "./org-billing.ts";
 import type { Checkout } from "./payment-checkout-port.ts";
 import type { PaymentEvents } from "./payment-events.ts";
-import type { Clock, Sql } from "./ports.ts";
+import { type Clock, type Sql, SqlError } from "./ports.ts";
 import { HTTP_SESSION_COOKIE, sessionCookieName } from "./request-authorization.ts";
 import { readBoundedRequestBody } from "./request-body.ts";
 import {
@@ -131,6 +138,7 @@ export interface CreateAccountSsrOptions {
   readonly identityProviders: readonly IdentityProviderDescriptor[];
   readonly ledger: Ledger;
   readonly orgBilling?: OrgBilling;
+  readonly billingConfig?: BillingConfig;
   readonly settlement?: FundingSettlementVerifier;
   readonly checkout?: Checkout;
   readonly creditFunding?: PaymentEvents["creditFunding"];
@@ -974,6 +982,75 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return Math.max(1, Math.min(desired, max));
   }
 
+  function activeFreeTierPolicy(): {
+    readonly freeIncludedMinor: number;
+    readonly eligibility: FreeCreditEligibility;
+    readonly providers: readonly FreeCreditProvider[] | undefined;
+    readonly isFreeTierOnly: boolean;
+  } {
+    if (!options.billingConfig) {
+      return {
+        freeIncludedMinor: 0,
+        eligibility: "all",
+        providers: undefined,
+        isFreeTierOnly: false,
+      };
+    }
+    const monthStart = `${clock().toISOString().slice(0, 7)}-01T00:00:00.000Z`;
+    const active = selectCurrentBillingConfig([options.billingConfig], monthStart);
+    const freeIncludedMinor = active?.freeIncludedMinor ?? 0;
+    const eligibility: FreeCreditEligibility = active?.freeCreditEligibility ?? "all";
+    const providers = eligibility === "personal-org-only" ? active?.freeCreditProviders : undefined;
+    const isFreeTierOnly =
+      !options.hostedBilling && options.checkout === undefined && freeIncludedMinor > 0;
+    return { freeIncludedMinor, eligibility, providers, isFreeTierOnly };
+  }
+
+  async function tryEnsurePersonalOrganization(actor: Actor): Promise<Organization | null> {
+    try {
+      const { organization } = await options.accounts.createPersonalOrganization({ actor });
+      return organization;
+    } catch (error) {
+      if (
+        error instanceof PersonalOrganizationError ||
+        (error instanceof AuthError && error.code === "permission_denied")
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async function hasUnmappedLegacyOwnership(principalId: string): Promise<boolean> {
+    const rows = await options.sql.query(
+      `SELECT (
+         EXISTS (SELECT 1 FROM orgs WHERE owner_principal_id = ?)
+         OR EXISTS (
+           SELECT 1 FROM org_memberships WHERE principal_id = ? AND role = 'owner'
+         )
+       ) AS has_ownership,
+       EXISTS (
+         SELECT 1 FROM personal_organizations WHERE principal_id = ?
+       ) AS has_personal`,
+      [principalId, principalId, principalId],
+    );
+    const row = rows[0];
+    return Boolean(row && Number(row.has_ownership) !== 0 && Number(row.has_personal) === 0);
+  }
+
+  async function readPersonalOrganizationId(principalId: string): Promise<string | null> {
+    try {
+      const rows = await options.sql.query(
+        "SELECT org_id FROM personal_organizations WHERE principal_id = ? LIMIT 1",
+        [principalId],
+      );
+      return typeof rows[0]?.org_id === "string" ? rows[0].org_id : null;
+    } catch (error) {
+      if (error instanceof SqlError) return null;
+      throw error;
+    }
+  }
+
   async function renderSignInPage(
     returnTo: string,
     optionsInput: { readonly status?: number; readonly errorMessage?: string } = {},
@@ -1002,10 +1079,24 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         ? operatorProviders.map((item) => item.id)
         : OPERATOR_PROVIDER_IDS;
 
+    const freeTier = activeFreeTierPolicy();
     const encodedReturnTo = encodeURIComponent(returnTo);
-    const parts: string[] = [
-      `<p class="secondary-text">Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`,
-    ];
+    const signInSubtitle = freeTier.isFreeTierOnly
+      ? `<p class="secondary-text">Sign in to manage Takoserver organizations, view your monthly free USD wallet credit, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`
+      : !options.hostedBilling && options.checkout === undefined
+        ? `<p class="secondary-text">Sign in to manage Takoserver organizations, view your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`
+        : `<p class="secondary-text">Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`;
+    const parts: string[] = [signInSubtitle];
+    if (freeTier.isFreeTierOnly) {
+      const freeLabel = formatUsdMinor(freeTier.freeIncludedMinor);
+      const scopeDetail =
+        freeTier.eligibility === "personal-org-only"
+          ? `Monthly Free credit (${escapeHtml(freeLabel)} USD/month) is included for your personal organization with no credit card required. Paid plans and wallet top-ups are not enabled yet.`
+          : `Monthly Free credit (${escapeHtml(freeLabel)} USD/month) is included with no credit card required. Paid plans and wallet top-ups are not enabled yet.`;
+      parts.push(
+        `<div class="banner banner-status" role="note"><strong>${escapeHtml(freeLabel)}/month Free credit included</strong><p class="secondary-text">${scopeDetail}</p></div>`,
+      );
+    }
     if (optionsInput.errorMessage) {
       parts.push(
         `<div class="banner banner-error" role="alert"><strong>${escapeHtml(optionsInput.errorMessage)}</strong></div>`,
@@ -1040,10 +1131,6 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     if (operatorProviders.length > 0 || (!takosId && !google)) {
       parts.push(
         `<section class="auth-divider"><h2>Operator assertion</h2>${operatorFormHtml}</section>`,
-      );
-    } else {
-      parts.push(
-        `<div class="auth-divider"><details class="drawer"><summary>Operator assertion sign-in</summary><div class="drawer-body">${operatorFormHtml}</div></details></div>`,
       );
     }
 
@@ -1112,8 +1199,18 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     readonly creditBreakdown?: WalletCreditBreakdown | null;
     readonly sessionBinding: string;
     readonly showFullLink: boolean;
+    readonly isPersonalOrg: boolean;
+    readonly principalProvider: IdentityProvider;
   }): Promise<string> {
-    const { orgId, wallet, creditBreakdown, sessionBinding, showFullLink } = input;
+    const {
+      orgId,
+      wallet,
+      creditBreakdown,
+      sessionBinding,
+      showFullLink,
+      isPersonalOrg,
+      principalProvider,
+    } = input;
     const billingParts: string[] = [
       `<p class="wallet-balance-line">Available balance: <strong>${escapeHtml(formatUsdMicros(wallet.availableMicros))}</strong> ` +
         `<span class="muted">(Settled: ${escapeHtml(formatUsdMicros(wallet.settledMicros))}, Held: ${escapeHtml(formatUsdMicros(wallet.heldMicros))})</span></p>`,
@@ -1123,12 +1220,32 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       if (breakdownHtml) billingParts.push(breakdownHtml);
     }
 
+    const freeTier = activeFreeTierPolicy();
+    const freeAmountLabel = formatUsdMinor(freeTier.freeIncludedMinor);
+    const nonPersonalFreeNote =
+      freeTier.freeIncludedMinor > 0 &&
+      freeTier.eligibility === "personal-org-only" &&
+      !isPersonalOrg;
+    const providerEligibleForFree =
+      freeTier.providers === undefined ||
+      (freeTier.providers as readonly string[]).includes(principalProvider);
+
     const checkoutAvailable = !options.hostedBilling && options.checkout !== undefined;
     if (options.hostedBilling) {
       billingParts.push(
         `<p class="secondary-text">Wallet top-ups in Hosted billing mode use the Hosted billing continuation flow.</p>`,
       );
+      if (nonPersonalFreeNote) {
+        billingParts.push(
+          `<p class="secondary-text">Monthly free credit (${escapeHtml(freeAmountLabel)} USD/month) applies only to your account&apos;s personal organization.</p>`,
+        );
+      }
     } else if (checkoutAvailable && options.checkout) {
+      if (nonPersonalFreeNote) {
+        billingParts.push(
+          `<p class="secondary-text">Monthly free credit (${escapeHtml(freeAmountLabel)} USD/month) applies only to your account&apos;s personal organization.</p>`,
+        );
+      }
       const checkoutCsrf = await csrfFor(sessionBinding, "billing.checkout", orgId);
       const minLabel = formatUsdMinor(options.checkout.bounds.minimumMinor);
       const maxLabel = formatUsdMinor(options.checkout.bounds.maximumMinor);
@@ -1146,6 +1263,25 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           `<input class="mono" name="amountUsd" type="text" value="${escapeHtml(defaultUsd)}" required></label>` +
           `<button class="pill primary sm" type="submit">Top up via Stripe Checkout</button>` +
           `</form>`,
+      );
+    } else if (freeTier.isFreeTierOnly) {
+      if (nonPersonalFreeNote) {
+        billingParts.push(
+          `<p class="secondary-text">Monthly free credit (${escapeHtml(freeAmountLabel)} USD/month) applies only to your account&apos;s personal organization.</p>`,
+          `<p class="secondary-text">Paid plans and wallet top-ups are not enabled yet.</p>`,
+        );
+      } else if (freeTier.eligibility === "personal-org-only" && !providerEligibleForFree) {
+        billingParts.push(
+          `<p class="secondary-text">Monthly free credit (${escapeHtml(freeAmountLabel)} USD/month) applies to eligible personal organizations. Paid plans and wallet top-ups are not enabled yet.</p>`,
+        );
+      } else {
+        billingParts.push(
+          `<p class="secondary-text">Monthly Free credit (${escapeHtml(freeAmountLabel)} USD/month) is included${freeTier.eligibility === "personal-org-only" ? " for your personal organization" : ""} with no credit card required. Paid plans and wallet top-ups are not enabled yet.</p>`,
+        );
+      }
+    } else if (nonPersonalFreeNote) {
+      billingParts.push(
+        `<p class="secondary-text">Monthly free credit (${escapeHtml(freeAmountLabel)} USD/month) applies only to your account&apos;s personal organization.</p>`,
       );
     }
 
@@ -1272,13 +1408,21 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   function renderOrganizationsCard(input: {
     readonly ownedOrgs: readonly Organization[];
     readonly selectedOrg: Organization | null;
+    readonly personalOrgId: string | null;
     readonly safeReturnTo: string;
     readonly createOrgCsrf: string;
     readonly currentTab: ConsoleTab;
     readonly showDirectoryTable: boolean;
   }): string {
-    const { ownedOrgs, selectedOrg, safeReturnTo, createOrgCsrf, currentTab, showDirectoryTable } =
-      input;
+    const {
+      ownedOrgs,
+      selectedOrg,
+      personalOrgId,
+      safeReturnTo,
+      createOrgCsrf,
+      currentTab,
+      showDirectoryTable,
+    } = input;
     const returnToInput =
       safeReturnTo !== "/account"
         ? `<input type="hidden" name="returnTo" value="${escapeHtml(safeReturnTo)}">`
@@ -1292,7 +1436,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         ? `<form class="form-row" method="get" action="/account">${tabInput}<label>Active organization<select name="org">${ownedOrgs
             .map(
               (org) =>
-                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)} (${escapeHtml(org.id)})</option>`,
+                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)}${org.id === personalOrgId ? " (Personal)" : ""} (${escapeHtml(org.id)})</option>`,
             )
             .join(
               "",
@@ -1305,7 +1449,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
             .map(
               (org) =>
                 `<tr>` +
-                `<td><strong>${escapeHtml(org.name)}</strong>${org.id === selectedOrg?.id ? ` ${badge("active", "accent")}` : ""}</td>` +
+                `<td><strong>${escapeHtml(org.name)}</strong>${org.id === personalOrgId ? ` ${badge("Personal", "ok")}` : ""}${org.id === selectedOrg?.id ? ` ${badge("active", "accent")}` : ""}</td>` +
                 `<td><code>${escapeHtml(org.id)}</code></td>` +
                 `<td><code>org:${escapeHtml(org.id)}</code></td>` +
                 `<td><a class="action-link" href="${escapeHtml(accountHref({ org: org.id, tab: currentTab === "overview" ? null : currentTab }))}">Open</a></td>` +
@@ -1766,10 +1910,22 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     readonly creditBreakdown?: WalletCreditBreakdown | null;
     readonly v1Principal: TakoformV1LoginSessionPrincipal;
     readonly sessionBinding: string;
+    readonly isPersonalOrg: boolean;
+    readonly principalProvider: IdentityProvider;
     readonly url: URL;
     readonly warnings: string[];
   }): Promise<string> {
-    const { orgId, wallet, creditBreakdown, v1Principal, sessionBinding, url, warnings } = input;
+    const {
+      orgId,
+      wallet,
+      creditBreakdown,
+      v1Principal,
+      sessionBinding,
+      isPersonalOrg,
+      principalProvider,
+      url,
+      warnings,
+    } = input;
     const parts: string[] = [
       await renderWalletCard({
         orgId,
@@ -1777,6 +1933,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         creditBreakdown: creditBreakdown ?? null,
         sessionBinding,
         showFullLink: false,
+        isPersonalOrg,
+        principalProvider,
       }),
     ];
 
@@ -1989,6 +2147,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     readonly orgId: string;
     readonly ownedOrgs: readonly Organization[];
     readonly selectedOrg: Organization;
+    readonly personalOrgId: string | null;
     readonly v1Principal: TakoformV1LoginSessionPrincipal;
     readonly apiKeys: Awaited<ReturnType<Accounts["apiKeys"]>>;
     readonly sessionBinding: string;
@@ -2025,6 +2184,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const orgsCard = renderOrganizationsCard({
       ownedOrgs: input.ownedOrgs,
       selectedOrg: input.selectedOrg,
+      personalOrgId: input.personalOrgId,
       safeReturnTo: input.safeReturnTo,
       createOrgCsrf: input.createOrgCsrf,
       currentTab: "access",
@@ -2048,9 +2208,23 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       return redirectResponse("/account/signin", [clearSessionCookieHeader(secureCookies)]);
     }
 
-    const ownedOrgs = (await options.accounts.organizations(session.actor.principalId)).filter(
+    let ownedOrgs = (await options.accounts.organizations(session.actor.principalId)).filter(
       (org) => org.ownerPrincipalId === session.actor.principalId,
     );
+    let personalOrgId: string | null = null;
+    if (
+      ownedOrgs.length === 0 &&
+      (principal.provider === "google" || principal.provider === "github")
+    ) {
+      const ensured = await tryEnsurePersonalOrganization(session.actor);
+      if (ensured) {
+        ownedOrgs = [ensured];
+        personalOrgId = ensured.id;
+      }
+    }
+    if (personalOrgId === null && ownedOrgs.length > 0) {
+      personalOrgId = await readPersonalOrganizationId(session.actor.principalId);
+    }
     const requestedOrgId = url.searchParams.get("org");
     let selectedOrg: Organization | null = null;
     if (requestedOrgId !== null && requestedOrgId !== "") {
@@ -2059,8 +2233,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         return htmlResponse("Forbidden", "<p>Organization not found or not owned by you.</p>", 403);
       }
     } else {
-      selectedOrg = ownedOrgs[0] ?? null;
+      selectedOrg = ownedOrgs.find((org) => org.id === personalOrgId) ?? ownedOrgs[0] ?? null;
     }
+    const isSelectedPersonalOrg = selectedOrg !== null && selectedOrg.id === personalOrgId;
 
     const activeTab = parseConsoleTab(url.searchParams.get("tab"));
     const banners: string[] = [];
@@ -2113,7 +2288,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           }<select class="compact-select" name="org" aria-label="Active organization">${ownedOrgs
             .map(
               (org) =>
-                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)}</option>`,
+                `<option value="${escapeHtml(org.id)}"${org.id === selectedOrg?.id ? " selected" : ""}>${escapeHtml(org.name)}${org.id === personalOrgId ? " (Personal)" : ""}</option>`,
             )
             .join(
               "",
@@ -2153,7 +2328,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       `<h1>${escapeHtml(selectedOrg ? selectedOrg.name : "Account")}</h1>` +
       `<p class="console-sub">${
         selectedOrg
-          ? `<span>Organization <code>${escapeHtml(selectedOrg.id)}</code></span><span>Principal <code>org:${escapeHtml(selectedOrg.id)}</code></span><span>Signed in as ${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
+          ? `${isSelectedPersonalOrg ? `${badge("Personal", "ok")}` : ""}<span>Organization <code>${escapeHtml(selectedOrg.id)}</code></span><span>Principal <code>org:${escapeHtml(selectedOrg.id)}</code></span><span>Signed in as ${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
           : `<span>${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
       }</p>` +
       `<p class="console-lede">Zero-JS developer console for Takoform v1 (<code>takoform.com/v1</code>). Deploy advertised Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or <code>${escapeHtml(v1BasePath)}</code>; review <a class="action-link" href="/terms">Terms &amp; Policy</a>.</p>` +
@@ -2165,6 +2340,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       const orgsCard = renderOrganizationsCard({
         ownedOrgs,
         selectedOrg: null,
+        personalOrgId,
         safeReturnTo,
         createOrgCsrf,
         currentTab: activeTab,
@@ -2195,6 +2371,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           creditBreakdown,
           v1Principal,
           sessionBinding: session.sessionBinding,
+          isPersonalOrg: isSelectedPersonalOrg,
+          principalProvider: principal.provider,
           url,
           warnings,
         });
@@ -2207,6 +2385,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           orgId,
           ownedOrgs,
           selectedOrg,
+          personalOrgId,
           v1Principal,
           apiKeys,
           sessionBinding: session.sessionBinding,
@@ -2302,6 +2481,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
             creditBreakdown,
             sessionBinding: session.sessionBinding,
             showFullLink: true,
+            isPersonalOrg: isSelectedPersonalOrg,
+            principalProvider: principal.provider,
           }),
           renderSessionsCard({
             orgId,
@@ -2319,6 +2500,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         const orgsCard = renderOrganizationsCard({
           ownedOrgs,
           selectedOrg,
+          personalOrgId,
           safeReturnTo,
           createOrgCsrf,
           currentTab: "overview",
@@ -2435,30 +2617,39 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       });
     }
 
+    let signedIn: Awaited<ReturnType<Accounts["signIn"]>>;
     try {
-      const { sessionToken } = await options.accounts.signIn({
+      signedIn = await options.accounts.signIn({
         provider: rawProvider,
         method: "operator-assertion",
         assertion,
         audience: publicOrigin,
       });
-      const cookies = [
-        sessionCookieHeader(sessionToken, secureCookies),
-        transientCookieHeader(signinCsrfCookie, "", {
-          path: transientCookiePath,
-          maxAgeSeconds: 0,
-          secure: secureCookies,
-          sameSite: "Lax",
-        }),
-        ...(secureCookies ? [clearSharedSessionCookieHeader()] : []),
-      ];
-      return redirectResponse(returnTo, cookies);
     } catch {
       return renderSignInPage(returnTo, {
         status: 401,
         errorMessage: "Sign-in failed. Check your assertion and try again.",
       });
     }
+    if (rawProvider === "google" || rawProvider === "github") {
+      await tryEnsurePersonalOrganization({
+        hostPrincipalId: signedIn.principal.id,
+        principalId: signedIn.principal.id,
+        scopes: [],
+        kind: "session",
+      });
+    }
+    const cookies = [
+      sessionCookieHeader(signedIn.sessionToken, secureCookies),
+      transientCookieHeader(signinCsrfCookie, "", {
+        path: transientCookiePath,
+        maxAgeSeconds: 0,
+        secure: secureCookies,
+        sameSite: "Lax",
+      }),
+      ...(secureCookies ? [clearSharedSessionCookieHeader()] : []),
+    ];
+    return redirectResponse(returnTo, cookies);
   }
 
   async function handleSignOutPost(request: Request, url: URL): Promise<Response> {
@@ -2506,7 +2697,63 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       );
     }
     const rawReturnTo = formField(params, "returnTo");
-    const org = await options.accounts.createOrganization({ actor: session.actor, name });
+    let org: Organization;
+    const principal = await options.accounts.principal(session.actor.principalId);
+    let ensuredPersonal: Organization | null = null;
+    if (principal && (principal.provider === "google" || principal.provider === "github")) {
+      const existingOrgs = await options.accounts.organizations(session.actor.principalId);
+      const ownedOrgs = existingOrgs.filter(
+        (item) => item.ownerPrincipalId === session.actor.principalId,
+      );
+      if (ownedOrgs.length === 0) {
+        try {
+          const { organization } = await options.accounts.createPersonalOrganization({
+            actor: session.actor,
+          });
+          ensuredPersonal = organization;
+        } catch (error) {
+          if (error instanceof PersonalOrganizationError) {
+            // Only fall through to generic createOrganization when the
+            // principal genuinely has unmapped historical ownership (e.g. an
+            // orphan owner membership). On a transient DB failure (lost ACK /
+            // unavailable) for a 0-org user, fail closed with 503 so we never
+            // mint an unmapped generic org that would lock them out of free
+            // credit.
+            let unmappedLegacy = false;
+            try {
+              unmappedLegacy = await hasUnmappedLegacyOwnership(session.actor.principalId);
+            } catch {
+              unmappedLegacy = false;
+            }
+            if (!unmappedLegacy) {
+              return htmlResponse(
+                "Service temporarily unavailable",
+                "<p>Could not provision your personal organization right now. Please retry in a moment.</p>",
+                503,
+              );
+            }
+          } else if (!(error instanceof AuthError && error.code === "permission_denied")) {
+            throw error;
+          }
+        }
+      }
+    }
+    if (ensuredPersonal) {
+      org = ensuredPersonal;
+    } else {
+      try {
+        org = await options.accounts.createOrganization({ actor: session.actor, name });
+      } catch (error) {
+        if (error instanceof AuthError && error.code === "permission_denied") {
+          return htmlResponse(
+            "Organization limit reached",
+            "<p>This account has reached the maximum number of organizations permitted on this Host.</p>",
+            403,
+          );
+        }
+        throw error;
+      }
+    }
     if (rawReturnTo !== null) {
       const target = sanitizeReturnTo(rawReturnTo, publicOrigin);
       if (target !== "/account") {
@@ -3135,26 +3382,33 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     if (!idToken) {
       return htmlResponse("Sign-in failed", "<p>Missing Google ID token.</p>", 401, [clearCookie]);
     }
+    let signedIn: Awaited<ReturnType<Accounts["signIn"]>>;
     try {
-      const { sessionToken } = await options.accounts.signIn({
+      signedIn = await options.accounts.signIn({
         provider: "google",
         method: "oidc",
         assertion: idToken,
         nonce: stored.nonce,
         audience: publicOrigin,
       });
-      const returnTo = sanitizeReturnTo(stored.returnTo, publicOrigin);
-      const cookies = [
-        sessionCookieHeader(sessionToken, secureCookies),
-        clearCookie,
-        ...(secureCookies ? [clearSharedSessionCookieHeader()] : []),
-      ];
-      return redirectResponse(returnTo, cookies);
     } catch {
       return htmlResponse("Sign-in failed", "<p>Google ID token verification failed.</p>", 401, [
         clearCookie,
       ]);
     }
+    await tryEnsurePersonalOrganization({
+      hostPrincipalId: signedIn.principal.id,
+      principalId: signedIn.principal.id,
+      scopes: [],
+      kind: "session",
+    });
+    const returnTo = sanitizeReturnTo(stored.returnTo, publicOrigin);
+    const cookies = [
+      sessionCookieHeader(signedIn.sessionToken, secureCookies),
+      clearCookie,
+      ...(secureCookies ? [clearSharedSessionCookieHeader()] : []),
+    ];
+    return redirectResponse(returnTo, cookies);
   }
 
   async function handleCloseAllowancePost(

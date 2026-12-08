@@ -441,6 +441,22 @@ export interface CreateAccountsOptions {
   readonly randomId?: () => string;
   /** Composition-owned capability; ordinary callers may omit it. */
   readonly apiKeyAdministration?: ApiKeyAdministration;
+  /** Optional operator cap on total owned organizations per principal; unset means unlimited. */
+  readonly maxOrganizationsPerPrincipal?: number;
+}
+
+/** Parses an optional positive integer environment limit; absent/empty disables the cap. */
+export function parseMaxOrganizationsPerPrincipal(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const trimmed = raw.trim();
+  if (!/^[1-9][0-9]*$/u.test(trimmed)) {
+    throw new TypeError("TAKOSERVER_MAX_ORGANIZATIONS_PER_PRINCIPAL must be a positive integer");
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new TypeError("TAKOSERVER_MAX_ORGANIZATIONS_PER_PRINCIPAL must be a positive integer");
+  }
+  return value;
 }
 
 export interface CreateApiKeyAdministrationOptions {
@@ -755,6 +771,7 @@ export function createAccountsWithLocalIssuerStorage(
     readonly clock: Clock;
     readonly identity: ExternalIdentityVerifier & IdentityVerificationCaptureReader;
     readonly apiKeyAdministration?: ApiKeyAdministration;
+    readonly maxOrganizationsPerPrincipal?: number;
   },
   storage: LocalIssuerStorage,
 ): Accounts & RetainedDirectOwnerSessionReader & VerifiedLocalPrincipalIssuanceReader {
@@ -762,6 +779,7 @@ export function createAccountsWithLocalIssuerStorage(
   const selectedSql = Object.getOwnPropertyDescriptor(options, "sql");
   const selectedClock = Object.getOwnPropertyDescriptor(options, "clock");
   const administration = Object.getOwnPropertyDescriptor(options, "apiKeyAdministration");
+  const maxOrgs = Object.getOwnPropertyDescriptor(options, "maxOrganizationsPerPrincipal");
   if (
     !selected ||
     !("value" in selected) ||
@@ -770,7 +788,8 @@ export function createAccountsWithLocalIssuerStorage(
     !selectedClock ||
     !("value" in selectedClock) ||
     typeof selectedClock.value !== "function" ||
-    (administration && !("value" in administration))
+    (administration && !("value" in administration)) ||
+    (maxOrgs && !("value" in maxOrgs))
   )
     throw new AuthError("invalid");
   const identity = selected.value;
@@ -792,6 +811,9 @@ export function createAccountsWithLocalIssuerStorage(
       clock: selectedClock.value,
       identity,
       ...(administration ? { apiKeyAdministration: administration.value } : {}),
+      ...(maxOrgs && maxOrgs.value !== undefined
+        ? { maxOrganizationsPerPrincipal: maxOrgs.value }
+        : {}),
     },
     Object.freeze({
       receiver: identity,
@@ -916,6 +938,7 @@ export function createAccountsWithUnregisteredLocalIssuer(
   const randomSecret = options.randomSecret;
   const randomId = options.randomId;
   const apiKeyAdministration = options.apiKeyAdministration;
+  const maxOrganizationsPerPrincipal = options.maxOrganizationsPerPrincipal;
   const normalized: CreateAccountsOptions = {
     sql,
     identity,
@@ -923,6 +946,7 @@ export function createAccountsWithUnregisteredLocalIssuer(
     ...(randomSecret === undefined ? {} : { randomSecret }),
     ...(randomId === undefined ? {} : { randomId }),
     ...(apiKeyAdministration === undefined ? {} : { apiKeyAdministration }),
+    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
   };
   assertIdentityVerificationCaptureReader(identity);
   const capture = Object.getOwnPropertyDescriptor(identity, "captureVerifiedIdentity");
@@ -952,7 +976,13 @@ function createAccountsInternal(
   options: CreateAccountsOptions,
   localIssuer: OriginalIdentityCapture | null,
 ): Accounts & RetainedDirectOwnerSessionReader {
-  const { sql, identity } = options;
+  const { sql, identity, maxOrganizationsPerPrincipal } = options;
+  if (
+    maxOrganizationsPerPrincipal !== undefined &&
+    (!Number.isSafeInteger(maxOrganizationsPerPrincipal) || maxOrganizationsPerPrincipal < 1)
+  ) {
+    throw new TypeError("maxOrganizationsPerPrincipal must be a positive safe integer");
+  }
   const issuerSql = localIssuer?.storage?.sql ?? sql;
   const clock = options.clock ?? (() => new Date());
   const randomSecret = options.randomSecret ?? defaultSecret;
@@ -1559,6 +1589,38 @@ function createAccountsInternal(
       if (!principal || principal.provider === "takos-id") throw new AuthError("invalid");
       const id = `org_${randomId()}`;
       const createdAt = stamp();
+      if (maxOrganizationsPerPrincipal !== undefined) {
+        try {
+          // Enforce the per-principal organization cap atomically in one batch
+          // so concurrent calls cannot race past the limit.
+          await sql.batch([
+            {
+              sql: `INSERT INTO orgs (id, name, owner_principal_id, created_at)
+                    VALUES (?, CASE WHEN
+                      (SELECT COUNT(*) FROM orgs WHERE owner_principal_id = ?) < ?
+                    THEN ? ELSE '' END, ?, ?)`,
+              params: [
+                id,
+                actor.principalId,
+                maxOrganizationsPerPrincipal,
+                name,
+                actor.principalId,
+                createdAt,
+              ],
+            },
+            {
+              sql: "INSERT INTO org_memberships (org_id, principal_id, role, created_at) VALUES (?, ?, 'owner', ?)",
+              params: [id, actor.principalId, createdAt],
+            },
+          ]);
+        } catch (error) {
+          if (error instanceof SqlError && error.code === "constraint") {
+            throw new AuthError("permission_denied");
+          }
+          throw error;
+        }
+        return { id, name, ownerPrincipalId: actor.principalId, createdAt };
+      }
       await sql.run(
         "INSERT INTO orgs (id, name, owner_principal_id, created_at) VALUES (?, ?, ?, ?)",
         [id, name, actor.principalId, createdAt],

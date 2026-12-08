@@ -1,4 +1,5 @@
 import { type App, type AppPorts, buildApp } from "./app.ts";
+import { parseMaxOrganizationsPerPrincipal } from "./auth.ts";
 import {
   auth103NativeSourceCodeSelected,
   auth103NativeStorageSourceProfile,
@@ -206,6 +207,8 @@ export interface WorkerEnv {
   readonly TAKOSERVER_MANAGED_BASE_DOMAIN?: string;
   /** Operator-private runtime-input ring; trusted v2 Form hooks also derive private custody. */
   readonly TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING?: string;
+  /** Optional positive integer cap on owned organizations per principal; absent disables the cap. */
+  readonly TAKOSERVER_MAX_ORGANIZATIONS_PER_PRINCIPAL?: string;
 }
 
 /**
@@ -1105,6 +1108,7 @@ interface CachedV1Startup {
   readonly v1: NonNullable<ReturnType<typeof parseTakoformV1ApplicationConfig>>;
   readonly v2Config: ReturnType<typeof parseTakoformV2ApplicationConfig> | undefined;
   readonly billingConfig: ReturnType<typeof parseBillingConfig>;
+  readonly maxOrganizationsPerPrincipal: number | undefined;
   readonly hostedPricing: ReturnType<typeof parseHostedPricing>;
   readonly integrationE2eCredentialAuthority: IntegrationE2eCredentialAuthorityConfig | undefined;
   readonly integrationOrganizationBootstrap: IntegrationOrganizationBootstrapConfig | undefined;
@@ -1229,6 +1233,11 @@ async function composeApp(
     ? cachedV1.billingConfig
     : startupStage("runtime-configuration", () =>
         parseBillingConfig(env.TAKOSERVER_BILLING_CONFIG),
+      );
+  const maxOrganizationsPerPrincipal = cachedV1
+    ? cachedV1.maxOrganizationsPerPrincipal
+    : startupStage("runtime-configuration", () =>
+        parseMaxOrganizationsPerPrincipal(env.TAKOSERVER_MAX_ORGANIZATIONS_PER_PRINCIPAL),
       );
   const hostedPricing = cachedV1
     ? cachedV1.hostedPricing
@@ -1465,6 +1474,7 @@ async function composeApp(
             randomId: requestRandomId,
             publicOrigin: origin,
             consoleOrigin: env.TAKOSERVER_CONSOLE_ORIGIN,
+            ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
           },
           clock,
         );
@@ -1674,6 +1684,7 @@ async function composeApp(
       ...(signingKey ? { signingKey } : {}),
       identity,
       identityProviders,
+      ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
       settlement,
       ...(billingConfig ? { billingConfig } : {}),
       hostedPaidFreeExclusion: Boolean(hostedPricing),
@@ -1777,6 +1788,7 @@ async function composeApp(
       v1,
       v2Config,
       billingConfig,
+      maxOrganizationsPerPrincipal,
       hostedPricing,
       integrationE2eCredentialAuthority,
       integrationOrganizationBootstrap,

@@ -54,8 +54,16 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
 
     expect(english).toContain("<title>Takoserver</title>");
     expect(english).toContain("The open-source Takoform-native PaaS.");
+    expect(english).toContain("Open Console / Sign in");
+    expect(english).toContain("$1.50/month free tier");
+    expect(english).toContain("no credit card required");
+    expect(english).toContain('href="https://api.takoserver.example/account"');
     expect(japanese).toContain('<html lang="ja">');
     expect(japanese).toContain("オープンソースの Takoform ネイティブ PaaS。");
+    expect(japanese).toContain("コンソールを開く / サインイン");
+    expect(japanese).toContain("$1.50");
+    expect(japanese).toContain("クレジットカード不要");
+    expect(japanese).not.toContain("従量課金");
 
     for (const html of [english, japanese]) {
       expect(html).toContain('<div class="hero-title">');
@@ -67,6 +75,9 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
       expect(html).toContain('href="#deploy"');
       expect(html).toContain('href="/terms"');
       expect(html).not.toContain("/account/signin");
+      expect(html).toContain("required_providers");
+      expect(html).toContain('source  = "takos-inc/edge"');
+      expect(html).toContain('version = "~&gt; 1.0"');
       expect(html).toContain('endpoint = "https://api.takoserver.example"');
       expect(html).toContain('resource "edge_module_worker" "app"');
       expect(html).toContain('resource "edge_sqlite_database" "db"');
@@ -144,6 +155,9 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
       expect(html).toContain("AGPL-3.0-or-later");
       expect(html).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
       expect(html).toContain("/payment-methods/org-wallet/1.0.0");
+      expect(html).toContain("originating credit lot");
+      expect(html).toContain("never upgrades to non-expiring purchased credit");
+      expect(html).toContain("available only when enabled by the operator");
     }
     expect(staticTerms).toContain('<link rel="canonical" href="https://takoserver.com/terms">');
     expect(staticTerms).toContain('href="https://api.takoserver.example/account"');
@@ -175,6 +189,9 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
       expect(html).toContain("Stripe Checkout");
       expect(html).toContain("/account");
       expect(html).toContain('href="/terms"');
+      expect(html).toContain("originating credit lot");
+      expect(html).toContain("never upgrades to non-expiring purchased credit");
+      expect(html).toContain("available only when enabled by the operator");
     }
     expect(staticSpec).toContain(
       '<link rel="canonical" href="https://takoserver.com/payment-methods/org-wallet/1.0.0">',

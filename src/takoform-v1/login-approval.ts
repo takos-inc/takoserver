@@ -1,6 +1,12 @@
-import { type Accounts, type Actor, AuthError } from "../auth.ts";
+import {
+  type Accounts,
+  type Actor,
+  AuthError,
+  type Organization,
+  PersonalOrganizationError,
+} from "../auth.ts";
 import { takoMarkSvg } from "../console-styles.ts";
-import type { Clock, Sql } from "../ports.ts";
+import { type Clock, type Sql, SqlError } from "../ports.ts";
 import { HTTP_SESSION_COOKIE, sessionCookieName } from "../request-authorization.ts";
 import { readBoundedRequestBody } from "../request-body.ts";
 import { parseStrictJson } from "../strict-json.ts";
@@ -10,7 +16,7 @@ import type { PrincipalInfo } from "./types.ts";
 import { hmacSha256Hex, timingSafeEqualStr } from "./validation.ts";
 
 type BrowserAccounts = Pick<Accounts, "authenticate" | "requireOwner"> &
-  Partial<Pick<Accounts, "organizations">>;
+  Partial<Pick<Accounts, "organizations" | "principal" | "createPersonalOrganization">>;
 
 export interface TakoformV1LoginApprovalOptions {
   readonly baseUrl: string;
@@ -213,15 +219,87 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
     const pending = await options.store.getPendingLoginByUserCode(code);
     return pending?.state === "pending" && pending.expiresAtMs > now() ? pending : null;
   };
-  const organizationFor = async (actor: Actor, organizationId: string | null) => {
+  const personalOrganizationIdFor = async (principalId: string): Promise<string | null> => {
+    try {
+      const rows = await options.sql.query(
+        "SELECT org_id FROM personal_organizations WHERE principal_id = ? LIMIT 1",
+        [principalId],
+      );
+      return typeof rows[0]?.org_id === "string" ? rows[0].org_id : null;
+    } catch (error) {
+      if (error instanceof SqlError) return null;
+      throw error;
+    }
+  };
+  const ownedOrganizationsFor = async (
+    actor: Actor,
+    allowAutoCreate: boolean,
+  ): Promise<{
+    readonly organizations: readonly Organization[];
+    readonly personalOrgId: string | null;
+  }> => {
+    if (!options.accounts?.organizations) {
+      return { organizations: [], personalOrgId: null };
+    }
+    let owned = (await options.accounts.organizations(actor.principalId)).filter(
+      (organization) => organization.ownerPrincipalId === actor.principalId,
+    );
+    let personalOrgId: string | null = null;
+    if (allowAutoCreate && owned.length === 0 && options.accounts.createPersonalOrganization) {
+      let eligibleProvider = true;
+      if (options.accounts.principal) {
+        const principal = await options.accounts.principal(actor.principalId);
+        eligibleProvider =
+          principal !== null &&
+          (principal.provider === "google" || principal.provider === "github");
+      }
+      if (eligibleProvider) {
+        try {
+          const created = await options.accounts.createPersonalOrganization({ actor });
+          owned = [created.organization];
+          personalOrgId = created.organization.id;
+        } catch (error) {
+          if (
+            !(
+              error instanceof PersonalOrganizationError ||
+              (error instanceof AuthError && error.code === "permission_denied")
+            )
+          ) {
+            throw error;
+          }
+        }
+      }
+    }
+    if (personalOrgId === null && owned.length > 0) {
+      personalOrgId = await personalOrganizationIdFor(actor.principalId);
+    }
+    return { organizations: owned, personalOrgId };
+  };
+  const organizationFor = async (
+    actor: Actor,
+    organizationId: string | null,
+    preloaded?: {
+      readonly organizations: readonly Organization[];
+      readonly personalOrgId: string | null;
+    },
+  ) => {
     if (!options.accounts) return null;
     const owned =
-      !organizationId && options.accounts.organizations
-        ? (await options.accounts.organizations(actor.principalId)).filter(
-            (organization) => organization.ownerPrincipalId === actor.principalId,
-          )
-        : [];
-    const selected = organizationId || (owned.length === 1 ? owned[0]?.id : null);
+      !organizationId && preloaded
+        ? preloaded.organizations
+        : !organizationId && options.accounts.organizations
+          ? (await options.accounts.organizations(actor.principalId)).filter(
+              (organization) => organization.ownerPrincipalId === actor.principalId,
+            )
+          : [];
+    const personalFallback =
+      !organizationId &&
+      preloaded?.personalOrgId &&
+      owned.some((organization) => organization.id === preloaded.personalOrgId)
+        ? preloaded.personalOrgId
+        : null;
+    const selected =
+      organizationId || (owned.length === 1 ? owned[0]?.id : null) || personalFallback;
     if (!selected) return null;
     try {
       const organization = await options.accounts.requireOwner(actor, selected);
@@ -282,24 +360,28 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
     if (request.method === "GET") {
       const code = url.searchParams.get("userCode")?.trim().toUpperCase() ?? "";
       const selectedOrg = url.searchParams.get("organizationId") ?? "";
-      const organizations =
-        actor && options.accounts?.organizations
-          ? (await options.accounts.organizations(actor.principalId)).filter(
-              (organization) => organization.ownerPrincipalId === actor.principalId,
-            )
-          : [];
+      const ownedState = actor
+        ? await ownedOrganizationsFor(actor, true)
+        : { organizations: [], personalOrgId: null };
+      const { organizations, personalOrgId } = ownedState;
       const currentPath = `${url.pathname}${url.search}`;
       const accountCreateHref = `/account?returnTo=${encodeURIComponent(currentPath)}`;
-      const organizationInput = options.authenticateBrowser
-        ? ""
-        : organizations.length
-          ? `<div class="field"><label class="field-label" for="org-select">Organization</label><select id="org-select" name="organizationId">${organizations
-              .map(
-                (organization) =>
-                  `<option value="${escapeHtml(organization.id)}"${organization.id === selectedOrg ? " selected" : ""}>${escapeHtml(organization.name)}</option>`,
-              )
-              .join("")}</select></div>`
-          : `<div class="field"><label class="field-label" for="org-input">Organization ID</label><input id="org-input" name="organizationId" value="${escapeHtml(selectedOrg)}"></div>`;
+      const renderOrganizationInput = (activeOrgId: string) =>
+        options.authenticateBrowser
+          ? ""
+          : organizations.length
+            ? `<div class="field"><label class="field-label" for="org-select">Organization</label><select id="org-select" name="organizationId">${organizations
+                .map(
+                  (organization) =>
+                    `<option value="${escapeHtml(organization.id)}"${organization.id === activeOrgId ? " selected" : ""}>${escapeHtml(organization.name)}${organization.id === personalOrgId ? " (Personal)" : ""}</option>`,
+                )
+                .join("")}</select></div>`
+            : `<div class="field"><label class="field-label" for="org-input">Organization ID</label><input id="org-input" name="organizationId" value="${escapeHtml(activeOrgId)}"></div>`;
+      const defaultSelectedOrg =
+        selectedOrg ||
+        (personalOrgId && organizations.some((org) => org.id === personalOrgId)
+          ? personalOrgId
+          : (organizations[0]?.id ?? ""));
       if (!code) {
         if (
           actor &&
@@ -314,17 +396,17 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
         }
         return page(
           "Approve device login",
-          `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><div class="field"><label class="field-label" for="device-code-input">Code from your device</label><input id="device-code-input" class="mono" name="userCode" value="${escapeHtml(code)}" required></div>${organizationInput}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
+          `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><div class="field"><label class="field-label" for="device-code-input">Code from your device</label><input id="device-code-input" class="mono" name="userCode" value="${escapeHtml(code)}" required></div>${renderOrganizationInput(defaultSelectedOrg)}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
         );
       }
       const principal = actor
-        ? await organizationFor(actor, selectedOrg || null)
+        ? await organizationFor(actor, selectedOrg || null, ownedState)
         : browserPrincipal;
       if (!principal) {
         if (actor && organizations.length > 0 && !selectedOrg) {
           return page(
             "Select an organization",
-            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${organizationInput}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
+            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${renderOrganizationInput(defaultSelectedOrg)}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
           );
         }
         if (actor && organizations.length === 0 && !selectedOrg && signInPath !== undefined) {
@@ -340,24 +422,28 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       const pending = await pendingFor(code);
       if (!pending) return page("Code unavailable", "<p>Check the code and try again.</p>", 404);
       const csrf = await csrfFor(sessionBinding, principal, code, pending.id, pending.expiresAtMs);
-      const selectedOrganization = actor ? organizationInput : "";
+      const activeOrgId = actor ? principal.principal.slice(4) : "";
+      const isPersonalSelected =
+        actor !== null && personalOrgId !== null && activeOrgId === personalOrgId;
+      const orgSwitcherHtml =
+        actor && organizations.length > 1
+          ? `<div class="auth-divider"><form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${renderOrganizationInput(activeOrgId)}<div class="action-row"><button class="pill secondary sm" type="submit">Switch organization</button></div></form></div>`
+          : "";
       return page(
         "Confirm device login",
         `<div class="device-code-box"><span class="kpi-label">Device code</span><strong class="device-code">${escapeHtml(code)}</strong></div>` +
           `<dl class="kv-list"><div class="kv-row"><dt>Client</dt><dd>${escapeHtml(pending.clientName || "Unnamed client")}</dd></div>` +
-          `<div class="kv-row"><dt>Principal</dt><dd><code>${escapeHtml(principal.principal)}</code>${principal.label ? ` <span class="muted">(${escapeHtml(principal.label)})</span>` : ""}</dd></div></dl>` +
+          `<div class="kv-row"><dt>Principal</dt><dd><code>${escapeHtml(principal.principal)}</code>${principal.label ? ` <span class="muted">(${escapeHtml(principal.label)})</span>` : ""}${isPersonalSelected ? ` <span class="badge badge-ok">Personal</span>` : ""}</dd></div></dl>` +
           `<p class="secondary-text">Confirm that this code is shown on a device you control.</p>` +
-          (actor && selectedOrganization
-            ? `<div class="auth-divider"><form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${selectedOrganization}<div class="action-row"><button class="pill secondary sm" type="submit">Continue with this organization</button></div></form></div>`
-            : "") +
           `<form method="post" action="${escapeHtml(approvalUrl.pathname)}">` +
           `<input type="hidden" name="userCode" value="${escapeHtml(code)}">` +
           `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` +
           (actor
-            ? `<input type="hidden" name="organizationId" value="${escapeHtml(principal.principal.slice(4))}">`
+            ? `<input type="hidden" name="organizationId" value="${escapeHtml(activeOrgId)}">`
             : "") +
           `<div class="action-row"><button class="pill primary" type="submit" name="decision" value="approve">Approve</button><button class="pill secondary" type="submit" name="decision" value="deny">Deny</button></div>` +
-          `</form>`,
+          `</form>` +
+          orgSwitcherHtml,
       );
     }
     const contentType = request.headers.get("content-type") ?? "";

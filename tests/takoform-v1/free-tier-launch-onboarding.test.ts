@@ -1,0 +1,1818 @@
+import { describe, expect, test } from "bun:test";
+import pricing from "../../config/shared-hosted-pricing.json";
+import { buildApp } from "../../src/app.ts";
+import {
+  AuthError,
+  createAccounts,
+  createAccountsWithLocalIssuerStorage,
+  parseMaxOrganizationsPerPrincipal,
+} from "../../src/auth.ts";
+import { additiveAuthDDL } from "../../src/auth-authority-schema-plan.ts";
+import { type BillingConfig, parseBillingConfig } from "../../src/billing-config.ts";
+import { createGoogleIdentity } from "../../src/google-identity.ts";
+import { resolveIdentity } from "../../src/identity-setup.ts";
+import { base64UrlEncode } from "../../src/json.ts";
+import { createLedger } from "../../src/ledger.ts";
+import { createMemoryObjectStore } from "../../src/objects-mem.ts";
+import { signOperatorAssertion } from "../../src/operator-key.ts";
+import { type Sql, SqlError } from "../../src/ports.ts";
+import { createSqliteSql } from "../../src/sql-sqlite.ts";
+import {
+  parseTakoformV1ApplicationConfig,
+  type TakoformV1ResourceQuotas,
+} from "../../src/takoform-v1/config.ts";
+import { EDGE_FORM_URLS, EDGE_METER_URLS } from "../../src/takoform-v1/edge-catalog.ts";
+import {
+  ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION,
+  TAKOFORM_V1_PAYMENT_METHODS,
+} from "../../src/takoform-v1/payment-rails.ts";
+import { applyTakoformV1Schema } from "../../src/takoform-v1/schema.ts";
+import { migratedDatabase } from "../helpers/migrated-database.ts";
+import { SHARED_AUTH_TEST_ONLY_DDL } from "../helpers/shared-auth-session-fixture.ts";
+import { TEST_TAKOFORM_V2_CONFIG } from "../helpers/takoform-v2-config.ts";
+
+const ORIGIN = "https://api.takoserver.test";
+const HOST = new URL(ORIGIN).host;
+const V1_ROOT = `${ORIGIN}/takoform/v1`;
+const V1_CURSOR_KEY = Buffer.alloc(32, 0x61).toString("base64url");
+const GOOGLE_CLIENT_ID = "free-tier-launch-client.apps.googleusercontent.com";
+const EXPECTED_STRICT_CSP =
+  "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+function must<T>(value: T | null | undefined, label = "value"): T {
+  if (value === null || value === undefined) throw new Error(`missing ${label}`);
+  return value;
+}
+
+function assertStrictZeroJsPage(response: Response, html: string): void {
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(response.headers.get("x-frame-options")).toBe("DENY");
+  expect(response.headers.get("content-security-policy")).toBe(EXPECTED_STRICT_CSP);
+  expect(response.headers.get("referrer-policy")).toBe("same-origin");
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(html).not.toContain("<script");
+  expect(html).not.toContain("<style");
+  expect(html).not.toMatch(/\sstyle=/iu);
+}
+
+function extractSetCookiePair(response: Response, name: string): string {
+  const raw = response.headers.getSetCookie().find((c) => c.startsWith(`${name}=`));
+  if (!raw) throw new Error(`missing Set-Cookie for ${name}`);
+  return raw.split(";", 1)[0] ?? "";
+}
+
+function extractFormInput(html: string, formAction: string, inputName: string): string {
+  const escapedAction = formAction.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const formMatch = new RegExp(
+    `<form[^>]*method="post"[^>]*action="${escapedAction}"[^>]*>([\\s\\S]*?)</form>`,
+    "u",
+  ).exec(html);
+  if (!formMatch?.[1]) throw new Error(`missing POST form action=${formAction}`);
+  const inputMatch = new RegExp(`<input[^>]*name="${inputName}"[^>]*value="([^"]*)"`, "u").exec(
+    formMatch[1],
+  );
+  if (!inputMatch?.[1]) throw new Error(`missing input ${inputName} in form ${formAction}`);
+  return inputMatch[1]
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'");
+}
+
+function formPost(
+  path: string,
+  fields: Record<string, string>,
+  extraHeaders: Record<string, string> = {},
+): Request {
+  return new Request(`${ORIGIN}${path}`, {
+    method: "POST",
+    headers: {
+      host: HOST,
+      origin: ORIGIN,
+      "sec-fetch-site": "same-origin",
+      "content-type": "application/x-www-form-urlencoded",
+      ...extraHeaders,
+    },
+    body: new URLSearchParams(fields).toString(),
+  });
+}
+
+async function readJson(response: Response) {
+  const text = await response.text();
+  return {
+    status: response.status,
+    headers: response.headers,
+    text,
+    body: text ? JSON.parse(text) : null,
+  };
+}
+
+function makeFreeTierOnlyBillingConfig(): BillingConfig {
+  const parsed = parseBillingConfig(
+    JSON.stringify({
+      schemaVersion: 1,
+      revision: pricing.revision,
+      effectiveAt: "2026-10-01T00:00:00.000Z",
+      currency: "USD",
+      holdTtlSeconds: 86_400,
+      freeIncludedMinor: 150, // $1.50/month
+      freeCreditEligibility: "personal-org-only",
+      freeCreditProviders: ["google"],
+      purchaseCreditExpiry: { kind: "none" },
+      plans: {},
+      meters: {},
+    }),
+  );
+  if (!parsed) throw new Error("expected free-tier-only billing config");
+  return parsed;
+}
+
+async function createFreeTierLaunchFixture(
+  initialTime = "2026-10-15T12:00:00.000Z",
+  options: {
+    readonly maxOrganizationsPerPrincipal?: number;
+    readonly resourceQuotas?: TakoformV1ResourceQuotas;
+  } = {},
+) {
+  const db = migratedDatabase();
+  const sql = createSqliteSql(db);
+  await applyTakoformV1Schema(sql);
+  let currentTime = initialTime;
+  const clock = () => new Date(currentTime);
+
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const kid = "google-free-tier-k1";
+  const signGoogleIdToken = async (input: {
+    readonly nonce: string;
+    readonly sub: string;
+    readonly email: string;
+    readonly name: string;
+  }) => {
+    const header = base64UrlEncode(
+      new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT", kid })),
+    );
+    const nowSeconds = Math.floor(clock().getTime() / 1000);
+    const payload = base64UrlEncode(
+      new TextEncoder().encode(
+        JSON.stringify({
+          iss: "https://accounts.google.com",
+          aud: GOOGLE_CLIENT_ID,
+          sub: input.sub,
+          email: input.email,
+          email_verified: true,
+          name: input.name,
+          nonce: input.nonce,
+          iat: nowSeconds - 5,
+          exp: nowSeconds + 300,
+        }),
+      ),
+    );
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        keyPair.privateKey,
+        new TextEncoder().encode(`${header}.${payload}`),
+      ),
+    );
+    return `${header}.${payload}.${base64UrlEncode(sig)}`;
+  };
+
+  const googleVerifier = createGoogleIdentity({
+    clientId: GOOGLE_CLIENT_ID,
+    clock,
+    fetch: async () =>
+      Response.json({ keys: [{ kty: "RSA", kid, alg: "RS256", n: pubJwk.n, e: pubJwk.e }] }),
+  });
+
+  // Composite verifier: real RS256 Google OIDC for browser flow, plus direct assertions for
+  // seeding existing/legacy sessions across google, github, and takos-id.
+  const identity = {
+    async verify(input: Parameters<typeof googleVerifier.verify>[0]) {
+      if (input.provider === "google" && input.method === "oidc") {
+        return googleVerifier.verify(input);
+      }
+      return {
+        providerSubject: input.assertion,
+        email: `${input.assertion}@example.test`,
+        displayName: `Direct ${input.assertion}`,
+      };
+    },
+  };
+
+  const accounts = createAccounts({
+    sql,
+    identity,
+    clock,
+    ...(options.maxOrganizationsPerPrincipal === undefined
+      ? {}
+      : { maxOrganizationsPerPrincipal: options.maxOrganizationsPerPrincipal }),
+  });
+  const ledger = createLedger(sql, clock);
+  const v1 = must(
+    parseTakoformV1ApplicationConfig(
+      JSON.stringify({
+        enableSettlement: true,
+        termsUrl: `${ORIGIN}/terms`,
+        publicForms: true,
+        publicOfferings: true,
+        usageDelayLimitSeconds: 0,
+        ...(options.resourceQuotas === undefined ? {} : { resourceQuotas: options.resourceQuotas }),
+      }),
+      { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY },
+    ),
+    "v1 config",
+  );
+
+  // Free-tier-only launch configuration: Stripe checkout & billingPortal intentionally omitted!
+  const app = buildApp({
+    sql,
+    clock,
+    objects: createMemoryObjectStore(),
+    identity,
+    identityProviders: [
+      { id: "google", displayName: "Google", method: "oidc", clientId: GOOGLE_CLIENT_ID },
+    ],
+    ...(options.maxOrganizationsPerPrincipal === undefined
+      ? {}
+      : { maxOrganizationsPerPrincipal: options.maxOrganizationsPerPrincipal }),
+    settlement: {
+      async verify(): Promise<never> {
+        throw new Error("Stripe disabled in free-tier-only launch mode");
+      },
+    },
+    billingConfig: makeFreeTierOnlyBillingConfig(),
+    publicOrigin: ORIGIN,
+    forms: [],
+    hostForms: [],
+    offerings: [],
+    v2: TEST_TAKOFORM_V2_CONFIG,
+    v1,
+    v1PricingConfig: pricing,
+    v1SimulateMissingBackends: true,
+  });
+
+  async function completeGoogleOidcSignIn(input: {
+    readonly sub: string;
+    readonly email: string;
+    readonly name: string;
+    readonly returnTo?: string;
+  }) {
+    const startUrl = new URL(`${ORIGIN}/auth/google/login`);
+    if (input.returnTo !== undefined) {
+      startUrl.searchParams.set("returnTo", input.returnTo);
+    }
+    const loginStart = await app.fetch(
+      new Request(startUrl.toString(), { headers: { host: HOST } }),
+    );
+    expect(loginStart.status).toBe(303);
+    const authUrl = new URL(loginStart.headers.get("location") ?? "");
+    const state = must(authUrl.searchParams.get("state"), "state");
+    const nonce = must(authUrl.searchParams.get("nonce"), "nonce");
+    const googleCookie = extractSetCookiePair(loginStart, "__Host-takoserver_oidc_google");
+    const idToken = await signGoogleIdToken({
+      nonce,
+      sub: input.sub,
+      email: input.email,
+      name: input.name,
+    });
+    const callback = await app.fetch(
+      new Request(`${ORIGIN}/auth/google/callback`, {
+        method: "POST",
+        headers: {
+          host: HOST,
+          origin: "https://accounts.google.com",
+          "sec-fetch-site": "cross-site",
+          cookie: googleCookie,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          state,
+          id_token: idToken,
+          iss: "https://accounts.google.com",
+        }).toString(),
+      }),
+    );
+    expect(callback.status).toBe(303);
+    const cookie = extractSetCookiePair(callback, "__Host-takoserver_session");
+    return {
+      callback,
+      cookie,
+      location: callback.headers.get("location") ?? "",
+    };
+  }
+
+  function v1Request(token: string, path: string, init: RequestInit = {}) {
+    const headers = new Headers(init.headers);
+    if (!headers.has("Authorization")) headers.set("Authorization", `Bearer ${token}`);
+    return app.fetch(new Request(`${V1_ROOT}${path}`, { ...init, headers }));
+  }
+
+  return {
+    db,
+    sql,
+    app,
+    accounts,
+    ledger,
+    clock,
+    setTime(iso: string) {
+      currentTime = iso;
+    },
+    completeGoogleOidcSignIn,
+    v1Request,
+  };
+}
+
+describe("Free-tier-only launch onboarding ($1.50/month Google personal-org + Takoform v1 Direct Login)", () => {
+  test("Google OIDC callback -> auto personal org -> 1-click Direct Login -> non-expiring Bearer token -> $1.50 free Allowance -> create/delete resource -> lot-preserving close", async () => {
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      // 1. Client (Takosumi) starts Direct Login
+      const startRes = await readJson(
+        await f.app.fetch(
+          new Request(`${V1_ROOT}/login`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ clientName: "Takosumi Workspace" }),
+          }),
+        ),
+      );
+      expect(startRes.status).toBe(202);
+      const login = startRes.body as {
+        id: string;
+        userCode: string;
+        pollSecret: string;
+        verificationUrl: string;
+      };
+      const approvePath = `/takoform/v1/login/approve?userCode=${encodeURIComponent(login.userCode)}`;
+
+      // 2. Unauthenticated browser visiting /takoform/v1/login/approve redirects to /account/signin
+      const unauthApprove = await f.app.fetch(
+        new Request(`${ORIGIN}${approvePath}`, { headers: { host: HOST } }),
+      );
+      expect(unauthApprove.status).toBe(303);
+      expect(unauthApprove.headers.get("location")).toBe(
+        `/account/signin?returnTo=${encodeURIComponent(approvePath)}`,
+      );
+
+      // 3. /account/signin displays accurate free-tier-only copy with strict CSP and zero JS
+      const signInRes = await f.app.fetch(
+        new Request(`${ORIGIN}${unauthApprove.headers.get("location")}`, {
+          headers: { host: HOST },
+        }),
+      );
+      expect(signInRes.status).toBe(200);
+      const signInHtml = await signInRes.text();
+      assertStrictZeroJsPage(signInRes, signInHtml);
+      expect(signInHtml).toContain("$1.50/month Free credit included");
+      expect(signInHtml).toContain("personal organization");
+      expect(signInHtml).toContain("no credit card required");
+      expect(signInHtml).toContain("Paid plans and wallet top-ups are not enabled yet.");
+
+      // 4. Google OIDC callback automatically creates the user's single personal organization
+      const signedIn = await f.completeGoogleOidcSignIn({
+        sub: "google-launch-user-1",
+        email: "launch1@example.test",
+        name: "Mina Dev",
+        returnTo: approvePath,
+      });
+      expect(signedIn.location).toBe(approvePath);
+
+      const personalRows = await f.sql.query(
+        "SELECT principal_id, org_id FROM personal_organizations",
+      );
+      expect(personalRows).toHaveLength(1);
+      const personalOrgId = String(personalRows[0]?.org_id);
+      expect(personalOrgId).toStartWith("org_");
+      expect(await f.sql.query("SELECT id, name FROM orgs")).toEqual([
+        { id: personalOrgId, name: "Mina Dev" },
+      ]);
+
+      // Repeat Google OIDC sign-in is 100% idempotent (no duplicate org created)
+      const secondSignIn = await f.completeGoogleOidcSignIn({
+        sub: "google-launch-user-1",
+        email: "launch1@example.test",
+        name: "Mina Dev",
+        returnTo: approvePath,
+      });
+      expect(await f.sql.query("SELECT id FROM orgs")).toHaveLength(1);
+      expect(await f.sql.query("SELECT org_id FROM personal_organizations")).toHaveLength(1);
+
+      // 5. Direct Login approval page pre-selects personal org with 1-click Approve (no org creation wall!)
+      const approveGet = await f.app.fetch(
+        new Request(`${ORIGIN}${approvePath}`, {
+          headers: { host: HOST, cookie: secondSignIn.cookie },
+        }),
+      );
+      expect(approveGet.status).toBe(200);
+      const approveHtml = await approveGet.text();
+      assertStrictZeroJsPage(approveGet, approveHtml);
+      expect(approveHtml).toContain("Takosumi Workspace");
+      expect(approveHtml).toContain(`org:${personalOrgId}`);
+      expect(approveHtml).toContain("Mina Dev");
+      expect(approveHtml).toContain("Personal");
+      expect(approveHtml).not.toContain("Switch organization");
+      expect(extractFormInput(approveHtml, "/takoform/v1/login/approve", "organizationId")).toBe(
+        personalOrgId,
+      );
+      const approveCsrf = extractFormInput(approveHtml, "/takoform/v1/login/approve", "csrf");
+
+      const approved = await f.app.fetch(
+        formPost(
+          "/takoform/v1/login/approve",
+          {
+            userCode: login.userCode,
+            organizationId: personalOrgId,
+            csrf: approveCsrf,
+            decision: "approve",
+          },
+          { cookie: secondSignIn.cookie },
+        ),
+      );
+      expect(approved.status).toBe(200);
+
+      // 6. Poll returns Direct Login Bearer token with non-expiring session (expiresAt: null)
+      const polled = await readJson(
+        await f.app.fetch(
+          new Request(`${V1_ROOT}/login/${login.id}/poll`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pollSecret: login.pollSecret }),
+          }),
+        ),
+      );
+      expect(polled.status).toBe(200);
+      expect(polled.body.status).toBe("approved");
+      expect(polled.body.session.principal).toBe(`org:${personalOrgId}`);
+      expect(polled.body.session.expiresAt).toBeNull();
+      const directToken = String(polled.body.credential.token);
+      expect(directToken).toMatch(/^[0-9a-f]{64}$/u);
+
+      // Verify Direct Login Bearer token works BEFORE user ever visits /account AND survives past the 12h browser cookie TTL
+      f.setTime("2026-10-16T12:00:00.000Z"); // +24h (> 12h browser session TTL)
+      const expiredBrowserAccount = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, {
+          headers: { host: HOST, cookie: secondSignIn.cookie },
+        }),
+      );
+      expect(expiredBrowserAccount.status).toBe(303); // browser cookie expired
+
+      const meRes = await readJson(await f.v1Request(directToken, "/me"));
+      expect(meRes.status).toBe(200);
+      expect(meRes.body.principal).toBe(`org:${personalOrgId}`);
+
+      const listBefore = await readJson(await f.v1Request(directToken, "/allowances"));
+      expect(listBefore.status).toBe(200);
+      expect(listBefore.body.items).toEqual([]);
+
+      // 7a. Standing org-wallet Allowance (windowSeconds: null) backed by expiring free credit
+      //     remains fail-closed (402 anti-hoarding invariant preserved) with hold released cleanly!
+      const standingAttempt = await readJson(
+        await f.v1Request(directToken, "/allowances", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+            asset: "USD",
+            maxAmount: "1.5",
+            windowSeconds: null,
+          }),
+        }),
+      );
+      expect(standingAttempt.status).toBe(402);
+      expect(standingAttempt.body.detail).toBe(ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION);
+      expect((await f.ledger.wallet(personalOrgId)).availableMicros).toBe(1_500_000);
+
+      // 7b. Finite-window org-wallet Allowance ending on/before Nov 1 free expiry opens cleanly from $1.50 free credit!
+      const secondsUntilNov1MinusBuffer =
+        Math.floor((Date.parse("2026-11-01T00:00:00.000Z") - f.clock().getTime()) / 1000) - 60;
+      const openAllowance = await readJson(
+        await f.v1Request(directToken, "/allowances", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+            asset: "USD",
+            maxAmount: "1.5",
+            windowSeconds: secondsUntilNov1MinusBuffer,
+            clientReference: "takosumi-monthly-free",
+          }),
+        }),
+      );
+      expect(openAllowance.status, openAllowance.text).toBe(200);
+      expect(openAllowance.body).toMatchObject({
+        status: "active",
+        method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+        asset: "USD",
+        maxAmount: "1.5",
+        availableAmount: "1.5",
+        clientReference: "takosumi-monthly-free",
+      });
+      const allowanceId = String(openAllowance.body.id);
+
+      const listAfter = await readJson(await f.v1Request(directToken, "/allowances"));
+      expect(listAfter.status).toBe(200);
+      expect(listAfter.body.items).toHaveLength(1);
+      expect(listAfter.body.items[0].id).toBe(allowanceId);
+
+      // 8. Create a paid metered Edge Form resource against the free-funded Allowance, incur usage, then delete it
+      const createResource = await readJson(
+        await f.v1Request(directToken, "/resources", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            form: EDGE_FORM_URLS.EdgeKVNamespace,
+            name: "launch-free-kv",
+            spec: {},
+            settlement: {
+              offering: { id: "EdgeKVNamespace", revision: pricing.revision },
+              allowanceId,
+            },
+          }),
+        }),
+      );
+      expect(createResource.status, createResource.text).toBe(202);
+      const resourceUid = String(createResource.body.resourceUid);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+
+      const readResource = await readJson(
+        await f.v1Request(directToken, `/resources/${resourceUid}`),
+      );
+      expect(readResource.status).toBe(200);
+      expect(readResource.body.phase).toBe("idle");
+      expect(readResource.body.confirmed).toMatchObject({ generation: 1 });
+      const generation = Number(readResource.body.generation);
+
+      // Record $0.30 metered spend (200,000 kv-reads @ $1.50/1M)
+      const settlement = must(f.app.takoformV1Host?.settlement, "v1 settlement engine");
+      await settlement.recordMeteredUsage({
+        principal: { principal: `org:${personalOrgId}`, label: "Mina Dev" },
+        resourceUid,
+        meter: EDGE_METER_URLS["kv-reads"],
+        quantity: "200000",
+        periodStart: f.clock().toISOString(),
+        periodEnd: f.clock().toISOString(),
+        dedupeKey: "launch-free-usage-1",
+      });
+
+      // Delete resource with Direct Login Bearer token
+      const deleteResource = await readJson(
+        await f.v1Request(directToken, `/resources/${resourceUid}`, {
+          method: "DELETE",
+          headers: {
+            "idempotency-key": crypto.randomUUID(),
+            "expected-generation": String(generation),
+          },
+        }),
+      );
+      expect(deleteResource.status, deleteResource.text).toBe(202);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+      expect((await f.v1Request(directToken, `/resources/${resourceUid}`)).status).toBe(404);
+
+      // 9. Close Allowance -> unused $1.20 returns strictly to plan-included/free with original Nov 1 expiresAt (NEVER purchased!)
+      f.setTime("2026-10-20T00:00:00.000Z");
+      const closeAllowance = await readJson(
+        await f.v1Request(directToken, `/allowances/${allowanceId}/close`, {
+          method: "POST",
+          headers: { "idempotency-key": crypto.randomUUID() },
+        }),
+      );
+      expect(closeAllowance.status, closeAllowance.text).toBe(200);
+      expect(closeAllowance.body.status).toBe("closed");
+      expect(closeAllowance.body.settlement).toMatchObject({
+        finalAmount: "0.3",
+        billedAmount: "0.3",
+        refundedAmount: "1.2",
+      });
+
+      expect((await f.ledger.wallet(personalOrgId)).availableMicros).toBe(1_200_000);
+      const refundedLots = await f.sql.query(
+        `SELECT kind, consumption_class, amount_micros, expires_at
+         FROM wallet_credit_lots
+         WHERE org_id = ? AND ref LIKE 'takoform-v1:escrow-credit:%'`,
+        [personalOrgId],
+      );
+      expect(refundedLots).toEqual([
+        {
+          kind: "plan-included",
+          consumption_class: "free",
+          amount_micros: 1_200_000,
+          expires_at: "2026-11-01T00:00:00.000Z",
+        },
+      ]);
+      expect(
+        await f.sql.query(
+          "SELECT * FROM wallet_credit_lots WHERE org_id = ? AND consumption_class = 'purchased'",
+          [personalOrgId],
+        ),
+      ).toEqual([]);
+
+      // Past Nov 1, returned Oct free credit expires to $0
+      f.setTime("2026-11-01T00:00:00.000Z");
+      expect((await f.ledger.wallet(personalOrgId)).availableMicros).toBe(0);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("free-tier-only /account renders Monthly Free credit with strict CSP and no Stripe buttons, and a 2nd manually created org gets $0 and cannot open a free Allowance", async () => {
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      const signedIn = await f.completeGoogleOidcSignIn({
+        sub: "google-second-org-user",
+        email: "secondorg@example.test",
+        name: "Sora Maker",
+        returnTo: "/account",
+      });
+
+      const [personalRow] = await f.sql.query("SELECT org_id FROM personal_organizations");
+      const personalOrgId = String(personalRow?.org_id);
+      expect(personalOrgId).toStartWith("org_");
+
+      // 1. /account & /account?tab=billing show $1.50 USD Monthly Free credit, no Stripe buttons, strict CSP
+      for (const path of ["/account", "/account?tab=billing"]) {
+        const res = await f.app.fetch(
+          new Request(`${ORIGIN}${path}`, {
+            headers: { host: HOST, cookie: signedIn.cookie },
+          }),
+        );
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        assertStrictZeroJsPage(res, html);
+        expect(html).toContain("Sora Maker");
+        expect(html).toContain("Personal");
+        expect(html).toContain("Available balance: <strong>$1.50 USD</strong>");
+        expect(html).toContain("Monthly Free");
+        expect(html).toContain("2026-11-01T00:00:00.000Z");
+        expect(html).toContain("no credit card required");
+        expect(html).toContain("Paid plans and wallet top-ups are not enabled yet.");
+        expect(html).not.toContain("Top up via Stripe Checkout");
+        expect(html).not.toContain("Manage billing in Stripe Portal");
+        expect(html).not.toContain("/account/billing/checkout");
+      }
+
+      // 2. Create a 2nd organization via POST /account/organizations -> does NOT touch personal_organizations
+      const overviewHtml = await (
+        await f.app.fetch(
+          new Request(`${ORIGIN}/account`, {
+            headers: { host: HOST, cookie: signedIn.cookie },
+          }),
+        )
+      ).text();
+      const createOrgCsrf = extractFormInput(overviewHtml, "/account/organizations", "csrf");
+      const createdSecond = await f.app.fetch(
+        formPost(
+          "/account/organizations",
+          { name: "Sora Extra Org", csrf: createOrgCsrf },
+          { cookie: signedIn.cookie },
+        ),
+      );
+      expect(createdSecond.status).toBe(303);
+      const secondOrgId = must(
+        new URL(createdSecond.headers.get("location") ?? "", ORIGIN).searchParams.get("org"),
+        "secondOrgId",
+      );
+      expect(secondOrgId).not.toBe(personalOrgId);
+      expect(await f.sql.query("SELECT org_id FROM personal_organizations")).toEqual([
+        { org_id: personalOrgId },
+      ]);
+
+      // 3. /account?org=<secondOrgId> shows $0.00 USD and non-personal-org free credit notice
+      const secondAccountRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(secondOrgId)}`, {
+          headers: { host: HOST, cookie: signedIn.cookie },
+        }),
+      );
+      expect(secondAccountRes.status).toBe(200);
+      const secondAccountHtml = await secondAccountRes.text();
+      assertStrictZeroJsPage(secondAccountRes, secondAccountHtml);
+      expect(secondAccountHtml).toContain("Available balance: <strong>$0.00 USD</strong>");
+      expect(secondAccountHtml).toContain(
+        "Monthly free credit ($1.50 USD/month) applies only to your account&apos;s personal organization.",
+      );
+      expect(secondAccountHtml).toContain("Paid plans and wallet top-ups are not enabled yet.");
+      expect(secondAccountHtml).not.toContain("Top up via Stripe Checkout");
+
+      // 4. Direct Login approval without organizationId still pre-selects personal org for this 2-org user
+      const loginStart = await readJson(
+        await f.app.fetch(
+          new Request(`${V1_ROOT}/login`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ clientName: "Extra Org CLI" }),
+          }),
+        ),
+      );
+      const defaultApprove = await f.app.fetch(
+        new Request(`${V1_ROOT}/login/approve?userCode=${loginStart.body.userCode}`, {
+          headers: { host: HOST, cookie: signedIn.cookie },
+        }),
+      );
+      expect(defaultApprove.status).toBe(200);
+      const defaultApproveHtml = await defaultApprove.text();
+      assertStrictZeroJsPage(defaultApprove, defaultApproveHtml);
+      expect(
+        extractFormInput(defaultApproveHtml, "/takoform/v1/login/approve", "organizationId"),
+      ).toBe(personalOrgId);
+      expect(defaultApproveHtml).toContain("Switch organization");
+
+      // Switch to 2nd org and approve Direct Login for it -> cannot open a free-funded Allowance (402)!
+      const secondApprove = await f.app.fetch(
+        new Request(
+          `${V1_ROOT}/login/approve?userCode=${loginStart.body.userCode}&organizationId=${encodeURIComponent(secondOrgId)}`,
+          { headers: { host: HOST, cookie: signedIn.cookie } },
+        ),
+      );
+      expect(secondApprove.status).toBe(200);
+      const secondApproveHtml = await secondApprove.text();
+      const secondApproveCsrf = extractFormInput(
+        secondApproveHtml,
+        "/takoform/v1/login/approve",
+        "csrf",
+      );
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              "/takoform/v1/login/approve",
+              {
+                userCode: loginStart.body.userCode,
+                organizationId: secondOrgId,
+                csrf: secondApproveCsrf,
+                decision: "approve",
+              },
+              { cookie: signedIn.cookie },
+            ),
+          )
+        ).status,
+      ).toBe(200);
+      const polledSecond = await readJson(
+        await f.app.fetch(
+          new Request(`${V1_ROOT}/login/${loginStart.body.id}/poll`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pollSecret: loginStart.body.pollSecret }),
+          }),
+        ),
+      );
+      expect(polledSecond.status).toBe(200);
+      const secondToken = String(polledSecond.body.credential.token);
+
+      const secondAllowance = await readJson(
+        await f.v1Request(secondToken, "/allowances", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+            asset: "USD",
+            maxAmount: "1.5",
+            windowSeconds: 3600,
+          }),
+        }),
+      );
+      expect(secondAllowance.status).toBe(402);
+      expect(secondAllowance.body.detail).toContain("insufficient funds");
+      expect((await f.ledger.wallet(secondOrgId)).availableMicros).toBe(0);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("defensive fallback auto-creates personal org for existing 0-org Google/GitHub sessions on /takoform/v1/login/approve and /account, while preserving Takos ID authority", async () => {
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      // 1. Existing Google session with 0 orgs hits /takoform/v1/login/approve directly -> auto-creates & pre-selects personal org
+      const googleDirect = await f.accounts.signIn({
+        provider: "google",
+        assertion: "existing-google-zero-org",
+      });
+      expect(await f.accounts.organizations(googleDirect.principal.id)).toEqual([]);
+
+      const loginStart = await readJson(
+        await f.app.fetch(
+          new Request(`${V1_ROOT}/login`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ clientName: "Existing Session CLI" }),
+          }),
+        ),
+      );
+      const googleCookie = `__Host-takoserver_session=${googleDirect.sessionToken}`;
+      const approveRes = await f.app.fetch(
+        new Request(`${V1_ROOT}/login/approve?userCode=${loginStart.body.userCode}`, {
+          headers: { host: HOST, cookie: googleCookie },
+        }),
+      );
+      expect(approveRes.status).toBe(200);
+      const approveHtml = await approveRes.text();
+      assertStrictZeroJsPage(approveRes, approveHtml);
+      expect(approveHtml).toContain("Existing Session CLI");
+      expect(approveHtml).toContain("Personal");
+      const autoOrgId = extractFormInput(
+        approveHtml,
+        "/takoform/v1/login/approve",
+        "organizationId",
+      );
+      expect(autoOrgId).toStartWith("org_");
+      expect(
+        await f.sql.query("SELECT org_id FROM personal_organizations WHERE principal_id = ?", [
+          googleDirect.principal.id,
+        ]),
+      ).toEqual([{ org_id: autoOrgId }]);
+
+      // 2. Existing GitHub session with 0 orgs hits /account -> auto-creates personal org, gets $0 under google-only freeCreditProviders
+      const githubDirect = await f.accounts.signIn({
+        provider: "github",
+        assertion: "existing-github-zero-org",
+      });
+      const githubAccountRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, {
+          headers: { host: HOST, cookie: `__Host-takoserver_session=${githubDirect.sessionToken}` },
+        }),
+      );
+      expect(githubAccountRes.status).toBe(200);
+      const githubHtml = await githubAccountRes.text();
+      assertStrictZeroJsPage(githubAccountRes, githubHtml);
+      expect(githubHtml).toContain("Direct existing-github-zero-org");
+      expect(githubHtml).toContain("Available balance: <strong>$0.00 USD</strong>");
+      expect(githubHtml).toContain("applies to eligible personal organizations.");
+      expect(
+        await f.sql.query("SELECT org_id FROM personal_organizations WHERE principal_id = ?", [
+          githubDirect.principal.id,
+        ]),
+      ).toHaveLength(1);
+
+      // 3. Existing Takos ID session with 0 orgs NEVER creates a personal_organization
+      const takosIdDirect = await f.accounts.signIn({
+        provider: "takos-id",
+        assertion: "takos-id-zero-org",
+      });
+      const takosIdAccount = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, {
+          headers: {
+            host: HOST,
+            cookie: `__Host-takoserver_session=${takosIdDirect.sessionToken}`,
+          },
+        }),
+      );
+      expect(takosIdAccount.status).toBe(200);
+      expect(await takosIdAccount.text()).toContain("You do not own any organizations yet.");
+      expect(
+        await f.sql.query("SELECT org_id FROM personal_organizations WHERE principal_id = ?", [
+          takosIdDirect.principal.id,
+        ]),
+      ).toEqual([]);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("legacy unmapped Google owner signing in via Google OIDC callback is NOT blocked (PersonalOrganizationError caught cleanly)", async () => {
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      // Seed an existing Google principal who already owns a legacy generic organization (no personal_organizations row)
+      const legacySignIn = await f.accounts.signIn({
+        provider: "google",
+        assertion: "legacy-google-sub-77",
+      });
+      const legacyActor = must(
+        await f.accounts.authenticate(`Bearer ${legacySignIn.sessionToken}`),
+        "legacyActor",
+      );
+      const legacyOrg = await f.accounts.createOrganization({
+        actor: legacyActor,
+        name: "Legacy Existing Org",
+      });
+      expect(await f.sql.query("SELECT * FROM personal_organizations")).toEqual([]);
+
+      // User signs in via Google OIDC callback -> MUST succeed (303) and NEVER lock them out!
+      const oidc = await f.completeGoogleOidcSignIn({
+        sub: "legacy-google-sub-77",
+        email: "legacy@example.test",
+        name: "Legacy Owner",
+        returnTo: "/account",
+      });
+      expect(oidc.callback.status).toBe(303);
+      expect(oidc.location).toBe("/account");
+
+      // Neither a second org nor a personal_organizations row was minted
+      expect(await f.sql.query("SELECT id, name FROM orgs")).toEqual([
+        { id: legacyOrg.id, name: "Legacy Existing Org" },
+      ]);
+      expect(await f.sql.query("SELECT * FROM personal_organizations")).toEqual([]);
+
+      // /account loads their legacy organization cleanly with $0 balance and non-personal note
+      const accountRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account`, {
+          headers: { host: HOST, cookie: oidc.cookie },
+        }),
+      );
+      expect(accountRes.status).toBe(200);
+      const html = await accountRes.text();
+      assertStrictZeroJsPage(accountRes, html);
+      expect(html).toContain("Legacy Existing Org");
+      expect(html).toContain("Available balance: <strong>$0.00 USD</strong>");
+      expect(html).toContain(
+        "Monthly free credit ($1.50 USD/month) applies only to your account&apos;s personal organization.",
+      );
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("[P0] POST /account/organizations for a 0-org Google user creates their personal_organization first (never locks them out of $1.50/month free credit)", async () => {
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      // Seed a Google principal with 0 orgs and a browser session cookie (simulating bypassing GET /account)
+      const direct = await f.accounts.signIn({
+        provider: "google",
+        assertion: "zero-org-post-user",
+      });
+      expect(await f.accounts.organizations(direct.principal.id)).toEqual([]);
+
+      // Derive the exact organizations.create CSRF token bound to this session
+      const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        Buffer.alloc(32, 0x61),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const hmacHex = async (domain: string, parts: readonly string[]): Promise<string> => {
+        const sig = new Uint8Array(
+          await crypto.subtle.sign(
+            "HMAC",
+            hmacKey,
+            new TextEncoder().encode(JSON.stringify([domain, ...parts])),
+          ),
+        );
+        return [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+      };
+      const sessionBinding = await hmacHex("takoserver:account-ssr:session-binding:v1", [
+        direct.principal.id,
+        direct.sessionToken,
+      ]);
+      const csrf = await hmacHex("takoserver:account-ssr:csrf:v1", [
+        sessionBinding,
+        "organizations.create",
+        "",
+      ]);
+
+      const postOrg = await f.app.fetch(
+        new Request(`${ORIGIN}/account/organizations`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: `__Host-takoserver_session=${direct.sessionToken}`,
+          },
+          body: new URLSearchParams({ name: "First Org Attempt", csrf }).toString(),
+        }),
+      );
+      expect(postOrg.status).toBe(303);
+      const location = must(postOrg.headers.get("location"), "redirect location");
+      const createdOrgId = must(
+        new URL(location, ORIGIN).searchParams.get("org"),
+        "created org id",
+      );
+
+      // Must have mapped personal_organizations (NOT an unmapped generic org!)
+      expect(
+        await f.sql.query("SELECT org_id FROM personal_organizations WHERE principal_id = ?", [
+          direct.principal.id,
+        ]),
+      ).toEqual([{ org_id: createdOrgId }]);
+
+      // Replaying createPersonalOrganization must succeed idempotently (never throw unmappedOwnership!)
+      const actor = must(await f.accounts.authenticate(`Bearer ${direct.sessionToken}`), "actor");
+      const replayed = await f.accounts.createPersonalOrganization({ actor });
+      expect(replayed.created).toBe(false);
+      expect(replayed.organization.id).toBe(createdOrgId);
+
+      // And the $1.50/month free credit is immediately available!
+      const orgBilling = must(f.app.orgBilling, "orgBilling");
+      const breakdown = await orgBilling.creditBreakdown(createdOrgId);
+      expect(breakdown.freeAvailableMicros).toBe(1_500_000);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("[P1] /account/signin hides operator assertion drawer when operatorProviders is empty and omits wallet funding copy when Stripe is disabled", async () => {
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      const res = await f.app.fetch(
+        new Request(`${ORIGIN}/account/signin`, { headers: { host: HOST } }),
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      assertStrictZeroJsPage(res, html);
+      expect(html).toContain("Sign in with Google");
+      expect(html).toContain("$1.50/month Free credit included");
+      expect(html).toContain("no credit card required");
+      expect(html).not.toContain("Operator assertion sign-in");
+      expect(html).not.toContain("Operator assertion");
+      expect(html).not.toContain('action="/account/signin"');
+      expect(html).not.toContain("fund your shared USD organization wallet");
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("[P0] maxOrganizationsPerPrincipal guardrail enforces cap atomically via SSR & API, isolates principals, and stays unlimited when unset", async () => {
+    expect(parseMaxOrganizationsPerPrincipal(undefined)).toBeUndefined();
+    expect(parseMaxOrganizationsPerPrincipal("")).toBeUndefined();
+    expect(parseMaxOrganizationsPerPrincipal("  ")).toBeUndefined();
+    expect(parseMaxOrganizationsPerPrincipal("2")).toBe(2);
+    for (const invalid of ["0", "-1", "1.5", "abc", "01", "99999999999999999999"]) {
+      expect(() => parseMaxOrganizationsPerPrincipal(invalid)).toThrow(TypeError);
+    }
+
+    // 1. Default (unset): unlimited org creation works
+    const unlimited = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      const signed = await unlimited.accounts.signIn({
+        provider: "google",
+        assertion: "unlimited-user",
+      });
+      const actor = must(
+        await unlimited.accounts.authenticate(`Bearer ${signed.sessionToken}`),
+        "actor",
+      );
+      await unlimited.accounts.createPersonalOrganization({ actor });
+      await unlimited.accounts.createOrganization({ actor, name: "Org 2" });
+      await unlimited.accounts.createOrganization({ actor, name: "Org 3" });
+      await unlimited.accounts.createOrganization({ actor, name: "Org 4" });
+      expect(await unlimited.accounts.organizations(signed.principal.id)).toHaveLength(4);
+    } finally {
+      unlimited.db.close();
+    }
+
+    // 2. Capped at 2 orgs per principal: atomic enforcement across SSR, API, concurrency, and principal isolation
+    const capped = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z", {
+      maxOrganizationsPerPrincipal: 2,
+    });
+    try {
+      const aliceOidc = await capped.completeGoogleOidcSignIn({
+        sub: "alice-org-cap",
+        email: "alice-cap@example.test",
+        name: "Alice Cap",
+      });
+      expect(aliceOidc.callback.status).toBe(303);
+
+      // Personal org (#1) was auto-created on sign-in. Load /account to get CSRF token.
+      const accountGet = await capped.app.fetch(
+        new Request(`${ORIGIN}/account`, {
+          headers: { host: HOST, cookie: aliceOidc.cookie },
+        }),
+      );
+      expect(accountGet.status).toBe(200);
+      const createCsrf = extractFormInput(
+        await accountGet.text(),
+        "/account/organizations",
+        "csrf",
+      );
+
+      // Creating 2nd org via POST /account/organizations succeeds (2 / 2)
+      const secondOrgRes = await capped.app.fetch(
+        new Request(`${ORIGIN}/account/organizations`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: aliceOidc.cookie,
+          },
+          body: new URLSearchParams({ name: "Alice Second", csrf: createCsrf }).toString(),
+        }),
+      );
+      expect(secondOrgRes.status).toBe(303);
+
+      // Creating 3rd org via POST /account/organizations fails cleanly with HTTP 403
+      const thirdOrgSsr = await capped.app.fetch(
+        new Request(`${ORIGIN}/account/organizations`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: aliceOidc.cookie,
+          },
+          body: new URLSearchParams({ name: "Alice Third", csrf: createCsrf }).toString(),
+        }),
+      );
+      expect(thirdOrgSsr.status).toBe(403);
+      expect(await thirdOrgSsr.text()).toContain("Organization limit reached");
+
+      // Creating 3rd org via Accounts directly also throws AuthError("permission_denied")
+      const aliceSessionToken = aliceOidc.cookie.slice("__Host-takoserver_session=".length);
+      const aliceActor = must(
+        await capped.accounts.authenticate(`Bearer ${aliceSessionToken}`),
+        "aliceActor",
+      );
+      await expect(
+        capped.accounts.createOrganization({ actor: aliceActor, name: "Alice Third API" }),
+      ).rejects.toMatchObject({ name: "AuthError", code: "permission_denied" });
+      expect(await capped.accounts.organizations(aliceActor.principalId)).toHaveLength(2);
+
+      // Creating 3rd org via POST /v1/organizations also returns HTTP 403
+      const thirdOrgApi = await capped.app.fetch(
+        new Request(`${ORIGIN}/v1/organizations`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            authorization: `Bearer ${aliceSessionToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ name: "Alice Third REST" }),
+        }),
+      );
+      expect(thirdOrgApi.status).toBe(403);
+
+      // Independent principal Bob has his own quota and concurrent race admits at most 2
+      const bobSignIn = await capped.accounts.signIn({
+        provider: "google",
+        assertion: "bob-org-cap",
+      });
+      const bobActor = must(
+        await capped.accounts.authenticate(`Bearer ${bobSignIn.sessionToken}`),
+        "bobActor",
+      );
+      await capped.accounts.createPersonalOrganization({ actor: bobActor });
+      const raceResults = await Promise.allSettled([
+        capped.accounts.createOrganization({ actor: bobActor, name: "Bob Race A" }),
+        capped.accounts.createOrganization({ actor: bobActor, name: "Bob Race B" }),
+        capped.accounts.createOrganization({ actor: bobActor, name: "Bob Race C" }),
+      ]);
+      const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+      const rejected = raceResults.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(2);
+      for (const r of rejected) {
+        expect(r.reason).toBeInstanceOf(AuthError);
+        expect((r.reason as AuthError).code).toBe("permission_denied");
+      }
+      expect(await capped.accounts.organizations(bobSignIn.principal.id)).toHaveLength(2);
+    } finally {
+      capped.db.close();
+    }
+  });
+
+  test("[P0] Takoform v1 resourceQuotas enforces zero-cap Forms, per-Form caps, total caps, delete slot recovery, principal isolation, and config validation", async () => {
+    // 1. Config parser validates & normalizes short Edge Form kinds + exact URLs, and fails closed on invalid inputs
+    const validParsed = must(
+      parseTakoformV1ApplicationConfig(
+        JSON.stringify({
+          resourceQuotas: {
+            maxTotalResourcesPerPrincipal: 30,
+            maxResourcesByForm: {
+              Container: 0,
+              WorkerCustomDomain: 0,
+              ActorNamespace: 0,
+              DurableWorkflow: 0,
+              ModuleWorker: 5,
+              SQLiteDatabase: 2,
+              ObjectBucket: 2,
+              EdgeKVNamespace: 2,
+              AtLeastOnceQueue: 4,
+              WorkerCronTrigger: 3,
+              WorkerBundle: 10,
+              StaticAssetBundle: 10,
+            },
+          },
+        }),
+        { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY },
+      ),
+      "parsed v1 config with quotas",
+    );
+    expect(validParsed.resourceQuotas?.maxTotalResourcesPerPrincipal).toBe(30);
+    expect(validParsed.resourceQuotas?.maxResourcesByForm?.[EDGE_FORM_URLS.Container]).toBe(0);
+    expect(validParsed.resourceQuotas?.maxResourcesByForm?.[EDGE_FORM_URLS.ModuleWorker]).toBe(5);
+
+    for (const badQuotas of [
+      { maxTotalResourcesPerPrincipal: -1 },
+      { maxTotalResourcesPerPrincipal: 1.5 },
+      { unknownKey: 1 },
+      { maxResourcesByForm: { UnknownFormKind: 1 } },
+      { maxResourcesByForm: { ModuleWorker: -1 } },
+      {
+        maxResourcesByForm: {
+          ModuleWorker: 1,
+          [EDGE_FORM_URLS.ModuleWorker]: 2,
+        },
+      },
+    ]) {
+      expect(() =>
+        parseTakoformV1ApplicationConfig(JSON.stringify({ resourceQuotas: badQuotas }), {
+          TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY,
+        }),
+      ).toThrow(TypeError);
+    }
+
+    // 2. Runtime admission enforcement on free-tier Host
+    const f = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z", {
+      resourceQuotas: {
+        maxTotalResourcesPerPrincipal: 3,
+        maxResourcesByForm: {
+          Container: 0,
+          WorkerCustomDomain: 0,
+          ActorNamespace: 0,
+          DurableWorkflow: 0,
+          ModuleWorker: 2,
+          EdgeKVNamespace: 1,
+        },
+      },
+    });
+    try {
+      const signInAndIssueDirectToken = async (sub: string, name: string) => {
+        const oidc = await f.completeGoogleOidcSignIn({
+          sub,
+          email: `${sub}@example.test`,
+          name,
+        });
+        const start = await readJson(
+          await f.app.fetch(
+            new Request(`${V1_ROOT}/login`, {
+              method: "POST",
+              headers: { host: HOST, "content-type": "application/json" },
+              body: JSON.stringify({ clientName: "quota-test" }),
+            }),
+          ),
+        );
+        const approveGet = await f.app.fetch(
+          new Request(
+            `${V1_ROOT}/login/approve?userCode=${encodeURIComponent(String(start.body.userCode))}`,
+            {
+              headers: { host: HOST, cookie: oidc.cookie },
+            },
+          ),
+        );
+        expect(approveGet.status).toBe(200);
+        const html = await approveGet.text();
+        const csrf = extractFormInput(html, "/takoform/v1/login/approve", "csrf");
+        const orgId = extractFormInput(html, "/takoform/v1/login/approve", "organizationId");
+        const approvePost = await f.app.fetch(
+          new Request(`${V1_ROOT}/login/approve`, {
+            method: "POST",
+            headers: {
+              host: HOST,
+              origin: ORIGIN,
+              "content-type": "application/x-www-form-urlencoded",
+              cookie: oidc.cookie,
+            },
+            body: new URLSearchParams({
+              userCode: String(start.body.userCode),
+              organizationId: orgId,
+              csrf,
+              decision: "approve",
+            }).toString(),
+          }),
+        );
+        expect(approvePost.status).toBe(200);
+        const poll = await readJson(
+          await f.app.fetch(
+            new Request(`${V1_ROOT}/login/${encodeURIComponent(String(start.body.id))}/poll`, {
+              method: "POST",
+              headers: { host: HOST, "content-type": "application/json" },
+              body: JSON.stringify({ pollSecret: String(start.body.pollSecret) }),
+            }),
+          ),
+        );
+        const token = String(poll.body.credential.token);
+        const allowanceRes = await readJson(
+          await f.v1Request(token, "/allowances", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+              asset: "USD",
+              maxAmount: "1.5",
+              windowSeconds: 1_000_000,
+            }),
+          }),
+        );
+        expect(allowanceRes.status, allowanceRes.text).toBe(200);
+        return { token, allowanceId: String(allowanceRes.body.id) };
+      };
+
+      const alice = await signInAndIssueDirectToken("quota-alice", "Quota Alice");
+      const bob = await signInAndIssueDirectToken("quota-bob", "Quota Bob");
+
+      const createRes = async (
+        token: string,
+        form: string,
+        name: string,
+        offeringId: string,
+        allowanceId: string | null,
+        spec: Record<string, unknown> = {},
+        idempotencyKey = crypto.randomUUID(),
+      ) =>
+        readJson(
+          await f.v1Request(token, "/resources", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": idempotencyKey,
+            },
+            body: JSON.stringify({
+              form,
+              name,
+              spec,
+              settlement: {
+                offering: { id: offeringId, revision: pricing.revision },
+                ...(allowanceId === null ? {} : { allowanceId }),
+              },
+            }),
+          }),
+        );
+
+      // (a) Cap-0 Forms are immediately rejected with structured RFC 9457 403 Problem
+      const blockedDomain = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.WorkerCustomDomain,
+        "blocked-domain",
+        "WorkerCustomDomain",
+        null,
+        { hostname: "blocked.example.test", worker: { resourceUid: crypto.randomUUID() } },
+      );
+      expect(blockedDomain.status).toBe(403);
+      expect(blockedDomain.body.type).toBe("https://takoform.com/v1/problems/forbidden");
+      expect(blockedDomain.body.detail).toContain("resource quota");
+
+      const blockedContainer = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.Container,
+        "blocked-container",
+        "Container",
+        alice.allowanceId,
+        {
+          image:
+            "registry.example.test/app@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        },
+      );
+      expect(blockedContainer.status).toBe(403);
+      expect(blockedContainer.body.type).toBe("https://takoform.com/v1/problems/forbidden");
+
+      // (b) Per-Form cap (EdgeKVNamespace: 1) admits 1, rejects 2nd with 403, replays idempotent 1st!
+      const kv1Key = crypto.randomUUID();
+      const kv1 = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "kv-one",
+        "EdgeKVNamespace",
+        alice.allowanceId,
+        {},
+        kv1Key,
+      );
+      expect(kv1.status, kv1.text).toBe(202);
+      const kv1Uid = String(kv1.body.resourceUid);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+
+      // Replaying kv1's idempotency key still succeeds even though EdgeKVNamespace is at cap (1/1)
+      const kv1Replay = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "kv-one",
+        "EdgeKVNamespace",
+        alice.allowanceId,
+        {},
+        kv1Key,
+      );
+      expect(kv1Replay.status).toBe(200);
+      expect(kv1Replay.body.resourceUid).toBe(kv1Uid);
+
+      // 2nd EdgeKVNamespace rejected with 403
+      const kv2 = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "kv-two",
+        "EdgeKVNamespace",
+        alice.allowanceId,
+      );
+      expect(kv2.status).toBe(403);
+      expect(kv2.body.type).toBe("https://takoform.com/v1/problems/forbidden");
+      expect(kv2.body.detail).toContain("limit: 1");
+
+      // (c) Total cap (3): create 2 ModuleWorkers (1 KV + 2 Workers = 3 total)
+      const w1 = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.ModuleWorker,
+        "worker-one",
+        "ModuleWorker",
+        alice.allowanceId,
+      );
+      expect(w1.status, w1.text).toBe(202);
+      const w2 = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.ModuleWorker,
+        "worker-two",
+        "ModuleWorker",
+        alice.allowanceId,
+      );
+      expect(w2.status, w2.text).toBe(202);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(2);
+
+      // 4th resource (uncapped Form ObjectBucket) hits total cap (3/3) -> 403
+      const bucketBlocked = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.ObjectBucket,
+        "bucket-blocked",
+        "ObjectBucket",
+        alice.allowanceId,
+      );
+      expect(bucketBlocked.status).toBe(403);
+      expect(bucketBlocked.body.type).toBe("https://takoform.com/v1/problems/forbidden");
+      expect(bucketBlocked.body.detail).toContain("Total resource quota exceeded");
+
+      // (d) Principal isolation: Bob is completely unaffected by Alice hitting her cap!
+      const bobKv = await createRes(
+        bob.token,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "bob-kv-one",
+        "EdgeKVNamespace",
+        bob.allowanceId,
+      );
+      expect(bobKv.status, bobKv.text).toBe(202);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+
+      // (e) Deleting Alice's kv-one frees BOTH her EdgeKVNamespace slot AND total slot!
+      const kv1Read = await readJson(await f.v1Request(alice.token, `/resources/${kv1Uid}`));
+      const kv1Delete = await readJson(
+        await f.v1Request(alice.token, `/resources/${kv1Uid}`, {
+          method: "DELETE",
+          headers: {
+            "idempotency-key": crypto.randomUUID(),
+            "expected-generation": String(kv1Read.body.generation),
+          },
+        }),
+      );
+      expect(kv1Delete.status, kv1Delete.text).toBe(202);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+
+      // Now creating a new EdgeKVNamespace succeeds again!
+      const kvAfterDelete = await createRes(
+        alice.token,
+        EDGE_FORM_URLS.EdgeKVNamespace,
+        "kv-replacement",
+        "EdgeKVNamespace",
+        alice.allowanceId,
+      );
+      expect(kvAfterDelete.status, kvAfterDelete.text).toBe(202);
+      expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+
+      // (f) Concurrent race for Bob (currently 1/3 total, 0/2 ModuleWorker; total cap 3 allows 2 more):
+      // Launch 3 concurrent ModuleWorker creates -> per-Form cap 2 & total cap 3 admit strictly 2!
+      const bobRace = await Promise.all([
+        createRes(
+          bob.token,
+          EDGE_FORM_URLS.ModuleWorker,
+          "bob-w1",
+          "ModuleWorker",
+          bob.allowanceId,
+        ),
+        createRes(
+          bob.token,
+          EDGE_FORM_URLS.ModuleWorker,
+          "bob-w2",
+          "ModuleWorker",
+          bob.allowanceId,
+        ),
+        createRes(
+          bob.token,
+          EDGE_FORM_URLS.ModuleWorker,
+          "bob-w3",
+          "ModuleWorker",
+          bob.allowanceId,
+        ),
+      ]);
+      expect(bobRace.filter((r) => r.status === 202)).toHaveLength(2);
+      expect(bobRace.filter((r) => r.status === 403)).toHaveLength(1);
+    } finally {
+      f.db.close();
+    }
+
+    // 3. When resourceQuotas is omitted (default OSS self-host), limits are completely off
+    const unlimitedHost = await createFreeTierLaunchFixture("2026-10-15T12:00:00.000Z");
+    try {
+      const oidc = await unlimitedHost.completeGoogleOidcSignIn({
+        sub: "unlimited-v1-user",
+        email: "unlimited-v1@example.test",
+        name: "Unlimited V1",
+      });
+      const start = await readJson(
+        await unlimitedHost.app.fetch(
+          new Request(`${V1_ROOT}/login`, {
+            method: "POST",
+            headers: { host: HOST, "content-type": "application/json" },
+            body: JSON.stringify({ clientName: "unlimited-test" }),
+          }),
+        ),
+      );
+      const approveGet = await unlimitedHost.app.fetch(
+        new Request(
+          `${V1_ROOT}/login/approve?userCode=${encodeURIComponent(String(start.body.userCode))}`,
+          { headers: { host: HOST, cookie: oidc.cookie } },
+        ),
+      );
+      const html = await approveGet.text();
+      await unlimitedHost.app.fetch(
+        new Request(`${V1_ROOT}/login/approve`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: oidc.cookie,
+          },
+          body: new URLSearchParams({
+            userCode: String(start.body.userCode),
+            organizationId: extractFormInput(html, "/takoform/v1/login/approve", "organizationId"),
+            csrf: extractFormInput(html, "/takoform/v1/login/approve", "csrf"),
+            decision: "approve",
+          }).toString(),
+        }),
+      );
+      const poll = await readJson(
+        await unlimitedHost.app.fetch(
+          new Request(`${V1_ROOT}/login/${encodeURIComponent(String(start.body.id))}/poll`, {
+            method: "POST",
+            headers: { host: HOST, "content-type": "application/json" },
+            body: JSON.stringify({ pollSecret: String(start.body.pollSecret) }),
+          }),
+        ),
+      );
+      const token = String(poll.body.credential.token);
+      const allowanceRes = await readJson(
+        await unlimitedHost.v1Request(token, "/allowances", {
+          method: "POST",
+          headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+          body: JSON.stringify({
+            method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+            asset: "USD",
+            maxAmount: "1.5",
+            windowSeconds: 1_000_000,
+          }),
+        }),
+      );
+      expect(allowanceRes.status).toBe(200);
+      const allowanceId = String(allowanceRes.body.id);
+      for (const idx of [1, 2, 3, 4]) {
+        const res = await readJson(
+          await unlimitedHost.v1Request(token, "/resources", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              form: EDGE_FORM_URLS.EdgeKVNamespace,
+              name: `unlimited-kv-${idx}`,
+              spec: {},
+              settlement: {
+                offering: { id: "EdgeKVNamespace", revision: pricing.revision },
+                allowanceId,
+              },
+            }),
+          }),
+        );
+        expect(res.status, res.text).toBe(202);
+      }
+      expect(await unlimitedHost.app.drainTakoformV1()).toBeGreaterThanOrEqual(4);
+    } finally {
+      unlimitedHost.db.close();
+    }
+  });
+
+  test("[P1] createAccountsWithLocalIssuerStorage enforces maxOrganizationsPerPrincipal", async () => {
+    const db = migratedDatabase();
+    try {
+      for (const ddl of SHARED_AUTH_TEST_ONLY_DDL) db.exec(ddl);
+      db.exec(additiveAuthDDL);
+      const sql = createSqliteSql(db);
+      const now = new Date();
+      const clock = () => now;
+      const keyPair = (await crypto.subtle.generateKey("Ed25519", true, [
+        "sign",
+        "verify",
+      ])) as CryptoKeyPair;
+      const pub = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as {
+        kty: string;
+        crv: string;
+        x: string;
+      };
+      const priv = (await crypto.subtle.exportKey("jwk", keyPair.privateKey)) as {
+        kty: string;
+        crv: string;
+        x: string;
+        d: string;
+      };
+      const setup = resolveIdentity({
+        operatorPublicKeyJwk: pub,
+        operatorAudience: ORIGIN,
+        clock,
+      });
+
+      const localAccounts = createAccountsWithLocalIssuerStorage(
+        {
+          sql,
+          clock,
+          identity: setup.verifier,
+          maxOrganizationsPerPrincipal: 2,
+        },
+        {
+          targetRef: "test:local-issuer-cap",
+          sql,
+          currentness: { sql: "1 = 1", params: [] },
+        },
+      );
+
+      const assertion = await signOperatorAssertion({
+        privateJwk: JSON.stringify(priv),
+        claims: {
+          purpose: "sign-in",
+          aud: ORIGIN,
+          provider: "google",
+          subject: "local-issuer-cap-user",
+          email: "local-cap@example.test",
+          displayName: "Local Cap",
+        },
+        nowSeconds: Math.floor(now.getTime() / 1000),
+        lifetimeSeconds: 300,
+      });
+      const signed = await localAccounts.signIn({
+        provider: "google",
+        assertion,
+        method: "operator-assertion",
+        audience: ORIGIN,
+      });
+      const actor = must(
+        await localAccounts.authenticate(`Bearer ${signed.sessionToken}`),
+        "local actor",
+      );
+
+      // Personal org (#1) + 1 generic org (#2) succeed; #3 is rejected with permission_denied
+      await localAccounts.createPersonalOrganization({ actor });
+      await localAccounts.createOrganization({ actor, name: "Local Org 2" });
+      await expect(
+        localAccounts.createOrganization({ actor, name: "Local Org 3" }),
+      ).rejects.toMatchObject({ name: "AuthError", code: "permission_denied" });
+      expect(await localAccounts.organizations(signed.principal.id)).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("[P2] POST /account/organizations fails closed with 503 on transient personal_organization DB error instead of minting an unmapped generic org", async () => {
+    const db = migratedDatabase();
+    try {
+      const rawSql = createSqliteSql(db);
+      await applyTakoformV1Schema(rawSql);
+      let failPersonalInsertOnce = true;
+      const flakySql: Sql = {
+        query: (statement, params) => rawSql.query(statement, params),
+        run: (statement, params) => rawSql.run(statement, params),
+        batch: (statements) => {
+          if (
+            failPersonalInsertOnce &&
+            statements.some((s) => s.sql.includes("INTO personal_organizations"))
+          ) {
+            failPersonalInsertOnce = false;
+            return Promise.reject(new SqlError("unavailable", "transient D1 unavailable"));
+          }
+          return rawSql.batch(statements);
+        },
+      };
+
+      const clock = () => new Date("2026-10-15T12:00:00.000Z");
+      const identity = {
+        async verify(input: { readonly assertion: string }) {
+          return {
+            providerSubject: input.assertion,
+            email: `${input.assertion}@example.test`,
+            displayName: "Flaky User",
+          };
+        },
+      };
+      const accounts = createAccounts({ sql: flakySql, identity, clock });
+      const v1 = must(
+        parseTakoformV1ApplicationConfig(
+          JSON.stringify({
+            enableSettlement: true,
+            termsUrl: `${ORIGIN}/terms`,
+            publicForms: true,
+            publicOfferings: true,
+            usageDelayLimitSeconds: 0,
+          }),
+          { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY },
+        ),
+        "v1 config",
+      );
+      const app = buildApp({
+        sql: flakySql,
+        clock,
+        objects: createMemoryObjectStore(),
+        identity,
+        identityProviders: [
+          { id: "google", displayName: "Google", method: "oidc", clientId: GOOGLE_CLIENT_ID },
+        ],
+        settlement: {
+          async verify(): Promise<never> {
+            throw new Error("Stripe disabled");
+          },
+        },
+        billingConfig: makeFreeTierOnlyBillingConfig(),
+        publicOrigin: ORIGIN,
+        forms: [],
+        hostForms: [],
+        offerings: [],
+        v2: TEST_TAKOFORM_V2_CONFIG,
+        v1,
+        v1PricingConfig: pricing,
+        v1SimulateMissingBackends: true,
+      });
+
+      const signed = await accounts.signIn({
+        provider: "google",
+        assertion: "transient-flaky-sub",
+      });
+      const hmacKey = await crypto.subtle.importKey(
+        "raw",
+        Buffer.alloc(32, 0x61),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+      );
+      const hmacHex = async (domain: string, parts: readonly string[]): Promise<string> => {
+        const sig = new Uint8Array(
+          await crypto.subtle.sign(
+            "HMAC",
+            hmacKey,
+            new TextEncoder().encode(JSON.stringify([domain, ...parts])),
+          ),
+        );
+        return [...sig].map((b) => b.toString(16).padStart(2, "0")).join("");
+      };
+      const sessionBinding = await hmacHex("takoserver:account-ssr:session-binding:v1", [
+        signed.principal.id,
+        signed.sessionToken,
+      ]);
+      const csrf = await hmacHex("takoserver:account-ssr:csrf:v1", [
+        sessionBinding,
+        "organizations.create",
+        "",
+      ]);
+
+      const postRequest = () =>
+        new Request(`${ORIGIN}/account/organizations`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: `__Host-takoserver_session=${signed.sessionToken}`,
+          },
+          body: new URLSearchParams({ name: "Flaky First Org", csrf }).toString(),
+        });
+
+      // First attempt hits transient SqlError -> MUST return 503 and NOT mint an unmapped generic org!
+      const first = await app.fetch(postRequest());
+      expect(first.status).toBe(503);
+      expect(await first.text()).toContain("Could not provision your personal organization");
+      expect(await rawSql.query("SELECT id FROM orgs")).toEqual([]);
+      expect(await rawSql.query("SELECT org_id FROM personal_organizations")).toEqual([]);
+
+      // Retry after transient fault clears -> creates mapped personal org with $1.50/month free credit!
+      const retry = await app.fetch(postRequest());
+      expect(retry.status).toBe(303);
+      const createdOrgId = must(
+        new URL(must(retry.headers.get("location"), "retry location"), ORIGIN).searchParams.get(
+          "org",
+        ),
+        "created org id",
+      );
+      expect(
+        await rawSql.query("SELECT org_id FROM personal_organizations WHERE principal_id = ?", [
+          signed.principal.id,
+        ]),
+      ).toEqual([{ org_id: createdOrgId }]);
+      const breakdown = await must(app.orgBilling, "orgBilling").creditBreakdown(createdOrgId);
+      expect(breakdown.freeAvailableMicros).toBe(1_500_000);
+    } finally {
+      db.close();
+    }
+  });
+});

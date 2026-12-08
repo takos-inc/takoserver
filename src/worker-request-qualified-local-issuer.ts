@@ -34,6 +34,7 @@ export async function createAccountsWithQualifiedLocalIssuer(
   options: {
     readonly identity: ExternalIdentityVerifier & IdentityVerificationCaptureReader;
     readonly apiKeyAdministration?: ApiKeyAdministration;
+    readonly maxOrganizationsPerPrincipal?: number;
   },
 ): Promise<Accounts & RetainedDirectOwnerSessionReader & VerifiedLocalPrincipalIssuanceReader> {
   const native = readAuth103NativeRequestOrigin(nativeOrigin, connection);
@@ -62,12 +63,27 @@ export async function createAccountsWithQualifiedLocalIssuer(
     typeof options !== "object" ||
     (Object.getPrototypeOf(options) !== Object.prototype &&
       Object.getPrototypeOf(options) !== null) ||
-    Reflect.ownKeys(options).some((key) => key !== "identity" && key !== "apiKeyAdministration")
+    Reflect.ownKeys(options).some(
+      (key) =>
+        key !== "identity" &&
+        key !== "apiKeyAdministration" &&
+        key !== "maxOrganizationsPerPrincipal",
+    )
   )
     throw new AuthError("invalid");
   const selected = Object.getOwnPropertyDescriptor(options, "identity");
   const administration = Object.getOwnPropertyDescriptor(options, "apiKeyAdministration");
-  if (!selected || !("value" in selected) || (administration && !("value" in administration)))
+  const maxOrgs = Object.getOwnPropertyDescriptor(options, "maxOrganizationsPerPrincipal");
+  if (
+    !selected ||
+    !("value" in selected) ||
+    (administration && !("value" in administration)) ||
+    (maxOrgs && !("value" in maxOrgs)) ||
+    (maxOrgs?.value !== undefined &&
+      (typeof maxOrgs.value !== "number" ||
+        !Number.isSafeInteger(maxOrgs.value) ||
+        maxOrgs.value < 1))
+  )
     throw new AuthError("invalid");
   const identity = selected.value;
   assertIdentityVerificationCaptureReader(identity);
@@ -174,6 +190,9 @@ export async function createAccountsWithQualifiedLocalIssuer(
       clock,
       identity,
       ...(administration ? { apiKeyAdministration: administration.value } : {}),
+      ...(maxOrgs && maxOrgs.value !== undefined
+        ? { maxOrganizationsPerPrincipal: maxOrgs.value }
+        : {}),
     },
     { targetRef: native.targetRef, sql: guardedSql, currentness },
   );

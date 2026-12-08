@@ -24,6 +24,7 @@ import {
   TAKOFORM_V1_PAYMENT_METHODS,
 } from "./payment-rails.ts";
 import { temporarilyUnavailable } from "./problem.ts";
+import type { TakoformV1ResourceQuotas } from "./resource-quotas.ts";
 import { createTakoformV1Routes } from "./routes.ts";
 import {
   createTakoformV1SettlementEngine,
@@ -43,7 +44,7 @@ import { parseBaseUrl } from "./validation.ts";
 const OPERATION_IDLE_SWEEP_MS = 60_000;
 
 type AccountAccess = Pick<Accounts, "authenticate" | "requireOwner"> &
-  Partial<Pick<Accounts, "organizations">>;
+  Partial<Pick<Accounts, "organizations" | "principal" | "createPersonalOrganization">>;
 type OrgBillingBridge = {
   readonly billing: Pick<OrgBilling, "hold" | "readHold" | "capture" | "release">;
   readonly ledger: Pick<Ledger, "fund"> & Partial<Pick<Ledger, "hasFunding">>;
@@ -127,6 +128,8 @@ export interface TakoformV1HostOptions {
   readonly privateInputsTtlSeconds?: number;
   readonly leaseMs?: number;
   readonly allowedOrigins?: readonly string[];
+  /** Optional operator-configured per-Principal resource creation caps. */
+  readonly resourceQuotas?: TakoformV1ResourceQuotas;
   /** Default true. Worker embedders may pass ctx.waitUntil here. */
   readonly autoExecute?: boolean;
   readonly waitUntil?: (work: Promise<void>) => void;
@@ -576,6 +579,7 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       privateInputsTtlSeconds: options.privateInputsTtlSeconds,
     }),
     ...(options.leaseMs !== undefined && { leaseMs: options.leaseMs }),
+    ...(options.resourceQuotas !== undefined && { resourceQuotas: options.resourceQuotas }),
     // Register recovery before the admission commit. Even if a request dies
     // after commit and before its immediate wake, the idle sweep will see it.
     ...(ensureAlarm &&

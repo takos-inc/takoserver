@@ -20,6 +20,7 @@ import {
   allowanceExhausted,
   allowanceStateConflict,
   dependencyConflict,
+  forbidden,
   generationMismatch,
   idempotencyConflict,
   invalidRequest,
@@ -135,6 +136,10 @@ interface Provisioning {
   privateInputs?: PrivateInputs;
   hold?: { amount: string; componentId: string };
 }
+export interface CreateResourceQuota {
+  readonly maxTotalResourcesPerPrincipal?: number;
+  readonly maxFormResourcesPerPrincipal?: number;
+}
 export interface CreateResourceInput extends ResourceAction, Provisioning {
   form: string;
   name: string;
@@ -142,6 +147,7 @@ export interface CreateResourceInput extends ResourceAction, Provisioning {
   targetKey: string;
   clientReference?: string | null;
   billing?: BillingBinding;
+  quota?: CreateResourceQuota;
 }
 export interface DeleteResourceInput extends ResourceAction {
   expectedGeneration?: number;
@@ -1593,6 +1599,43 @@ export class TakoformV1Store {
         ? nullable(previous, "client_reference")
         : (create?.clientReference ?? null);
       if (create) {
+        if (create.quota) {
+          const maxForForm = create.quota.maxFormResourcesPerPrincipal;
+          if (maxForForm !== undefined) {
+            if (maxForForm <= 0) {
+              throw forbidden({
+                detail: `Creating resources of Form ${create.form} is not permitted under this Host's resource quota.`,
+              });
+            }
+            const formCount = await tx.one(
+              "SELECT COUNT(*) AS count FROM tf_v1_resources WHERE principal=? AND form_url=? AND deleted_at IS NULL",
+              principal,
+              create.form,
+            );
+            if (num(formCount ?? {}, "count") >= maxForForm) {
+              throw forbidden({
+                detail: `Resource quota exceeded for Form ${create.form} (limit: ${maxForForm}).`,
+              });
+            }
+          }
+          const maxTotal = create.quota.maxTotalResourcesPerPrincipal;
+          if (maxTotal !== undefined) {
+            if (maxTotal <= 0) {
+              throw forbidden({
+                detail: "Creating resources is not permitted under this Host's resource quota.",
+              });
+            }
+            const totalCount = await tx.one(
+              "SELECT COUNT(*) AS count FROM tf_v1_resources WHERE principal=? AND deleted_at IS NULL",
+              principal,
+            );
+            if (num(totalCount ?? {}, "count") >= maxTotal) {
+              throw forbidden({
+                detail: `Total resource quota exceeded for this Principal (limit: ${maxTotal}).`,
+              });
+            }
+          }
+        }
         tx.add(
           `INSERT INTO tf_v1_resources (uid,principal,form_url,name,client_reference,generation,phase,spec_json,observed_json,output_json,last_operation,busy_operation,created_at,backend_id,target_key)
           VALUES (?,?,?,?,?,1,'pending',?,'{}','{}',?,?,?,?,?)`,

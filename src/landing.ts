@@ -70,9 +70,11 @@ const landingMessages = {
       "Takoserver is the open-source Takoform-native PaaS. Deploy apps straight from OpenTofu definitions on managed cloud or your own Linux server.",
     skip: "Skip to content",
     navPrimary: "Primary",
+    navAccount: "Sign in",
     navFooter: "Links",
     lead: "The open-source Takoform-native PaaS.",
     lede: "Deploy apps straight from OpenTofu definitions—on managed cloud or your own Linux server.",
+    heroAccount: "Open Console / Sign in",
     heroStart: "Get started",
     heroSource: "Source code",
     hereTitle: "This is a Takoserver Host",
@@ -105,7 +107,8 @@ const landingMessages = {
     runTitle: "On managed cloud, or on your own server",
     cloudTitle: "Takoserver Cloud",
     cloudBody:
-      "Ship apps immediately with no servers to maintain. Pay only for what your apps use.",
+      "Ship apps immediately with no servers to maintain. Start with a $1.50/month free tier for your personal organization—no credit card required. Paid plans and wallet top-ups are coming soon.",
+    cloudAccount: "Open Console / Sign in",
     cloudTerms: "Terms",
     selfHostTitle: "Open-source self-host",
     selfHostBody:
@@ -120,9 +123,11 @@ const landingMessages = {
       "Takoserver はオープンソースの Takoform ネイティブ PaaS です。OpenTofu の定義から、クラウドでも自分のサーバーでもそのまま動かせます。",
     skip: "本文へ移動",
     navPrimary: "主要リンク",
+    navAccount: "サインイン",
     navFooter: "関連リンク",
     lead: "オープンソースの Takoform ネイティブ PaaS。",
     lede: "OpenTofu の定義から、クラウドでも自分のサーバーでもそのまま動かせます。",
+    heroAccount: "コンソールを開く / サインイン",
     heroStart: "始め方",
     heroSource: "ソースコード",
     hereTitle: "ここは Takoserver の Host です",
@@ -156,7 +161,8 @@ const landingMessages = {
     runTitle: "クラウドでも、自分のサーバーでも",
     cloudTitle: "Takoserver クラウド",
     cloudBody:
-      "インフラの構築や保守なしで、すぐアプリを動かせます。使った分だけの従量課金で、必要なときにすぐ始められます。",
+      "インフラの構築や保守なしで、すぐアプリを動かせます。個人 Organization 向けの無料枠（毎月 $1.50 の無料クレジット）をクレジットカード不要で始められます。有料プランは順次提供予定です。",
+    cloudAccount: "コンソールを開く / サインイン",
     cloudTerms: "利用規約",
     selfHostTitle: "オープンソースでセルフホスト",
     selfHostBody:
@@ -410,7 +416,7 @@ export function landingHtml(options: LandingOptions): string {
   const safeV1BasePath = escapeHtml(v1BasePath);
 
   const base = safeApiOrigin ?? safeHostOrigin ?? "";
-  const accountBase = safeApiOrigin ?? "";
+  const accountBase = siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : "";
   const accountHref = `${accountBase}/account`;
 
   const pageUrl = safeHostOrigin
@@ -490,6 +496,7 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 <header class="top">
 <a class="brand" href="${brandHref}" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
 <nav class="top-nav" aria-label="${escapeHtml(copy.navPrimary)}" data-i18n-aria-label="navPrimary">
+<a class="top-link" href="${accountHref}" data-i18n="navAccount">${escapeHtml(copy.navAccount)}</a>
 <a class="top-link" href="${REPOSITORY}">GitHub</a>
 </nav>
 </header>
@@ -501,7 +508,8 @@ ${here}
 ${text("lead", "p", ' class="lead"')}
 ${text("lede", "p", ' class="lede"')}
 <div class="actions">
-<a class="pill primary" href="#deploy" data-i18n="heroStart">${escapeHtml(copy.heroStart)}</a>
+<a class="pill primary" href="${accountHref}" data-i18n="heroAccount">${escapeHtml(copy.heroAccount)}</a>
+<a class="pill secondary" href="#deploy" data-i18n="heroStart">${escapeHtml(copy.heroStart)}</a>
 <a class="pill secondary external" href="${REPOSITORY}" data-i18n="heroSource">${escapeHtml(copy.heroSource)}</a>
 </div>
 </section>
@@ -525,7 +533,16 @@ ${text("deployBody", "p")}
 </p>
 </div>
 <div class="code">
-<pre tabindex="0"><span class="file">main.tf</span>provider "edge" {
+<pre tabindex="0"><span class="file">main.tf</span>terraform {
+  required_providers {
+    edge = {
+      source  = "takos-inc/edge"
+      version = "~&gt; 1.0"
+    }
+  }
+}
+
+provider "edge" {
   endpoint = "${endpointOrigin}"
 }
 
@@ -547,6 +564,7 @@ ${text("runTitle", "h2", ' id="run-title"')}
 ${text("cloudTitle", "h3")}
 ${text("cloudBody", "p")}
 <p class="more">
+<a href="${accountHref}" data-i18n="cloudAccount">${escapeHtml(copy.cloudAccount)}</a>
 <a href="/terms" data-i18n="cloudTerms">${escapeHtml(copy.cloudTerms)}</a>
 </p>
 </div>
@@ -602,7 +620,7 @@ const staticDocumentShell = (input: {
   const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
   const safeV1BasePath = escapeHtml(v1BasePath);
   const base = safeApiOrigin ?? safeHostOrigin ?? "";
-  const accountBase = safeApiOrigin ?? "";
+  const accountBase = siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : "";
   const accountHref = `${accountBase}/account`;
   const canonicalUrl = `https://takoserver.com${input.canonicalPath}`;
   const pageUrl = safeHostOrigin ? `${safeHostOrigin}${input.canonicalPath}` : canonicalUrl;
@@ -666,12 +684,14 @@ ${input.body}
  * both the Host Worker and the static apex site (`takoserver.com`).
  */
 export function termsHtml(options: StaticDocumentOptions = {}): string {
+  const siteAssets =
+    options.siteAssets ?? (options.apiOrigin !== null && options.hostOrigin === undefined);
   const v1BasePath = normalizeV1BasePath(options.v1BasePath);
   const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
   const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
   const safeV1BasePath = escapeHtml(v1BasePath);
   const base = safeApiOrigin ?? safeHostOrigin ?? "";
-  const accountHref = `${safeApiOrigin ?? ""}/account`;
+  const accountHref = `${siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : ""}/account`;
 
   const body = `
 <section class="doc-section" id="scope">
@@ -684,8 +704,9 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
 <h2>2. Prepaid Organization Wallet Billing (USD)</h2>
 <p>Paid metered Resources on Takoserver Hosted are billed in <code>USD</code> at micro-dollar precision (<code>billingPrecision: 6</code>) using the <a href="/payment-methods/org-wallet/1.0.0"><code>https://takoserver.com/payment-methods/org-wallet/1.0.0</code></a> payment method.</p>
 <ul>
-<li>Organizations pre-fund their shared USD wallet via Stripe Checkout at <a href="${accountHref}"><code>/account</code></a> and manage payment methods and receipts in Stripe Billing Portal.</li>
-<li>Postpaid billing is not supported. Standing and windowed Allowances require prepaid Organization Wallet balance.</li>
+<li>During the free-tier preview, eligible personal organizations receive a monthly free USD credit grant (for example, $1.50/month) with no credit card required. Monthly free credit applies only to the account&apos;s personal organization and expires at the start of the next UTC calendar month (<code>00:00:00Z</code>).</li>
+<li>Stripe Checkout wallet top-ups, Stripe Billing Portal, and paid plans are available only when enabled by the operator (currently free-tier preview). When enabled, organizations pre-fund their shared USD wallet via Stripe Checkout at <a href="${accountHref}"><code>/account</code></a> and manage payment methods and receipts in Stripe Billing Portal.</li>
+<li>Postpaid billing is not supported. Allowances backed by expiring monthly free credit require a finite window ending on or before the credit&apos;s expiration; standing Allowances require non-expiring purchased USD wallet balance.</li>
 <li>Unit prices and billing precision are pinned per immutable Offering revision before you bind a Resource.</li>
 </ul>
 </section>
@@ -697,8 +718,8 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
 
 <section class="doc-section" id="refunds">
 <h2>4. Refund Policy (<code>refundPolicy: &quot;credit_only&quot;</code>)</h2>
-<p>When a Takoform v1 Allowance closes, usage metering drains and freezes, exact billed USD micros are settled, and any unused prepaid escrow is returned to the Organization&apos;s wallet as non-expiring purchased USD credit.</p>
-<p>Prepaid Organization Wallet balances are refundable only as Organization Wallet credit (<code>credit_only</code>) and are not refunded to the original payment instrument, except where a cash refund is required by applicable law. Failed resource operations release holds at $0.</p>
+<p>When a Takoform v1 Allowance closes, usage metering drains and freezes, exact billed USD micros are settled, and any unused prepaid escrow is returned to its originating credit lot in the Organization&apos;s wallet while preserving its original credit class and expiration. Unused non-expiring purchased credit returns as non-expiring purchased credit; unused monthly free credit returns to its original expiring monthly free lot and never upgrades to non-expiring purchased credit (any expired free credit is dropped rather than resurrected).</p>
+<p>Prepaid Organization Wallet balances are refundable only as Organization Wallet credit (<code>credit_only</code>) and are not refunded to the original payment instrument, except where a cash refund is required by applicable law. Stripe Checkout top-ups and paid plans are available only when enabled by the operator (currently free-tier preview). Failed resource operations release holds at $0.</p>
 </section>
 
 <section class="doc-section" id="exit-grace">
@@ -737,12 +758,14 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
  * Host Worker and the static apex site (`takoserver.com`).
  */
 export function orgWalletPaymentMethodHtml(options: StaticDocumentOptions = {}): string {
+  const siteAssets =
+    options.siteAssets ?? (options.apiOrigin !== null && options.hostOrigin === undefined);
   const v1BasePath = normalizeV1BasePath(options.v1BasePath);
   const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
   const safeHostOrigin = options.hostOrigin ? escapeHtml(options.hostOrigin) : null;
   const safeV1BasePath = escapeHtml(v1BasePath);
   const base = safeApiOrigin ?? safeHostOrigin ?? "";
-  const accountHref = `${safeApiOrigin ?? ""}/account`;
+  const accountHref = `${siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : ""}/account`;
 
   const body = `
 <section class="doc-section" id="contract">
@@ -758,7 +781,7 @@ export function orgWalletPaymentMethodHtml(options: StaticDocumentOptions = {}):
 <tr><th scope="row">minAmount</th><td><code>0.000001</code></td></tr>
 <tr><th scope="row">maxAmount</th><td><code>90071992547409.91</code></td></tr>
 <tr><th scope="row">supportsStanding</th><td><code>true</code></td></tr>
-<tr><th scope="row">maxWindowSeconds</th><td><code>null</code> (unbounded standing Allowances supported via prepaid escrow)</td></tr>
+<tr><th scope="row">maxWindowSeconds</th><td><code>null</code> (unbounded standing Allowances supported via non-expiring purchased escrow; expiring monthly free credit requires a finite window ending on or before its expiry)</td></tr>
 <tr><th scope="row">supportsTopUp</th><td><code>true</code></td></tr>
 <tr><th scope="row">refundPolicy</th><td><code>credit_only</code></td></tr>
 <tr><th scope="row">autonomous</th><td><code>true</code></td></tr>
@@ -769,36 +792,37 @@ export function orgWalletPaymentMethodHtml(options: StaticDocumentOptions = {}):
 
 <section class="doc-section" id="funding">
 <h2>2. Funding Source &amp; Principal Binding</h2>
-<p>The Organization Wallet rail draws exclusively from the authenticated Organization Principal&apos;s (<code>org:&lt;organizationId&gt;</code>) prepaid, non-expiring purchased USD wallet balance.</p>
+<p>The Organization Wallet rail draws from the authenticated Organization Principal&apos;s (<code>org:&lt;organizationId&gt;</code>) available prepaid USD wallet balance, including operator-granted monthly free credit (for eligible personal organizations) and non-expiring purchased USD credit.</p>
 <ul>
-<li>Organizations add funds to their shared USD wallet via Stripe Checkout at <a href="${accountHref}"><code>/account</code></a> and manage payment methods and receipts through Stripe Billing Portal.</li>
-<li>Because wallet funds are pre-deposited before Allowance creation, opening or topping up an Allowance executes autonomously (<code>autonomous: true</code>, <code>challengeRequired: false</code>) with no interactive browser redirect.</li>
-<li>Only non-expiring purchased USD wallet credit is eligible to back Allowance escrow, ensuring unused balances returned on Allowance close remain non-expiring purchased credit.</li>
+<li>Stripe Checkout top-ups, Stripe Billing Portal, and paid plans are available only when enabled by the operator (currently free-tier preview). When enabled, organizations add non-expiring purchased funds to their shared USD wallet via Stripe Checkout at <a href="${accountHref}"><code>/account</code></a> and manage payment methods and receipts through Stripe Billing Portal.</li>
+<li>Because wallet funds are already present before Allowance creation, opening or topping up an Allowance executes autonomously (<code>autonomous: true</code>, <code>challengeRequired: false</code>) with no interactive browser redirect.</li>
+<li>Standing Allowances (<code>windowSeconds: null</code>) require non-expiring purchased USD credit. Expiring monthly free credit can back finite-window Allowances whose window ends on or before the credit&apos;s expiration timestamp.</li>
 </ul>
 </section>
 
 <section class="doc-section" id="lifecycle">
 <h2>3. Allowance Lifecycle</h2>
 <ul>
-<li><strong>Open (<code>POST ${safeV1BasePath}/allowances</code>):</strong> Accepts <code>asset: &quot;USD&quot;</code>, <code>method: &quot;https://takoserver.com/payment-methods/org-wallet/1.0.0&quot;</code>, and a positive whole USD-micro <code>maxAmount</code> (at least <code>0.000001</code>), with either a finite <code>windowSeconds</code> or standing <code>windowSeconds: null</code>. Atomically reserves and escrows funds under the request&apos;s <code>Idempotency-Key</code>. Insufficient balance fails closed without creating partial funding.</li>
+<li><strong>Open (<code>POST ${safeV1BasePath}/allowances</code>):</strong> Accepts <code>asset: &quot;USD&quot;</code>, <code>method: &quot;https://takoserver.com/payment-methods/org-wallet/1.0.0&quot;</code>, and a positive whole USD-micro <code>maxAmount</code> (at least <code>0.000001</code>), with either a finite <code>windowSeconds</code> (required when backed by expiring monthly free credit) or standing <code>windowSeconds: null</code> (backed by non-expiring purchased credit). Atomically reserves and escrows funds under the request&apos;s <code>Idempotency-Key</code>. Insufficient balance fails closed without creating partial funding.</li>
 <li><strong>Top-up / extend (<code>POST ${safeV1BasePath}/allowances/{id}/fund</code>):</strong> Adds whole USD-micro prepaid escrow (<code>supportsTopUp: true</code>) or extends a finite window when existing backing covers the extended deadline.</li>
-<li><strong>Close (<code>POST ${safeV1BasePath}/allowances/{id}/close</code>):</strong> Drains and freezes metered usage at <code>billingPrecision: 6</code>, settles exact billed USD micros, and credits any unused prepaid escrow back to the Organization&apos;s non-expiring purchased wallet balance (<code>refundPolicy: &quot;credit_only&quot;</code>).</li>
+<li><strong>Close (<code>POST ${safeV1BasePath}/allowances/{id}/close</code>):</strong> Drains and freezes metered usage at <code>billingPrecision: 6</code>, settles exact billed USD micros, and returns any unused prepaid escrow to its originating credit lot in the Organization&apos;s wallet while preserving its original credit class and expiration (<code>refundPolicy: &quot;credit_only&quot;</code>).</li>
 </ul>
 </section>
 
 <section class="doc-section" id="references">
-<h2>4. Related Resources</h2>
-<p>Use of this payment method is governed by the <a href="/terms">Takoserver Terms of Service</a> (<code>taxMode: &quot;exclusive&quot;</code>, 24-hour / <code>86400s</code> Exit Grace Period).</p>
+<h2>4. Refund Semantics, Operator Availability &amp; Related Resources</h2>
+<p>Unused Allowance escrow returns strictly to its originating credit lot preserving its original expiration: unused monthly free credit returns as expiring monthly free credit and never upgrades to non-expiring purchased credit (expired free credit is dropped rather than resurrected).</p>
+<p>Stripe Checkout top-ups and paid plans are available only when enabled by the operator (currently free-tier preview). Use of this payment method is governed by the <a href="/terms">Takoserver Terms of Service</a> (<code>taxMode: &quot;exclusive&quot;</code>, 24-hour / <code>86400s</code> Exit Grace Period).</p>
 <p class="more"><a href="/terms">Terms of Service</a><a href="${accountHref}">Account</a><a href="${base}${safeV1BasePath}/offerings">Offerings</a><a href="${base}/.well-known/takoform">Discovery</a></p>
 </section>`;
 
   return staticDocumentShell({
     title: "Organization Wallet Payment Method 1.0.0 | Takoserver",
     description:
-      "Takoform v1 Payment Method specification for https://takoserver.com/payment-methods/org-wallet/1.0.0: prepaid USD Organization Wallet funded via Stripe Checkout at /account.",
+      "Takoform v1 Payment Method specification for https://takoserver.com/payment-methods/org-wallet/1.0.0: prepaid USD Organization Wallet with lot-preserving escrow return and operator-enabled Stripe Checkout top-ups at /account.",
     canonicalPath: "/payment-methods/org-wallet/1.0.0",
     heading: "Organization Wallet (1.0.0)",
-    lede: "Canonical ExactUrl specification for https://takoserver.com/payment-methods/org-wallet/1.0.0: autonomous prepaid USD Settlement Allowances backed by an Organization's shared wallet funded via Stripe Checkout at /account.",
+    lede: "Canonical ExactUrl specification for https://takoserver.com/payment-methods/org-wallet/1.0.0: autonomous prepaid USD Settlement Allowances backed by an Organization's shared wallet (monthly free credit during the free-tier preview, plus Stripe Checkout top-ups at /account when enabled by the operator).",
     body,
     options,
   });

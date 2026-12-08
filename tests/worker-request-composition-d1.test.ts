@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Miniflare } from "miniflare";
 import { moneyFenceInstallSql } from "../scripts/deploy/schema-money-unit-cutover.ts";
+import { buildApp } from "../src/app.ts";
 import { assertAuthTokenCaptureReader } from "../src/auth.ts";
 import { verifyHostedBillingFinancialRealm } from "../src/hosted-billing-realm.ts";
 import { bytesDigest } from "../src/json.ts";
@@ -10,6 +11,7 @@ import {
   MONEY_CUTOVER_PERMIT_DDL,
   MONEY_CUTOVER_PERMIT_EPOCH_GUARD_DDL,
 } from "../src/money-cutover-sql.ts";
+import { createMemoryObjectStore } from "../src/objects-mem.ts";
 import type { Row } from "../src/ports.ts";
 import type { D1ResultLike, D1StatementLike } from "../src/sql-d1.ts";
 import { frameHostMigrationSql } from "../src/sqlite-migration-policy.ts";
@@ -33,6 +35,7 @@ import {
   SESSION_TEST_CONSOLE,
   SESSION_TEST_PERSONAL_ORGANIZATION,
 } from "./helpers/shared-auth-session-issuer.ts";
+import { TEST_TAKOFORM_V2_CONFIG } from "./helpers/takoform-v2-config.ts";
 
 const INITIAL_TIME = 1_800_000_000_000;
 const WRITER = `sha256:${"b".repeat(64)}`;
@@ -157,7 +160,16 @@ async function fixture() {
       fetch: (request) => issuer.send(request),
     });
 
-    async function requestScope() {
+    async function requestScope(options?: {
+      readonly maxOrganizationsPerPrincipal?: number;
+      readonly identity?: {
+        verify(input: { readonly assertion: string }): Promise<{
+          readonly providerSubject: string;
+          readonly email: string;
+          readonly displayName: string;
+        }>;
+      };
+    }) {
       const trace: NativeTrace = { primaryCalls: 0, armed: false, reads: [], batches: [] };
       const observed: WorkerRequestDatabase = {
         prepare() {
@@ -225,28 +237,32 @@ async function fixture() {
         expected: { accountId: ACCOUNT, billingAuthority: AUTHORITY, mode: "test" },
         prices: [{ priceId: PRICE, monthlyAmountMinor: 1000 }],
       });
+      const clock = () => new Date(now);
       const consumers = createWorkerRequestConsumers({
         connection,
         sql: connection.sql,
         client,
         realm,
         sharedAuth: profile,
-        identity: {
+        identity: options?.identity ?? {
           async verify(): Promise<never> {
             throw new Error("no local identity grant");
           },
         },
-        clock: () => new Date(now),
+        clock,
         randomId: () => crypto.randomUUID(),
         publicOrigin: SESSION_TEST_CONFIG.publicOrigin,
         consoleOrigin: SESSION_TEST_CONSOLE,
+        ...(options?.maxOrganizationsPerPrincipal === undefined
+          ? {}
+          : { maxOrganizationsPerPrincipal: options.maxOrganizationsPerPrincipal }),
       });
       expect(readWorkerRequestConsumers(connection)).toBe(consumers);
       expect(consumers.sql).toBe(connection.sql);
       expect(consumers.client).toBe(client);
       expect(consumers.realm).toBe(realm);
       assertAuthTokenCaptureReader(consumers.accounts, { sql: connection.sql });
-      return { trace, connection, consumers };
+      return { trace, connection, consumers, client, realm, profile, clock };
     }
 
     async function signedIn() {
@@ -439,6 +455,78 @@ test("native incompatible payload or health race permits one reload and no retou
       expect(observing.consumers.sharedAuth.finalSessionSelection(null)).toBeNull();
     }
     noRefresh(f.issuer);
+  } finally {
+    await f.runtime.dispose();
+  }
+}, 60_000);
+
+test("[P1] workerRequest consumers enforce maxOrganizationsPerPrincipal and buildApp fails closed on mismatch", async () => {
+  const f = await fixture();
+  try {
+    const identity = {
+      async verify(input: { readonly assertion: string }) {
+        return {
+          providerSubject: input.assertion,
+          email: `${input.assertion}@example.test`,
+          displayName: "Worker Request Cap User",
+        };
+      },
+    };
+    const scope = await f.requestScope({ maxOrganizationsPerPrincipal: 1, identity });
+    expect(scope.consumers.maxOrganizationsPerPrincipal).toBe(1);
+
+    const signed = await scope.consumers.accounts.signIn({
+      provider: "google",
+      assertion: "worker-req-cap-sub",
+    });
+    const actor = await scope.consumers.accounts.authenticate(`Bearer ${signed.sessionToken}`);
+    if (!actor) throw new Error("expected actor");
+    await scope.consumers.accounts.createPersonalOrganization({ actor });
+    await expect(
+      scope.consumers.accounts.createOrganization({ actor, name: "Second Org Blocked" }),
+    ).rejects.toMatchObject({ name: "AuthError", code: "permission_denied" });
+    expect(await scope.consumers.accounts.organizations(signed.principal.id)).toHaveLength(1);
+
+    // Passing originalConsumers to buildApp with a mismatched maxOrganizationsPerPrincipal fails closed
+    const baseAppPorts = {
+      sql: scope.connection.sql,
+      objects: createMemoryObjectStore(),
+      identity,
+      settlement: {
+        async verify(): Promise<never> {
+          throw new Error("no settlement");
+        },
+      },
+      publicOrigin: SESSION_TEST_CONFIG.publicOrigin,
+      consoleOrigin: SESSION_TEST_CONSOLE,
+      forms: [],
+      hostForms: [],
+      offerings: [],
+      v2: TEST_TAKOFORM_V2_CONFIG,
+      clock: scope.clock,
+      workerRequest: {
+        connection: scope.connection,
+        sharedAuth: scope.profile,
+        client: scope.client,
+        realm: scope.realm,
+        originalConsumers: scope.consumers,
+      },
+    };
+    expect(() =>
+      buildApp({
+        ...baseAppPorts,
+        maxOrganizationsPerPrincipal: 2,
+      }),
+    ).toThrow("original Worker request graph differs from this App");
+    expect(() => buildApp(baseAppPorts)).toThrow(
+      "original Worker request graph differs from this App",
+    );
+    expect(
+      buildApp({
+        ...baseAppPorts,
+        maxOrganizationsPerPrincipal: 1,
+      }),
+    ).toBeDefined();
   } finally {
     await f.runtime.dispose();
   }

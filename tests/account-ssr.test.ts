@@ -347,16 +347,16 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       const { cookie, redirectLocation } = await f.signInThroughSsr("alice", returnTo);
       expect(redirectLocation).toBe(`/takoform/v1/login/approve?userCode=${login1.userCode}`);
 
-      // 4. Create an organization via POST /account/organizations (user initially has none)
-      const emptyAccount = await f.app.fetch(
+      // 4. Sign-in auto-creates Alice's personal organization; Alice can also create an additional organization via POST /account/organizations
+      const firstAccount = await f.app.fetch(
         new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
       );
-      expect(emptyAccount.status).toBe(200);
-      assertStrictSsrHeaders(emptyAccount, EXPECTED_ACCOUNT_BILLING_CSP);
-      const emptyHtml = await emptyAccount.text();
-      expect(emptyHtml).toContain("alice@example.test");
-      expect(emptyHtml).toContain("You do not own any organizations yet.");
-      const createOrgCsrf = extractFormInput(emptyHtml, "/account/organizations", "csrf");
+      expect(firstAccount.status).toBe(200);
+      assertStrictSsrHeaders(firstAccount, EXPECTED_ACCOUNT_BILLING_CSP);
+      const firstHtml = await firstAccount.text();
+      expect(firstHtml).toContain("alice@example.test");
+      expect(firstHtml).toContain("User alice");
+      const createOrgCsrf = extractFormInput(firstHtml, "/account/organizations", "csrf");
 
       const createdOrgRes = await f.app.fetch(
         formPost(
@@ -371,9 +371,11 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       const orgId = must(new URL(createdOrgLoc, ORIGIN).searchParams.get("org"), "orgId");
       expect(orgId).toStartWith("org_");
 
-      // 5. Return to /takoform/v1/login/approve with session cookie and approve login1
+      // 5. Return to /takoform/v1/login/approve with session cookie and approve login1 for Alice Cloud
       const approvePage = await f.app.fetch(
-        new Request(`${ORIGIN}${redirectLocation}`, { headers: { host: HOST, cookie } }),
+        new Request(`${ORIGIN}${redirectLocation}&organizationId=${encodeURIComponent(orgId)}`, {
+          headers: { host: HOST, cookie },
+        }),
       );
       expect(approvePage.status).toBe(200);
       const approveHtml = await approvePage.text();
@@ -493,9 +495,11 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         secret: string;
       };
 
-      // 8. Load GET /account -> verify org, sessions, legacy API key, and wallet balance appear
+      // 8. Load GET /account?org=... -> verify org, sessions, legacy API key, and wallet balance appear
       const accountRes = await f.app.fetch(
-        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie } }),
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgId)}`, {
+          headers: { host: HOST, cookie },
+        }),
       );
       expect(accountRes.status).toBe(200);
       assertStrictSsrHeaders(accountRes, EXPECTED_ACCOUNT_BILLING_CSP);
@@ -1336,7 +1340,9 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       const victimKey = (await victimKeyRes.json()) as { apiKey: { id: string }; secret: string };
 
       const victimAccountRes = await f.app.fetch(
-        new Request(`${ORIGIN}/account`, { headers: { host: HOST, cookie: openRedir.cookie } }),
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(victimOrgId)}`, {
+          headers: { host: HOST, cookie: openRedir.cookie },
+        }),
       );
       const victimHtml = await victimAccountRes.text();
       const victimKeyCsrf = extractFormInput(victimHtml, "/account/api-keys/revoke", "csrf");
@@ -2383,6 +2389,25 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         expect(fav.status).toBe(204);
         expect(fav.headers.get("cache-control")).toBe("public, max-age=86400");
       }
+
+      // Seed an existing principal with orphan owner membership so PersonalOrganizationError keeps
+      // this user in the 0-owned-org fallback state without blocking sign-in (H8).
+      const orphanPrincipalId = "prn_zero_org_h8";
+      const seededAt = new Date().toISOString();
+      await f.sql.run(
+        "INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at) VALUES (?, 'google', ?, ?, ?, ?)",
+        [
+          orphanPrincipalId,
+          "zero-org-user",
+          "zero-org-user@example.test",
+          "User zero-org-user",
+          seededAt,
+        ],
+      );
+      await f.sql.run(
+        "INSERT INTO org_memberships (org_id, principal_id, role, created_at) VALUES (?, ?, 'owner', ?)",
+        ["org_missing_orphan_h8", orphanPrincipalId, seededAt],
+      );
 
       // [H7] HTTPS sign-in sets __Host-takoserver_session (Path=/, Secure, HttpOnly, SameSite=Lax, no Domain)
       //      and ignores bare takoserver_session on HTTPS

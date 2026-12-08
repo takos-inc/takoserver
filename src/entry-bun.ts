@@ -14,6 +14,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createActorResourceGraphReader } from "./actor-resource-graph.ts";
 import { buildApp, createAppResourceStoreBundle } from "./app.ts";
 import { artifactBlobObjectKey } from "./artifact-blob-key.ts";
+import { parseMaxOrganizationsPerPrincipal } from "./auth.ts";
 import { parseBillingConfig } from "./billing-config.ts";
 import { buildEdgeForms } from "./edge-forms.ts";
 import {
@@ -308,6 +309,9 @@ const takoformV2Config =
 const pureTakoformV1 = takoformV1Config !== undefined && takoformV2Config === undefined;
 // File-backed tariff loading can be designed separately; this release accepts inline JSON only.
 const billingConfig = parseBillingConfig(process.env.TAKOSERVER_BILLING_CONFIG);
+const maxOrganizationsPerPrincipal = parseMaxOrganizationsPerPrincipal(
+  process.env.TAKOSERVER_MAX_ORGANIZATIONS_PER_PRINCIPAL,
+);
 const hostedPricing = parseHostedPricing(process.env.TAKOSERVER_HOSTED_PRICING);
 if (hostedPricing) assertHostedPricingMatchesBilling(hostedPricing, billingConfig);
 const hostedBillingSelection = process.env.TAKOSERVER_HOSTED_BILLING;
@@ -1817,6 +1821,7 @@ try {
     ...(signingKey ? { signingKey } : {}),
     identity: identity.verifier,
     identityProviders: identity.providers,
+    ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
     ...(configuredAi ? { ai: configuredAi } : {}),
     settlement:
       payment.settlement ??

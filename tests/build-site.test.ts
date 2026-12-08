@@ -128,6 +128,8 @@ describe("Takoserver public site build", () => {
       expect(html).toContain('<link rel="canonical" href="https://takoserver.com/">');
       expect(html).not.toContain('<section class="here"');
       expect(html).not.toContain("/account/signin");
+      expect(html).toContain('href="https://api.takoserver.com/account"');
+      expect(html).toContain("Open Console / Sign in");
       expect(html).toContain('href="#deploy"');
       expect(html).toContain('href="/terms"');
     } finally {

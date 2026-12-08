@@ -61,7 +61,7 @@ const LAYERS: readonly Layer[] = [
   {
     name: "takoform-v1-primitives",
     match:
-      /^src\/takoform-v1\/(?:config|types|validation|money|problem|edge-catalog|edge-cron|resource-size|summary-bounds|login-guard|schema|worker-schema|worker-native-effects)\.ts$/u,
+      /^src\/takoform-v1\/(?:config|types|validation|money|problem|edge-catalog|edge-cron|resource-quotas|resource-size|summary-bounds|login-guard|schema|worker-schema|worker-native-effects)\.ts$/u,
     may: ["core", "takoform-v1-primitives"],
   },
   {

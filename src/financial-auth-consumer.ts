@@ -434,9 +434,16 @@ export async function createWorkerRequestConsumersWithFinancialAuthSourceClock(
     const selected = Object.fromEntries(
       fields.map((key) => [key, ownData(options, key)]),
     ) as unknown as typeof options;
+    const maxOrgsDesc = Object.getOwnPropertyDescriptor(options, "maxOrganizationsPerPrincipal");
+    if (maxOrgsDesc !== undefined && !("value" in maxOrgsDesc)) return unavailable();
+    const maxOrganizationsPerPrincipal = maxOrgsDesc?.value as number | undefined;
     assertWorkerRequestBackingOrigin(selected.connection);
     const prepared = Object.freeze({
-      ...prepareWorkerRequestOriginalRpConsumerOptions({ ...selected, clock }),
+      ...prepareWorkerRequestOriginalRpConsumerOptions({
+        ...selected,
+        ...(maxOrganizationsPerPrincipal === undefined ? {} : { maxOrganizationsPerPrincipal }),
+        clock,
+      }),
       identity: selected.identity,
     });
     initializeWorkerRequestNativeInputs(prepared);

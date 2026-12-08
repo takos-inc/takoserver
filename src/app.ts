@@ -168,6 +168,8 @@ export interface AppPorts extends RetainedHostPorts {
     readonly deployments: ResourceDeploymentStore;
   }) => (request: Request) => Promise<Response | null>;
   readonly identity: ExternalIdentityVerifier;
+  /** Optional operator cap on total owned organizations per principal (unset = unlimited). */
+  readonly maxOrganizationsPerPrincipal?: number;
   readonly settlement: FundingSettlementVerifier;
   /** Frozen operator tariff; absent keeps the Organization billing API disabled. */
   readonly billingConfig?: BillingConfig;
@@ -603,6 +605,9 @@ export function buildApp(ports: AppPorts): App {
         randomId,
         publicOrigin: ports.publicOrigin,
         consoleOrigin: ports.consoleOrigin,
+        ...(ports.maxOrganizationsPerPrincipal === undefined
+          ? {}
+          : { maxOrganizationsPerPrincipal: ports.maxOrganizationsPerPrincipal }),
       });
     const connectionSlot = Object.getOwnPropertyDescriptor(selected, "connection");
     const clientSlot = Object.getOwnPropertyDescriptor(selected, "client");
@@ -611,6 +616,7 @@ export function buildApp(ports: AppPorts): App {
     const clockSlot = Object.getOwnPropertyDescriptor(ports, "clock");
     const publicOriginSlot = Object.getOwnPropertyDescriptor(ports, "publicOrigin");
     const consoleOriginSlot = Object.getOwnPropertyDescriptor(ports, "consoleOrigin");
+    const maxOrgsSlot = Object.getOwnPropertyDescriptor(ports, "maxOrganizationsPerPrincipal");
     if (
       !connectionSlot ||
       !("value" in connectionSlot) ||
@@ -625,7 +631,8 @@ export function buildApp(ports: AppPorts): App {
       !publicOriginSlot ||
       !("value" in publicOriginSlot) ||
       !consoleOriginSlot ||
-      !("value" in consoleOriginSlot)
+      !("value" in consoleOriginSlot) ||
+      (maxOrgsSlot !== undefined && !("value" in maxOrgsSlot))
     )
       throw new TypeError("original Worker request inputs must be own data properties");
     const connection: WorkerRequestAppInputs["connection"] = connectionSlot.value;
@@ -640,6 +647,7 @@ export function buildApp(ports: AppPorts): App {
       original.sql !== sql ||
       original.client !== client ||
       original.realm !== realm ||
+      original.maxOrganizationsPerPrincipal !== maxOrgsSlot?.value ||
       inputs.sql !== sql ||
       inputs.client !== client ||
       inputs.realm !== realm ||
@@ -668,6 +676,9 @@ export function buildApp(ports: AppPorts): App {
       clock,
       randomId,
       apiKeyAdministration,
+      ...(ports.maxOrganizationsPerPrincipal === undefined
+        ? {}
+        : { maxOrganizationsPerPrincipal: ports.maxOrganizationsPerPrincipal }),
     });
   const v2AllowFreshCreateAndUpdate = ports.v2AllowFreshCreateAndUpdate;
   const takoformV2Host =
@@ -1278,6 +1289,7 @@ export function buildApp(ports: AppPorts): App {
     identityProviders: ports.identityProviders ?? [],
     ledger,
     ...(orgBilling ? { orgBilling } : {}),
+    ...(ports.billingConfig ? { billingConfig: ports.billingConfig } : {}),
     settlement: activeSettlement,
     ...(!ports.hostedBilling && ports.checkout ? { checkout: ports.checkout } : {}),
     ...(paymentEvents?.creditFunding ? { creditFunding: paymentEvents.creditFunding } : {}),
