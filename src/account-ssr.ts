@@ -996,8 +996,17 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         isFreeTierOnly: false,
       };
     }
-    const monthStart = `${clock().toISOString().slice(0, 7)}-01T00:00:00.000Z`;
-    const active = selectCurrentBillingConfig([options.billingConfig], monthStart);
+    const instant = clock().toISOString();
+    const monthStart = `${instant.slice(0, 7)}-01T00:00:00.000Z`;
+    const monthly = selectCurrentBillingConfig([options.billingConfig], monthStart);
+    const current = selectCurrentBillingConfig([options.billingConfig], instant);
+    const active =
+      (monthly?.freeIncludedMinor ?? 0) === 0 &&
+      current?.freeCreditMidMonthActivation === true &&
+      current.freeCreditEligibility === "personal-org-only" &&
+      current.freeIncludedMinor > 0
+        ? current
+        : monthly;
     const freeIncludedMinor = active?.freeIncludedMinor ?? 0;
     const eligibility: FreeCreditEligibility = active?.freeCreditEligibility ?? "all";
     const providers = eligibility === "personal-org-only" ? active?.freeCreditProviders : undefined;

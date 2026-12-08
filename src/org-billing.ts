@@ -26,6 +26,7 @@ import { MoneyError, minorToMicros } from "./money.ts";
 import type { OrgLimitAdmission, OrgLimitPolicy } from "./org-limit-policy.ts";
 import { OrgLimitPolicyError } from "./org-on-demand-consent-envelope.ts";
 import {
+  type MidMonthFreeGrant,
   type OrgUsageSummary,
   OrgUsageSummaryUnavailable,
   orgUsageSummaryReadStatement,
@@ -476,6 +477,56 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
     };
   }
 
+  function midMonthGrantFromTariff(
+    tariff: BillingConfig | undefined,
+  ): MidMonthFreeGrant | undefined {
+    if (
+      tariff?.freeCreditMidMonthActivation === true &&
+      tariff.freeCreditEligibility === "personal-org-only" &&
+      tariff.freeIncludedMinor > 0
+    ) {
+      return {
+        revision: tariff.revision,
+        amountMicros: checkedGrantMicros(tariff.freeIncludedMinor),
+      };
+    }
+    return undefined;
+  }
+
+  async function midMonthFreeGrantAt(
+    instant: string,
+    snapshotRevision?: string,
+  ): Promise<MidMonthFreeGrant | undefined> {
+    const monthStart = `${instant.slice(0, 7)}-01T00:00:00.000Z`;
+    if (snapshotRevision !== undefined) {
+      const rows = await sql.query(
+        `SELECT config_json FROM org_wallet_pricing_revisions
+         WHERE revision = ? AND effective_at > ? AND effective_at <= ?
+         LIMIT 1`,
+        [snapshotRevision, monthStart, instant],
+      );
+      const row = rows[0];
+      if (row) {
+        const parsed = parseBillingConfig(String(row.config_json));
+        const grant = midMonthGrantFromTariff(parsed);
+        if (grant) return grant;
+      }
+    }
+    const current = await tariffAt(instant);
+    return midMonthGrantFromTariff(current);
+  }
+
+  async function snapshotRevisionFor(org: string, instant: string): Promise<string | undefined> {
+    const ref = `free:${org}:${instant.slice(0, 7)}`;
+    const row = (
+      await sql.query(
+        "SELECT pricing_revision FROM org_wallet_grant_snapshots WHERE org_id = ? AND ref = ? LIMIT 1",
+        [org, ref],
+      )
+    )[0];
+    return typeof row?.pricing_revision === "string" ? row.pricing_revision : undefined;
+  }
+
   async function allowZeroFreeGrantSnapshotAt(instant: string): Promise<boolean> {
     const monthStart = `${instant.slice(0, 7)}-01T00:00:00.000Z`;
     const monthly = await tariffAt(monthStart);
@@ -559,20 +610,23 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
     if (!policy) orgBillingFail("billing_unavailable", 503);
     const ref = `free:${org}:${month}`;
     const policyAmountMicros = Number(policy.amount_micros);
-    const grantAmountMicros =
-      policyAmountMicros > 0 && (await isEligibleForFreeGrant(org, monthly))
-        ? policyAmountMicros
-        : 0;
+    let grantAmountMicros = 0;
+    let grantRevision = String(policy.pricing_revision);
+    if (policyAmountMicros > 0) {
+      if (await isEligibleForFreeGrant(org, monthly)) {
+        grantAmountMicros = policyAmountMicros;
+      }
+    } else {
+      const current = await tariffAt(instant);
+      const midMonth = midMonthGrantFromTariff(current);
+      if (midMonth !== undefined && (await isEligibleForFreeGrant(org, current))) {
+        grantAmountMicros = midMonth.amountMicros;
+        grantRevision = midMonth.revision;
+      }
+    }
     await sql.run(
       `INSERT OR IGNORE INTO org_wallet_grant_snapshots (org_id, ref, pricing_revision, amount_micros, expires_at, created_at, money_policy) VALUES (?, ?, ?, ?, ?, ?, 'usd-micros-v2')`,
-      [
-        org,
-        ref,
-        String(policy.pricing_revision),
-        grantAmountMicros,
-        String(policy.expires_at),
-        instant,
-      ],
+      [org, ref, grantRevision, grantAmountMicros, String(policy.expires_at), instant],
     );
     const snapshot = (
       await sql.query(
@@ -599,10 +653,15 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
   ): Promise<readonly SqlStatement[]> {
     if (!options.limitPolicy) return [];
     const allowZeroFreeGrantSnapshot = await allowZeroFreeGrantSnapshotAt(instant);
+    const midMonthFreeGrant = await midMonthFreeGrantAt(
+      instant,
+      await snapshotRevisionFor(org, instant),
+    );
     return options.limitPolicy.warningStatements({
       organizationId: org,
       instant,
       ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+      ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
       summaryRead: orgUsageSummaryReadStatement({
         organizationId: org,
         instant,
@@ -610,6 +669,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
         hostedCreditProvenance: true,
         refundSource,
         ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+        ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
       }),
     });
   }
@@ -1040,6 +1100,10 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
         if (!currentTariff || currentTariff.revision !== input.pricingRevision)
           orgBillingFail("pricing_revision_unavailable", 409);
         const summaryInstant = now();
+        const midMonthFreeGrant = await midMonthFreeGrantAt(
+          summaryInstant,
+          await snapshotRevisionFor(input.organizationId, summaryInstant),
+        );
         const summary =
           admission?.onLimit === "on-demand" && admissionFunding
             ? await workspaceOperation(
@@ -1051,6 +1115,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
                   hostedCreditProvenance: true,
                   refundSource,
                   allowZeroFreeGrantSnapshot: await allowZeroFreeGrantSnapshotAt(summaryInstant),
+                  ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
                 }),
               )
             : undefined;
@@ -1525,6 +1590,10 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
       try {
         await prepare(org);
         const instant = now();
+        const midMonthFreeGrant = await midMonthFreeGrantAt(
+          instant,
+          await snapshotRevisionFor(org, instant),
+        );
         const summary = await readOrgUsageSummary({
           sql,
           organizationId: org,
@@ -1533,6 +1602,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
           hostedCreditProvenance: options.limitPolicy !== undefined,
           refundSource: await refundsSource(),
           allowZeroFreeGrantSnapshot: await allowZeroFreeGrantSnapshotAt(instant),
+          ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
         });
         if (options.limitPolicy)
           await workspaceOperation(options.limitPolicy.observeUsageSummary(summary));
@@ -1562,6 +1632,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
           hostedCreditProvenance: options.limitPolicy !== undefined,
           refundSource,
           allowZeroFreeGrantSnapshotAt,
+          midMonthFreeGrantAt,
           ...(query === undefined ? {} : { options: query }),
         }),
       );

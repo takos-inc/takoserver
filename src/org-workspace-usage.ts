@@ -1,6 +1,7 @@
 import { base64UrlDecode, base64UrlEncode } from "./json.ts";
 import type { LedgerRefundSource } from "./ledger.ts";
 import {
+  type MidMonthFreeGrant,
   type OrgUsageSummary,
   orgUsageSummaryReadStatement,
   parseOrgUsageSummaryRows,
@@ -378,6 +379,11 @@ export async function readOrgWorkspaceUsage(input: {
   readonly refundSource?: LedgerRefundSource | null;
   readonly allowZeroFreeGrantSnapshot?: boolean;
   readonly allowZeroFreeGrantSnapshotAt?: (snapshotInstant: string) => Promise<boolean>;
+  readonly midMonthFreeGrant?: MidMonthFreeGrant;
+  readonly midMonthFreeGrantAt?: (
+    snapshotInstant: string,
+    snapshotRevision?: string,
+  ) => Promise<MidMonthFreeGrant | undefined>;
   readonly options?: WorkspaceUsageOptions;
 }): Promise<OrgWorkspaceUsagePage> {
   const { sql, organizationId: org, instant } = input;
@@ -483,11 +489,19 @@ export async function readOrgWorkspaceUsage(input: {
     const allowZeroSnapshot = input.allowZeroFreeGrantSnapshotAt
       ? await input.allowZeroFreeGrantSnapshotAt(snapshotAt)
       : input.allowZeroFreeGrantSnapshot === true;
+    const rawSnapshotRevision =
+      typeof (rawSummary as Row).snapshot_revision === "string"
+        ? String((rawSummary as Row).snapshot_revision)
+        : undefined;
+    const midMonthFreeGrant = input.midMonthFreeGrantAt
+      ? await input.midMonthFreeGrantAt(snapshotAt, rawSnapshotRevision)
+      : input.midMonthFreeGrant;
     const summary = parseOrgUsageSummaryRows([rawSummary as Row], {
       organizationId: org,
       instant: snapshotAt,
       hostedPaidFreeExclusion: input.hostedPaidFreeExclusion,
       ...(allowZeroSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+      ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
     });
     if (summary.periodStart !== header.period_start || summary.periodEnd !== header.period_end)
       fail("billing_unavailable", 503);

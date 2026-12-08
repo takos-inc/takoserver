@@ -48,9 +48,10 @@ import {
   type UsageWarningPreparer,
 } from "./ledger.ts";
 import { createMetering, type MeteringRates } from "./metering.ts";
+import { minorToMicros } from "./money.ts";
 import type { OperatorPaymentsReconcileVerifier } from "./operator-credentials.ts";
 import { createOrgBilling, type OrgBilling } from "./org-billing.ts";
-import { orgUsageSummaryReadStatement } from "./org-usage-summary.ts";
+import { type MidMonthFreeGrant, orgUsageSummaryReadStatement } from "./org-usage-summary.ts";
 import {
   createFundingCredit,
   type FundingReconcileReport,
@@ -749,7 +750,8 @@ export function buildApp(ports: AppPorts): App {
       : undefined;
   const usageWarnings: UsageWarningPreparer | undefined = warningPolicy
     ? async ({ organizationId, instant }) => {
-        const monthStart = `${instant.slice(0, 7)}-01T00:00:00.000Z`;
+        const month = instant.slice(0, 7);
+        const monthStart = `${month}-01T00:00:00.000Z`;
         const revisionRow = (
           await warningSql.query(
             "SELECT config_json FROM org_wallet_pricing_revisions WHERE effective_at <= ? ORDER BY effective_at DESC LIMIT 1",
@@ -761,12 +763,57 @@ export function buildApp(ports: AppPorts): App {
           : ports.billingConfig
             ? selectCurrentBillingConfig([ports.billingConfig], monthStart)
             : undefined;
+        const snapshotRow = (
+          await warningSql.query(
+            "SELECT pricing_revision FROM org_wallet_grant_snapshots WHERE org_id = ? AND ref = ? LIMIT 1",
+            [organizationId, `free:${organizationId}:${month}`],
+          )
+        )[0];
+        const snapshotRev =
+          typeof snapshotRow?.pricing_revision === "string"
+            ? snapshotRow.pricing_revision
+            : undefined;
+        let midMonthTariff: ReturnType<typeof parseBillingConfig>;
+        if (snapshotRev !== undefined) {
+          const snapRevRow = (
+            await warningSql.query(
+              `SELECT config_json FROM org_wallet_pricing_revisions
+               WHERE revision = ? AND effective_at > ? AND effective_at <= ?
+               LIMIT 1`,
+              [snapshotRev, monthStart, instant],
+            )
+          )[0];
+          if (snapRevRow) midMonthTariff = parseBillingConfig(String(snapRevRow.config_json));
+        }
+        if (midMonthTariff === undefined) {
+          const currentRow = (
+            await warningSql.query(
+              "SELECT config_json FROM org_wallet_pricing_revisions WHERE effective_at <= ? ORDER BY effective_at DESC LIMIT 1",
+              [instant],
+            )
+          )[0];
+          midMonthTariff = currentRow
+            ? parseBillingConfig(String(currentRow.config_json))
+            : ports.billingConfig
+              ? selectCurrentBillingConfig([ports.billingConfig], instant)
+              : undefined;
+        }
+        const midMonthFreeGrant: MidMonthFreeGrant | undefined =
+          midMonthTariff?.freeCreditMidMonthActivation === true &&
+          midMonthTariff.freeCreditEligibility === "personal-org-only" &&
+          midMonthTariff.freeIncludedMinor > 0
+            ? {
+                revision: midMonthTariff.revision,
+                amountMicros: minorToMicros(midMonthTariff.freeIncludedMinor),
+              }
+            : undefined;
         const allowZeroFreeGrantSnapshot =
           monthlyTariff?.freeCreditEligibility === "personal-org-only";
         return warningPolicy.warningStatements({
           organizationId,
           instant,
           ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+          ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
           summaryRead: orgUsageSummaryReadStatement({
             organizationId,
             instant,
@@ -774,6 +821,7 @@ export function buildApp(ports: AppPorts): App {
             hostedCreditProvenance: true,
             refundSource: await stripeRefundSource(warningSql),
             ...(allowZeroFreeGrantSnapshot ? { allowZeroFreeGrantSnapshot: true } : {}),
+            ...(midMonthFreeGrant === undefined ? {} : { midMonthFreeGrant }),
           }),
         });
       }

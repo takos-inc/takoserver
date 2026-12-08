@@ -398,3 +398,108 @@ test("self-hosted pre-0095 summary reads Free and purchased lots without paid ta
     purchasedAvailableMicros: 2_000_000,
   });
 });
+
+test("midMonthFreeGrant accepts an exact mid-month snapshot only while the frozen monthly tariff is zero", async () => {
+  const f = fixture();
+  const instant = "2026-12-08T12:00:00.000Z";
+  const monthEnd = "2027-01-01T00:00:00.000Z";
+  const ref = `free:${ORG}:2026-12`;
+  await f.sql.run(
+    `INSERT INTO org_wallet_monthly_tariffs (month, pricing_revision, amount_micros, expires_at, created_at, money_policy)
+     VALUES ('2026-12', 'hosted-2026-12-v1', 0, ?, '2026-12-01T00:00:00.000Z', 'usd-micros-v2')`,
+    [monthEnd],
+  );
+  await f.sql.run(
+    `INSERT INTO org_wallet_grant_snapshots (org_id, ref, pricing_revision, amount_micros, expires_at, created_at, money_policy)
+     VALUES (?, ?, 'hosted-2026-12-v2', 1500000, ?, ?, 'usd-micros-v2')`,
+    [ORG, ref, monthEnd, instant],
+  );
+  await f.ledger.fund({
+    organizationId: ORG,
+    fundingRef: ref,
+    amountMicros: 1_500_000,
+    kind: "plan-included",
+    consumptionClass: "free",
+    expiresAt: monthEnd,
+  });
+
+  // Fails closed without midMonthFreeGrant
+  await expect(
+    readOrgUsageSummary({
+      sql: f.sql,
+      organizationId: ORG,
+      instant,
+      hostedPaidFreeExclusion: true,
+    }),
+  ).rejects.toMatchObject({ message: "billing_unavailable" });
+
+  // Succeeds with exact matching midMonthFreeGrant
+  expect(
+    await readOrgUsageSummary({
+      sql: f.sql,
+      organizationId: ORG,
+      instant,
+      hostedPaidFreeExclusion: true,
+      midMonthFreeGrant: { revision: "hosted-2026-12-v2", amountMicros: 1_500_000 },
+    }),
+  ).toMatchObject({
+    periodKind: "free",
+    originalIncludedMicros: 1_500_000,
+    effectiveIncludedMicros: 1_500_000,
+    availableMicros: 1_500_000,
+  });
+
+  // Fails closed on wrong amountMicros or wrong revision
+  await expect(
+    readOrgUsageSummary({
+      sql: f.sql,
+      organizationId: ORG,
+      instant,
+      hostedPaidFreeExclusion: true,
+      midMonthFreeGrant: { revision: "hosted-2026-12-v2", amountMicros: 2_000_000 },
+    }),
+  ).rejects.toMatchObject({ message: "billing_unavailable" });
+  await expect(
+    readOrgUsageSummary({
+      sql: f.sql,
+      organizationId: ORG,
+      instant,
+      hostedPaidFreeExclusion: true,
+      midMonthFreeGrant: { revision: "hosted-2026-12-v3", amountMicros: 1_500_000 },
+    }),
+  ).rejects.toMatchObject({ message: "billing_unavailable" });
+
+  // Fails closed if frozen monthly tariff is already non-zero (mid-month override only applies to $0 tariffs)
+  await f.sql.run(
+    "UPDATE org_wallet_monthly_tariffs SET amount_micros = 500000 WHERE month = '2026-12'",
+  );
+  await expect(
+    readOrgUsageSummary({
+      sql: f.sql,
+      organizationId: ORG,
+      instant,
+      hostedPaidFreeExclusion: true,
+      midMonthFreeGrant: { revision: "hosted-2026-12-v2", amountMicros: 1_500_000 },
+    }),
+  ).rejects.toMatchObject({ message: "billing_unavailable" });
+
+  // Fails closed if a $0 snapshot carries midMonth revision instead of the frozen tariff revision
+  await f.sql.run(
+    "UPDATE org_wallet_monthly_tariffs SET amount_micros = 0 WHERE month = '2026-12'",
+  );
+  await f.sql.run("DELETE FROM wallet_credit_lots WHERE org_id = ? AND ref = ?", [ORG, ref]);
+  await f.sql.run(
+    "UPDATE org_wallet_grant_snapshots SET amount_micros = 0 WHERE org_id = ? AND ref = ?",
+    [ORG, ref],
+  );
+  await expect(
+    readOrgUsageSummary({
+      sql: f.sql,
+      organizationId: ORG,
+      instant,
+      hostedPaidFreeExclusion: true,
+      allowZeroFreeGrantSnapshot: true,
+      midMonthFreeGrant: { revision: "hosted-2026-12-v2", amountMicros: 1_500_000 },
+    }),
+  ).rejects.toMatchObject({ message: "billing_unavailable" });
+});

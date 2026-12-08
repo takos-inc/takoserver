@@ -88,6 +88,13 @@ export interface BillingConfig {
   readonly freeCreditEligibility?: FreeCreditEligibility;
   /** Optional identity provider allowlist applied when `freeCreditEligibility` is `"personal-org-only"`. */
   readonly freeCreditProviders?: readonly FreeCreditProvider[];
+  /**
+   * Optional mid-month activation flag for `personal-org-only` free credit: when true
+   * and the frozen `org_wallet_monthly_tariffs` row for the current month is `$0`, new
+   * eligible personal organizations still receive this revision's monthly free grant
+   * without mutating existing monthly tariffs or backfilling prior `$0` org snapshots.
+   */
+  readonly freeCreditMidMonthActivation?: boolean;
   readonly purchaseCreditExpiry: PurchaseCreditExpiry;
   readonly plans: Readonly<Record<string, BillingPlan>>;
   readonly meters: Readonly<Record<string, BillingMeter>>;
@@ -127,6 +134,7 @@ export function parseBillingConfig(raw: string | undefined): BillingConfig | und
     "freeIncludedMinor",
     "freeCreditEligibility",
     "freeCreditProviders",
+    "freeCreditMidMonthActivation",
     "purchaseCreditExpiry",
     "plans",
     "meters",
@@ -159,6 +167,7 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
     "freeIncludedMinor",
     "freeCreditEligibility",
     "freeCreditProviders",
+    "freeCreditMidMonthActivation",
     "purchaseCreditExpiry",
     "plans",
     "meters",
@@ -186,6 +195,12 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
     freeCreditEligibility,
     path,
   );
+  const freeCreditMidMonthActivation = parseFreeCreditMidMonthActivation(
+    root.freeCreditMidMonthActivation,
+    freeCreditEligibility,
+    freeIncludedMinor,
+    path,
+  );
   const purchaseCreditExpiry = parsePurchaseCreditExpiry(root.purchaseCreditExpiry, path);
   const plans = parsePlans(root.plans, path);
   const meters = parseMeters(root.meters, path);
@@ -207,6 +222,7 @@ function parseBillingConfigSnapshot(value: unknown, path: string): BillingConfig
     freeIncludedMinor,
     ...(freeCreditEligibility === undefined ? {} : { freeCreditEligibility }),
     ...(freeCreditProviders === undefined ? {} : { freeCreditProviders }),
+    ...(freeCreditMidMonthActivation === undefined ? {} : { freeCreditMidMonthActivation }),
     purchaseCreditExpiry,
     plans,
     meters,
@@ -295,6 +311,31 @@ function parseFreeCreditEligibility(
   if (value === undefined) return undefined;
   if (value === "all" || value === "personal-org-only") return value;
   throw new BillingConfigError(`${path}.freeCreditEligibility`, "must be all or personal-org-only");
+}
+
+function parseFreeCreditMidMonthActivation(
+  value: unknown,
+  eligibility: FreeCreditEligibility | undefined,
+  freeIncludedMinor: number,
+  path: string,
+): boolean | undefined {
+  if (value === undefined) return undefined;
+  const fieldPath = `${path}.freeCreditMidMonthActivation`;
+  if (typeof value !== "boolean") {
+    throw new BillingConfigError(fieldPath, "must be a boolean");
+  }
+  if (value === true) {
+    if (eligibility !== "personal-org-only") {
+      throw new BillingConfigError(
+        fieldPath,
+        "requires freeCreditEligibility to be personal-org-only",
+      );
+    }
+    if (freeIncludedMinor <= 0) {
+      throw new BillingConfigError(fieldPath, "requires freeIncludedMinor to be positive");
+    }
+  }
+  return value;
 }
 
 function parseFreeCreditProviders(

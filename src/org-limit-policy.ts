@@ -36,7 +36,7 @@ export {
 
 import { MoneyError, parseUnsignedMicros } from "./money.ts";
 import { parseOrgOnDemandTerms, validateOrgOnDemandCashCap } from "./org-on-demand-terms.ts";
-import type { OrgUsageSummary } from "./org-usage-summary.ts";
+import type { MidMonthFreeGrant, OrgUsageSummary } from "./org-usage-summary.ts";
 import { type Clock, type Row, type Sql, SqlError, type SqlStatement } from "./ports.ts";
 import { assertStripeOnDemandService, type StripeOnDemandService } from "./stripe-on-demand.ts";
 
@@ -117,6 +117,7 @@ export interface OrgLimitPolicy {
     readonly instant: string;
     readonly summaryRead: SqlStatement;
     readonly allowZeroFreeGrantSnapshot?: boolean;
+    readonly midMonthFreeGrant?: MidMonthFreeGrant;
   }): readonly SqlStatement[];
   /** Resolve the transport before calling this; absence is an explicit failure before any claim. */
   dispatchWarnings(transport: OrgUsageWarningTransport, limit?: number): Promise<number>;
@@ -554,17 +555,26 @@ function prepareUsageWarningStatements(input: {
   readonly instant: string;
   readonly summaryRead: SqlStatement;
   readonly allowZeroFreeGrantSnapshot?: boolean;
+  readonly midMonthFreeGrant?: MidMonthFreeGrant;
 }): readonly SqlStatement[] {
   reference(input.organizationId);
   instant(input.instant);
   const period = orgCashCapPeriod(input.instant);
   const freeRef = `free:${input.organizationId}:${input.instant.slice(0, 7)}`;
   const params = input.summaryRead.params ?? [];
-  if (params.length + 6 > 100) fail("billing_policy_unavailable", 503);
+  const midMonth =
+    input.midMonthFreeGrant &&
+    typeof input.midMonthFreeGrant.revision === "string" &&
+    input.midMonthFreeGrant.revision.length > 0 &&
+    Number.isSafeInteger(input.midMonthFreeGrant.amountMicros) &&
+    input.midMonthFreeGrant.amountMicros > 0
+      ? input.midMonthFreeGrant
+      : undefined;
+  if (params.length + 8 > 100) fail("billing_policy_unavailable", 503);
   return [
     {
       sql: `WITH raw_summary AS (${input.summaryRead.sql}),
-      warning_context AS (SELECT ? AS org, ? AS month_start, ? AS month_end, ? AS free_ref, ? AS instant, ? AS allow_zero_snapshot),
+      warning_context AS (SELECT ? AS org, ? AS month_start, ? AS month_end, ? AS free_ref, ? AS instant, ? AS allow_zero_snapshot, ? AS mid_month_revision, ? AS mid_month_amount),
       entitlement AS (
         SELECT r.*, c.instant,
           CASE WHEN paid_count = 1 THEN paid_amount ELSE snapshot_amount END AS original,
@@ -577,8 +587,10 @@ function prepareUsageWarningStatements(input: {
           AND org_id = c.org AND snapshot_ref = c.free_ref AND snapshot_policy = 'usd-micros-v2'
           AND typeof(paid_count) = 'integer' AND paid_count IN (0, 1) AND pending_fence = 0
           AND typeof(snapshot_amount) = 'integer' AND snapshot_amount BETWEEN 0 AND 9007199254740991
-          AND (snapshot_amount = tariff_amount OR (c.allow_zero_snapshot = 1 AND snapshot_amount = 0))
-          AND snapshot_revision = tariff_revision
+          AND (
+            (snapshot_revision = tariff_revision AND (snapshot_amount = tariff_amount OR (c.allow_zero_snapshot = 1 AND snapshot_amount = 0)))
+            OR (tariff_amount = 0 AND c.mid_month_revision IS NOT NULL AND c.mid_month_amount IS NOT NULL AND snapshot_revision = c.mid_month_revision AND snapshot_amount = c.mid_month_amount)
+          )
           AND snapshot_end = month_end AND tariff_end = month_end
           AND (additional_min IS NULL OR (typeof(additional_min) = 'integer' AND additional_min >= 0))
           AND typeof(purchased_available) = 'integer' AND purchased_available BETWEEN 0 AND 9007199254740991
@@ -620,6 +632,8 @@ function prepareUsageWarningStatements(input: {
         freeRef,
         input.instant,
         input.allowZeroFreeGrantSnapshot === true ? 1 : 0,
+        midMonth?.revision ?? null,
+        midMonth?.amountMicros ?? null,
       ],
     },
   ];

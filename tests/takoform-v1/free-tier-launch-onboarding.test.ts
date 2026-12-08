@@ -7,6 +7,12 @@ import { createGoogleIdentity } from "../../src/google-identity.ts";
 import { base64UrlEncode } from "../../src/json.ts";
 import { createLedger } from "../../src/ledger.ts";
 import { createMemoryObjectStore } from "../../src/objects-mem.ts";
+import { createOrgBilling } from "../../src/org-billing.ts";
+import {
+  createOrgLimitPolicy,
+  type OrgUsageWarning,
+  type OrgUsageWarningTransport,
+} from "../../src/org-limit-policy.ts";
 import { type Sql, SqlError } from "../../src/ports.ts";
 import { createSqliteSql } from "../../src/sql-sqlite.ts";
 import {
@@ -1723,6 +1729,627 @@ describe("Free-tier-only launch onboarding ($1.50/month Google personal-org + Ta
       ).toEqual([{ org_id: createdOrgId }]);
       const breakdown = await must(app.orgBilling, "orgBilling").creditBreakdown(createdOrgId);
       expect(breakdown.freeAvailableMicros).toBe(1_500_000);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("freeCreditMidMonthActivation activates $1.50/month for new personal orgs on a D1 with a frozen $0 monthly tariff without mutating tariffs or backfilling prior orgs", async () => {
+    const db = migratedDatabase();
+    try {
+      const sql = createSqliteSql(db);
+      await applyTakoformV1Schema(sql);
+      let currentTime = "2026-12-01T12:00:00.000Z";
+      const clock = () => new Date(currentTime);
+
+      const keyPair = await crypto.subtle.generateKey(
+        {
+          name: "RSASSA-PKCS1-v1_5",
+          modulusLength: 2048,
+          publicExponent: new Uint8Array([1, 0, 1]),
+          hash: "SHA-256",
+        },
+        true,
+        ["sign", "verify"],
+      );
+      const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+      const kid = "mid-month-k1";
+      const signGoogleIdToken = async (input: {
+        readonly nonce: string;
+        readonly sub: string;
+        readonly email: string;
+        readonly name: string;
+      }) => {
+        const header = base64UrlEncode(
+          new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT", kid })),
+        );
+        const iat = Math.floor(clock().getTime() / 1000);
+        const payload = base64UrlEncode(
+          new TextEncoder().encode(
+            JSON.stringify({
+              iss: "https://accounts.google.com",
+              aud: GOOGLE_CLIENT_ID,
+              sub: input.sub,
+              email: input.email,
+              email_verified: true,
+              name: input.name,
+              nonce: input.nonce,
+              iat,
+              exp: iat + 3600,
+            }),
+          ),
+        );
+        const sig = new Uint8Array(
+          await crypto.subtle.sign(
+            "RSASSA-PKCS1-v1_5",
+            keyPair.privateKey,
+            new TextEncoder().encode(`${header}.${payload}`),
+          ),
+        );
+        return `${header}.${payload}.${base64UrlEncode(sig)}`;
+      };
+      const googleVerifier = createGoogleIdentity({
+        clientId: GOOGLE_CLIENT_ID,
+        clock,
+        fetch: async () =>
+          Response.json({ keys: [{ kty: "RSA", kid, alg: "RS256", n: pubJwk.n, e: pubJwk.e }] }),
+      });
+      const identity = {
+        async verify(input: Parameters<typeof googleVerifier.verify>[0]) {
+          if (input.provider === "google" && input.method === "oidc") {
+            return googleVerifier.verify(input);
+          }
+          return {
+            providerSubject: input.assertion,
+            email: `${input.assertion}@example.test`,
+            displayName: `Direct ${input.assertion}`,
+          };
+        },
+      };
+
+      const v1 = must(
+        parseTakoformV1ApplicationConfig(
+          JSON.stringify({
+            enableSettlement: true,
+            termsUrl: `${ORIGIN}/terms`,
+            publicForms: true,
+            publicOfferings: true,
+            usageDelayLimitSeconds: 0,
+          }),
+          { TAKOSERVER_TAKOFORM_V1_CURSOR_KEY: V1_CURSOR_KEY },
+        ),
+        "v1 config",
+      );
+      const objects = createMemoryObjectStore();
+      const buildWithBilling = (billingConfig: BillingConfig) =>
+        buildApp({
+          sql,
+          clock,
+          objects,
+          identity,
+          identityProviders: [
+            { id: "google", displayName: "Google", method: "oidc", clientId: GOOGLE_CLIENT_ID },
+          ],
+          settlement: {
+            async verify(): Promise<never> {
+              throw new Error("Stripe disabled");
+            },
+          },
+          billingConfig,
+          publicOrigin: ORIGIN,
+          forms: [],
+          hostForms: [],
+          offerings: [],
+          v2: TEST_TAKOFORM_V2_CONFIG,
+          v1,
+          v1PricingConfig: pricing,
+          v1SimulateMissingBackends: true,
+        });
+
+      // Phase 1 (2026-12-01): Freeze 2026-12 monthly tariff at $0 and snapshot existing smoke org
+      const dec1Raw = {
+        schemaVersion: 1,
+        revision: "hosted-2026-12-v1",
+        effectiveAt: "2026-12-01T00:00:00.000Z",
+        currency: "USD",
+        holdTtlSeconds: 86_400,
+        freeIncludedMinor: 0,
+        purchaseCreditExpiry: { kind: "none" },
+        plans: {},
+        meters: {},
+      };
+      const dec1Config = must(parseBillingConfig(JSON.stringify(dec1Raw)), "dec1Config");
+      const appDec1 = buildWithBilling(dec1Config);
+      const accounts = createAccounts({ sql, identity, clock });
+      const smokeSignIn = await accounts.signIn({
+        provider: "google",
+        assertion: "smoke-org-owner",
+      });
+      const smokeActor = must(
+        await accounts.authenticate(`Bearer ${smokeSignIn.sessionToken}`),
+        "smokeActor",
+      );
+      const smokeOrg = await accounts.createOrganization({
+        actor: smokeActor,
+        name: "Pre-Launch Smoke Org",
+      });
+      await must(appDec1.orgBilling, "appDec1.orgBilling").wallet(smokeOrg.id);
+      expect(
+        await sql.query(
+          "SELECT month, pricing_revision, amount_micros FROM org_wallet_monthly_tariffs",
+        ),
+      ).toEqual([{ month: "2026-12", pricing_revision: "hosted-2026-12-v1", amount_micros: 0 }]);
+      expect(
+        await sql.query(
+          "SELECT org_id, pricing_revision, amount_micros FROM org_wallet_grant_snapshots",
+        ),
+      ).toEqual([{ org_id: smokeOrg.id, pricing_revision: "hosted-2026-12-v1", amount_micros: 0 }]);
+
+      // Phase 2 (2026-12-08): Deploy Dec 8 mid-month activation revision on the SAME D1
+      currentTime = "2026-12-08T18:00:00.000Z";
+      const dec8Raw = {
+        schemaVersion: 1,
+        revision: "hosted-2026-12-v2",
+        effectiveAt: "2026-12-08T18:00:00.000Z",
+        currency: "USD",
+        holdTtlSeconds: 86_400,
+        freeIncludedMinor: 150,
+        freeCreditEligibility: "personal-org-only",
+        freeCreditProviders: ["google"],
+        freeCreditMidMonthActivation: true,
+        purchaseCreditExpiry: { kind: "none" },
+        plans: {},
+        meters: {},
+        history: [dec1Raw],
+      };
+      const dec8Config = must(parseBillingConfig(JSON.stringify(dec8Raw)), "dec8Config");
+      const appDec8 = buildWithBilling(dec8Config);
+      const billingDec8 = must(appDec8.orgBilling, "appDec8.orgBilling");
+
+      // (a) Existing smoke org stays $0 (no backfill), monthly tariff row untouched, and /wallet/usage-summary still succeeds!
+      const smokeWallet = await billingDec8.wallet(smokeOrg.id);
+      expect(smokeWallet.availableMicros).toBe(0);
+      const smokeSummary = await billingDec8.usageSummary(smokeOrg.id);
+      expect(smokeSummary.originalIncludedMicros).toBe(0);
+      const smokeSignInDec8 = await accounts.signIn({
+        provider: "google",
+        assertion: "smoke-org-owner",
+      });
+      const smokeSummaryHttp = await readJson(
+        await appDec8.fetch(
+          new Request(`${ORIGIN}/v1/organizations/${smokeOrg.id}/wallet/usage-summary`, {
+            headers: { host: HOST, authorization: `Bearer ${smokeSignInDec8.sessionToken}` },
+          }),
+        ),
+      );
+      expect(smokeSummaryHttp.status, smokeSummaryHttp.text).toBe(200);
+      expect(
+        (smokeSummaryHttp.body.usageSummary as Record<string, unknown>).originalIncludedMicros,
+      ).toBe("0");
+
+      // (b) /account/signin immediately displays the $1.50/month free credit banner mid-month
+      const signInHtml = await (
+        await appDec8.fetch(new Request(`${ORIGIN}/account/signin`, { headers: { host: HOST } }))
+      ).text();
+      expect(signInHtml).toContain("$1.50/month Free credit included");
+
+      // (c) Brand-new Google user signs in via OIDC -> auto personal org -> IMMEDIATELY gets $1.50 expiring 2027-01-01!
+      const loginStart = await appDec8.fetch(
+        new Request(`${ORIGIN}/auth/google/login`, { headers: { host: HOST } }),
+      );
+      const authUrl = new URL(must(loginStart.headers.get("location"), "google auth url"));
+      const oidcCookie = extractSetCookiePair(loginStart, "__Host-takoserver_oidc_google");
+      const idToken = await signGoogleIdToken({
+        nonce: must(authUrl.searchParams.get("nonce"), "nonce"),
+        sub: "dec8-new-google-user",
+        email: "dec8@example.test",
+        name: "Dec8 Launch User",
+      });
+      const cb = await appDec8.fetch(
+        new Request(`${ORIGIN}/auth/google/callback`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: "https://accounts.google.com",
+            "sec-fetch-site": "cross-site",
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: oidcCookie,
+          },
+          body: new URLSearchParams({
+            id_token: idToken,
+            iss: "https://accounts.google.com",
+            state: must(authUrl.searchParams.get("state"), "state"),
+          }).toString(),
+        }),
+      );
+      expect(cb.status).toBe(303);
+      const userCookie = extractSetCookiePair(cb, "__Host-takoserver_session");
+      const userSessionToken = userCookie.slice("__Host-takoserver_session=".length);
+      const personalRow = (
+        await sql.query("SELECT org_id, principal_id FROM personal_organizations LIMIT 1")
+      )[0];
+      const personalOrgId = String(must(personalRow?.org_id, "personal org id"));
+
+      // Frozen monthly tariff row is STILL 100% untouched (amount_micros = 0, hosted-2026-12-v1)!
+      const personalBreakdown = await billingDec8.creditBreakdown(personalOrgId);
+      expect(personalBreakdown).toEqual({
+        freeAvailableMicros: 1_500_000,
+        freeExpiresAt: "2027-01-01T00:00:00.000Z",
+        subscriptionAvailableMicros: 0,
+        subscriptionExpiresAt: null,
+        purchasedAvailableMicros: 0,
+      });
+      expect(
+        await sql.query(
+          "SELECT month, pricing_revision, amount_micros FROM org_wallet_monthly_tariffs",
+        ),
+      ).toEqual([{ month: "2026-12", pricing_revision: "hosted-2026-12-v1", amount_micros: 0 }]);
+
+      // usageSummary AND /v1/organizations/:id/wallet/usage-summary succeed with originalIncludedMicros = 1_500_000!
+      const personalSummary = await billingDec8.usageSummary(personalOrgId);
+      expect(personalSummary.originalIncludedMicros).toBe(1_500_000);
+      expect(personalSummary.availableMicros).toBe(1_500_000);
+      expect(personalSummary.periodEnd).toBe("2027-01-01T00:00:00.000Z");
+      const personalSummaryHttp = await readJson(
+        await appDec8.fetch(
+          new Request(`${ORIGIN}/v1/organizations/${personalOrgId}/wallet/usage-summary`, {
+            headers: { host: HOST, authorization: `Bearer ${userSessionToken}` },
+          }),
+        ),
+      );
+      expect(personalSummaryHttp.status, personalSummaryHttp.text).toBe(200);
+      expect(
+        (personalSummaryHttp.body.usageSummary as Record<string, unknown>).originalIncludedMicros,
+      ).toBe("1500000");
+
+      // (d) Direct Login -> finite-window org-wallet Allowance -> create/delete resource -> lot-preserving close!
+      const loginStartV1 = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/login`, {
+            method: "POST",
+            headers: { host: HOST, "content-type": "application/json" },
+            body: JSON.stringify({ clientName: "dec8-cli" }),
+          }),
+        ),
+      );
+      const approveGet = await appDec8.fetch(
+        new Request(
+          `${V1_ROOT}/login/approve?userCode=${encodeURIComponent(String(loginStartV1.body.userCode))}`,
+          { headers: { host: HOST, cookie: userCookie } },
+        ),
+      );
+      const approveHtml = await approveGet.text();
+      await appDec8.fetch(
+        new Request(`${V1_ROOT}/login/approve`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: userCookie,
+          },
+          body: new URLSearchParams({
+            userCode: String(loginStartV1.body.userCode),
+            organizationId: extractFormInput(
+              approveHtml,
+              "/takoform/v1/login/approve",
+              "organizationId",
+            ),
+            csrf: extractFormInput(approveHtml, "/takoform/v1/login/approve", "csrf"),
+            decision: "approve",
+          }).toString(),
+        }),
+      );
+      const polled = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/login/${encodeURIComponent(String(loginStartV1.body.id))}/poll`, {
+            method: "POST",
+            headers: { host: HOST, "content-type": "application/json" },
+            body: JSON.stringify({ pollSecret: String(loginStartV1.body.pollSecret) }),
+          }),
+        ),
+      );
+      const directToken = String(polled.body.credential.token);
+      const windowSeconds =
+        Math.floor((Date.parse("2027-01-01T00:00:00.000Z") - clock().getTime()) / 1000) - 60;
+      const openAllowance = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/allowances`, {
+            method: "POST",
+            headers: {
+              host: HOST,
+              authorization: `Bearer ${directToken}`,
+              "content-type": "application/json",
+              "idempotency-key": crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+              asset: "USD",
+              maxAmount: "1.5",
+              windowSeconds,
+            }),
+          }),
+        ),
+      );
+      expect(openAllowance.status, openAllowance.text).toBe(200);
+      const allowanceId = String(openAllowance.body.id);
+
+      const createKv = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/resources`, {
+            method: "POST",
+            headers: {
+              host: HOST,
+              authorization: `Bearer ${directToken}`,
+              "content-type": "application/json",
+              "idempotency-key": crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              form: EDGE_FORM_URLS.EdgeKVNamespace,
+              name: "dec8-kv",
+              spec: {},
+              settlement: {
+                offering: { id: "EdgeKVNamespace", revision: pricing.revision },
+                allowanceId,
+              },
+            }),
+          }),
+        ),
+      );
+      expect(createKv.status, createKv.text).toBe(202);
+      const kvUid = String(createKv.body.resourceUid);
+      expect(await appDec8.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+      await must(appDec8.takoformV1Host?.settlement, "v1 settlement").recordMeteredUsage({
+        principal: { principal: `org:${personalOrgId}`, label: "Dec8 Launch User" },
+        resourceUid: kvUid,
+        meter: EDGE_METER_URLS["kv-reads"],
+        quantity: "200000", // $0.30
+        periodStart: clock().toISOString(),
+        periodEnd: clock().toISOString(),
+        dedupeKey: "dec8-usage-1",
+      });
+      const kvRead = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/resources/${kvUid}`, {
+            headers: { host: HOST, authorization: `Bearer ${directToken}` },
+          }),
+        ),
+      );
+      const delKv = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/resources/${kvUid}`, {
+            method: "DELETE",
+            headers: {
+              host: HOST,
+              authorization: `Bearer ${directToken}`,
+              "idempotency-key": crypto.randomUUID(),
+              "expected-generation": String(kvRead.body.generation),
+            },
+          }),
+        ),
+      );
+      expect(delKv.status, delKv.text).toBe(202);
+      expect(await appDec8.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+
+      const closeRes = await readJson(
+        await appDec8.fetch(
+          new Request(`${V1_ROOT}/allowances/${allowanceId}/close`, {
+            method: "POST",
+            headers: {
+              host: HOST,
+              authorization: `Bearer ${directToken}`,
+              "idempotency-key": crypto.randomUUID(),
+            },
+          }),
+        ),
+      );
+      expect(closeRes.status, closeRes.text).toBe(200);
+      expect(closeRes.body.status).toBe("closed");
+      // Unused $1.20 returns strictly as expiring free credit (NEVER purchased!)
+      expect(await billingDec8.creditBreakdown(personalOrgId)).toEqual({
+        freeAvailableMicros: 1_200_000,
+        freeExpiresAt: "2027-01-01T00:00:00.000Z",
+        subscriptionAvailableMicros: 0,
+        subscriptionExpiresAt: null,
+        purchasedAvailableMicros: 0,
+      });
+
+      // (e) 2nd manual org for same user gets $0 and usageSummary succeeds cleanly
+      const userActor = must(
+        await accounts.authenticate(`Bearer ${userSessionToken}`),
+        "userActor",
+      );
+      const secondOrg = await accounts.createOrganization({
+        actor: userActor,
+        name: "Dec8 Second Org",
+      });
+      expect((await billingDec8.creditBreakdown(secondOrg.id)).freeAvailableMicros).toBe(0);
+      expect((await billingDec8.usageSummary(secondOrg.id)).originalIncludedMicros).toBe(0);
+
+      // (f) Deploying a subsequent Dec 15 revision preserves valid usageSummary & workspaceUsage for the Dec 8 personal org!
+      currentTime = "2026-12-15T00:00:00.000Z";
+      const { history: _dec8History, ...dec8WithoutHistory } = dec8Raw;
+      const dec15Config = must(
+        parseBillingConfig(
+          JSON.stringify({
+            ...dec8WithoutHistory,
+            revision: "hosted-2026-12-v3",
+            effectiveAt: "2026-12-15T00:00:00.000Z",
+            freeCreditMidMonthActivation: false,
+            history: [dec1Raw, dec8WithoutHistory],
+          }),
+        ),
+        "dec15Config",
+      );
+      const appDec15 = buildWithBilling(dec15Config);
+      expect(
+        (await must(appDec15.orgBilling, "appDec15.orgBilling").usageSummary(personalOrgId))
+          .originalIncludedMicros,
+      ).toBe(1_500_000);
+      const dec15WorkspaceUsage = await must(
+        appDec15.orgBilling,
+        "appDec15.orgBilling",
+      ).workspaceUsage(personalOrgId);
+      expect(dec15WorkspaceUsage.usageSummary.originalIncludedMicros).toBe(1_500_000);
+
+      // (g) Advancing clock to 2027-01-01 freezes 2027-01 naturally at 1_500_000 via normal month-start!
+      currentTime = "2027-01-01T00:00:00.000Z";
+      const janPersonal = await must(appDec15.orgBilling, "appDec15.orgBilling").creditBreakdown(
+        personalOrgId,
+      );
+      expect(janPersonal).toEqual({
+        freeAvailableMicros: 1_500_000,
+        freeExpiresAt: "2027-02-01T00:00:00.000Z",
+        subscriptionAvailableMicros: 0,
+        subscriptionExpiresAt: null,
+        purchasedAvailableMicros: 0,
+      });
+      expect(
+        await sql.query(
+          "SELECT month, pricing_revision, amount_micros FROM org_wallet_monthly_tariffs ORDER BY month",
+        ),
+      ).toEqual([
+        { month: "2026-12", pricing_revision: "hosted-2026-12-v1", amount_micros: 0 },
+        { month: "2027-01", pricing_revision: "hosted-2026-12-v3", amount_micros: 1_500_000 },
+      ]);
+      // Smoke org and 2nd org still get $0 in Jan 2027 under personal-org-only
+      expect(
+        (await must(appDec15.orgBilling, "appDec15.orgBilling").usageSummary(smokeOrg.id))
+          .originalIncludedMicros,
+      ).toBe(0);
+      expect(
+        (await must(appDec15.orgBilling, "appDec15.orgBilling").usageSummary(secondOrg.id))
+          .originalIncludedMicros,
+      ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("OrgLimitPolicy 80% and 95% warnings fire cleanly for a mid-month activated personal org", async () => {
+    const db = migratedDatabase();
+    try {
+      const sql = createSqliteSql(db);
+      let currentTime = "2026-12-01T12:00:00.000Z";
+      const clock = () => new Date(currentTime);
+      const identity = {
+        verify: async (input: { readonly provider: string; readonly assertion: string }) => ({
+          providerSubject: input.assertion,
+          email: `${input.assertion}@example.test`,
+          displayName: input.assertion,
+        }),
+      };
+      const accounts = createAccounts({ sql, identity, clock });
+      const dec1Raw = {
+        schemaVersion: 1,
+        revision: "warn-2026-12-v1",
+        effectiveAt: "2026-12-01T00:00:00.000Z",
+        currency: "USD",
+        holdTtlSeconds: 86_400,
+        freeIncludedMinor: 0,
+        purchaseCreditExpiry: { kind: "none" },
+        plans: {},
+        meters: {
+          requests: { unit: "request", rate: { numeratorMicros: "1", denominator: "1" } },
+        },
+      };
+      const dec1Config = must(parseBillingConfig(JSON.stringify(dec1Raw)), "dec1Config");
+      const ledger = createLedger(sql, clock, { hostedPaidFreeExclusion: true });
+      const limitPolicy = createOrgLimitPolicy({ sql, clock });
+      const billingDec1 = createOrgBilling({
+        sql,
+        clock,
+        ledger,
+        config: dec1Config,
+        hostedPaidFreeExclusion: true,
+        limitPolicy,
+      });
+
+      // Freeze 2026-12 tariff at $0 on Dec 1
+      const earlyUser = await accounts.signIn({ provider: "google", assertion: "warn-early" });
+      const earlyOrg = await accounts.createOrganization({
+        actor: must(await accounts.authenticate(`Bearer ${earlyUser.sessionToken}`), "earlyActor"),
+        name: "Early Org",
+      });
+      expect((await billingDec1.wallet(earlyOrg.id)).availableMicros).toBe(0);
+
+      // Dec 8: activate $1.50/month mid-month for new personal orgs
+      currentTime = "2026-12-08T12:00:00.000Z";
+      const dec8Config = must(
+        parseBillingConfig(
+          JSON.stringify({
+            ...dec1Raw,
+            revision: "warn-2026-12-v2",
+            effectiveAt: "2026-12-08T12:00:00.000Z",
+            freeIncludedMinor: 150,
+            freeCreditEligibility: "personal-org-only",
+            freeCreditProviders: ["google"],
+            freeCreditMidMonthActivation: true,
+            history: [dec1Raw],
+          }),
+        ),
+        "dec8Config",
+      );
+      const billingDec8 = createOrgBilling({
+        sql,
+        clock,
+        ledger,
+        config: dec8Config,
+        hostedPaidFreeExclusion: true,
+        limitPolicy,
+      });
+      const personalSignIn = await accounts.signIn({
+        provider: "google",
+        assertion: "warn-personal",
+      });
+      const personalActor = must(
+        await accounts.authenticate(`Bearer ${personalSignIn.sessionToken}`),
+        "personalActor",
+      );
+      const { organization: personalOrg } = await accounts.createPersonalOrganization({
+        actor: personalActor,
+      });
+      expect((await billingDec8.wallet(personalOrg.id)).availableMicros).toBe(1_500_000);
+
+      // Spend 80% ($1.20) -> 80% warning recorded; then spend +15% ($1.425 total) -> 95% warning recorded
+      currentTime = "2026-12-08T15:00:00.000Z";
+      await billingDec8.usage({
+        organizationId: personalOrg.id,
+        reference: "midmonth-warn-80",
+        meter: "requests",
+        quantity: "1200000",
+        quantityUnit: "request",
+        periodStart: "2026-12-08T12:00:00.000Z",
+        periodEnd: "2026-12-08T13:00:00.000Z",
+        pricingRevision: dec8Config.revision,
+        expectedMicros: 1_200_000,
+        measurementFingerprint: "midmonth-80",
+      });
+      await billingDec8.usage({
+        organizationId: personalOrg.id,
+        reference: "midmonth-warn-95",
+        meter: "requests",
+        quantity: "225000",
+        quantityUnit: "request",
+        periodStart: "2026-12-08T13:00:00.000Z",
+        periodEnd: "2026-12-08T14:00:00.000Z",
+        pricingRevision: dec8Config.revision,
+        expectedMicros: 225_000,
+        measurementFingerprint: "midmonth-95",
+      });
+      const delivered: OrgUsageWarning[] = [];
+      const transport: OrgUsageWarningTransport = {
+        async deliver(warning) {
+          delivered.push(warning);
+          return { deliveryReference: `midmonth_notif_${delivered.length}` };
+        },
+      };
+      const count = await limitPolicy.dispatchWarnings(transport, 10);
+      expect(count).toBe(2);
+      expect(delivered.map((w) => w.thresholdBasisPoints).sort((a, b) => a - b)).toEqual([
+        8000, 9500,
+      ]);
+      expect(delivered.every((w) => w.organizationId === personalOrg.id)).toBe(true);
     } finally {
       db.close();
     }

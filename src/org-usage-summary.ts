@@ -55,6 +55,11 @@ function canonicalTime(value: unknown): string {
  * The runtime selects a qualified refund projection before building this read;
  * legacy self-hosted wallets omit refund tables when they are absent.
  */
+export interface MidMonthFreeGrant {
+  readonly revision: string;
+  readonly amountMicros: number;
+}
+
 export interface OrgUsageSummaryReadInput {
   readonly organizationId: string;
   readonly instant: string;
@@ -64,6 +69,8 @@ export interface OrgUsageSummaryReadInput {
   readonly refundSource?: LedgerRefundSource | null;
   /** When true, an ineligible org's frozen `$0` free-grant snapshot is valid alongside a positive monthly tariff. */
   readonly allowZeroFreeGrantSnapshot?: boolean;
+  /** Optional mid-month `personal-org-only` free grant revision active while the frozen monthly tariff is `$0`. */
+  readonly midMonthFreeGrant?: MidMonthFreeGrant;
 }
 
 export async function readOrgUsageSummary(
@@ -196,12 +203,24 @@ export function parseOrgUsageSummaryRows(
   const paidCurrent = micros(row, "paid_count") === 1;
   const snapshotAmount = micros(row, "snapshot_amount");
   const tariffAmount = micros(row, "tariff_amount");
+  const matchesFrozenTariff =
+    row.snapshot_revision === row.tariff_revision &&
+    (snapshotAmount === tariffAmount ||
+      (input.allowZeroFreeGrantSnapshot === true && snapshotAmount === 0));
+  const midMonth = input.midMonthFreeGrant;
+  const matchesMidMonth =
+    tariffAmount === 0 &&
+    midMonth !== undefined &&
+    typeof midMonth.revision === "string" &&
+    midMonth.revision.length > 0 &&
+    Number.isSafeInteger(midMonth.amountMicros) &&
+    midMonth.amountMicros > 0 &&
+    row.snapshot_revision === midMonth.revision &&
+    snapshotAmount === midMonth.amountMicros;
   if (
     row.snapshot_ref !== freeRef ||
     row.snapshot_policy !== "usd-micros-v2" ||
-    (snapshotAmount !== tariffAmount &&
-      !(input.allowZeroFreeGrantSnapshot === true && snapshotAmount === 0)) ||
-    row.snapshot_revision !== row.tariff_revision ||
+    (!matchesFrozenTariff && !matchesMidMonth) ||
     canonicalTime(row.snapshot_end) !== monthEnd ||
     canonicalTime(row.tariff_end) !== monthEnd
   )

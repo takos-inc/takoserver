@@ -140,6 +140,104 @@ describe("billing config", () => {
       }),
     ).toThrow(BillingConfigError);
   });
+
+  test("validates freeCreditMidMonthActivation fail-closed in root and historical revisions", () => {
+    const enabled = parse({
+      revision: "hosted-2026-12-v2",
+      effectiveAt: "2026-12-08T18:00:00.000Z",
+      freeIncludedMinor: 150,
+      freeCreditEligibility: "personal-org-only",
+      freeCreditProviders: ["google"],
+      freeCreditMidMonthActivation: true,
+      history: [
+        {
+          ...validConfig,
+          revision: "hosted-2026-12-v1",
+          effectiveAt: "2026-12-01T00:00:00.000Z",
+          freeIncludedMinor: 0,
+        },
+      ],
+    });
+    expect(enabled.freeCreditMidMonthActivation).toBe(true);
+    expect(enabled.history?.[0]?.freeCreditMidMonthActivation).toBeUndefined();
+
+    // Explicit false is permitted regardless of freeIncludedMinor/eligibility
+    expect(parse({ freeCreditMidMonthActivation: false }).freeCreditMidMonthActivation).toBe(false);
+
+    // Allowed in historical revisions too when valid
+    const inHistory = parse({
+      revision: "hosted-2026-12-v3",
+      effectiveAt: "2026-12-15T00:00:00.000Z",
+      freeIncludedMinor: 150,
+      freeCreditEligibility: "personal-org-only",
+      freeCreditMidMonthActivation: true,
+      history: [
+        {
+          ...validConfig,
+          revision: "hosted-2026-12-v2",
+          effectiveAt: "2026-12-08T00:00:00.000Z",
+          freeIncludedMinor: 150,
+          freeCreditEligibility: "personal-org-only",
+          freeCreditMidMonthActivation: true,
+        },
+      ],
+    });
+    expect(inHistory.history?.[0]?.freeCreditMidMonthActivation).toBe(true);
+
+    // Non-boolean rejected
+    expect(() =>
+      parse({
+        freeIncludedMinor: 150,
+        freeCreditEligibility: "personal-org-only",
+        freeCreditMidMonthActivation: "true",
+      }),
+    ).toThrow(BillingConfigError);
+
+    // true without personal-org-only rejected (both omitted and "all")
+    expect(() =>
+      parse({
+        freeIncludedMinor: 150,
+        freeCreditMidMonthActivation: true,
+      }),
+    ).toThrow(BillingConfigError);
+    expect(() =>
+      parse({
+        freeIncludedMinor: 150,
+        freeCreditEligibility: "all",
+        freeCreditMidMonthActivation: true,
+      }),
+    ).toThrow(BillingConfigError);
+
+    // true with freeIncludedMinor: 0 rejected
+    expect(() =>
+      parse({
+        freeIncludedMinor: 0,
+        freeCreditEligibility: "personal-org-only",
+        freeCreditMidMonthActivation: true,
+      }),
+    ).toThrow(BillingConfigError);
+
+    // Invalid value in history also fails closed
+    expect(() =>
+      parse({
+        revision: "hosted-2026-12-v2",
+        effectiveAt: "2026-12-08T00:00:00.000Z",
+        freeIncludedMinor: 150,
+        freeCreditEligibility: "personal-org-only",
+        freeCreditMidMonthActivation: true,
+        history: [
+          {
+            ...validConfig,
+            revision: "hosted-2026-12-v1",
+            effectiveAt: "2026-12-01T00:00:00.000Z",
+            freeIncludedMinor: 0,
+            freeCreditEligibility: "personal-org-only",
+            freeCreditMidMonthActivation: true,
+          },
+        ],
+      }),
+    ).toThrow(BillingConfigError);
+  });
 });
 
 describe("integer billing arithmetic", () => {
