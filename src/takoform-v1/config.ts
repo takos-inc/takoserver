@@ -326,6 +326,8 @@ const RESERVED_PRIVATE_SUFFIXES = [
   ".internal",
   ".localdomain",
   ".home.arpa",
+  ".lan",
+  ".invalid",
 ];
 
 function hasControlChar(value: string): boolean {

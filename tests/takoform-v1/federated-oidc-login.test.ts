@@ -455,6 +455,20 @@ describe("parseFederatedLoginIssuers configuration validation", () => {
       [
         {
           issuer: "https://idp.example.com",
+          jwksUrl: "https://auth.lan/jwks.json",
+          audience: ORIGIN,
+        },
+      ],
+      [
+        {
+          issuer: "https://idp.invalid",
+          jwksUrl: "https://idp.example.com/jwks.json",
+          audience: ORIGIN,
+        },
+      ],
+      [
+        {
+          issuer: "https://idp.example.com",
           jwksUrl: "https://metadata/jwks.json",
           audience: ORIGIN,
         },
@@ -694,7 +708,8 @@ describe("POST /takoform/v1/login/federated", () => {
     );
     expect(jtisBefore).toHaveLength(1);
 
-    // After exp (120s) + 60s grace = 180s, GC reaps the expired jti row while preserving federated-subject:*.
+    // After exp (120s) + 60s grace = 180s, GC reaps the expired jti row while preserving
+    // both federated-subject:* and federated-email:* bindings.
     await store.gcExpiredState(fx.nowMs() + 200_000, 100);
     const jtisAfter = await fx.sql.query(
       "SELECT key FROM tf_v1_payment_rail_journal WHERE key >= 'federated-jti:' AND key < 'federated-jti;'",
@@ -702,8 +717,12 @@ describe("POST /takoform/v1/login/federated", () => {
     const subjectsAfter = await fx.sql.query(
       "SELECT key FROM tf_v1_payment_rail_journal WHERE key >= 'federated-subject:' AND key < 'federated-subject;'",
     );
+    const emailsAfter = await fx.sql.query(
+      "SELECT key FROM tf_v1_payment_rail_journal WHERE key >= 'federated-email:' AND key < 'federated-email;'",
+    );
     expect(jtisAfter).toHaveLength(0);
     expect(subjectsAfter).toHaveLength(1);
+    expect(emailsAfter).toHaveLength(1);
   });
 
   test("rejects assertion in Authorization header and all insecure JWT headers/claims", async () => {
@@ -933,7 +952,8 @@ describe("POST /takoform/v1/login/federated", () => {
     expect(unverifiedRes.body.organizationId).not.toBe(victimOrg.organization.id);
   });
 
-  test("handles JWKS key rotation with at most one forced refresh and rejects oversized/redirect JWKS", async () => {
+  test("handles JWKS rotation, enforces forced-refresh cooldown, coalesces concurrent fetches with credentials: omit, and rejects oversized/redirect JWKS", async () => {
+    let observedCredentials: RequestCredentials | undefined;
     const fx = await createFixture();
     // 1. Warm the JWKS cache with key 1.
     const r1 = await readJson(
@@ -951,15 +971,69 @@ describe("POST /takoform/v1/login/federated", () => {
     expect(r2.status).toBe(200);
     expect(fx.getJwksFetchCount()).toBe(2);
 
-    // 3. Unknown kid triggers at most 1 refresh and fails closed with 401.
-    const unknown = await createEs256Signer("unknown-kid-999");
-    const r3 = await readJson(
-      await fx.app.fetch(postFederated({ assertion: await unknown.sign(fx.makeClaims()) })),
+    // 3. Repeated unknown-kid probes during the 30s forced-refresh cooldown make ZERO extra fetches!
+    const unknown1 = await createEs256Signer("unknown-kid-999");
+    const unknown2 = await createEs256Signer("unknown-kid-1000");
+    for (const signer of [unknown1, unknown2, unknown1]) {
+      const probe = await readJson(
+        await fx.app.fetch(postFederated({ assertion: await signer.sign(fx.makeClaims()) })),
+      );
+      expect(probe.status).toBe(401);
+    }
+    expect(fx.getJwksFetchCount()).toBe(2);
+
+    // 4. After advancing past the 30s cooldown, a single forced refresh is allowed again,
+    //    and immediate follow-up unknown-kid probes are throttled again.
+    fx.setTime("2026-12-10T12:00:31.000Z");
+    const postCooldown = await readJson(
+      await fx.app.fetch(postFederated({ assertion: await unknown1.sign(fx.makeClaims()) })),
     );
-    expect(r3.status).toBe(401);
+    expect(postCooldown.status).toBe(401);
     expect(fx.getJwksFetchCount()).toBe(3);
 
-    // 4. Redirect JWKS response fails closed with 503.
+    const throttledAgain = await readJson(
+      await fx.app.fetch(postFederated({ assertion: await unknown2.sign(fx.makeClaims()) })),
+    );
+    expect(throttledAgain.status).toBe(401);
+    expect(fx.getJwksFetchCount()).toBe(3);
+
+    // 5. Concurrent cold-cache verifications coalesce to 1 outbound JWKS fetch with credentials: "omit".
+    let releaseJwks!: () => void;
+    const jwksGate = new Promise<void>((resolve) => {
+      releaseJwks = resolve;
+    });
+    const concurrentSigner = await createEs256Signer("concurrent-es256-k1");
+    const concurrentFx = await createFixture({
+      jwksResponder: async (_input, init) => {
+        observedCredentials = init?.credentials;
+        await jwksGate;
+        return Response.json({ keys: [concurrentSigner.jwk] });
+      },
+    });
+    const concurrentAssertions = await Promise.all(
+      Array.from({ length: 5 }, (_, index) =>
+        concurrentSigner.sign(
+          concurrentFx.makeClaims({
+            sub: `concurrent_user_${index}`,
+            email: `concurrent${index}@example.com`,
+          }),
+        ),
+      ),
+    );
+    const pending = Promise.all(
+      concurrentAssertions.map((assertion) =>
+        concurrentFx.app.fetch(postFederated({ assertion })).then(readJson),
+      ),
+    );
+    releaseJwks();
+    const settled = await pending;
+    for (const item of settled) {
+      expect(item.status).toBe(200);
+    }
+    expect(concurrentFx.getJwksFetchCount()).toBe(1);
+    expect(observedCredentials).toBe("omit");
+
+    // 6. Redirect JWKS response fails closed with 503.
     const redirectFx = await createFixture({
       jwksResponder: () =>
         new Response(null, { status: 302, headers: { location: "https://127.0.0.1/evil" } }),
@@ -971,7 +1045,7 @@ describe("POST /takoform/v1/login/federated", () => {
     );
     expect(redirectRes.status).toBe(503);
 
-    // 5. Oversized (>64 KiB) JWKS response fails closed with 503.
+    // 7. Oversized (>64 KiB) JWKS response fails closed with 503.
     const oversizedFx = await createFixture({
       jwksResponder: () => new Response(" ".repeat(70 * 1024), { status: 200 }),
     });
@@ -1153,5 +1227,199 @@ describe("POST /takoform/v1/login/federated", () => {
     expect(linked.status).toBe(200);
     expect(linked.body.session.actor).toBe(existing.principal.id);
     expect(linked.body.organizationId).toBe(org.organization.id);
+
+    // P2-1: Once that shared_principal_bindings row is retired, fail closed with 403
+    // even though federated-subject:<hash> was previously cached in the journal!
+    await fx.sql.run(
+      "UPDATE shared_principal_bindings SET state = 'retired' WHERE binding_ref = 'bnd_1'",
+    );
+    const afterRetire = await readJson(
+      await fx.app.fetch(
+        postFederated({
+          assertion: await fx.es256.sign(
+            fx.makeClaims({
+              sub: "partner-shared-sub-1",
+              email: "different-verified@example.com",
+              email_verified: true,
+            }),
+          ),
+        }),
+      ),
+    );
+    expect(afterRetire.status).toBe(403);
+    expect(afterRetire.body.type).toBe("https://takoform.com/v1/problems/forbidden");
+  });
+
+  test("rejects zero-padded <2048-bit RSA JWK and zero-padded RSA exponent", async () => {
+    const weakRsaPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 1024,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+    const weakPub = await crypto.subtle.exportKey("jwk", weakRsaPair.publicKey);
+    const rawModulus = Buffer.from(must(weakPub.n, "weak n"), "base64url");
+    expect(rawModulus.byteLength).toBe(128);
+    // Pad 1024-bit modulus with 128 leading 0x00 bytes to attempt a 256-byte length bypass.
+    const paddedModulus = new Uint8Array(256);
+    paddedModulus.set(rawModulus, 128);
+    const paddedN = base64UrlEncode(paddedModulus);
+    const validE = must(weakPub.e, "weak e");
+    const paddedExponent = base64UrlEncode(new Uint8Array([0x00, 0x01, 0x00, 0x01]));
+    const weakKid = "weak-padded-rsa-k1";
+
+    const fx = await createFixture({
+      jwksResponder: () =>
+        Response.json({
+          keys: [
+            { kty: "RSA", kid: weakKid, alg: "RS256", use: "sig", n: paddedN, e: validE },
+            {
+              kty: "RSA",
+              kid: "padded-exp-k1",
+              alg: "RS256",
+              use: "sig",
+              n: base64UrlEncode(new Uint8Array([0x80, ...new Uint8Array(255)])),
+              e: paddedExponent,
+            },
+          ],
+        }),
+    });
+    const header = base64UrlEncode(
+      new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT", kid: weakKid })),
+    );
+    const body = base64UrlEncode(new TextEncoder().encode(JSON.stringify(fx.makeClaims())));
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        weakRsaPair.privateKey,
+        new TextEncoder().encode(`${header}.${body}`),
+      ),
+    );
+    // Pad signature to 256 bytes too so rejection specifically proves JWK modulus validation.
+    const paddedSig = new Uint8Array(256);
+    paddedSig.set(sig, 128);
+    const res = await readJson(
+      await fx.app.fetch(
+        postFederated({ assertion: `${header}.${body}.${base64UrlEncode(paddedSig)}` }),
+      ),
+    );
+    // JWKS contained zero valid supported signing keys -> fails closed with 503.
+    expect(res.status).toBe(503);
+  });
+
+  test("does not auto-link github principals, does not promote federated principals on non-oidc sign-in, and serializes concurrent multi-issuer first logins for the same verified email", async () => {
+    // 1. Existing GitHub principal with the same email is NOT auto-linked.
+    const fxGithub = await createFixture();
+    await fxGithub.sql.run(
+      `INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at)
+       VALUES ('prn_github_1', 'github', 'gh-12345', 'shared@example.com', 'GitHub User', '2026-12-01T00:00:00.000Z')`,
+    );
+    const fedRes = await readJson(
+      await fxGithub.app.fetch(
+        postFederated({
+          assertion: await fxGithub.es256.sign(
+            fxGithub.makeClaims({
+              sub: "partner-sub-shared",
+              email: "shared@example.com",
+              email_verified: true,
+            }),
+          ),
+        }),
+      ),
+    );
+    expect(fedRes.status).toBe(200);
+    expect(fedRes.body.session.actor).not.toBe("prn_github_1");
+
+    // 2. Non-OIDC operator-assertion sign-in on provider='google' does NOT promote a federated: principal.
+    const dbNonOidc = migratedDatabase();
+    const sqlNonOidc = createSqliteSql(dbNonOidc);
+    await applyTakoformV1Schema(sqlNonOidc);
+    const fixedClock = () => new Date("2026-12-10T12:00:00.000Z");
+    await sqlNonOidc.run(
+      `INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at)
+       VALUES ('prn_fed_only', 'google', 'federated:abc123', 'promo@example.com', 'Fed User', '2026-12-10T00:00:00.000Z')`,
+    );
+    const accountsNonOidc = createAccounts({
+      sql: sqlNonOidc,
+      clock: fixedClock,
+      identity: {
+        async verify() {
+          return {
+            providerSubject: "operator-google-sub-999",
+            email: "promo@example.com",
+            displayName: "Operator Asserted",
+          };
+        },
+      },
+    });
+    const operatorSignIn = await accountsNonOidc.signIn({
+      provider: "google",
+      method: "operator-assertion",
+      assertion: "op-token",
+    });
+    expect(operatorSignIn.principal.id).not.toBe("prn_fed_only");
+    const fedRowStillIntact = await sqlNonOidc.query(
+      "SELECT provider_subject FROM principals WHERE id = 'prn_fed_only'",
+    );
+    expect(fedRowStillIntact[0]?.provider_subject).toBe("federated:abc123");
+
+    // 3. Concurrent first-time federated logins from TWO DIFFERENT issuers with the exact
+    //    same verified email converge on 1 principal and 1 personal organization!
+    const issuerA = "https://idp-a.partner.example";
+    const issuerB = "https://idp-b.partner.example";
+    const jwksUrlA = `${issuerA}/.well-known/jwks.json`;
+    const jwksUrlB = `${issuerB}/.well-known/jwks.json`;
+    const signerA = await createEs256Signer("issuer-a-k1");
+    const signerB = await createEs256Signer("issuer-b-k1");
+    const multiIssuers = parseFederatedLoginIssuers(
+      JSON.stringify([
+        { issuer: issuerA, jwksUrl: jwksUrlA, audience: FEDERATED_AUDIENCE },
+        { issuer: issuerB, jwksUrl: jwksUrlB, audience: FEDERATED_AUDIENCE },
+      ]),
+    );
+    const fxMulti = await createFixture({
+      issuers: multiIssuers,
+      jwksResponder: (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === jwksUrlA) return Response.json({ keys: [signerA.jwk] });
+        if (url === jwksUrlB) return Response.json({ keys: [signerB.jwk] });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const [assertionA, assertionB] = await Promise.all([
+      signerA.sign(
+        fxMulti.makeClaims({
+          iss: issuerA,
+          sub: "sub-from-issuer-a",
+          email: "race@example.com",
+          email_verified: true,
+          name: "Race User A",
+        }),
+      ),
+      signerB.sign(
+        fxMulti.makeClaims({
+          iss: issuerB,
+          sub: "sub-from-issuer-b",
+          email: "RACE@EXAMPLE.COM",
+          email_verified: true,
+          name: "Race User B",
+        }),
+      ),
+    ]);
+    const [resA, resB] = await Promise.all([
+      fxMulti.app.fetch(postFederated({ assertion: assertionA })).then(readJson),
+      fxMulti.app.fetch(postFederated({ assertion: assertionB })).then(readJson),
+    ]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    expect(resA.body.session.actor).toBe(resB.body.session.actor);
+    expect(resA.body.organizationId).toBe(resB.body.organizationId);
+    expect(await fxMulti.sql.query("SELECT id FROM principals")).toHaveLength(1);
+    expect(await fxMulti.sql.query("SELECT id FROM orgs")).toHaveLength(1);
   });
 });

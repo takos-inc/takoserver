@@ -32,6 +32,7 @@ const MAX_ASSERTION_BYTES = 16 * 1024;
 const MAX_JWKS_BYTES = 64 * 1024;
 const MAX_JWKS_KEYS = 128;
 const JWKS_CACHE_TTL_MS = 60 * 60 * 1_000;
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
 const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const MAX_ASSERTION_TTL_SECONDS = 300;
 const CLOCK_SKEW_SECONDS = 30;
@@ -48,6 +49,7 @@ const ES256_SIGNATURE_BYTES = 64;
 
 const FEDERATED_JTI_PREFIX = "federated-jti:";
 const FEDERATED_SUBJECT_PREFIX = "federated-subject:";
+const FEDERATED_EMAIL_PREFIX = "federated-email:";
 const FEDERATED_PROVIDER_SUBJECT_PREFIX = "federated:";
 
 const FORBIDDEN_JWS_HEADER_KEYS = new Set([
@@ -261,7 +263,20 @@ async function importSupportedJwk(jwk: Record<string, unknown>): Promise<{
     const e = ownGet(jwk, "e");
     if (typeof n !== "string" || typeof e !== "string" || !n || !e) return null;
     const modulusBytes = base64UrlDecode(n);
-    if (!modulusBytes || modulusBytes.byteLength < MIN_RSA_MODULUS_BYTES) return null;
+    const exponentBytes = base64UrlDecode(e);
+    // RFC 7518 §6.3.1.1 Base64urlUInt forbids leading zero octets; also require >= 2048 bits.
+    if (
+      !modulusBytes ||
+      modulusBytes.byteLength < MIN_RSA_MODULUS_BYTES ||
+      modulusBytes[0] === 0 ||
+      (modulusBytes.byteLength === MIN_RSA_MODULUS_BYTES &&
+        ((modulusBytes[0] ?? 0) & 0x80) === 0) ||
+      !exponentBytes ||
+      exponentBytes.byteLength === 0 ||
+      exponentBytes[0] === 0
+    ) {
+      return null;
+    }
     const key = await crypto.subtle
       .importKey(
         "jwk",
@@ -301,19 +316,12 @@ export function createFederatedOidcVerifier(
     issuersByIssuer.set(config.issuer, config);
   }
   const jwksCache = new Map<string, CachedJwks>();
+  const lastForceRefreshAtMs = new Map<string, number>();
+  const inFlightJwks = new Map<string, Promise<ReadonlyMap<string, readonly ImportedJwksKey[]>>>();
 
-  const loadJwks = async (
+  const fetchAndCacheJwks = async (
     config: FederatedLoginIssuerConfig,
-    forceRefresh: boolean,
-  ): Promise<{
-    readonly keys: ReadonlyMap<string, readonly ImportedJwksKey[]>;
-    readonly fetched: boolean;
-  }> => {
-    const nowMs = clock().getTime();
-    const cached = jwksCache.get(config.issuer);
-    if (!forceRefresh && cached && nowMs - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
-      return { keys: cached.keys, fetched: false };
-    }
+  ): Promise<ReadonlyMap<string, readonly ImportedJwksKey[]>> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), JWKS_FETCH_TIMEOUT_MS);
     let bytes: Uint8Array;
@@ -324,8 +332,9 @@ export function createFederatedOidcVerifier(
           method: "GET",
           headers: { Accept: "application/json" },
           redirect: "manual",
+          credentials: "omit",
           signal: controller.signal,
-        });
+        } as RequestInit);
       } catch {
         throw temporarilyUnavailable({ detail: "Federated JWKS endpoint could not be reached." });
       }
@@ -377,8 +386,42 @@ export function createFederatedOidcVerifier(
         detail: "Federated JWKS contained no supported signing keys.",
       });
     }
-    jwksCache.set(config.issuer, { fetchedAtMs: nowMs, keys: byKid });
-    return { keys: byKid, fetched: true };
+    jwksCache.set(config.issuer, { fetchedAtMs: clock().getTime(), keys: byKid });
+    return byKid;
+  };
+
+  const loadJwks = async (
+    config: FederatedLoginIssuerConfig,
+    forceRefresh: boolean,
+  ): Promise<{
+    readonly keys: ReadonlyMap<string, readonly ImportedJwksKey[]>;
+    readonly fetched: boolean;
+  }> => {
+    const nowMs = clock().getTime();
+    const cached = jwksCache.get(config.issuer);
+    if (!forceRefresh && cached && nowMs - cached.fetchedAtMs < JWKS_CACHE_TTL_MS) {
+      return { keys: cached.keys, fetched: false };
+    }
+    const existingInFlight = inFlightJwks.get(config.issuer);
+    if (existingInFlight) {
+      return { keys: await existingInFlight, fetched: true };
+    }
+    if (forceRefresh) {
+      const lastForced = lastForceRefreshAtMs.get(config.issuer);
+      if (lastForced !== undefined && nowMs - lastForced < JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+        return { keys: cached?.keys ?? new Map(), fetched: false };
+      }
+      lastForceRefreshAtMs.set(config.issuer, nowMs);
+    }
+    const work = fetchAndCacheJwks(config);
+    inFlightJwks.set(config.issuer, work);
+    try {
+      return { keys: await work, fetched: true };
+    } finally {
+      if (inFlightJwks.get(config.issuer) === work) {
+        inFlightJwks.delete(config.issuer);
+      }
+    }
   };
 
   return {
@@ -669,6 +712,23 @@ async function persistSubjectBinding(
   return principalId;
 }
 
+async function persistEmailBinding(
+  sql: Sql,
+  emailKey: string,
+  principalId: string,
+  email: string,
+  nowIso: string,
+): Promise<string> {
+  await sql.run(
+    `INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+     VALUES (?, ?, ?)`,
+    [emailKey, JSON.stringify({ principalId, email, linkedAt: nowIso }), nowIso],
+  );
+  const winner = await readSubjectBinding(sql, emailKey);
+  if (winner && (await principalExists(sql, winner))) return winner;
+  return principalId;
+}
+
 async function resolveOrCreatePrincipal(
   sql: Sql,
   verified: VerifiedFederatedAssertion,
@@ -677,39 +737,55 @@ async function resolveOrCreatePrincipal(
   const subjectHash = await sha256Hex(`${verified.issuer}\0${verified.subject}`);
   const subjectKey = `${FEDERATED_SUBJECT_PREFIX}${subjectHash}`;
 
-  // 1. Existing durable federated subject binding.
+  // 1. Check authoritative shared_principal_bindings BEFORE any cached subject entry.
+  //    Fail closed with 403 if (issuer, subject) was retired without an active successor.
+  if (await hasTable(sql, "shared_principal_bindings")) {
+    const sharedRows = await sql.query(
+      `SELECT principal_id, state FROM shared_principal_bindings
+       WHERE issuer = ? AND subject = ?
+       ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END
+       LIMIT 2`,
+      [verified.issuer, verified.subject],
+    );
+    const activeRow = sharedRows.find((row) => row.state === "active");
+    if (activeRow) {
+      const sharedPrincipalId =
+        typeof activeRow.principal_id === "string" ? activeRow.principal_id : null;
+      if (sharedPrincipalId && (await principalExists(sql, sharedPrincipalId))) {
+        return persistSubjectBinding(sql, subjectKey, sharedPrincipalId, verified, nowIso);
+      }
+      throw forbidden();
+    }
+    if (sharedRows.some((row) => row.state === "retired")) {
+      throw forbidden();
+    }
+  }
+
+  // 2. Existing durable federated subject binding.
   const boundPrincipalId = await readSubjectBinding(sql, subjectKey);
   if (boundPrincipalId && (await principalExists(sql, boundPrincipalId))) {
     return boundPrincipalId;
   }
 
-  // 2. Existing active shared_principal_bindings row, when that table is present.
-  if (await hasTable(sql, "shared_principal_bindings")) {
-    const sharedRows = await sql.query(
-      `SELECT principal_id FROM shared_principal_bindings
-       WHERE issuer = ? AND subject = ? AND state = 'active'
-       LIMIT 1`,
-      [verified.issuer, verified.subject],
-    );
-    const sharedPrincipalId =
-      typeof sharedRows[0]?.principal_id === "string" ? sharedRows[0].principal_id : null;
-    if (sharedPrincipalId && (await principalExists(sql, sharedPrincipalId))) {
-      return persistSubjectBinding(sql, subjectKey, sharedPrincipalId, verified, nowIso);
-    }
-  }
-
-  // 3. Verified-email link to an existing local Google/GitHub principal so direct
-  //    sign-in and federated auto-connect converge on the exact same account and org.
+  // 3. Verified-email link & multi-issuer first-login serialization.
+  //    Restrict auto-linking strictly to provider='google' (GitHub does not enforce email_verified).
   if (verified.emailVerified && verified.email !== null) {
+    const emailHash = await sha256Hex(verified.email);
+    const emailKey = `${FEDERATED_EMAIL_PREFIX}${emailHash}`;
+
+    const boundByEmail = await readSubjectBinding(sql, emailKey);
+    if (boundByEmail && (await principalExists(sql, boundByEmail))) {
+      return persistSubjectBinding(sql, subjectKey, boundByEmail, verified, nowIso);
+    }
+
     const hasPersonalOrgs = await hasTable(sql, "personal_organizations");
     const emailRows = hasPersonalOrgs
       ? await sql.query(
           `SELECT p.id
            FROM principals p
            LEFT JOIN personal_organizations po ON po.principal_id = p.id
-           WHERE lower(p.email) = ? AND p.provider IN ('google', 'github')
+           WHERE lower(p.email) = ? AND p.provider = 'google'
            ORDER BY (po.org_id IS NULL) ASC,
-                    CASE p.provider WHEN 'google' THEN 0 ELSE 1 END,
                     p.created_at ASC,
                     p.id ASC
            LIMIT 1`,
@@ -717,36 +793,94 @@ async function resolveOrCreatePrincipal(
         )
       : await sql.query(
           `SELECT id FROM principals
-           WHERE lower(email) = ? AND provider IN ('google', 'github')
-           ORDER BY CASE provider WHEN 'google' THEN 0 ELSE 1 END,
-                    created_at ASC,
-                    id ASC
+           WHERE lower(email) = ? AND provider = 'google'
+           ORDER BY created_at ASC, id ASC
            LIMIT 1`,
           [verified.email],
         );
     const matchedId = typeof emailRows[0]?.id === "string" ? emailRows[0].id : null;
     if (matchedId) {
-      return persistSubjectBinding(sql, subjectKey, matchedId, verified, nowIso);
+      const canonicalId = await persistEmailBinding(
+        sql,
+        emailKey,
+        matchedId,
+        verified.email,
+        nowIso,
+      );
+      return persistSubjectBinding(sql, subjectKey, canonicalId, verified, nowIso);
+    }
+
+    // Brand-new verified email: atomically claim federated-email:<hash>, create the
+    // single personal principal, and bind federated-subject:<hash> in one transaction so
+    // concurrent first logins from multiple issuers converge on one principal and one org.
+    const providerSubject = `${FEDERATED_PROVIDER_SUBJECT_PREFIX}${subjectHash}`;
+    const candidateId = `prn_${randomHex(16)}`;
+    const displayName = verified.displayName ?? verified.email;
+    try {
+      await sql.batch([
+        {
+          sql: `INSERT INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+                VALUES (?, ?, ?)`,
+          params: [
+            emailKey,
+            JSON.stringify({ principalId: candidateId, email: verified.email, linkedAt: nowIso }),
+            nowIso,
+          ],
+        },
+        {
+          sql: `INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at)
+                VALUES (?, 'google', ?, ?, ?, ?)`,
+          params: [candidateId, providerSubject, verified.email, displayName, nowIso],
+        },
+        {
+          sql: `INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+                VALUES (?, ?, ?)`,
+          params: [
+            subjectKey,
+            JSON.stringify({
+              principalId: candidateId,
+              issuer: verified.issuer,
+              subject: verified.subject,
+              linkedAt: nowIso,
+            }),
+            nowIso,
+          ],
+        },
+      ]);
+      return candidateId;
+    } catch (error) {
+      if (!(error instanceof SqlError && error.code === "constraint")) throw error;
+      const racedByEmail = await readSubjectBinding(sql, emailKey);
+      if (racedByEmail && (await principalExists(sql, racedByEmail))) {
+        return persistSubjectBinding(sql, subjectKey, racedByEmail, verified, nowIso);
+      }
+      const racedBySubject = await sql.query(
+        "SELECT id FROM principals WHERE provider = 'google' AND provider_subject = ? LIMIT 1",
+        [providerSubject],
+      );
+      const racedId = typeof racedBySubject[0]?.id === "string" ? racedBySubject[0].id : null;
+      if (racedId) {
+        return persistSubjectBinding(sql, subjectKey, racedId, verified, nowIso);
+      }
+      throw temporarilyUnavailable();
     }
   }
 
-  // 4. Create a fresh personal principal using the standard google provider slot
-  //    so personal_organizations and monthly free-credit eligibility apply identically.
-  //    Never write an unverified email into principals.email (prevents pre-hijacking).
+  // 4. Unverified-email path (only when operator explicitly sets requireVerifiedEmail=false):
+  //    Create an isolated personal principal with a synthetic non-routable email placeholder
+  //    so it can never collide with or pre-hijack a verified Google email.
   const providerSubject = `${FEDERATED_PROVIDER_SUBJECT_PREFIX}${subjectHash}`;
   const candidateId = `prn_${randomHex(16)}`;
-  const storedEmail =
-    verified.emailVerified && verified.email !== null
-      ? verified.email
-      : `federated-${subjectHash.slice(0, 24)}@invalid.local`;
-  const displayName =
-    verified.displayName ??
-    (verified.emailVerified && verified.email !== null ? verified.email : "Federated User");
-  await sql.run(
+  const storedEmail = `federated-${subjectHash.slice(0, 24)}@invalid.local`;
+  const displayName = verified.displayName ?? "Federated User";
+  const inserted = await sql.run(
     `INSERT OR IGNORE INTO principals (id, provider, provider_subject, email, display_name, created_at)
      VALUES (?, 'google', ?, ?, ?, ?)`,
     [candidateId, providerSubject, storedEmail, displayName, nowIso],
   );
+  if (inserted.changes === 1) {
+    return persistSubjectBinding(sql, subjectKey, candidateId, verified, nowIso);
+  }
   const createdRows = await sql.query(
     "SELECT id FROM principals WHERE provider = 'google' AND provider_subject = ? LIMIT 1",
     [providerSubject],

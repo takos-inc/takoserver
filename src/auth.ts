@@ -1504,10 +1504,19 @@ function createAccountsInternal(
       }
       let principalId = id;
       let hasPrincipal = Boolean(existing);
-      if (!hasPrincipal && !localIssuer && provider === "google" && verified.email) {
+      if (
+        !hasPrincipal &&
+        !localIssuer &&
+        provider === "google" &&
+        method === "oidc" &&
+        verified.email
+      ) {
         const federatedRows = await issuerSql.query(
           `SELECT id FROM principals
-           WHERE provider = 'google' AND provider_subject LIKE 'federated:%' AND lower(email) = lower(?)
+           WHERE provider = 'google'
+             AND provider_subject >= 'federated:'
+             AND provider_subject < 'federated;'
+             AND lower(email) = lower(?)
            ORDER BY created_at ASC, id ASC
            LIMIT 1`,
           [verified.email],
@@ -1519,7 +1528,10 @@ function createAccountsInternal(
               `UPDATE principals
                SET provider_subject = ?,
                    display_name = CASE WHEN trim(display_name) = '' THEN ? ELSE display_name END
-               WHERE id = ? AND provider = 'google' AND provider_subject LIKE 'federated:%'`,
+               WHERE id = ?
+                 AND provider = 'google'
+                 AND provider_subject >= 'federated:'
+                 AND provider_subject < 'federated;'`,
               [verified.providerSubject, verified.displayName, federatedId],
             );
             if (promoted.changes === 1) {
