@@ -6,6 +6,10 @@
  * reach is a decision rather than an accident.
  */
 
+export type {
+  TakoformV1AccountConsole,
+  TakoformV1WorkerLogEntry,
+} from "./account-ssr.ts";
 export {
   type AiGateway,
   AiGatewayError,

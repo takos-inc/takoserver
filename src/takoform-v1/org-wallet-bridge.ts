@@ -1,7 +1,13 @@
 /** Takoserver-owned storage and wallet authority for the portable v1 rail. */
+import {
+  type BillingConfig,
+  parseBillingConfig,
+  selectCurrentBillingConfig,
+} from "../billing-config.ts";
 import type { Ledger } from "../ledger.ts";
+import { minorToMicros } from "../money.ts";
 import type { HoldReceipt, OrgBilling } from "../org-billing.ts";
-import type { Clock, JsonObject, Sql } from "../ports.ts";
+import { type Clock, type JsonObject, type Sql, SqlError } from "../ports.ts";
 import { parseAllowanceAmount } from "./money.ts";
 import {
   type EscrowCreditSlice,
@@ -13,6 +19,7 @@ import {
   type StripeCheckoutClient,
   type StripeCheckoutRailDependencies,
 } from "./payment-rails.ts";
+import type { FreeTierMonthlyRolloverProvider } from "./settlement-engine.ts";
 import type { PrincipalInfo } from "./types.ts";
 import { isIdempotencyKey, isIdentifier, isSafeBrowserUrl } from "./validation.ts";
 
@@ -592,6 +599,109 @@ export function createTakoserverStripeCheckoutRailDeps(
         kind: "purchased",
         consumptionClass: "purchased",
       });
+    },
+  };
+}
+
+export interface TakoserverFreeTierRolloverOptions {
+  readonly sql: Sql;
+  readonly orgBilling: Pick<OrgBilling, "creditBreakdown">;
+  readonly billingConfig: BillingConfig;
+}
+
+/**
+ * Materializes and bounds current-month free credit for eligible personal
+ * organizations during monthly org-wallet Allowance rollover. Never carries
+ * over prior-month credit and never exceeds the active monthly `freeIncludedMinor`.
+ */
+export function createTakoserverFreeTierMonthlyRollover(
+  options: TakoserverFreeTierRolloverOptions,
+): FreeTierMonthlyRolloverProvider {
+  return {
+    async ensureCurrentMonthFreeCredit(principal, now) {
+      let organizationId: string;
+      try {
+        organizationId = organizationIdFromPrincipal(principal);
+      } catch {
+        return null;
+      }
+      const instant = now.toISOString();
+      const month = instant.slice(0, 7);
+      const monthStart = `${month}-01T00:00:00.000Z`;
+      const nextMonth = new Date(monthStart);
+      nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+      const nextMonthIso = nextMonth.toISOString();
+
+      const tariffAt = async (at: string): Promise<BillingConfig | undefined> => {
+        let stored: BillingConfig | undefined;
+        try {
+          const row = (
+            await options.sql.query(
+              "SELECT config_json FROM org_wallet_pricing_revisions WHERE effective_at <= ? ORDER BY effective_at DESC LIMIT 1",
+              [at],
+            )
+          )[0];
+          if (typeof row?.config_json === "string") {
+            stored = parseBillingConfig(row.config_json);
+          }
+        } catch (error) {
+          if (!(error instanceof SqlError)) throw error;
+        }
+        const configured = selectCurrentBillingConfig([options.billingConfig], at);
+        if (stored && configured) {
+          return stored.effectiveAt >= configured.effectiveAt ? stored : configured;
+        }
+        return stored ?? configured;
+      };
+
+      const monthly = await tariffAt(monthStart);
+      const current = await tariffAt(instant);
+      const effective =
+        (monthly?.freeIncludedMinor ?? 0) === 0 &&
+        current?.freeCreditMidMonthActivation === true &&
+        current.freeCreditEligibility === "personal-org-only" &&
+        current.freeIncludedMinor > 0
+          ? current
+          : monthly;
+      if (
+        effective?.freeCreditEligibility !== "personal-org-only" ||
+        effective.freeIncludedMinor <= 0
+      ) {
+        return null;
+      }
+
+      const personalRows = await options.sql.query(
+        `SELECT p.provider
+         FROM personal_organizations po
+         JOIN principals p ON p.id = po.principal_id
+         WHERE po.org_id = ?
+         LIMIT 1`,
+        [organizationId],
+      );
+      const provider = personalRows[0]?.provider;
+      if (typeof provider !== "string") return null;
+      if (
+        effective.freeCreditProviders !== undefined &&
+        !(effective.freeCreditProviders as readonly string[]).includes(provider)
+      ) {
+        return null;
+      }
+
+      const maxMonthlyFreeMicros = minorToMicros(effective.freeIncludedMinor);
+      const breakdown = await options.orgBilling.creditBreakdown(organizationId);
+      const amountMicros = Math.min(breakdown.freeAvailableMicros, maxMonthlyFreeMicros);
+      const expiresAt = breakdown.freeExpiresAt;
+      if (
+        !Number.isSafeInteger(amountMicros) ||
+        amountMicros <= 0 ||
+        expiresAt === null ||
+        !isCanonicalIsoDateTime(expiresAt) ||
+        expiresAt <= instant ||
+        expiresAt > nextMonthIso
+      ) {
+        return null;
+      }
+      return { month, amountMicros, expiresAt };
     },
   };
 }

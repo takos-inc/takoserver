@@ -10,7 +10,11 @@ import {
   MAX_ALLOWANCE_SCALED,
   parseDecimalAmount,
 } from "./money.ts";
-import { checkoutFailureDetail, TAKOFORM_V1_PAYMENT_METHODS } from "./payment-rails.ts";
+import {
+  checkoutFailureDetail,
+  isCanonicalIsoDateTime,
+  TAKOFORM_V1_PAYMENT_METHODS,
+} from "./payment-rails.ts";
 import {
   allowanceExhausted,
   allowanceStateConflict,
@@ -71,6 +75,27 @@ import {
   parseTimestampMs,
 } from "./validation.ts";
 
+export interface FreeTierMonthlyRolloverGrant {
+  /** Exact UTC month string (YYYY-MM), e.g. "2027-01". */
+  readonly month: string;
+  /** Available current-month free credit in USD micros, strictly bounded by monthly freeIncludedMinor. */
+  readonly amountMicros: number;
+  /** Canonical ISO expiry timestamp of the current-month free credit lot. */
+  readonly expiresAt: string;
+}
+
+export interface FreeTierMonthlyRolloverProvider {
+  /**
+   * Checks whether `principal` is eligible for fresh current-month personal-org
+   * free credit, materializes the current month's grant with zero prior-month
+   * carryover, and returns the bounded grant or `null`.
+   */
+  ensureCurrentMonthFreeCredit(
+    principal: PrincipalInfo,
+    now: Date,
+  ): Promise<FreeTierMonthlyRolloverGrant | null>;
+}
+
 export interface TakoformV1SettlementEngineOptions {
   store: TakoformV1Store;
   sql: Sql;
@@ -101,6 +126,8 @@ export interface TakoformV1SettlementEngineOptions {
   meteringDrained?: (principal: PrincipalInfo, allowance: Allowance) => Promise<boolean>;
   /** Required for Payment Methods with a variable, non-refundable processor fee. */
   refundAfterRailFees?: (allowance: Allowance) => string;
+  /** Optional personal-org free-tier monthly rollover provider for org-wallet Allowances. */
+  freeTierMonthlyRollover?: FreeTierMonthlyRolloverProvider;
 }
 
 export interface SettlementMutationOptions {
@@ -182,6 +209,25 @@ function rangeCheck(amount: bigint, support: PaymentMethodSupport) {
   )
     throw invalidSpec();
 }
+
+function journalPrefixUpperBound(prefix: string): string | null {
+  const scalars = Array.from(prefix);
+  for (let i = scalars.length - 1; i >= 0; i -= 1) {
+    const cp = scalars[i]?.codePointAt(0);
+    if (cp === undefined) continue;
+    if (cp < 0x10ffff) {
+      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return scalars.slice(0, i).join("") + String.fromCodePoint(next);
+    }
+  }
+  return null;
+}
+
+const FREE_ROLLOVER_KEY_PREFIX = "@free-rollover/";
+const FREE_ROLLOVER_CURSOR_KEY_PREFIX = "free-rollover:cursor:";
+const FREE_ROLLOVER_CLIENT_REF_PREFIX = "free-tier-monthly:";
+const FREE_ROLLOVER_RETAIN_BUFFER_MS = 86_400_000;
+const USD_MICRO_DECIMAL_SCALE = 100n;
 
 export class TakoformV1SettlementEngine {
   private readonly active = new Map<string, Offering>();
@@ -723,7 +769,32 @@ export class TakoformV1SettlementEngine {
     const rail = this.rail(a.method, a.asset, true);
     if (!rail) throw temporarilyUnavailable();
     const amount = formatDecimalAmount(BigInt(String(row.amount_scaled)));
-    const context = { principal: p, allowanceId: a.id, attemptId, idempotencyKey: attemptId };
+    let requirePureFreeCreditMaxExpiryIso: string | undefined;
+    if (row.kind === "open") {
+      const [rollover] = await this.sql.query(
+        "SELECT body_fingerprint FROM tf_v1_idempotency WHERE principal=? AND target_id=? AND response_kind='allowance' AND method='INTERNAL' AND route_path='free-rollover' LIMIT 1",
+        [p.principal, a.id],
+      );
+      if (
+        typeof rollover?.body_fingerprint === "string" &&
+        /^\d{4}-\d{2}$/u.test(rollover.body_fingerprint)
+      ) {
+        const nextMonth = new Date(`${rollover.body_fingerprint}-01T00:00:00.000Z`);
+        if (Number.isFinite(nextMonth.getTime())) {
+          nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+          requirePureFreeCreditMaxExpiryIso = nextMonth.toISOString();
+        }
+      }
+    }
+    const context = {
+      principal: p,
+      allowanceId: a.id,
+      attemptId,
+      idempotencyKey: attemptId,
+      ...(requirePureFreeCreditMaxExpiryIso !== undefined && {
+        requirePureFreeCreditMaxExpiryIso,
+      }),
+    };
     // SQL NULL marks a durable but unacknowledged intent. Re-drive the original
     // rail command with its stable key even after a restart before first send.
     // JSON "null" represents an acknowledged pending result with no nextAction.
@@ -1244,9 +1315,478 @@ export class TakoformV1SettlementEngine {
     return this.finalizeClosingAllowanceIfReady(p, a);
   }
 
+  private async isPureFreeIncludedOrgWalletAllowance(
+    principal: string,
+    allowanceId: string,
+  ): Promise<boolean> {
+    if (!principal.startsWith("org:")) return false;
+    const orgId = principal.slice(4);
+    if (!isIdentifier(orgId)) return false;
+    const prefix = `takoform-v1/payment/org-wallet/${encodeURIComponent(orgId)}/${encodeURIComponent(allowanceId)}/`;
+    const upper = journalPrefixUpperBound(prefix);
+    const rows =
+      upper === null
+        ? await this.sql.query(
+            "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key >= ? ORDER BY key COLLATE BINARY",
+            [prefix],
+          )
+        : await this.sql.query(
+            "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key >= ? AND key < ? ORDER BY key COLLATE BINARY",
+            [prefix, upper],
+          );
+    let confirmedFundingRecords = 0;
+    for (const row of rows) {
+      if (typeof row.value_json !== "string") return false;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.value_json);
+      } catch {
+        return false;
+      }
+      if (!isPlainObject(parsed)) return false;
+      const kind = ownGet(parsed, "kind");
+      if (kind !== "open" && kind !== "fund") continue;
+      if (typeof ownGet(parsed, "terminalDetail") === "string") continue;
+      const receiptStatus = ownGet(parsed, "receiptStatus");
+      if (receiptStatus !== "captured" && receiptStatus !== "live") continue;
+      confirmedFundingRecords += 1;
+      const rawAmount = ownGet(parsed, "amount");
+      if (typeof rawAmount !== "string") return false;
+      let expectedMicros: bigint;
+      try {
+        const scaled = parseDecimalAmount(rawAmount);
+        if (scaled <= 0n || scaled % USD_MICRO_DECIMAL_SCALE !== 0n) return false;
+        expectedMicros = scaled / USD_MICRO_DECIMAL_SCALE;
+      } catch {
+        return false;
+      }
+      const mode = ownGet(parsed, "mode");
+      if (mode === "escrow") {
+        const captured = ownGet(parsed, "capturedMicros");
+        if (
+          typeof captured !== "number" ||
+          !Number.isSafeInteger(captured) ||
+          BigInt(captured) !== expectedMicros
+        ) {
+          return false;
+        }
+      }
+      const slices = ownGet(parsed, "creditSlices");
+      if (Array.isArray(slices)) {
+        if (slices.length === 0) return false;
+        let sliceSum = 0n;
+        for (const slice of slices) {
+          if (!isPlainObject(slice)) return false;
+          const sliceAmount = ownGet(slice, "amountMicros");
+          if (
+            ownGet(slice, "kind") !== "plan-included" ||
+            ownGet(slice, "consumptionClass") !== "free" ||
+            !isCanonicalIsoDateTime(ownGet(slice, "expiresAt")) ||
+            typeof sliceAmount !== "number" ||
+            !Number.isSafeInteger(sliceAmount) ||
+            sliceAmount <= 0
+          ) {
+            return false;
+          }
+          sliceSum += BigInt(sliceAmount);
+        }
+        if (sliceSum !== expectedMicros) return false;
+        continue;
+      }
+      const reference = ownGet(parsed, "reference");
+      if (typeof reference !== "string" || reference.length === 0) return false;
+      let allocRows: readonly Record<string, unknown>[];
+      try {
+        allocRows = await this.sql.query(
+          `SELECT a.amount_micros, l.kind, l.consumption_class, l.expires_at
+           FROM wallet_credit_allocations a
+           LEFT JOIN wallet_credit_lots l ON l.org_id = a.org_id AND l.ref = a.lot_ref
+           WHERE a.org_id = ? AND a.debit_ref = ? AND a.debit_type IN ('hold', 'capture')`,
+          [orgId, `org-hold:${reference}`],
+        );
+      } catch {
+        return false;
+      }
+      if (allocRows.length === 0) return false;
+      let allocSum = 0n;
+      for (const alloc of allocRows) {
+        const allocAmount = Number(alloc.amount_micros);
+        if (
+          alloc.kind !== "plan-included" ||
+          alloc.consumption_class !== "free" ||
+          !isCanonicalIsoDateTime(alloc.expires_at) ||
+          !Number.isSafeInteger(allocAmount) ||
+          allocAmount <= 0
+        ) {
+          return false;
+        }
+        allocSum += BigInt(allocAmount);
+      }
+      if (allocSum !== expectedMicros) return false;
+    }
+    return confirmedFundingRecords > 0;
+  }
+
+  private async findExistingRolloverAllowance(
+    p: PrincipalInfo,
+    rolloverKey: string,
+  ): Promise<{ readonly found: boolean; readonly allowance: Allowance | null }> {
+    const [existing] = await this.sql.query(
+      "SELECT target_id FROM tf_v1_idempotency WHERE principal=? AND key=? AND response_kind='allowance' LIMIT 1",
+      [p.principal, rolloverKey],
+    );
+    if (!existing) return { found: false, allowance: null };
+    const id = String(existing.target_id);
+    let a = await this.store.getAllowance(p.principal, id, { includeUnpublished: true });
+    if (!a) return { found: false, allowance: null };
+    if (a.status === "pending") {
+      try {
+        a = await this.reconcileAllowance(p, id);
+      } catch (error) {
+        if (error instanceof TakoformV1Error && error.status === 402) {
+          return { found: true, allowance: null };
+        }
+        throw error;
+      }
+    }
+    const nowMs = this.clock().getTime();
+    const usable =
+      a.status === "active" &&
+      (a.windowExpiresAt === null || Date.parse(a.windowExpiresAt) > nowMs) &&
+      parseDecimalAmount(a.availableAmount) > 0n;
+    return { found: true, allowance: usable ? a : null };
+  }
+
+  private async ensureFreeRolloverAllowance(
+    p: PrincipalInfo,
+    month: string,
+  ): Promise<Allowance | null> {
+    const rolloverProvider = this.options.freeTierMonthlyRollover;
+    if (!rolloverProvider) return null;
+    const rolloverKey = `${FREE_ROLLOVER_KEY_PREFIX}${month}`;
+    const existing = await this.findExistingRolloverAllowance(p, rolloverKey);
+    if (existing.found) return existing.allowance;
+
+    const method = TAKOFORM_V1_PAYMENT_METHODS.orgWallet;
+    const asset = "USD";
+    const rail = this.rail(method, asset);
+    if (!rail) return null;
+
+    const grant = await rolloverProvider.ensureCurrentMonthFreeCredit(p, this.clock());
+    if (!grant) return null;
+    if (
+      grant.month !== month ||
+      !Number.isSafeInteger(grant.amountMicros) ||
+      grant.amountMicros <= 0 ||
+      !isCanonicalIsoDateTime(grant.expiresAt)
+    ) {
+      return null;
+    }
+
+    const now = this.clock();
+    const nowMs = now.getTime();
+    const expiresMs = Date.parse(grant.expiresAt);
+    const remainingSeconds = Math.floor((expiresMs - nowMs) / 1000);
+    if (remainingSeconds < 1) return null;
+    // Leave a small activation slack margin so real DB latency between open and
+    // confirm never crosses the rail's earliestExpiryMs activationDeadline.
+    const slackSeconds = remainingSeconds > 20 ? 10 : remainingSeconds > 1 ? 1 : 0;
+    const uncappedWindow = remainingSeconds - slackSeconds;
+    const windowSeconds =
+      rail.support.maxWindowSeconds !== null
+        ? Math.min(uncappedWindow, rail.support.maxWindowSeconds)
+        : uncappedWindow;
+    if (!positiveInteger(windowSeconds) || !isWithinYear9999(nowMs + windowSeconds * 1000)) {
+      return null;
+    }
+
+    const amountScaled = BigInt(grant.amountMicros) * USD_MICRO_DECIMAL_SCALE;
+    if (
+      amountScaled > MAX_ALLOWANCE_SCALED ||
+      amountScaled < parseDecimalAmount(rail.support.minAmount) ||
+      amountScaled > parseDecimalAmount(rail.support.maxAmount)
+    ) {
+      return null;
+    }
+
+    const allowanceId = crypto.randomUUID();
+    const attemptId = crypto.randomUUID();
+    const retainUntilMs = Math.max(
+      nowMs + this.replayMs,
+      expiresMs + FREE_ROLLOVER_RETAIN_BUFFER_MS,
+    );
+    const record: IdempotencyRecord = {
+      principal: p.principal,
+      key: rolloverKey,
+      method: "INTERNAL",
+      routePath: "free-rollover",
+      queryCanonical: "",
+      expectedGeneration: null,
+      bodyFingerprint: month,
+      privateInputsHmac: "internal",
+      responseKind: "allowance",
+      targetId: allowanceId,
+      statusCode: 202,
+      response: null,
+      createdAtMs: nowMs,
+      retainUntilMs,
+    };
+
+    try {
+      await this.store.createAllowanceAndFundingAtomic({
+        unpublished: true,
+        principal: p.principal,
+        allowanceId,
+        attemptId,
+        method,
+        asset,
+        billingModel: rail.support.billingModel,
+        refundPolicy: rail.support.refundPolicy,
+        status: "pending",
+        amount: formatDecimalAmount(amountScaled),
+        windowSeconds,
+        clientReference: `${FREE_ROLLOVER_CLIENT_REF_PREFIX}${month}`,
+        nowIso: now.toISOString(),
+        retainUntilMs,
+        idempotency: record,
+      });
+    } catch (error) {
+      if (error instanceof TakoformV1Error && error.problemName === "idempotency-conflict") {
+        return (await this.findExistingRolloverAllowance(p, rolloverKey)).allowance;
+      }
+      throw error;
+    }
+
+    try {
+      await this.advanceFunding(p, await this.raw(p, allowanceId), attemptId, true);
+    } catch (error) {
+      if (error instanceof TakoformV1Error && error.status === 402) {
+        return null;
+      }
+      throw error;
+    }
+
+    const opened = await this.store.getAllowance(p.principal, allowanceId, {
+      includeUnpublished: true,
+    });
+    if (
+      opened?.status !== "active" ||
+      (opened.windowExpiresAt !== null &&
+        Date.parse(opened.windowExpiresAt) <= this.clock().getTime()) ||
+      parseDecimalAmount(opened.availableAmount) <= 0n
+    ) {
+      return null;
+    }
+    return opened;
+  }
+
+  private async readFreeRolloverCursor(
+    month: string,
+  ): Promise<{ readonly principal: string; readonly allowanceId: string } | null> {
+    const [row] = await this.sql.query(
+      "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key = ? LIMIT 1",
+      [`${FREE_ROLLOVER_CURSOR_KEY_PREFIX}${month}`],
+    );
+    if (typeof row?.value_json !== "string") return null;
+    try {
+      const parsed: unknown = JSON.parse(row.value_json);
+      if (!isPlainObject(parsed)) return null;
+      const principal = ownGet(parsed, "principal");
+      const allowanceId = ownGet(parsed, "allowanceId");
+      if (
+        typeof principal === "string" &&
+        typeof allowanceId === "string" &&
+        principal.length > 0 &&
+        allowanceId.length > 0
+      ) {
+        return { principal, allowanceId };
+      }
+    } catch {
+      // Ignore malformed cursor and restart cleanly from beginning.
+    }
+    return null;
+  }
+
+  private async writeFreeRolloverCursor(
+    month: string,
+    cursor: { readonly principal: string; readonly allowanceId: string } | null,
+  ): Promise<void> {
+    const key = `${FREE_ROLLOVER_CURSOR_KEY_PREFIX}${month}`;
+    if (cursor === null) {
+      await this.sql.run("DELETE FROM tf_v1_payment_rail_journal WHERE key = ?", [key]);
+      return;
+    }
+    await this.sql.run(
+      "INSERT OR REPLACE INTO tf_v1_payment_rail_journal (key, value_json, updated_at) VALUES (?, ?, ?)",
+      [
+        key,
+        JSON.stringify({ principal: cursor.principal, allowanceId: cursor.allowanceId }),
+        this.clock().toISOString(),
+      ],
+    );
+  }
+
+  private async queryFreeRolloverCandidates(
+    currentMonthStart: string,
+    rolloverKey: string,
+    limit: number,
+    principal?: string,
+    after?: { readonly principal: string; readonly allowanceId: string },
+  ): Promise<readonly { readonly principal: string; readonly allowanceId: string }[]> {
+    const principalFilter = principal !== undefined ? "a.principal = ? AND " : "";
+    const cursorFilter =
+      after !== undefined
+        ? "AND (a.principal COLLATE BINARY > ? OR (a.principal COLLATE BINARY = ? AND a.id COLLATE BINARY > ?))"
+        : "";
+    const rows = await this.sql.query(
+      `SELECT a.principal, a.id
+       FROM tf_v1_allowances a
+       WHERE ${principalFilter}a.method = ?
+         AND a.asset = 'USD'
+         AND a.public_visible = 1
+         AND a.window_seconds IS NOT NULL
+         AND a.expires_at IS NOT NULL
+         AND a.expires_at <= ?
+         AND a.state IN ('active', 'exhausted', 'closing', 'closed')
+         AND (a.settlement_json IS NULL OR json_extract(a.settlement_json, '$.closeReason') = 'expired')
+         ${cursorFilter}
+         AND NOT EXISTS (
+           SELECT 1 FROM tf_v1_idempotency i
+           WHERE i.principal = a.principal
+             AND i.target_id = a.id
+             AND i.response_kind = 'allowance_close'
+             AND (i.method <> 'INTERNAL' OR i.route_path <> 'expiry')
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM tf_v1_idempotency ro
+           JOIN tf_v1_allowances na ON na.principal = ro.principal AND na.id = ro.target_id
+           WHERE ro.principal = a.principal
+             AND ro.key = ?
+             AND ro.response_kind = 'allowance'
+             AND na.state NOT IN ('pending', 'active')
+         )
+         AND EXISTS (
+           SELECT 1 FROM tf_v1_resource_billing b
+           JOIN tf_v1_resources r ON r.uid = b.resource_uid AND r.principal = b.principal
+           WHERE b.principal = a.principal
+             AND b.allowance_id = a.id
+             AND b.pricing <> 'free'
+             AND r.deleted_at IS NULL
+             AND r.confirmed_generation IS NOT NULL
+             AND r.busy_operation IS NULL
+             AND (b.paused = 0 OR b.exit_deadline IS NOT NULL)
+         )
+       ORDER BY a.principal COLLATE BINARY, a.id COLLATE BINARY
+       LIMIT ?`,
+      [
+        ...(principal !== undefined ? [principal] : []),
+        TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+        currentMonthStart,
+        ...(after !== undefined ? [after.principal, after.principal, after.allowanceId] : []),
+        rolloverKey,
+        limit,
+      ],
+    );
+    return rows.map((row) => ({
+      principal: String(row.principal),
+      allowanceId: String(row.id),
+    }));
+  }
+
+  private async applyFreeRolloverCandidates(
+    candidates: readonly { readonly principal: string; readonly allowanceId: string }[],
+    month: string,
+  ): Promise<{ readonly reboundCount: number; readonly failures: unknown[] }> {
+    const byPrincipal = new Map<string, string[]>();
+    for (const candidate of candidates) {
+      const list = byPrincipal.get(candidate.principal) ?? [];
+      list.push(candidate.allowanceId);
+      byPrincipal.set(candidate.principal, list);
+    }
+    let reboundCount = 0;
+    const failures: unknown[] = [];
+    for (const [principalId, allowanceIds] of byPrincipal) {
+      try {
+        const eligibleOldIds: string[] = [];
+        for (const oldId of allowanceIds) {
+          if (await this.isPureFreeIncludedOrgWalletAllowance(principalId, oldId)) {
+            eligibleOldIds.push(oldId);
+          }
+        }
+        if (eligibleOldIds.length === 0) continue;
+        const principalInfo: PrincipalInfo = { principal: principalId, label: null };
+        const fresh = await this.ensureFreeRolloverAllowance(principalInfo, month);
+        if (!fresh) continue;
+        const switchIso = this.clock().toISOString();
+        for (const oldId of eligibleOldIds) {
+          if (oldId === fresh.id) continue;
+          reboundCount += await this.store.rebindResourcesToAllowanceAtomic({
+            principal: principalId,
+            fromAllowanceId: oldId,
+            toAllowanceId: fresh.id,
+            nowIso: switchIso,
+          });
+        }
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    return { reboundCount, failures };
+  }
+
+  /**
+   * Lazily roll over expired/exhausted prior-month free-tier org-wallet Allowances
+   * for one Principal when a new UTC month has started. Idempotent per (principal, month).
+   */
+  async rolloverFreeAllowancesForPrincipal(p: PrincipalInfo): Promise<number> {
+    if (!this.options.freeTierMonthlyRollover) return 0;
+    const month = this.clock().toISOString().slice(0, 7);
+    const currentMonthStart = `${month}-01T00:00:00.000Z`;
+    const rolloverKey = `${FREE_ROLLOVER_KEY_PREFIX}${month}`;
+    const candidates = await this.queryFreeRolloverCandidates(
+      currentMonthStart,
+      rolloverKey,
+      20,
+      p.principal,
+    );
+    if (candidates.length === 0) return 0;
+    const { reboundCount, failures } = await this.applyFreeRolloverCandidates(candidates, month);
+    if (failures.length) {
+      throw failures.length === 1
+        ? failures[0]
+        : new AggregateError(failures, "Free-tier rollover failed");
+    }
+    return reboundCount;
+  }
+
   /** Drive durable payment attempts even after the client stops polling. */
   async reconcilePendingAllowances(limit = 20): Promise<number> {
     if (!positiveInteger(limit)) throw new RangeError("Invalid allowance reconciliation limit");
+    const failures: unknown[] = [];
+    let rolledOver = 0;
+    if (this.options.freeTierMonthlyRollover) {
+      const month = this.clock().toISOString().slice(0, 7);
+      const currentMonthStart = `${month}-01T00:00:00.000Z`;
+      const rolloverKey = `${FREE_ROLLOVER_KEY_PREFIX}${month}`;
+      const cursor = await this.readFreeRolloverCursor(month);
+      let candidates = await this.queryFreeRolloverCandidates(
+        currentMonthStart,
+        rolloverKey,
+        limit,
+        undefined,
+        cursor ?? undefined,
+      );
+      if (candidates.length === 0 && cursor !== null) {
+        candidates = await this.queryFreeRolloverCandidates(currentMonthStart, rolloverKey, limit);
+      }
+      const nextCursor = candidates.length === limit ? (candidates.at(-1) ?? null) : null;
+      await this.writeFreeRolloverCursor(month, nextCursor);
+      if (candidates.length > 0) {
+        const result = await this.applyFreeRolloverCandidates(candidates, month);
+        rolledOver = result.reboundCount;
+        failures.push(...result.failures);
+      }
+    }
     const now = this.clock().toISOString();
     // Move attempted rows to the back of the sweep, including pending or
     // failing closes whose previous reconciliation did not update the row.
@@ -1270,7 +1810,6 @@ export class TakoformV1SettlementEngine {
        ) RETURNING id,principal`,
       [now, now, now, limit],
     );
-    const failures: unknown[] = [];
     for (const row of rows) {
       try {
         await this.reconcileAllowance(
@@ -1282,7 +1821,7 @@ export class TakoformV1SettlementEngine {
       }
     }
     if (failures.length) throw new AggregateError(failures, "Allowance reconciliation failed");
-    return rows.length;
+    return rows.length + rolledOver;
   }
 
   async getAllowance(p: PrincipalInfo, id: string) {
@@ -1343,6 +1882,7 @@ export class TakoformV1SettlementEngine {
       sort: "id COLLATE BINARY ASC",
       normalizedFilters: filters,
     };
+    await this.rolloverFreeAllowancesForPrincipal(p);
     await this.settleDueWindows(p);
     const items: Allowance[] = [];
     let cursor = paging.cursor;
@@ -1691,6 +2231,7 @@ export class TakoformV1SettlementEngine {
       limit < 0
     )
       throw invalidRequest();
+    await this.rolloverFreeAllowancesForPrincipal(p);
     await this.settleDueWindows(p);
     return this.store.getBillingSummary(p.principal, {
       periodStart,

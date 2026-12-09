@@ -21,7 +21,11 @@ import {
   createSQLiteMigrationApplicationForm,
   runSQLiteMigrationApplication,
 } from "../src/takoform-v2/forms/sqlite-migration-application-backend.ts";
-import type { SQLiteMigrationApplicationPort } from "../src/takoform-v2/forms/sqlite-migration-application-port.ts";
+import type {
+  SQLiteMigrationApplicationPort,
+  SQLiteMigrationBatchFileResult,
+  SQLiteMigrationRecord,
+} from "../src/takoform-v2/forms/sqlite-migration-application-port.ts";
 import {
   SQLITE_MIGRATION_SET_FORM_URL,
   SQLITE_MIGRATION_SET_FORM_URL_0_2_0,
@@ -1107,4 +1111,332 @@ test("SQLiteMigrationApplication yields cooperatively after 8 newly applied file
   } finally {
     f.close();
   }
+});
+
+test("SQLiteMigrationSession.applyHeldFilesBatch executes up to 8 files per batch across cooperative passes without calling applyOneHeldFile", async () => {
+  const migrations = Array.from(
+    { length: 19 },
+    (_, index) => `CREATE TABLE batched_${index + 1} (id INTEGER PRIMARY KEY);`,
+  );
+  const batchSizes: number[] = [];
+  let singleFileCalls = 0;
+  const f = await fixture(migrations, (native) => ({
+    withAuthorizedMigrationSession(input) {
+      return native.withAuthorizedMigrationSession({
+        ...input,
+        use: (session) =>
+          input.use({
+            readLedger: () => session.readLedger(),
+            async applyOneHeldFile(file) {
+              singleFileCalls += 1;
+              return session.applyOneHeldFile(file);
+            },
+            async applyHeldFilesBatch({ expectedPrefix, files, operationId }) {
+              batchSizes.push(files.length);
+              const applied: SQLiteMigrationRecord[] = [];
+              let prefix = [...expectedPrefix];
+              for (const file of files) {
+                const res = await session.applyOneHeldFile({
+                  sequence: file.sequence,
+                  expectedPrefix: prefix,
+                  entry: file.entry,
+                  bytes: file.bytes,
+                  operationId,
+                });
+                if (res.kind === "rejected") {
+                  return { kind: "rejected", appliedRecords: applied, code: res.code };
+                }
+                if (res.kind === "unknown") {
+                  return { kind: "unknown" };
+                }
+                applied.push(res.record);
+                prefix = [...prefix, res.record];
+              }
+              return { kind: "applied", records: applied };
+            },
+          }),
+      });
+    },
+  }));
+  try {
+    const { databaseUid, setUid } = await f.prepare();
+    const application = await f.createApplication(databaseUid, setUid);
+
+    // 19 files -> 3 batch calls (8, 8, 3) across 3 cooperative passes; 0 single-file calls!
+    expect(await f.engine.runNext()).toMatchObject({
+      id: application.id,
+      status: "reconciling",
+      effect: "unknown",
+    });
+    expect(batchSizes).toEqual([8]);
+
+    f.advance(1_001);
+    expect(await f.engine.runNext()).toMatchObject({
+      id: application.id,
+      status: "reconciling",
+      effect: "unknown",
+    });
+    expect(batchSizes).toEqual([8, 8]);
+
+    f.advance(1_001);
+    expect(await f.engine.runNext()).toMatchObject({
+      id: application.id,
+      status: "succeeded",
+      effect: "complete",
+    });
+    expect(batchSizes).toEqual([8, 8, 3]);
+    expect(singleFileCalls).toBe(0);
+
+    const resource = await f.engine.getResource({
+      principal: "alice",
+      uid: application.resourceUid,
+    });
+    expect(resource.observed).toMatchObject({
+      databaseUid,
+      migrationSetUid: setUid,
+      ready: true,
+    });
+    expect((resource.observed.appliedEntries as readonly unknown[]).length).toBe(19);
+  } finally {
+    f.close();
+  }
+});
+
+test("SQLiteMigrationSession.applyHeldFilesBatch handles mid-batch rejection, forged records, and unknown -> ledger-reread recovery fail-closed", async () => {
+  const sqlFiles = [
+    "CREATE TABLE b1 (id INTEGER PRIMARY KEY);",
+    "CREATE TABLE b2 (id INTEGER PRIMARY KEY);",
+    "CREATE TABLE b3 (id INTEGER PRIMARY KEY);",
+    "CREATE TABLE b4 (id INTEGER PRIMARY KEY);",
+  ];
+  const files = sqlFiles.map((sql) => new TextEncoder().encode(sql));
+  const targetEntries = await Promise.all(
+    files.map(async (bytes, index) => ({
+      path: `migrations/${String(index + 1).padStart(4, "0")}.sql`,
+      sha256: (await bytesDigest(bytes)).slice(7),
+    })),
+  );
+  const baseInput = {
+    resourceUid: "batch-db-uid",
+    execution: {
+      operationId: "op_batch_unit",
+      leaseToken: "lease_batch",
+      backendKey: "bk",
+      backendId: "selfhost-v2-sqlite-migration-application-native-v1",
+      targetKey: "tk",
+      resourceUid: "app_batch",
+      principal: "alice",
+      action: "create" as const,
+      generation: 1,
+      form: SQLITE_MIGRATION_APPLICATION_FORM_URL,
+      space: "default",
+      name: "batch-app",
+      spec: {
+        database: { resourceUid: "batch-db-uid" },
+        migrationSet: { resourceUid: "set-uid" },
+      },
+    },
+    stillAuthorized: async () => true,
+    targetEntries,
+    files,
+  };
+
+  // 1. Mid-batch rejection: files 1..2 committed, file 3 rejected -> partial failure with exact appliedEntries & newlyApplied
+  const partialPort: SQLiteMigrationApplicationPort = {
+    withAuthorizedMigrationSession: ({ use }) =>
+      use({
+        readLedger: async () => ({ kind: "read", entries: [] }),
+        applyOneHeldFile: async () => {
+          throw new Error("should not fall back to applyOneHeldFile");
+        },
+        applyHeldFilesBatch: async ({ files: submitted, operationId }) => ({
+          kind: "rejected",
+          code: "migration_sql_error",
+          appliedRecords: submitted.slice(0, 2).map((item) => ({
+            sequence: item.sequence,
+            path: item.entry.path,
+            sha256: item.entry.sha256,
+            operationId,
+          })),
+        }),
+      }),
+  };
+  const expectedPartial: readonly SQLiteMigrationRecord[] = targetEntries
+    .slice(0, 2)
+    .map((entry, idx) => ({
+      path: entry.path,
+      sha256: entry.sha256,
+      sequence: idx + 1,
+      operationId: "op_batch_unit",
+    }));
+  expect(await runSQLiteMigrationApplication(partialPort, baseInput)).toEqual({
+    kind: "failure",
+    code: "migration_sql_error",
+    newlyApplied: 2,
+    appliedEntries: expectedPartial,
+  });
+
+  // 2. Forged / inconsistent batch responses MUST fail closed as unknown/backend_unavailable
+  const forgedCases: readonly SQLiteMigrationBatchFileResult[] = [
+    // Wrong sha256 on record 2
+    {
+      kind: "applied",
+      records: targetEntries.map((entry, idx) => ({
+        sequence: idx + 1,
+        path: entry.path,
+        sha256: idx === 1 ? "0".repeat(64) : entry.sha256,
+        operationId: "op_batch_unit",
+      })),
+    },
+    // Short record list on "applied"
+    {
+      kind: "applied",
+      records: targetEntries.slice(0, 3).map((entry, idx) => ({
+        sequence: idx + 1,
+        path: entry.path,
+        sha256: entry.sha256,
+        operationId: "op_batch_unit",
+      })),
+    },
+    // Wrong operationId on record 1
+    {
+      kind: "applied",
+      records: targetEntries.map((entry, idx) => ({
+        sequence: idx + 1,
+        path: entry.path,
+        sha256: entry.sha256,
+        operationId: idx === 0 ? "op_other" : "op_batch_unit",
+      })),
+    },
+    // "rejected" claiming ALL submitted files were applied (impossible)
+    {
+      kind: "rejected",
+      code: "migration_sql_error",
+      appliedRecords: targetEntries.map((entry, idx) => ({
+        sequence: idx + 1,
+        path: entry.path,
+        sha256: entry.sha256,
+        operationId: "op_batch_unit",
+      })),
+    },
+    // "rejected" with wrong path in prefix
+    {
+      kind: "rejected",
+      code: "database_busy",
+      appliedRecords: [
+        {
+          sequence: 1,
+          path: "migrations/wrong.sql",
+          sha256: targetEntries[0]?.sha256 ?? "",
+          operationId: "op_batch_unit",
+        },
+      ],
+    },
+  ];
+  for (const forged of forgedCases) {
+    const forgedPort: SQLiteMigrationApplicationPort = {
+      withAuthorizedMigrationSession: ({ use }) =>
+        use({
+          readLedger: async () => ({ kind: "read", entries: [] }),
+          applyOneHeldFile: async () => ({ kind: "unknown" }),
+          applyHeldFilesBatch: async () => forged,
+        }),
+    };
+    expect(await runSQLiteMigrationApplication(forgedPort, baseInput)).toEqual({
+      kind: "unknown",
+      code: "backend_unavailable",
+    });
+  }
+
+  // 3a. Unknown after full batch commit -> readLedger() proves all 4 committed -> complete without replay
+  let committed: SQLiteMigrationRecord[] = [];
+  let batchCalls = 0;
+  const fullUnknownRecoveryPort: SQLiteMigrationApplicationPort = {
+    withAuthorizedMigrationSession: ({ use }) =>
+      use({
+        readLedger: async () => ({ kind: "read", entries: [...committed] }),
+        applyOneHeldFile: async () => ({ kind: "unknown" }),
+        applyHeldFilesBatch: async ({ files: submitted, operationId }) => {
+          batchCalls += 1;
+          committed = submitted.map((item) => ({
+            sequence: item.sequence,
+            path: item.entry.path,
+            sha256: item.entry.sha256,
+            operationId,
+          }));
+          return { kind: "unknown" };
+        },
+      }),
+  };
+  expect(await runSQLiteMigrationApplication(fullUnknownRecoveryPort, baseInput)).toEqual({
+    kind: "complete",
+    appliedEntries: targetEntries.map((entry, idx) => ({
+      ...entry,
+      sequence: idx + 1,
+      operationId: "op_batch_unit",
+    })),
+  });
+  expect(batchCalls).toBe(1);
+
+  // 3b. Unknown after partial (2 of 4) commit -> readLedger() advances by 2, next batch submits ONLY files 3..4
+  let partialCommitted: SQLiteMigrationRecord[] = [];
+  const submittedBatches: number[][] = [];
+  const partialUnknownRecoveryPort: SQLiteMigrationApplicationPort = {
+    withAuthorizedMigrationSession: ({ use }) =>
+      use({
+        readLedger: async () => ({ kind: "read", entries: [...partialCommitted] }),
+        applyOneHeldFile: async () => ({ kind: "unknown" }),
+        applyHeldFilesBatch: async ({ files: submitted, operationId }) => {
+          submittedBatches.push(submitted.map((item) => item.sequence));
+          if (submittedBatches.length === 1) {
+            partialCommitted = submitted.slice(0, 2).map((item) => ({
+              sequence: item.sequence,
+              path: item.entry.path,
+              sha256: item.entry.sha256,
+              operationId,
+            }));
+            return { kind: "unknown" };
+          }
+          const records = submitted.map((item) => ({
+            sequence: item.sequence,
+            path: item.entry.path,
+            sha256: item.entry.sha256,
+            operationId,
+          }));
+          partialCommitted = [...partialCommitted, ...records];
+          return { kind: "applied", records };
+        },
+      }),
+  };
+  expect(await runSQLiteMigrationApplication(partialUnknownRecoveryPort, baseInput)).toEqual({
+    kind: "complete",
+    appliedEntries: targetEntries.map((entry, idx) => ({
+      ...entry,
+      sequence: idx + 1,
+      operationId: "op_batch_unit",
+    })),
+  });
+  expect(submittedBatches).toEqual([
+    [1, 2, 3, 4],
+    [3, 4],
+  ]);
+
+  // 3c. Unknown with 0 newly committed rows -> fails closed immediately (no infinite loop)
+  let zeroProgressCalls = 0;
+  const zeroProgressUnknownPort: SQLiteMigrationApplicationPort = {
+    withAuthorizedMigrationSession: ({ use }) =>
+      use({
+        readLedger: async () => ({ kind: "read", entries: [] }),
+        applyOneHeldFile: async () => ({ kind: "unknown" }),
+        applyHeldFilesBatch: async () => {
+          zeroProgressCalls += 1;
+          return { kind: "unknown" };
+        },
+      }),
+  };
+  expect(await runSQLiteMigrationApplication(zeroProgressUnknownPort, baseInput)).toEqual({
+    kind: "unknown",
+    code: "backend_unavailable",
+  });
+  expect(zeroProgressCalls).toBe(1);
 });

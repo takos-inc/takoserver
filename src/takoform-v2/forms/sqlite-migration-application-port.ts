@@ -29,6 +29,29 @@ export type SQLiteMigrationFileResult =
     }
   | { readonly kind: "unknown" };
 
+export interface SQLiteMigrationBatchFileInput {
+  readonly sequence: number;
+  readonly entry: SQLiteMigrationEntry;
+  readonly bytes: Uint8Array;
+}
+
+export type SQLiteMigrationBatchFileResult =
+  | {
+      /** Exact durable rows read after every submitted file committed in sequence order. */
+      readonly kind: "applied";
+      readonly records: readonly SQLiteMigrationRecord[];
+    }
+  | {
+      /**
+       * Exact prefix of submitted files that durably committed before the first rejected file;
+       * the failing file and its ledger row were rolled back.
+       */
+      readonly kind: "rejected";
+      readonly appliedRecords: readonly SQLiteMigrationRecord[];
+      readonly code: "artifact_invalid" | "migration_sql_error" | "database_busy";
+    }
+  | { readonly kind: "unknown" };
+
 export interface SQLiteMigrationSession {
   readLedger(): Promise<SQLiteMigrationLedgerResult>;
   applyOneHeldFile(input: {
@@ -39,6 +62,15 @@ export interface SQLiteMigrationSession {
     readonly bytes: Uint8Array;
     readonly operationId: string;
   }): Promise<SQLiteMigrationFileResult>;
+  /**
+   * Optional batched file executor. Verifies `expectedPrefix` and applies `files`
+   * strictly in sequence order, returning exact durable records for committed files.
+   */
+  applyHeldFilesBatch?(input: {
+    readonly expectedPrefix: readonly SQLiteMigrationRecord[];
+    readonly files: readonly SQLiteMigrationBatchFileInput[];
+    readonly operationId: string;
+  }): Promise<SQLiteMigrationBatchFileResult>;
 }
 
 export type SQLiteMigrationApplicationResult =

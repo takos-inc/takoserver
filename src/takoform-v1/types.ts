@@ -534,6 +534,12 @@ export interface TakoformV1PaymentAttemptContext {
   readonly allowanceId: Identifier;
   readonly attemptId: Identifier;
   readonly idempotencyKey: string;
+  /**
+   * Optional internal Host constraint: when set, funding MUST be backed 100% by
+   * expiring `plan-included` `free` credit expiring on or before this canonical ISO timestamp.
+   * Any non-free allocation is released immediately without capture or activation.
+   */
+  readonly requirePureFreeCreditMaxExpiryIso?: string;
 }
 
 /** Payment execution remains behind a Host-owned adapter. */

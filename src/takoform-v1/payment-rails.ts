@@ -38,6 +38,10 @@ export const ORG_WALLET_HOLD_TTL_PRECONDITION =
 export const ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION =
   "Expiring included organization-wallet credit requires a finite Allowance window ending on or before the credit expiry.";
 
+/** Rollover condition: automatic monthly free-tier rollover may only debit current-month included free credit, never purchased or subscription balance. */
+export const ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION =
+  "Free-tier rollover requires 100% current-month included free credit.";
+
 export interface EscrowCreditSlice {
   readonly kind: "plan-included" | "purchased";
   readonly consumptionClass: "free" | "subscription" | "purchased";
@@ -704,6 +708,46 @@ export function createOrgWalletPaymentRailAdapter(
         return paymentFailure(ORG_WALLET_HOLD_TTL_PRECONDITION);
       }
     }
+    const pureFreeMaxExpiryIso =
+      typeof record.requirePureFreeCreditMaxExpiryIso === "string"
+        ? record.requirePureFreeCreditMaxExpiryIso
+        : null;
+    const isPureFreeSlices = (slices: readonly EscrowCreditSlice[], maxExpiryIso: string) => {
+      if (!isCanonicalIsoDateTime(maxExpiryIso) || slices.length === 0) return false;
+      const maxExpiryMs = Date.parse(maxExpiryIso);
+      if (!Number.isFinite(maxExpiryMs)) return false;
+      return slices.every(
+        (slice) =>
+          slice.kind === "plan-included" &&
+          slice.consumptionClass === "free" &&
+          slice.expiresAt !== null &&
+          isCanonicalIsoDateTime(slice.expiresAt) &&
+          Date.parse(slice.expiresAt) <= maxExpiryMs,
+      );
+    };
+    if (
+      pureFreeMaxExpiryIso !== null &&
+      receipt.status === "live" &&
+      receipt.amountMicros > 0 &&
+      !deps.readHoldCreditSlices
+    ) {
+      try {
+        await deps.billing.release(org, String(record.reference));
+      } catch {
+        return { status: "pending", nextAction: null };
+      }
+      await deps.journal.write(
+        key,
+        jsonRecord({
+          ...record,
+          mode,
+          receiptStatus: "released",
+          terminalDetail: ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION,
+        }),
+      );
+      return paymentFailure(ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION);
+    }
+    let holdSlicesForJournal: readonly EscrowCreditSlice[] | undefined;
     if (receipt.status === "live" && receipt.amountMicros > 0 && deps.readHoldCreditSlices) {
       let holdSlices: readonly EscrowCreditSlice[];
       try {
@@ -715,6 +759,24 @@ export function createOrgWalletPaymentRailAdapter(
         parseEscrowSlices(holdSlices, BigInt(receipt.amountMicros));
       } catch {
         return { status: "pending", nextAction: null };
+      }
+      holdSlicesForJournal = holdSlices;
+      if (pureFreeMaxExpiryIso !== null && !isPureFreeSlices(holdSlices, pureFreeMaxExpiryIso)) {
+        try {
+          await deps.billing.release(org, String(record.reference));
+        } catch {
+          return { status: "pending", nextAction: null };
+        }
+        await deps.journal.write(
+          key,
+          jsonRecord({
+            ...record,
+            mode,
+            receiptStatus: "released",
+            terminalDetail: ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION,
+          }),
+        );
+        return paymentFailure(ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION);
       }
       const earliestExpiryMs = earliestSliceExpiryMs(holdSlices);
       if (earliestExpiryMs !== null) {
@@ -808,16 +870,30 @@ export function createOrgWalletPaymentRailAdapter(
       } catch {
         return { status: "pending", nextAction: null };
       }
-      const capturedEarliestExpiryMs = earliestSliceExpiryMs(creditSlices);
-      if (capturedEarliestExpiryMs !== null && record.kind === "open") {
-        activationDeadline =
-          requiredWindowSeconds === null
-            ? new Date(-8_640_000_000_000_000).toISOString()
-            : tightenActivationDeadline(
-                activationDeadline,
-                capturedEarliestExpiryMs - requiredWindowSeconds * 1000,
-              );
+      if (pureFreeMaxExpiryIso !== null && !isPureFreeSlices(creditSlices, pureFreeMaxExpiryIso)) {
+        // Defense in depth: if a captured escrow hold ever included non-free credit,
+        // force backing rejection so the engine immediately closes and refunds cleanly.
+        activationDeadline = new Date(-8_640_000_000_000_000).toISOString();
+      } else {
+        const capturedEarliestExpiryMs = earliestSliceExpiryMs(creditSlices);
+        if (capturedEarliestExpiryMs !== null && record.kind === "open") {
+          activationDeadline =
+            requiredWindowSeconds === null
+              ? new Date(-8_640_000_000_000_000).toISOString()
+              : tightenActivationDeadline(
+                  activationDeadline,
+                  capturedEarliestExpiryMs - requiredWindowSeconds * 1000,
+                );
+        }
       }
+    } else if (
+      pureFreeMaxExpiryIso !== null &&
+      mode === "escrow" &&
+      receipt.status === "captured" &&
+      receipt.capturedMicros > 0 &&
+      !deps.readCapturedCreditSlices
+    ) {
+      activationDeadline = new Date(-8_640_000_000_000_000).toISOString();
     }
     await deps.journal.write(
       key,
@@ -830,7 +906,12 @@ export function createOrgWalletPaymentRailAdapter(
               capturedMicros: receipt.capturedMicros,
               ...(creditSlices !== undefined ? { creditSlices } : {}),
             }
-          : {}),
+          : mode === "hold" && receipt.status === "live" && holdSlicesForJournal !== undefined
+            ? {
+                heldMicros: receipt.amountMicros,
+                creditSlices: holdSlicesForJournal,
+              }
+            : {}),
       }),
     );
     return funded
@@ -879,6 +960,11 @@ export function createOrgWalletPaymentRailAdapter(
       requiredUntil: existing?.requiredUntil ?? requiredUntil,
       windowEndMs: existing?.windowEndMs ?? windowEnd,
       pricingRevision: existing?.pricingRevision ?? deps.pricingRevision,
+      ...(existing?.requirePureFreeCreditMaxExpiryIso !== undefined
+        ? { requirePureFreeCreditMaxExpiryIso: existing.requirePureFreeCreditMaxExpiryIso }
+        : context.requirePureFreeCreditMaxExpiryIso !== undefined
+          ? { requirePureFreeCreditMaxExpiryIso: context.requirePureFreeCreditMaxExpiryIso }
+          : {}),
     };
     await deps.journal.write(key, jsonRecord(record));
     try {

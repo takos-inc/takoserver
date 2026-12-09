@@ -3102,6 +3102,119 @@ export class TakoformV1Store {
       register(tx, p.idempotency, p.principal, "resource_billing", p.uid, 200);
     });
   }
+  /**
+   * Atomically rebind live, confirmed, non-explicitly-paused resources from an expired
+   * or exhausted Allowance onto an active replacement Allowance without bumping Resource
+   * generation. Preserves immutable metered binding segments and clears billing-driven
+   * exit_deadline/paused flags.
+   */
+  async rebindResourcesToAllowanceAtomic(p: {
+    principal: string;
+    fromAllowanceId: string;
+    toAllowanceId: string;
+    nowIso: string;
+    limit?: number;
+  }): Promise<number> {
+    if (p.fromAllowanceId === p.toAllowanceId) return 0;
+    const now = iso(p.nowIso);
+    const limit = p.limit ?? 100;
+    if (!Number.isSafeInteger(limit) || limit < 1) throw invalidRequest();
+    const candidates = await this.sql.query(
+      `SELECT b.resource_uid
+       FROM tf_v1_resource_billing b
+       JOIN tf_v1_resources r ON r.uid = b.resource_uid AND r.principal = b.principal
+       WHERE b.principal = ?
+         AND b.allowance_id = ?
+         AND b.pricing <> 'free'
+         AND r.deleted_at IS NULL
+         AND r.confirmed_generation IS NOT NULL
+         AND r.busy_operation IS NULL
+         AND (b.paused = 0 OR b.exit_deadline IS NOT NULL)
+       ORDER BY b.resource_uid COLLATE BINARY
+       LIMIT ?`,
+      [p.principal, p.fromAllowanceId, limit],
+    );
+    let rebound = 0;
+    for (const candidate of candidates) {
+      const uid = str(candidate, "resource_uid");
+      const moved = await this.atomic(async (tx) => {
+        const target = await tx.one(
+          "SELECT * FROM tf_v1_allowances WHERE principal=? AND id=?",
+          p.principal,
+          p.toAllowanceId,
+        );
+        if (
+          target?.state !== "active" ||
+          (target.expires_at !== null && str(target, "expires_at") <= now) ||
+          balance(target).available <= 0n
+        ) {
+          return false;
+        }
+        const resource = await tx.one(
+          "SELECT uid,deleted_at,confirmed_generation,busy_operation FROM tf_v1_resources WHERE principal=? AND uid=?",
+          p.principal,
+          uid,
+        );
+        if (
+          !resource ||
+          resource.deleted_at !== null ||
+          resource.confirmed_generation === null ||
+          resource.busy_operation !== null
+        ) {
+          return false;
+        }
+        const billing = await tx.one(
+          "SELECT * FROM tf_v1_resource_billing WHERE principal=? AND resource_uid=?",
+          p.principal,
+          uid,
+        );
+        if (
+          !billing ||
+          billing.allowance_id !== p.fromAllowanceId ||
+          billing.pricing === "free" ||
+          (billing.paused === 1 && billing.exit_deadline === null)
+        ) {
+          return false;
+        }
+        const history = json<BindingSegment[]>(billing, "binding_segments_json");
+        const last = history.at(-1);
+        if (!last || last.allowanceId !== p.fromAllowanceId || now < last.start) {
+          return false;
+        }
+        if (
+          await tx.one(
+            `SELECT 1 AS recorded FROM tf_v1_usage_records WHERE principal=? AND resource_uid=?
+             AND kind='metered' AND (period_end>? OR period_start>=?) LIMIT 1`,
+            p.principal,
+            uid,
+            now,
+            now,
+          )
+        ) {
+          return false;
+        }
+        const nextSegments: BindingSegment[] = [
+          ...history.slice(0, -1),
+          { ...last, end: now },
+          { ...last, allowanceId: p.toAllowanceId, start: now, end: null },
+        ];
+        tx.add(
+          `UPDATE tf_v1_resource_billing
+           SET allowance_id=?,binding_segments_json=?,exit_deadline=NULL,paused=0,updated_at=?
+           WHERE principal=? AND resource_uid=? AND allowance_id=?`,
+          p.toAllowanceId,
+          JSON.stringify(nextSegments),
+          now,
+          p.principal,
+          uid,
+          p.fromAllowanceId,
+        );
+        return true;
+      });
+      if (moved) rebound += 1;
+    }
+    return rebound;
+  }
   // Stopping an Allowance and confirming/unblocking a Resource both establish
   // the minimum exit window in the same commit, including after a worker crash.
   private extendBoundGrace(
@@ -3117,6 +3230,7 @@ export class TakoformV1Store {
           (SELECT a.stopped_at FROM tf_v1_allowances a WHERE a.id=b.allowance_id),'')), '+' || json_extract(binding_segments_json,'$[#-1].exitGraceSeconds') || ' seconds'),'9999-12-31T23:59:59.999Z')),
         updated_at=max(updated_at,?) WHERE principal=? AND ${byResource ? "resource_uid" : "allowance_id"}=?
         AND json_extract(binding_segments_json,'$[#-1].exitGraceSeconds') IS NOT NULL
+        AND NOT (b.paused = 1 AND b.exit_deadline IS NULL)
         AND EXISTS (SELECT 1 FROM tf_v1_allowances a WHERE a.id=b.allowance_id AND a.state IN ('exhausted','closing','closed'))
         AND EXISTS (SELECT 1 FROM tf_v1_resources r WHERE r.uid=b.resource_uid AND r.deleted_at IS NULL AND r.confirmed_generation IS NOT NULL)`,
       start,

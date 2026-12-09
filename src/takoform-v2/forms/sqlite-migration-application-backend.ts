@@ -22,6 +22,7 @@ import type {
   SQLiteMigrationApplicationInput,
   SQLiteMigrationApplicationPort,
   SQLiteMigrationApplicationResult,
+  SQLiteMigrationBatchFileInput,
   SQLiteMigrationEntry,
   SQLiteMigrationRecord,
   SQLiteMigrationSession,
@@ -676,6 +677,94 @@ async function applyHeldMigrations(
     };
   }
   let appliedThisPass = 0;
+  if (typeof session.applyHeldFilesBatch === "function") {
+    while (applied.length < target.length) {
+      if (maxFilesPerPass !== undefined && appliedThisPass >= maxFilesPerPass) {
+        return { kind: "continue", appliedEntries: applied };
+      }
+      const batchBudget =
+        maxFilesPerPass !== undefined ? maxFilesPerPass - appliedThisPass : MIGRATIONS_PER_PASS;
+      const batchCount = Math.min(target.length - applied.length, batchBudget);
+      const batchFiles: SQLiteMigrationBatchFileInput[] = [];
+      for (let offset = 0; offset < batchCount; offset += 1) {
+        const index = applied.length + offset;
+        const entry = target[index];
+        const bytes = files[index];
+        if (!entry || !bytes) {
+          return {
+            kind: "failure",
+            code: "artifact_invalid",
+            newlyApplied,
+            appliedEntries: applied,
+          };
+        }
+        batchFiles.push({ sequence: index + 1, entry, bytes });
+      }
+      const result = await session.applyHeldFilesBatch({
+        expectedPrefix: applied,
+        files: batchFiles,
+        operationId,
+      });
+      if (result.kind === "rejected") {
+        if (!isMigrationRejectionCode(result.code)) {
+          return { kind: "unknown", code: "backend_unavailable" };
+        }
+        const verifiedPrefix = verifySubmittedBatchRecords(
+          result.appliedRecords,
+          batchFiles,
+          operationId,
+          false,
+        );
+        if (!verifiedPrefix) {
+          return { kind: "unknown", code: "backend_unavailable" };
+        }
+        newlyApplied += verifiedPrefix.length;
+        applied = [...applied, ...verifiedPrefix];
+        return { kind: "failure", code: result.code, newlyApplied, appliedEntries: applied };
+      }
+      if (result.kind === "applied") {
+        const verifiedAll = verifySubmittedBatchRecords(
+          result.records,
+          batchFiles,
+          operationId,
+          true,
+        );
+        if (!verifiedAll) {
+          return { kind: "unknown", code: "backend_unavailable" };
+        }
+        newlyApplied += verifiedAll.length;
+        appliedThisPass += verifiedAll.length;
+        applied = [...applied, ...verifiedAll];
+        continue;
+      }
+      if (result.kind === "unknown") {
+        // The batch ACK alone cannot tell which files committed. A session read is
+        // ordered after the batch under the same UID lock and returns only durable rows.
+        const reread = await session.readLedger();
+        if (
+          reread.kind !== "read" ||
+          !validLedger(reread.entries) ||
+          !isPrefix(reread.entries, target) ||
+          reread.entries.length <= applied.length ||
+          reread.entries.length > applied.length + batchFiles.length ||
+          !applied.every(
+            (previous, previousIndex) =>
+              reread.entries[previousIndex]?.operationId === previous.operationId,
+          ) ||
+          !reread.entries.slice(applied.length).every((entry) => entry.operationId === operationId)
+        ) {
+          return { kind: "unknown", code: "backend_unavailable" };
+        }
+        const added = reread.entries.length - applied.length;
+        newlyApplied += added;
+        appliedThisPass += added;
+        applied = reread.entries;
+        continue;
+      }
+      return { kind: "unknown", code: "backend_unavailable" };
+    }
+    return { kind: "complete", appliedEntries: applied };
+  }
   for (let index = applied.length; index < target.length; index += 1) {
     if (maxFilesPerPass !== undefined && appliedThisPass >= maxFilesPerPass) {
       return { kind: "continue", appliedEntries: applied };
@@ -741,6 +830,53 @@ function isPrefix(
         entry.path === target[index]?.path && entry.sha256 === target[index]?.sha256,
     )
   );
+}
+
+function isMigrationRejectionCode(
+  code: unknown,
+): code is "artifact_invalid" | "migration_sql_error" | "database_busy" {
+  return code === "artifact_invalid" || code === "migration_sql_error" || code === "database_busy";
+}
+
+function verifySubmittedBatchRecords(
+  records: unknown,
+  submitted: readonly SQLiteMigrationBatchFileInput[],
+  operationId: string,
+  requireExactLength: boolean,
+): readonly SQLiteMigrationRecord[] | null {
+  if (!Array.isArray(records)) return null;
+  if (
+    requireExactLength ? records.length !== submitted.length : records.length >= submitted.length
+  ) {
+    return null;
+  }
+  const normalized: SQLiteMigrationRecord[] = [];
+  for (let index = 0; index < records.length; index += 1) {
+    const rec: unknown = records[index];
+    const file = submitted[index];
+    if (
+      !file ||
+      rec === null ||
+      typeof rec !== "object" ||
+      !("sequence" in rec) ||
+      !("path" in rec) ||
+      !("sha256" in rec) ||
+      !("operationId" in rec) ||
+      rec.sequence !== file.sequence ||
+      rec.path !== file.entry.path ||
+      rec.sha256 !== file.entry.sha256 ||
+      rec.operationId !== operationId
+    ) {
+      return null;
+    }
+    normalized.push({
+      sequence: file.sequence,
+      path: file.entry.path,
+      sha256: file.entry.sha256,
+      operationId,
+    });
+  }
+  return normalized;
 }
 
 function validLedger(entries: readonly SQLiteMigrationRecord[]): boolean {

@@ -1,5 +1,5 @@
 // biome-ignore assist/source/organizeImports: Load the retained Host in its original dependency initialization order.
-import { createAccountSsr } from "./account-ssr.ts";
+import { createAccountSsr, type TakoformV1AccountConsole } from "./account-ssr.ts";
 import type { AiGateway } from "./ai-port.ts";
 import { createAppMaintenanceTick, type TickReport } from "./app-maintenance.ts";
 import {
@@ -100,7 +100,11 @@ import type {
 import { TakoformHostError } from "./takoform/types.ts";
 import type { TakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
 import { createTakoformV1Application, type TakoformV1HostOptions } from "./takoform-v1/host.ts";
-import { createTakoserverStripeCheckoutRailDeps } from "./takoform-v1/org-wallet-bridge.ts";
+import {
+  createTakoserverFreeTierMonthlyRollover,
+  createTakoserverStripeCheckoutRailDeps,
+} from "./takoform-v1/org-wallet-bridge.ts";
+import { TakoformV1Error } from "./takoform-v1/problem.ts";
 import { canonicalDeterministicJson, sha256Hex } from "./takoform-v1/validation.ts";
 import {
   createTakoformV2Application,
@@ -228,6 +232,8 @@ export interface AppPorts extends RetainedHostPorts {
   readonly v1SimulateMissingBackends?: true;
   readonly v1EnsureOperationAlarm?: TakoformV1HostOptions["ensureOperationAlarm"];
   readonly v1MaxRunWallClockMs?: TakoformV1HostOptions["maxRunWallClockMs"];
+  /** Optional read-only Worker runtime log provider for `/account?tab=resources&logs=<workerUid>`. */
+  readonly v1ListWorkerLogs?: TakoformV1AccountConsole["listWorkerLogs"];
   /** Explicit v2 wire identity and supported Form composition; optional when `v1` is configured. */
   readonly v2?: V2ApplicationConfig;
   /** Code-selected complete and retained-only v2 backends on one Host authority. */
@@ -897,6 +903,15 @@ export function buildApp(ports: AppPorts): App {
             pricingRevision: ports.billingConfig.revision,
           },
         }),
+      ...(v1.enableSettlement &&
+        orgBilling &&
+        ports.billingConfig && {
+          freeTierMonthlyRollover: createTakoserverFreeTierMonthlyRollover({
+            sql: ports.sql,
+            orgBilling,
+            billingConfig: ports.billingConfig,
+          }),
+        }),
       // Without an alarm, the embedding runtime owns progress via request wakes and ticks.
       autoExecute: ports.v1EnsureOperationAlarm !== undefined,
       ...(ports.v1EnsureOperationAlarm && { ensureOperationAlarm: ports.v1EnsureOperationAlarm }),
@@ -1338,6 +1353,9 @@ export function buildApp(ports: AppPorts): App {
     sql: ports.sql,
     accounts,
     identityProviders: ports.identityProviders ?? [],
+    ...(ports.maxOrganizationsPerPrincipal === undefined
+      ? {}
+      : { maxOrganizationsPerPrincipal: ports.maxOrganizationsPerPrincipal }),
     ledger,
     ...(orgBilling ? { orgBilling } : {}),
     ...(ports.billingConfig ? { billingConfig: ports.billingConfig } : {}),
@@ -1363,8 +1381,17 @@ export function buildApp(ports: AppPorts): App {
             forms: takoformV1Host.forms,
             listResources: (principal, query) =>
               takoformV1Host.core.listResources(principal, query),
+            getResource: async (principal, uid) => {
+              try {
+                return await takoformV1Host.core.getResource(principal, uid);
+              } catch (error) {
+                if (error instanceof TakoformV1Error && error.status === 404) return null;
+                throw error;
+              }
+            },
             listOperations: (principal, query) =>
               takoformV1Host.core.listOperations(principal, query),
+            ...(ports.v1ListWorkerLogs ? { listWorkerLogs: ports.v1ListWorkerLogs } : {}),
             ...(v1Settlement
               ? {
                   settlement: {
@@ -1386,6 +1413,8 @@ export function buildApp(ports: AppPorts): App {
                           privateInputsHmac: "none",
                         },
                       }),
+                    reconcileFreeTierRollover: (principal) =>
+                      v1Settlement.rolloverFreeAllowancesForPrincipal(principal),
                   },
                 }
               : {}),

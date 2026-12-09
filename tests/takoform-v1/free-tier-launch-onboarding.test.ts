@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import pricing from "../../config/shared-hosted-pricing.json";
-import { buildApp } from "../../src/app.ts";
+import type { TakoformV1WorkerLogEntry } from "../../src/account-ssr.ts";
+import { createAccountSsr } from "../../src/account-ssr.ts";
+import { type AppPorts, buildApp } from "../../src/app.ts";
 import { AuthError, createAccounts, parseMaxOrganizationsPerPrincipal } from "../../src/auth.ts";
 import { type BillingConfig, parseBillingConfig } from "../../src/billing-config.ts";
 import { createGoogleIdentity } from "../../src/google-identity.ts";
@@ -20,10 +22,14 @@ import {
   type TakoformV1ResourceQuotas,
 } from "../../src/takoform-v1/config.ts";
 import { EDGE_FORM_URLS, EDGE_METER_URLS } from "../../src/takoform-v1/edge-catalog.ts";
+import { createTakoserverOrgWalletRailDeps } from "../../src/takoform-v1/org-wallet-bridge.ts";
 import {
+  createOrgWalletPaymentRailAdapter,
   ORG_WALLET_EXPIRING_CREDIT_WINDOW_PRECONDITION,
+  ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION,
   TAKOFORM_V1_PAYMENT_METHODS,
 } from "../../src/takoform-v1/payment-rails.ts";
+import { temporarilyUnavailable } from "../../src/takoform-v1/problem.ts";
 import { applyTakoformV1Schema } from "../../src/takoform-v1/schema.ts";
 import { migratedDatabase } from "../helpers/migrated-database.ts";
 import { TEST_TAKOFORM_V2_CONFIG } from "../helpers/takoform-v2-config.ts";
@@ -130,6 +136,7 @@ async function createFreeTierLaunchFixture(
   options: {
     readonly maxOrganizationsPerPrincipal?: number;
     readonly resourceQuotas?: TakoformV1ResourceQuotas;
+    readonly v1ListWorkerLogs?: AppPorts["v1ListWorkerLogs"];
   } = {},
 ) {
   const db = migratedDatabase();
@@ -257,6 +264,9 @@ async function createFreeTierLaunchFixture(
     v1,
     v1PricingConfig: pricing,
     v1SimulateMissingBackends: true,
+    ...(options.v1ListWorkerLogs === undefined
+      ? {}
+      : { v1ListWorkerLogs: options.v1ListWorkerLogs }),
   });
 
   async function completeGoogleOidcSignIn(input: {
@@ -2395,6 +2405,934 @@ describe("Free-tier-only launch onboarding ($1.50/month Google personal-org + Ta
         ),
       );
       expect(verifyRes.status).toBe(404);
+    } finally {
+      f.db.close();
+    }
+  });
+});
+
+describe("Free-tier monthly Allowance auto-rollover (UTC month boundary) & Console polish", () => {
+  async function provisionGoogleUserWithToken(
+    f: Awaited<ReturnType<typeof createFreeTierLaunchFixture>>,
+    user: { readonly sub: string; readonly email: string; readonly name: string },
+  ) {
+    const startRes = await readJson(
+      await f.app.fetch(
+        new Request(`${V1_ROOT}/login`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ clientName: "Rollover Test Client" }),
+        }),
+      ),
+    );
+    expect(startRes.status).toBe(202);
+    const login = startRes.body as { id: string; userCode: string; pollSecret: string };
+    const approvePath = `/takoform/v1/login/approve?userCode=${encodeURIComponent(login.userCode)}`;
+    const signedIn = await f.completeGoogleOidcSignIn({ ...user, returnTo: approvePath });
+    const approveGet = await f.app.fetch(
+      new Request(`${ORIGIN}${approvePath}`, {
+        headers: { host: HOST, cookie: signedIn.cookie },
+      }),
+    );
+    expect(approveGet.status).toBe(200);
+    const approveHtml = await approveGet.text();
+    const orgId = extractFormInput(approveHtml, "/takoform/v1/login/approve", "organizationId");
+    const csrf = extractFormInput(approveHtml, "/takoform/v1/login/approve", "csrf");
+    const approved = await f.app.fetch(
+      formPost(
+        "/takoform/v1/login/approve",
+        { userCode: login.userCode, organizationId: orgId, csrf, decision: "approve" },
+        { cookie: signedIn.cookie },
+      ),
+    );
+    expect(approved.status).toBe(200);
+    const polled = await readJson(
+      await f.app.fetch(
+        new Request(`${V1_ROOT}/login/${login.id}/poll`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pollSecret: login.pollSecret }),
+        }),
+      ),
+    );
+    expect(polled.status).toBe(200);
+    return {
+      orgId,
+      principal: `org:${orgId}`,
+      token: String(polled.body.credential.token),
+      cookie: signedIn.cookie,
+    };
+  }
+
+  async function openDecemberFreeAllowance(
+    f: Awaited<ReturnType<typeof createFreeTierLaunchFixture>>,
+    token: string,
+    maxAmount = "1.5",
+  ): Promise<string> {
+    const windowSeconds = Math.floor(
+      (Date.parse("2027-01-01T00:00:00.000Z") - f.clock().getTime()) / 1000,
+    );
+    const opened = await readJson(
+      await f.v1Request(token, "/allowances", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({
+          method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+          asset: "USD",
+          maxAmount,
+          windowSeconds,
+          clientReference: "dec-2026-free",
+        }),
+      }),
+    );
+    expect(opened.status, opened.text).toBe(200);
+    return String(opened.body.id);
+  }
+
+  async function createMeteredKv(
+    f: Awaited<ReturnType<typeof createFreeTierLaunchFixture>>,
+    token: string,
+    name: string,
+    allowanceId: string,
+  ): Promise<string> {
+    const created = await readJson(
+      await f.v1Request(token, "/resources", {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({
+          form: EDGE_FORM_URLS.EdgeKVNamespace,
+          name,
+          spec: {},
+          settlement: {
+            offering: { id: "EdgeKVNamespace", revision: pricing.revision },
+            allowanceId,
+          },
+        }),
+      }),
+    );
+    expect(created.status, created.text).toBe(202);
+    expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+    return String(created.body.resourceUid);
+  }
+
+  test("active Dec resource auto-rebinds to fresh $1.50 Jan Allowance at UTC month boundary with zero carryover of unused Dec credit", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-10T12:00:00.000Z");
+    try {
+      const user = await provisionGoogleUserWithToken(f, {
+        sub: "google-rollover-active",
+        email: "active@example.test",
+        name: "Active User",
+      });
+      const decAllowanceId = await openDecemberFreeAllowance(f, user.token);
+      const kvUid = await createMeteredKv(f, user.token, "active-kv", decAllowanceId);
+
+      // Spend $0.30 in Dec (leaving $1.20 unused Dec credit!)
+      f.setTime("2026-12-15T12:00:00.000Z");
+      const settlement = must(f.app.takoformV1Host?.settlement, "v1 settlement");
+      await settlement.recordMeteredUsage({
+        principal: { principal: user.principal, label: "Active User" },
+        resourceUid: kvUid,
+        meter: EDGE_METER_URLS["kv-reads"],
+        quantity: "200000", // 200k @ $1.50/1M = $0.30
+        periodStart: "2026-12-15T10:00:00.000Z",
+        periodEnd: "2026-12-15T10:00:00.000Z",
+        dedupeKey: "dec-usage-030",
+      });
+
+      // 1 second before midnight: STILL December -> NO premature rollover
+      f.setTime("2026-12-31T23:59:59.000Z");
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+      const decList = await readJson(await f.v1Request(user.token, "/allowances"));
+      expect(decList.status).toBe(200);
+      expect(decList.body.items).toHaveLength(1);
+      expect(decList.body.items[0].id).toBe(decAllowanceId);
+
+      // Cross UTC month boundary -> 2027-01-01T00:00:01Z: cron alarm rolls over!
+      f.setTime("2027-01-01T00:00:01.000Z");
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+
+      const janList = await readJson(await f.v1Request(user.token, "/allowances"));
+      expect(janList.status).toBe(200);
+      expect(janList.body.items).toHaveLength(2);
+      const decAllowance = janList.body.items.find((a: { id: string }) => a.id === decAllowanceId);
+      const janAllowance = janList.body.items.find((a: { id: string }) => a.id !== decAllowanceId);
+      expect(decAllowance).toMatchObject({
+        id: decAllowanceId,
+        status: "closed",
+        chargedAmount: "0.3",
+        settlement: {
+          closeReason: "expired",
+          finalAmount: "0.3",
+          refundedAmount: "0", // Unused $1.20 Dec credit expired cleanly, NEVER refunded as permanent cash!
+        },
+      });
+      expect(janAllowance).toMatchObject({
+        status: "active",
+        method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+        asset: "USD",
+        maxAmount: "1.5", // Strictly $1.50 — NEVER stacked to $2.70!
+        availableAmount: "1.5",
+        clientReference: "free-tier-monthly:2027-01",
+      });
+      expect(Date.parse(janAllowance.windowExpiresAt)).toBeLessThanOrEqual(
+        Date.parse("2027-02-01T00:00:00.000Z"),
+      );
+      expect(Date.parse(janAllowance.windowExpiresAt)).toBeGreaterThan(
+        Date.parse("2027-01-31T23:59:00.000Z"),
+      );
+
+      // Active resource automatically rebound to Jan Allowance without generation bump or exit deadline
+      const kvAfter = await readJson(await f.v1Request(user.token, `/resources/${kvUid}`));
+      expect(kvAfter.status).toBe(200);
+      expect(kvAfter.body.generation).toBe(1);
+      expect(kvAfter.body.confirmed).toMatchObject({ generation: 1 });
+      expect(kvAfter.body.settlement).toMatchObject({
+        allowanceId: janAllowance.id,
+        exitDeadline: null,
+        paused: false,
+      });
+
+      // Wallet has zero permanent/purchased credit leaked from Dec's unused $1.20
+      const breakdown = await must(f.app.orgBilling, "orgBilling").creditBreakdown(user.orgId);
+      expect(breakdown.purchasedAvailableMicros).toBe(0);
+      expect(breakdown.freeAvailableMicros).toBe(0);
+
+      // January metered usage charges the new Jan Allowance cleanly
+      f.setTime("2027-01-02T00:00:00.000Z");
+      await settlement.recordMeteredUsage({
+        principal: { principal: user.principal, label: "Active User" },
+        resourceUid: kvUid,
+        meter: EDGE_METER_URLS["kv-reads"],
+        quantity: "100000", // $0.15
+        periodStart: "2027-01-01T01:00:00.000Z",
+        periodEnd: "2027-01-01T02:00:00.000Z",
+        dedupeKey: "jan-usage-015",
+      });
+      const janAfterUsage = await readJson(
+        await f.v1Request(user.token, `/allowances/${janAllowance.id}`),
+      );
+      expect(janAfterUsage.body).toMatchObject({
+        status: "active",
+        chargedAmount: "0.15",
+        availableAmount: "1.35",
+      });
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("exhausted Dec resource ($1.50 spent Dec 20) auto-recovers on Jan 1 while explicitly paused resource stays paused", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-05T12:00:00.000Z");
+    try {
+      const user = await provisionGoogleUserWithToken(f, {
+        sub: "google-rollover-exhausted",
+        email: "exhausted@example.test",
+        name: "Exhausted User",
+      });
+      const decAllowanceId = await openDecemberFreeAllowance(f, user.token);
+      const exhaustedKv = await createMeteredKv(f, user.token, "exhausted-kv", decAllowanceId);
+      const manualPausedKv = await createMeteredKv(
+        f,
+        user.token,
+        "explicit-paused-kv",
+        decAllowanceId,
+      );
+
+      // Explicitly pause manualPausedKv while Allowance is still active (exit_deadline = NULL, paused = 1)
+      const store = must(f.app.takoformV1Host?.store, "v1 store");
+      expect(
+        await store.setResourceExitGrace(
+          user.principal,
+          manualPausedKv,
+          null,
+          true,
+          "2026-12-06T00:00:00.000Z",
+        ),
+      ).toBe(true);
+
+      // Exhaust all $1.50 on Dec 20 (overflowing the $1.50 cap triggers status="exhausted")
+      f.setTime("2026-12-20T12:00:00.000Z");
+      const settlement = must(f.app.takoformV1Host?.settlement, "v1 settlement");
+      await settlement.recordMeteredUsage({
+        principal: { principal: user.principal, label: "Exhausted User" },
+        resourceUid: exhaustedKv,
+        meter: EDGE_METER_URLS["kv-reads"],
+        quantity: "1000001", // > $1.50 -> caps at $1.50 and marks Allowance exhausted
+        periodStart: "2026-12-20T10:00:00.000Z",
+        periodEnd: "2026-12-20T12:00:00.000Z",
+        dedupeKey: "dec-exhaust-all",
+      });
+      const decExhausted = await readJson(
+        await f.v1Request(user.token, `/allowances/${decAllowanceId}`),
+      );
+      expect(decExhausted.body.status).toBe("exhausted");
+
+      // Simulate runtime pausing exhaustedKv after exit grace while Dec Allowance closes as expired on Dec 25
+      f.setTime("2026-12-25T12:00:00.000Z");
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+      expect(
+        await store.setResourceExitGrace(
+          user.principal,
+          exhaustedKv,
+          "2026-12-21T12:00:00.000Z",
+          true,
+          "2026-12-25T12:01:00.000Z",
+        ),
+      ).toBe(true);
+      // Verify extendBoundGrace preserved explicit pause without stamping exit_deadline
+      const pausedBeforeJan = await readJson(
+        await f.v1Request(user.token, `/resources/${manualPausedKv}`),
+      );
+      expect(pausedBeforeJan.body.settlement).toMatchObject({
+        allowanceId: decAllowanceId,
+        exitDeadline: null,
+        paused: true,
+      });
+
+      const decClosed = await readJson(
+        await f.v1Request(user.token, `/allowances/${decAllowanceId}`),
+      );
+      expect(decClosed.body).toMatchObject({
+        status: "closed",
+        settlement: { closeReason: "expired" },
+      });
+
+      // Mid-December tick (Dec 28): MUST NOT grant early January credit
+      f.setTime("2026-12-28T00:00:00.000Z");
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+      expect(
+        (await readJson(await f.v1Request(user.token, "/allowances"))).body.items,
+      ).toHaveLength(1);
+
+      // Jan 1 00:00:01Z: cron alarm recovers exhaustedKv onto fresh $1.50 Jan Allowance!
+      f.setTime("2027-01-01T00:00:01.000Z");
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+
+      const janList = await readJson(await f.v1Request(user.token, "/allowances"));
+      expect(janList.body.items).toHaveLength(2);
+      const janAllowance = janList.body.items.find((a: { id: string }) => a.id !== decAllowanceId);
+      expect(janAllowance).toMatchObject({
+        status: "active",
+        maxAmount: "1.5",
+        availableAmount: "1.5",
+        clientReference: "free-tier-monthly:2027-01",
+      });
+
+      const recoveredRes = await readJson(
+        await f.v1Request(user.token, `/resources/${exhaustedKv}`),
+      );
+      expect(recoveredRes.body.settlement).toMatchObject({
+        allowanceId: janAllowance.id,
+        exitDeadline: null,
+        paused: false,
+      });
+
+      // Explicitly paused resource (paused=1, exit_deadline=NULL) was NOT touched or unpaused
+      const stillPausedRes = await readJson(
+        await f.v1Request(user.token, `/resources/${manualPausedKv}`),
+      );
+      expect(stillPausedRes.body.settlement).toMatchObject({
+        allowanceId: decAllowanceId,
+        exitDeadline: null,
+        paused: true,
+      });
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("manually closed Allowances and custom paid/mixed Allowances are NEVER auto-rolled over", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-10T12:00:00.000Z");
+    try {
+      // User A: opens Dec free Allowance, binds resource, then manually closes Allowance on Dec 15
+      const userA = await provisionGoogleUserWithToken(f, {
+        sub: "google-manual-close",
+        email: "manual@example.test",
+        name: "Manual Close",
+      });
+      const decA = await openDecemberFreeAllowance(f, userA.token);
+      const kvA = await createMeteredKv(f, userA.token, "manual-close-kv", decA);
+
+      f.setTime("2026-12-15T12:00:00.000Z");
+      const closeRes = await readJson(
+        await f.v1Request(userA.token, `/allowances/${decA}/close`, {
+          method: "POST",
+          headers: { "idempotency-key": crypto.randomUUID() },
+        }),
+      );
+      expect(closeRes.status, closeRes.text).toBe(200);
+      expect(closeRes.body).toMatchObject({
+        status: "closed",
+        settlement: { closeReason: "client_requested" },
+      });
+
+      // User B: has $5.00 purchased cash + $1.50 free credit, opens custom $5.00 finite Allowance
+      const userB = await provisionGoogleUserWithToken(f, {
+        sub: "google-paid-custom",
+        email: "paid@example.test",
+        name: "Paid Custom",
+      });
+      await f.ledger.fund({
+        organizationId: userB.orgId,
+        fundingRef: "purchased-topup-500",
+        amountMicros: 5_000_000,
+        kind: "purchased",
+        consumptionClass: "purchased",
+      });
+      const decB = await openDecemberFreeAllowance(f, userB.token, "5");
+      const kvB = await createMeteredKv(f, userB.token, "paid-custom-kv", decB);
+
+      // Cross UTC month boundary to Jan 1 -> run alarm, GET /allowances, and GET /account
+      f.setTime("2027-01-01T00:00:01.000Z");
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+
+      const listA = await readJson(await f.v1Request(userA.token, "/allowances"));
+      expect(listA.body.items).toHaveLength(1);
+      expect(listA.body.items[0].id).toBe(decA);
+      expect(
+        (await readJson(await f.v1Request(userA.token, `/resources/${kvA}`))).body.settlement
+          .allowanceId,
+      ).toBe(decA);
+
+      const listB = await readJson(await f.v1Request(userB.token, "/allowances"));
+      expect(listB.body.items).toHaveLength(1);
+      expect(listB.body.items[0].id).toBe(decB);
+      expect(
+        (await readJson(await f.v1Request(userB.token, `/resources/${kvB}`))).body.settlement
+          .allowanceId,
+      ).toBe(decB);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("concurrent rollover ticks and lazy GET /allowances + GET /account are 100% idempotent (single Jan Allowance)", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-20T12:00:00.000Z");
+    try {
+      // User 1: concurrent alarm() + GET /allowances + GET /account race
+      const user1 = await provisionGoogleUserWithToken(f, {
+        sub: "google-concurrent-rollover-1",
+        email: "conc1@example.test",
+        name: "Concurrent One",
+      });
+      const dec1 = await openDecemberFreeAllowance(f, user1.token);
+      const kv1 = await createMeteredKv(f, user1.token, "conc-kv-1", dec1);
+
+      // User 2: lazy GET /account trigger ONLY (no cron alarm, no GET /allowances)
+      const user2 = await provisionGoogleUserWithToken(f, {
+        sub: "google-lazy-account-2",
+        email: "lazy2@example.test",
+        name: "Lazy Two",
+      });
+      const dec2 = await openDecemberFreeAllowance(f, user2.token);
+      const kv2 = await createMeteredKv(f, user2.token, "lazy-kv-2", dec2);
+
+      // Jump to Jan 1 and refresh User 2 browser session cookie
+      f.setTime("2027-01-01T00:00:01.000Z");
+      const user2FreshSignIn = await f.completeGoogleOidcSignIn({
+        sub: "google-lazy-account-2",
+        email: "lazy2@example.test",
+        name: "Lazy Two",
+      });
+
+      // First test User 2 pure lazy GET /account BEFORE any alarm runs!
+      const accountRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(user2.orgId)}`, {
+          headers: { host: HOST, cookie: user2FreshSignIn.cookie },
+        }),
+      );
+      expect(accountRes.status).toBe(200);
+      const kv2AfterAccount = await readJson(await f.v1Request(user2.token, `/resources/${kv2}`));
+      expect(kv2AfterAccount.body.settlement.allowanceId).not.toBe(dec2);
+      expect(kv2AfterAccount.body.settlement.exitDeadline).toBeNull();
+
+      // Now test concurrent race on User 1: 2x alarm() + 2x GET /allowances simultaneously!
+      const host = must(f.app.takoformV1Host, "v1 host");
+      await Promise.all([
+        host.alarm(),
+        host.alarm(),
+        f.v1Request(user1.token, "/allowances"),
+        f.v1Request(user1.token, "/allowances"),
+      ]);
+
+      const janRows1 = await f.sql.query(
+        "SELECT id, state, max_amount_scaled, client_reference FROM tf_v1_allowances WHERE principal = ? AND client_reference = 'free-tier-monthly:2027-01'",
+        [user1.principal],
+      );
+      expect(janRows1).toHaveLength(1);
+      expect(janRows1[0]).toMatchObject({
+        state: "active",
+        client_reference: "free-tier-monthly:2027-01",
+      });
+      const kv1After = await readJson(await f.v1Request(user1.token, `/resources/${kv1}`));
+      expect(kv1After.body.settlement).toMatchObject({
+        allowanceId: String(janRows1[0]?.id),
+        exitDeadline: null,
+        paused: false,
+      });
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("/account hides Create organization form at maxOrganizationsPerPrincipal limit and renders strictly scoped, HTML-escaped Worker Runtime Logs panel", async () => {
+    const logCalls: { principal: string; workerUid: string; limit: number }[] = [];
+    const sampleLogs: readonly TakoformV1WorkerLogEntry[] = [
+      {
+        at: "2026-12-09T10:00:01.000Z",
+        handler: "fetch",
+        status: 200,
+        durationMs: 12,
+        level: "info",
+        message: "GET /health ok",
+      },
+      {
+        at: "2026-12-09T10:00:02.000Z",
+        handler: "queue",
+        status: null,
+        durationMs: 45,
+        level: "warn",
+        message: "retrying batch",
+      },
+      {
+        at: "2026-12-09T10:00:03.000Z",
+        handler: "scheduled",
+        status: 500,
+        durationMs: null,
+        level: "error",
+        message: "Unhandled <script>alert(1)</script>\r\n\u0000boom",
+      },
+    ];
+    const f = await createFreeTierLaunchFixture("2026-12-09T10:00:00.000Z", {
+      maxOrganizationsPerPrincipal: 1,
+      v1ListWorkerLogs: async (principal, workerUid, limit) => {
+        logCalls.push({ principal, workerUid, limit });
+        return sampleLogs;
+      },
+    });
+    try {
+      const user1 = await provisionGoogleUserWithToken(f, {
+        sub: "google-console-polish-1",
+        email: "polish1@example.test",
+        name: "Console User 1",
+      });
+      const user2 = await provisionGoogleUserWithToken(f, {
+        sub: "google-console-polish-2",
+        email: "polish2@example.test",
+        name: "Console User 2",
+      });
+
+      // 1. Org limit reached (1 / 1) -> hides Create organization form on /account?tab=access and /account
+      for (const path of [
+        `/account?org=${encodeURIComponent(user1.orgId)}&tab=access`,
+        `/account?org=${encodeURIComponent(user1.orgId)}`,
+      ]) {
+        const res = await f.app.fetch(
+          new Request(`${ORIGIN}${path}`, { headers: { host: HOST, cookie: user1.cookie } }),
+        );
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        assertStrictZeroJsPage(res, html);
+        expect(html).toContain("Organization limit reached (1 / 1).");
+        expect(html).not.toContain('action="/account/organizations"');
+        expect(html).not.toContain("Create organization");
+      }
+
+      // 2. Create a ModuleWorker + EdgeKVNamespace for User 1, and a ModuleWorker for User 2
+      const allowance1 = await openDecemberFreeAllowance(f, user1.token);
+      const allowance2 = await openDecemberFreeAllowance(f, user2.token);
+      const createWorker = async (token: string, name: string, allowanceId: string) => {
+        const res = await readJson(
+          await f.v1Request(token, "/resources", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": crypto.randomUUID(),
+            },
+            body: JSON.stringify({
+              form: EDGE_FORM_URLS.ModuleWorker,
+              name,
+              spec: {},
+              settlement: {
+                offering: { id: "ModuleWorker", revision: pricing.revision },
+                allowanceId,
+              },
+            }),
+          }),
+        );
+        expect(res.status, res.text).toBe(202);
+        expect(await f.app.drainTakoformV1()).toBeGreaterThanOrEqual(1);
+        return String(res.body.resourceUid);
+      };
+      const worker1Uid = await createWorker(user1.token, "my-api-worker", allowance1);
+      const kv1Uid = await createMeteredKv(f, user1.token, "my-kv-store", allowance1);
+      const worker2Uid = await createWorker(user2.token, "other-tenant-worker", allowance2);
+
+      // 3. /account?tab=resources renders Logs link for ModuleWorker only
+      const resourcesRes = await f.app.fetch(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(user1.orgId)}&tab=resources`, {
+          headers: { host: HOST, cookie: user1.cookie },
+        }),
+      );
+      expect(resourcesRes.status).toBe(200);
+      const resourcesHtml = await resourcesRes.text();
+      assertStrictZeroJsPage(resourcesRes, resourcesHtml);
+      expect(resourcesHtml).toContain(`logs=${encodeURIComponent(worker1Uid)}`);
+      expect(resourcesHtml).not.toContain(`logs=${encodeURIComponent(kv1Uid)}`);
+
+      // 4. Opening /account?tab=resources&logs=<worker1Uid> renders sanitized, HTML-escaped zero-JS logs table
+      const logsRes = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(user1.orgId)}&tab=resources&logs=${encodeURIComponent(worker1Uid)}`,
+          { headers: { host: HOST, cookie: user1.cookie } },
+        ),
+      );
+      expect(logsRes.status).toBe(200);
+      const logsHtml = await logsRes.text();
+      assertStrictZeroJsPage(logsRes, logsHtml);
+      expect(logCalls).toEqual([{ principal: user1.principal, workerUid: worker1Uid, limit: 50 }]);
+      expect(logsHtml).toContain("Worker Runtime Logs: my-api-worker");
+      expect(logsHtml).toContain("2026-12-09T10:00:01.000Z");
+      expect(logsHtml).toContain("GET /health ok");
+      expect(logsHtml).toContain("12 ms");
+      expect(logsHtml).toContain("retrying batch");
+      expect(logsHtml).toContain("45 ms");
+      expect(logsHtml).toContain("Unhandled &lt;script&gt;alert(1)&lt;/script&gt; boom");
+      expect(logsHtml).not.toContain("<script>alert(1)</script>");
+
+      // 5. Cross-tenant Worker UID, non-Worker UID (KV), and invalid UID NEVER invoke listWorkerLogs!
+      logCalls.length = 0;
+      const crossTenantRes = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(user1.orgId)}&tab=resources&logs=${encodeURIComponent(worker2Uid)}`,
+          { headers: { host: HOST, cookie: user1.cookie } },
+        ),
+      );
+      expect(crossTenantRes.status).toBe(200);
+      expect(await crossTenantRes.text()).toContain("Worker not found in this organization.");
+      expect(logCalls).toHaveLength(0);
+
+      const nonWorkerRes = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(user1.orgId)}&tab=resources&logs=${encodeURIComponent(kv1Uid)}`,
+          { headers: { host: HOST, cookie: user1.cookie } },
+        ),
+      );
+      expect(nonWorkerRes.status).toBe(200);
+      expect(await nonWorkerRes.text()).toContain("Worker not found in this organization.");
+      expect(logCalls).toHaveLength(0);
+
+      const badIdRes = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(user1.orgId)}&tab=resources&logs=${encodeURIComponent("../../etc/passwd")}`,
+          { headers: { host: HOST, cookie: user1.cookie } },
+        ),
+      );
+      expect(badIdRes.status).toBe(200);
+      expect(await badIdRes.text()).toContain("Ignored invalid Worker logs filter.");
+      expect(logCalls).toHaveLength(0);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("[P0] concurrent free-credit drain between creditBreakdown and orgBilling.hold refuses rollover without debiting 1 micro of purchased cash", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-10T12:00:00.000Z");
+    try {
+      const user = await provisionGoogleUserWithToken(f, {
+        sub: "google-toctou-free-only",
+        email: "toctou@example.test",
+        name: "TOCTOU Guard",
+      });
+      // Open pure free Dec Allowance ($1.50) BEFORE adding purchased cash
+      const decAllowanceId = await openDecemberFreeAllowance(f, user.token);
+      const kvUid = await createMeteredKv(f, user.token, "toctou-kv", decAllowanceId);
+
+      // Now org tops up $10.00 permanent purchased cash in wallet
+      await f.ledger.fund({
+        organizationId: user.orgId,
+        fundingRef: "purchased-1000-toctou",
+        amountMicros: 10_000_000,
+        kind: "purchased",
+        consumptionClass: "purchased",
+      });
+
+      // Cross to Jan 1: wrap orgBilling.creditBreakdown to drain Jan free credit RIGHT AFTER
+      // creditBreakdown returns $1.50 free (simulating a concurrent TOCTOU consumer!)
+      f.setTime("2027-01-01T00:00:01.000Z");
+      const orgBilling = must(f.app.orgBilling, "orgBilling");
+      const origCreditBreakdown = orgBilling.creditBreakdown.bind(orgBilling);
+      let drainedConcurrently = false;
+      (orgBilling as { creditBreakdown: typeof orgBilling.creditBreakdown }).creditBreakdown =
+        async (orgId) => {
+          const res = await origCreditBreakdown(orgId);
+          if (!drainedConcurrently && orgId === user.orgId && res.freeAvailableMicros > 0) {
+            drainedConcurrently = true;
+            // Concurrently consume $0.50 of Jan's free credit via another hold/usage BEFORE rollover calls orgBilling.hold($1.50)!
+            await orgBilling.hold({
+              organizationId: orgId,
+              reference: "concurrent-consumer-500k",
+              amountMicros: 500_000,
+              pricingRevision: pricing.revision,
+              measurementFingerprint: "concurrent-consumer-500k",
+            });
+          }
+          return res;
+        };
+
+      // Run rollover tick: hold($1.50) allocates $1.00 free + $0.50 purchased -> MUST release hold BEFORE capture!
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+      expect(drainedConcurrently).toBe(true);
+
+      // 1. ZERO purchased cash was debited (remains exact $10.00 = 10_000_000 micros!)
+      const breakdownAfter = await origCreditBreakdown(user.orgId);
+      expect(breakdownAfter.purchasedAvailableMicros).toBe(10_000_000);
+      // 2. Remaining $1.00 free credit was ALSO released back cleanly (not leaked/captured!)
+      expect(breakdownAfter.freeAvailableMicros).toBe(1_000_000);
+      // 3. Immediately after the declined alarm tick (before any subsequent lazy rollover),
+      //    no visible Jan Allowance was activated; journal recorded pure-free precondition decline
+      const visibleAfterDecline = await f.sql.query(
+        "SELECT id FROM tf_v1_allowances WHERE principal = ? AND public_visible = 1",
+        [user.principal],
+      );
+      expect(visibleAfterDecline).toEqual([{ id: decAllowanceId }]);
+      const journalRows = await f.sql.query(
+        "SELECT value_json FROM tf_v1_payment_rail_journal WHERE value_json LIKE ?",
+        [`%${ORG_WALLET_PURE_FREE_CREDIT_PRECONDITION}%`],
+      );
+      expect(journalRows.length).toBeGreaterThanOrEqual(1);
+
+      // 4. Subsequent alarm tick (with no further drain!) cleanly opens a $1.00 pure-free Jan Allowance
+      //    using ONLY the remaining $1.00 free credit, STILL leaving $10.00 purchased cash untouched!
+      await must(f.app.takoformV1Host, "v1 host").alarm();
+      const allowancesNext = await readJson(await f.v1Request(user.token, "/allowances"));
+      expect(allowancesNext.body.items).toHaveLength(2);
+      const janAllowance = allowancesNext.body.items.find(
+        (a: { id: string }) => a.id !== decAllowanceId,
+      );
+      expect(janAllowance).toMatchObject({
+        status: "active",
+        maxAmount: "1",
+        availableAmount: "1",
+        clientReference: "free-tier-monthly:2027-01",
+      });
+      const finalBreakdown = await origCreditBreakdown(user.orgId);
+      expect(finalBreakdown.purchasedAvailableMicros).toBe(10_000_000);
+      expect(finalBreakdown.freeAvailableMicros).toBe(0);
+      const kvAfter = await readJson(await f.v1Request(user.token, `/resources/${kvUid}`));
+      expect(kvAfter.body.settlement.allowanceId).toBe(janAllowance.id);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("[P1-2] cron rollover keyset cursor prevents head-of-line starvation behind 25 ineligible expired Allowances", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-10T12:00:00.000Z");
+    try {
+      // Provision 1 real eligible personal org first, then force its org ID to sort AFTER "org_000_..."
+      const eligible = await provisionGoogleUserWithToken(f, {
+        sub: "google-tail-eligible",
+        email: "tail@example.test",
+        name: "Tail Eligible",
+      });
+      const eligibleDecAllowance = await openDecemberFreeAllowance(f, eligible.token);
+      const eligibleKv = await createMeteredKv(f, eligible.token, "tail-kv", eligibleDecAllowance);
+
+      // Seed 25 ineligible expired paid Allowances whose principals ("org:org_000_00" .. "org:org_000_24")
+      // sort lexicographically strictly BEFORE `eligible.principal` ("org:org_<uuid>" / hex >= '0', wait: '000_' < all hex starting > '000_' or use 'org:!00_' which sorts before '0'-'z' in BINARY!)
+      const nowIso = "2026-12-10T12:00:00.000Z";
+      const decEndIso = "2026-12-31T23:59:59.000Z";
+      for (let i = 0; i < 25; i += 1) {
+        const padded = String(i).padStart(2, "0");
+        const ineligiblePrincipal = `org:0000_ineligible_${padded}`;
+        const ineligibleAllowanceId = `allow_ineligible_${padded}`;
+        const ineligibleResourceUid = `res_ineligible_${padded}`;
+        const ineligibleOpId = `op_ineligible_${padded}`;
+        await f.sql.run(
+          `INSERT INTO tf_v1_allowances
+            (id, principal, method, asset, state, max_amount_scaled, spent_amount_scaled, held_amount_scaled,
+             unbilled_amount_scaled, tax_total_scaled, window_seconds, window_started_at, expires_at,
+             created_at, updated_at, billing_model, refund_policy, public_visible)
+           VALUES (?, ?, ?, 'USD', 'closed', '500000000', '0', '0', '0', '0', 86400, ?, ?, ?, ?, 'prepaid', 'credit_only', 1)`,
+          [
+            ineligibleAllowanceId,
+            ineligiblePrincipal,
+            TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+            nowIso,
+            decEndIso,
+            nowIso,
+            nowIso,
+          ],
+        );
+        await f.sql.run(
+          `INSERT INTO tf_v1_resources
+            (uid, principal, form_url, name, generation, confirmed_generation, confirmed_spec_json,
+             phase, spec_json, observed_json, output_json, last_operation, created_at, backend_id, target_key)
+           VALUES (?, ?, ?, ?, 1, 1, '{}', 'idle', '{}', '{}', '{}', ?, ?, 'simulated:edge-v1', ?)`,
+          [
+            ineligibleResourceUid,
+            ineligiblePrincipal,
+            EDGE_FORM_URLS.EdgeKVNamespace,
+            `ineligible-kv-${padded}`,
+            ineligibleOpId,
+            nowIso,
+            ineligibleResourceUid,
+          ],
+        );
+        await f.sql.run(
+          `INSERT INTO tf_v1_resource_billing
+            (resource_uid, principal, offering_id, offering_revision, pricing, allowance_id, binding_segments_json, updated_at)
+           VALUES (?, ?, 'EdgeKVNamespace', ?, 'metered', ?, ?, ?)`,
+          [
+            ineligibleResourceUid,
+            ineligiblePrincipal,
+            pricing.revision,
+            ineligibleAllowanceId,
+            JSON.stringify([
+              {
+                offering: { id: "EdgeKVNamespace", revision: pricing.revision },
+                pricing: "metered",
+                asset: "USD",
+                exitGraceSeconds: 3600,
+                allowanceId: ineligibleAllowanceId,
+                requiresMeteredHeadroom: true,
+                start: nowIso,
+                end: null,
+              },
+            ]),
+            nowIso,
+          ],
+        );
+      }
+      expect(`org:0000_ineligible_24` < eligible.principal).toBe(true);
+
+      // Advance to Jan 1: Tick 1 scans first 20 ineligible rows and advances cursor;
+      // Tick 2 picks up from cursor, scans remaining 5 ineligible rows + `eligible`, and rolls over `eligible`!
+      f.setTime("2027-01-01T00:00:01.000Z");
+      const settlement = must(f.app.takoformV1Host?.settlement, "v1 settlement");
+      await settlement.reconcilePendingAllowances(20);
+      const afterTick1 = await readJson(
+        await f.v1Request(eligible.token, `/resources/${eligibleKv}`),
+      );
+      expect(afterTick1.body.settlement.allowanceId).toBe(eligibleDecAllowance);
+
+      await settlement.reconcilePendingAllowances(20);
+      const afterTick2 = await readJson(
+        await f.v1Request(eligible.token, `/resources/${eligibleKv}`),
+      );
+      expect(afterTick2.body.settlement.allowanceId).not.toBe(eligibleDecAllowance);
+      expect(afterTick2.body.settlement.exitDeadline).toBeNull();
+      expect(afterTick2.body.settlement.paused).toBe(false);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  test("[P1-4A + P2] hold-mode org-wallet persists creditSlices in journal and /account degrades cleanly on AggregateError(503)", async () => {
+    const f = await createFreeTierLaunchFixture("2026-12-10T12:00:00.000Z");
+    try {
+      const user = await provisionGoogleUserWithToken(f, {
+        sub: "google-hold-mode-slices",
+        email: "holdmode@example.test",
+        name: "Hold Mode User",
+      });
+      // Build a hold-mode org-wallet rail (credit omitted -> mode === "hold") and open a free hold
+      const deps = createTakoserverOrgWalletRailDeps({
+        sql: f.sql,
+        clock: f.clock,
+        orgBilling: must(f.app.orgBilling, "orgBilling"),
+        ledger: f.ledger,
+        pricingRevision: pricing.revision,
+      });
+      const holdModeRail = createOrgWalletPaymentRailAdapter({
+        billing: deps.billing,
+        organizationId: deps.organizationId,
+        journal: deps.journal,
+        pricingRevision: deps.pricingRevision,
+        clock: f.clock,
+        settlementBufferSeconds: 0,
+        ...(deps.readHoldCreditSlices ? { readHoldCreditSlices: deps.readHoldCreditSlices } : {}),
+      });
+      const openResult = await holdModeRail.open(
+        {
+          principal: { principal: user.principal, label: "Hold Mode User" },
+          allowanceId: "hold-mode-allow-1",
+          attemptId: "hold-mode-attempt-1",
+          idempotencyKey: "hold-mode-attempt-1",
+        },
+        {
+          method: TAKOFORM_V1_PAYMENT_METHODS.orgWallet,
+          asset: "USD",
+          maxAmount: "1.5",
+          windowSeconds: 3600,
+        },
+      );
+      expect(openResult.status).toBe("confirmed");
+      const journalKey = `takoform-v1/payment/org-wallet/${encodeURIComponent(user.orgId)}/hold-mode-allow-1/hold-mode-attempt-1`;
+      const journalEntry = await deps.journal.read(journalKey);
+      expect(journalEntry).toMatchObject({
+        mode: "hold",
+        receiptStatus: "live",
+        heldMicros: 1_500_000,
+        creditSlices: [
+          {
+            kind: "plan-included",
+            consumptionClass: "free",
+            expiresAt: "2027-01-01T00:00:00.000Z",
+            amountMicros: 1_500_000,
+          },
+        ],
+      });
+
+      // P2: AggregateError wrapping multiple transient 503s from reconcileFreeTierRollover degrades cleanly to 200 + warning banner
+      const ssr = createAccountSsr({
+        publicOrigin: ORIGIN,
+        signingKey: Buffer.alloc(32, 0x77),
+        sql: f.sql,
+        accounts: f.accounts,
+        identityProviders: [
+          { id: "google", displayName: "Google", method: "oidc", clientId: GOOGLE_CLIENT_ID },
+        ],
+        ledger: f.ledger,
+        clock: f.clock,
+        takoformV1Console: {
+          basePath: "/takoform/v1",
+          discovery: must(f.app.takoformV1Host, "v1 host").discovery,
+          forms: must(f.app.takoformV1Host, "v1 host").forms,
+          listResources: async () => ({ items: [], nextCursor: null }),
+          listOperations: async () => ({ items: [], nextCursor: null }),
+          settlement: {
+            getBillingSummary: async () => ({
+              principal: user.principal,
+              periodStart: "2026-12-01T00:00:00.000Z",
+              periodEnd: "2027-01-01T00:00:00.000Z",
+              asOf: "2026-12-10T12:00:00.000Z",
+              currencies: [],
+              latestReceipts: [],
+            }),
+            listAllowances: async () => ({ items: [], nextCursor: null }),
+            listAllowanceUsage: async () => ({ items: [], nextCursor: null }),
+            closeAllowance: async () => {
+              throw temporarilyUnavailable();
+            },
+            reconcileFreeTierRollover: async () => {
+              throw new AggregateError(
+                [temporarilyUnavailable(), temporarilyUnavailable()],
+                "Free-tier rollover failed",
+              );
+            },
+          },
+        },
+      });
+      const res = await ssr.fetchOrNull(
+        new Request(`${ORIGIN}/account?org=${encodeURIComponent(user.orgId)}`, {
+          headers: { host: HOST, cookie: user.cookie },
+        }),
+      );
+      expect(res?.status).toBe(200);
+      const html = await must(res, "ssr response").text();
+      assertStrictZeroJsPage(must(res, "ssr response"), html);
+      expect(html).toContain("Takoform v1 allowance rollover is in progress. Refresh shortly.");
     } finally {
       f.db.close();
     }

@@ -212,6 +212,8 @@ export type {
   SQLiteMigrationApplicationInput,
   SQLiteMigrationApplicationPort,
   SQLiteMigrationApplicationResult,
+  SQLiteMigrationBatchFileInput,
+  SQLiteMigrationBatchFileResult,
   SQLiteMigrationEntry,
   SQLiteMigrationFileResult,
   SQLiteMigrationLedgerResult,

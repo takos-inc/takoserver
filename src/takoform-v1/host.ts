@@ -105,6 +105,7 @@ export interface TakoformV1HostOptions {
   readonly isIncludedEligible?: TakoformV1SettlementEngineOptions["isIncludedEligible"];
   readonly meteringDrained?: TakoformV1SettlementEngineOptions["meteringDrained"];
   readonly refundAfterRailFees?: TakoformV1SettlementEngineOptions["refundAfterRailFees"];
+  readonly freeTierMonthlyRollover?: TakoformV1SettlementEngineOptions["freeTierMonthlyRollover"];
   readonly name?: string;
   readonly documentation?: string;
   readonly authentication?: Discovery["authentication"];
@@ -498,6 +499,9 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
         ...(options.isIncludedEligible && { isIncludedEligible: options.isIncludedEligible }),
         ...(options.meteringDrained && { meteringDrained: options.meteringDrained }),
         ...(options.refundAfterRailFees && { refundAfterRailFees: options.refundAfterRailFees }),
+        ...(options.freeTierMonthlyRollover && {
+          freeTierMonthlyRollover: options.freeTierMonthlyRollover,
+        }),
       })
     : undefined;
   let core!: ReturnType<typeof createTakoformV1CoreEngine>;

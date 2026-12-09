@@ -469,6 +469,8 @@ export interface WorkerEntryOptions {
   }>;
   readonly composeV1PaymentRails?: WorkerEntryV1Composer<NonNullable<AppPorts["v1PaymentRails"]>>;
   readonly composeV1PricingConfig?: WorkerEntryV1Composer<NonNullable<AppPorts["v1PricingConfig"]>>;
+  /** Optional read-only Worker runtime logs reader for `/account?tab=resources&logs=<workerUid>`. */
+  readonly composeV1WorkerLogs?: WorkerEntryV1Composer<NonNullable<AppPorts["v1ListWorkerLogs"]>>;
   /** Code-only isolated shared-login composition; every invocation gets one fresh primary. */
   readonly sharedAuthStaging?: WorkerSharedAuthStaging;
   /** Code-only post-graph data observer; HTTP gets its actual Request and source factory. */
@@ -1136,7 +1138,7 @@ async function composeApp(
   origin: string,
   v1Composers: Pick<
     WorkerEntryOptions,
-    "composeV1Backends" | "composeV1PaymentRails" | "composeV1PricingConfig"
+    "composeV1Backends" | "composeV1PaymentRails" | "composeV1PricingConfig" | "composeV1WorkerLogs"
   >,
   composeV2Forms: WorkerEntryV2FormComposer | undefined,
   composeV2ArtifactSource: WorkerEntryV2ArtifactSourceComposer | undefined,
@@ -1627,6 +1629,7 @@ async function composeApp(
     | "v1Observers"
     | "v1EnsureOperationAlarm"
     | "v1MaxRunWallClockMs"
+    | "v1ListWorkerLogs"
     | "v1PaymentRails"
     | "v1PricingConfig"
   > = {};
@@ -1646,6 +1649,7 @@ async function composeApp(
         : v1.enableSettlement
           ? await v1Composers.composeV1PricingConfig?.(inputs)
           : undefined;
+      const listWorkerLogs = await v1Composers.composeV1WorkerLogs?.(inputs);
       composedV1PricingConfig = pricing;
       hasComposedV1PricingConfig = true;
       v1Ports = {
@@ -1659,6 +1663,7 @@ async function composeApp(
           v1Observers: backends.v2Observers,
           v1EnsureOperationAlarm: backends.ensureOperationAlarm,
         }),
+        ...(listWorkerLogs && { v1ListWorkerLogs: listWorkerLogs }),
         ...(rails && { v1PaymentRails: rails }),
         ...(pricing && { v1PricingConfig: pricing }),
       };
@@ -1830,6 +1835,9 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
     }),
     ...(options.composeV1PricingConfig !== undefined && {
       composeV1PricingConfig: options.composeV1PricingConfig,
+    }),
+    ...(options.composeV1WorkerLogs !== undefined && {
+      composeV1WorkerLogs: options.composeV1WorkerLogs,
     }),
   };
   const composeV2Forms = options.composeV2Forms;

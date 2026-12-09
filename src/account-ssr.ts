@@ -103,6 +103,16 @@ export interface TakoformV1AccountSettlementConsole {
     principal: TakoformV1LoginSessionPrincipal,
     allowanceId: string,
   ): Promise<{ readonly status: 200 | 202; readonly allowance: Allowance }>;
+  reconcileFreeTierRollover?(principal: TakoformV1LoginSessionPrincipal): Promise<number>;
+}
+
+export interface TakoformV1WorkerLogEntry {
+  readonly at: string;
+  readonly handler: "fetch" | "queue" | "scheduled";
+  readonly status: number | null;
+  readonly durationMs: number | null;
+  readonly level: "info" | "warn" | "error";
+  readonly message: string;
 }
 
 export interface TakoformV1AccountConsole {
@@ -118,6 +128,7 @@ export interface TakoformV1AccountConsole {
       readonly cursor?: string;
     },
   ): Promise<Page<Resource>>;
+  getResource?(principal: TakoformV1LoginSessionPrincipal, uid: string): Promise<Resource | null>;
   listOperations(
     principal: TakoformV1LoginSessionPrincipal,
     query?: {
@@ -127,6 +138,11 @@ export interface TakoformV1AccountConsole {
       readonly cursor?: string;
     },
   ): Promise<Page<Operation>>;
+  listWorkerLogs?(
+    principal: string,
+    workerUid: string,
+    limit: number,
+  ): Promise<readonly TakoformV1WorkerLogEntry[]>;
   readonly settlement?: TakoformV1AccountSettlementConsole;
 }
 
@@ -136,6 +152,7 @@ export interface CreateAccountSsrOptions {
   readonly sql: Sql;
   readonly accounts: Accounts;
   readonly identityProviders: readonly IdentityProviderDescriptor[];
+  readonly maxOrganizationsPerPrincipal?: number;
   readonly ledger: Ledger;
   readonly orgBilling?: OrgBilling;
   readonly billingConfig?: BillingConfig;
@@ -182,8 +199,11 @@ const CHECKOUT_SESSION_ID = /^cs_[A-Za-z0-9_]{1,240}$/u;
 const TAKOFORM_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const DNS_HOSTNAME =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/iu;
+const MODULE_WORKER_FORM = "https://edge.forms.takoform.com/forms/ModuleWorker/1.0.0/";
 const WORKER_ENDPOINT_FORM = "https://edge.forms.takoform.com/forms/WorkerEndpoint/1.0.0/";
 const WORKER_CUSTOM_DOMAIN_FORM = "https://edge.forms.takoform.com/forms/WorkerCustomDomain/1.0.0/";
+const WORKER_LOGS_LIMIT = 50;
+const WORKER_LOG_MESSAGE_MAX_CHARS = 500;
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_ORIGIN = "https://accounts.google.com";
 
@@ -618,6 +638,16 @@ function problemStatus(error: unknown): number | null {
 
 function isNotFoundProblem(error: unknown): boolean {
   return problemStatus(error) === 404;
+}
+
+function isTransientUnavailableProblem(error: unknown): boolean {
+  if (problemStatus(error) === 503) return true;
+  if (error instanceof AggregateError) {
+    return (
+      error.errors.length > 0 && error.errors.every((inner) => isTransientUnavailableProblem(inner))
+    );
+  }
+  return false;
 }
 
 function parseConsoleTab(raw: string | null): ConsoleTab {
@@ -1467,18 +1497,23 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
             .join("")}</tbody></table></div>`
         : "";
 
-    const createOrgForm =
-      `<form class="form-row" method="post" action="/account/organizations">` +
-      `<input type="hidden" name="csrf" value="${escapeHtml(createOrgCsrf)}">` +
-      returnToInput +
-      `<label>New organization name<input name="name" type="text" required maxlength="128" placeholder="my-org"></label>` +
-      `<button class="pill primary sm" type="submit">Create organization</button>` +
-      `</form>`;
+    const maxOrganizationsPerPrincipal = options.maxOrganizationsPerPrincipal;
+    const orgLimitReached =
+      maxOrganizationsPerPrincipal !== undefined &&
+      ownedOrgs.length >= maxOrganizationsPerPrincipal;
+    const createOrgSection = orgLimitReached
+      ? `<p class="secondary-text">Organization limit reached (${ownedOrgs.length} / ${maxOrganizationsPerPrincipal}).</p>`
+      : `<form class="form-row" method="post" action="/account/organizations">` +
+        `<input type="hidden" name="csrf" value="${escapeHtml(createOrgCsrf)}">` +
+        returnToInput +
+        `<label>New organization name<input name="name" type="text" required maxlength="128" placeholder="my-org"></label>` +
+        `<button class="pill primary sm" type="submit">Create organization</button>` +
+        `</form>`;
 
     return (
       `<section class="panel">` +
       `<div class="panel-head"><h2>Organizations</h2><span class="panel-head-sub">${ownedOrgs.length} owned</span></div>` +
-      `${directoryTable}${orgSelector}${createOrgForm}` +
+      `${directoryTable}${orgSelector}${createOrgSection}` +
       `</section>`
     );
   }
@@ -1557,6 +1592,31 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     );
   }
 
+  function sanitizeWorkerLogMessage(message: string): string {
+    const parts: string[] = [];
+    let prevControl = false;
+    for (const ch of message) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (code <= 0x1f || code === 0x7f) {
+        if (!prevControl) parts.push(" ");
+        prevControl = true;
+      } else {
+        parts.push(ch);
+        prevControl = false;
+      }
+    }
+    const cleaned = parts.join("").trim();
+    const chars = Array.from(cleaned);
+    if (chars.length <= WORKER_LOG_MESSAGE_MAX_CHARS) return cleaned;
+    return `${chars.slice(0, WORKER_LOG_MESSAGE_MAX_CHARS).join("")}...`;
+  }
+
+  function workerLogLevelBadge(level: TakoformV1WorkerLogEntry["level"]): string {
+    if (level === "error") return badge("error", "err");
+    if (level === "warn") return badge("warn", "warn");
+    return badge("info", "ok");
+  }
+
   async function renderResourcesTab(input: {
     readonly orgId: string;
     readonly v1Principal: TakoformV1LoginSessionPrincipal;
@@ -1572,6 +1632,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const rawForm = url.searchParams.get("form")?.trim() ?? "";
     const rawPhase = url.searchParams.get("phase")?.trim() ?? "";
     const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
+    const rawLogs = url.searchParams.get("logs")?.trim() ?? "";
 
     let formFilter: string | undefined;
     if (rawForm) {
@@ -1620,6 +1681,97 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       }
     }
 
+    let workerLogsPanelHtml = "";
+    if (rawLogs) {
+      if (!v1Console.listWorkerLogs) {
+        warnings.push("Worker runtime logs are not enabled on this Host.");
+      } else if (!TAKOFORM_IDENTIFIER.test(rawLogs)) {
+        warnings.push("Ignored invalid Worker logs filter.");
+      } else {
+        let targetWorker: Resource | null = page.items.find((item) => item.uid === rawLogs) ?? null;
+        if (!targetWorker) {
+          if (v1Console.getResource) {
+            try {
+              targetWorker = await v1Console.getResource(v1Principal, rawLogs);
+            } catch (error) {
+              if (problemStatus(error) !== 404) throw error;
+            }
+          } else {
+            const workersPage = await v1Console.listResources(v1Principal, {
+              form: MODULE_WORKER_FORM,
+              limit: v1PageLimit(50),
+            });
+            targetWorker = workersPage.items.find((item) => item.uid === rawLogs) ?? null;
+          }
+        }
+        if (!targetWorker || targetWorker.form !== MODULE_WORKER_FORM) {
+          warnings.push("Worker not found in this organization.");
+        } else {
+          let logEntries: readonly TakoformV1WorkerLogEntry[] | null = null;
+          try {
+            logEntries = await v1Console.listWorkerLogs(
+              v1Principal.principal,
+              targetWorker.uid,
+              WORKER_LOGS_LIMIT,
+            );
+          } catch {
+            warnings.push("Worker runtime logs are temporarily unavailable.");
+          }
+          if (logEntries !== null) {
+            const closeLogsHref = accountHref({
+              org: orgId,
+              tab: "resources",
+              form: formFilter,
+              phase: phaseFilter,
+              cursor: usedCursor || null,
+            });
+            const refreshLogsHref = accountHref({
+              org: orgId,
+              tab: "resources",
+              form: formFilter,
+              phase: phaseFilter,
+              cursor: usedCursor || null,
+              logs: targetWorker.uid,
+            });
+            const logsContent =
+              logEntries.length === 0
+                ? `<div class="empty-state"><strong>No recent runtime logs recorded.</strong><p>Invoke this Worker to see recent fetch, queue, and scheduled execution logs here.</p></div>`
+                : `<div class="table-wrap"><table class="data-table"><thead><tr><th>Timestamp</th><th>Handler</th><th>Status</th><th>Duration</th><th>Level</th><th>Message</th></tr></thead><tbody>${logEntries
+                    .map((entry) => {
+                      const statusText =
+                        entry.status === null
+                          ? `<span class="muted">&mdash;</span>`
+                          : escapeHtml(String(entry.status));
+                      const durationText =
+                        entry.durationMs === null
+                          ? `<span class="muted">&mdash;</span>`
+                          : escapeHtml(`${entry.durationMs} ms`);
+                      const messageText = sanitizeWorkerLogMessage(entry.message);
+                      return (
+                        `<tr>` +
+                        `<td class="mono">${escapeHtml(entry.at)}</td>` +
+                        `<td>${badge(entry.handler)}</td>` +
+                        `<td class="mono">${statusText}</td>` +
+                        `<td class="mono">${durationText}</td>` +
+                        `<td>${workerLogLevelBadge(entry.level)}</td>` +
+                        `<td>${messageText ? `<code>${escapeHtml(messageText)}</code>` : `<span class="muted">&mdash;</span>`}</td>` +
+                        `</tr>`
+                      );
+                    })
+                    .join("")}</tbody></table></div>`;
+            workerLogsPanelHtml =
+              `<section class="panel">` +
+              `<div class="panel-head"><h2>Worker Runtime Logs: ${escapeHtml(targetWorker.name)}</h2>` +
+              `<div class="badge-group"><code>${escapeHtml(targetWorker.uid)}</code>` +
+              `<a class="pill secondary sm" href="${escapeHtml(refreshLogsHref)}">Refresh</a>` +
+              `<a class="pill secondary sm" href="${escapeHtml(closeLogsHref)}">Close</a></div></div>` +
+              `${logsContent}` +
+              `</section>`;
+          }
+        }
+      }
+    }
+
     const formOptions = Array.from(
       new Set([...v1Console.forms, ...(formFilter ? [formFilter] : [])]),
     );
@@ -1650,6 +1802,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       const hasFilters = Boolean(formFilter || phaseFilter);
       return (
         `${filterBar}` +
+        `${workerLogsPanelHtml}` +
         `<div class="empty-state">` +
         `<strong>${hasFilters ? "No resources match the current filter." : "No Takoform v1 resources yet."}</strong>` +
         `<p>${
@@ -1670,6 +1823,17 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         const pausedBadge = resource.settlement?.paused ? badge("paused", "warn") : "";
         const exitBadge = resource.settlement?.exitDeadline ? badge("exit grace", "warn") : "";
         const opsHref = accountHref({ org: orgId, tab: "operations", resource: resource.uid });
+        const logsHref =
+          v1Console.listWorkerLogs && resource.form === MODULE_WORKER_FORM
+            ? accountHref({
+                org: orgId,
+                tab: "resources",
+                form: formFilter,
+                phase: phaseFilter,
+                cursor: usedCursor || null,
+                logs: resource.uid,
+              })
+            : null;
 
         const inspectParts: string[] = [
           `<dl class="kv-list">` +
@@ -1714,6 +1878,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           `<div class="cell-stack">` +
           `<details class="drawer"><summary>Inspect</summary><div class="drawer-body">${inspectParts.join("")}</div></details>` +
           `<a class="action-link" href="${escapeHtml(opsHref)}">Operations &rarr;</a>` +
+          (logsHref
+            ? `<a class="action-link" href="${escapeHtml(logsHref)}">Logs &rarr;</a>`
+            : "") +
           `</div>` +
           `</td>` +
           `</tr>`
@@ -1750,6 +1917,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
 
     return (
       `${filterBar}` +
+      `${workerLogsPanelHtml}` +
       `<div class="table-wrap"><table class="data-table"><thead><tr><th>Form</th><th>Resource</th><th>Phase &amp; Ready</th><th>Primary Output</th><th>Gen</th><th>Inspect</th></tr></thead><tbody>${rows}</tbody></table></div>` +
       `${pager}`
     );
@@ -2369,6 +2537,17 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         label: selectedOrg.name,
         sessionId: `account-ssr:${session.sessionBinding}`,
       };
+      if (options.takoformV1Console?.settlement?.reconcileFreeTierRollover) {
+        try {
+          await options.takoformV1Console.settlement.reconcileFreeTierRollover(v1Principal);
+        } catch (error) {
+          if (isTransientUnavailableProblem(error)) {
+            warnings.push("Takoform v1 allowance rollover is in progress. Refresh shortly.");
+          } else {
+            throw error;
+          }
+        }
+      }
 
       if (activeTab === "resources") {
         tabContentHtml = await renderResourcesTab({ orgId, v1Principal, url, warnings });
