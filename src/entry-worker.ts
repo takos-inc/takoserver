@@ -81,7 +81,11 @@ import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
 import { createTakoformStore } from "./takoform/store.ts";
-import { parseTakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
+import {
+  type FederatedLoginIssuerConfig,
+  parseFederatedLoginIssuers,
+  parseTakoformV1ApplicationConfig,
+} from "./takoform-v1/config.ts";
 import { parseTakoformV2ApplicationConfig } from "./takoform-v2/config.ts";
 import type { V2HostAcceptance } from "./takoform-v2/host-acceptance.ts";
 import { drainV2Operations } from "./takoform-v2/worker-wake.ts";
@@ -126,6 +130,8 @@ export interface WorkerEnv {
   readonly TAKOSERVER_TAKOFORM_V1_CONFIG?: string;
   readonly TAKOSERVER_TAKOFORM_V1_CURSOR_KEY?: string;
   readonly TAKOSERVER_TAKOFORM_V1_PRIVATE_INPUTS_KEY?: string;
+  /** Optional JSON array of operator-allowlisted trusted OIDC issuers for federated login exchange. */
+  readonly TAKOSERVER_FEDERATED_LOGIN_ISSUERS?: string;
   /** Non-secret exact v2 documentation and optional complete Form composition. */
   readonly TAKOSERVER_TAKOFORM_V2_CONFIG?: string;
   /** Stable operator-managed canonical base64url cursor HMAC key. */
@@ -1113,6 +1119,7 @@ interface CachedV1Startup {
   readonly origin: string;
   readonly allowFreshCreateAndUpdate: boolean | undefined;
   readonly v1: NonNullable<ReturnType<typeof parseTakoformV1ApplicationConfig>>;
+  readonly federatedLoginIssuers: readonly FederatedLoginIssuerConfig[];
   readonly v2Config: ReturnType<typeof parseTakoformV2ApplicationConfig> | undefined;
   readonly billingConfig: ReturnType<typeof parseBillingConfig>;
   readonly maxOrganizationsPerPrincipal: number | undefined;
@@ -1222,6 +1229,13 @@ async function composeApp(
     ? cachedV1.v1
     : startupStage("runtime-configuration", () =>
         parseTakoformV1ApplicationConfig(env.TAKOSERVER_TAKOFORM_V1_CONFIG, env),
+      );
+  const federatedLoginIssuers = cachedV1
+    ? cachedV1.federatedLoginIssuers
+    : startupStage("runtime-configuration", () =>
+        parseFederatedLoginIssuers(env.TAKOSERVER_FEDERATED_LOGIN_ISSUERS, {
+          allowLoopbackHttp: new URL(origin).protocol === "http:",
+        }),
       );
   const hasV2Configuration =
     env.TAKOSERVER_TAKOFORM_V2_CONFIG !== undefined ||
@@ -1634,6 +1648,7 @@ async function composeApp(
     | "v1Observers"
     | "v1EnsureOperationAlarm"
     | "v1MaxRunWallClockMs"
+    | "v1FederatedLoginIssuers"
     | "v1ListWorkerLogs"
     | "v1PaymentRails"
     | "v1PricingConfig"
@@ -1662,6 +1677,9 @@ async function composeApp(
         // Yield cooperatively before Cloudflare Workers' 30s waitUntil cutoff so
         // pending operations release their claim cleanly and resume on the next poll/wake.
         v1MaxRunWallClockMs: 18_000,
+        ...(federatedLoginIssuers.length > 0 && {
+          v1FederatedLoginIssuers: federatedLoginIssuers,
+        }),
         ...(backends && {
           v1Forms: backends.forms,
           v1Backends: backends.v2Backends,
@@ -1804,6 +1822,7 @@ async function composeApp(
       origin,
       allowFreshCreateAndUpdate,
       v1,
+      federatedLoginIssuers,
       v2Config,
       billingConfig,
       maxOrganizationsPerPrincipal,

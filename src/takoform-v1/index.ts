@@ -25,6 +25,7 @@ export * from "./core-engine.ts";
 export * from "./edge-catalog.ts";
 export * from "./edge-cron.ts";
 export * from "./edge-forms.ts";
+export * from "./federated-login.ts";
 export * from "./host.ts";
 export * from "./login-approval.ts";
 export * from "./module-worker-backend.ts";

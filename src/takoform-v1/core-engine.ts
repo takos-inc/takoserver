@@ -1623,6 +1623,56 @@ export class TakoformV1CoreEngine {
       sessionExpiresAt: end === null ? null : new Date(end).toISOString(),
     });
   }
+  async issueDirectLoginSession(input: {
+    principal: string;
+    actor?: string | null;
+    label?: string | null;
+    clientName?: string | null;
+    ttlSeconds?: number;
+  }): Promise<{
+    readonly session: LoginSession;
+    readonly credential: { readonly scheme: "Bearer"; readonly token: string };
+  }> {
+    this.requireLogin();
+    if (!input.principal || (input.ttlSeconds !== undefined && !positive(input.ttlSeconds))) {
+      throw invalidRequest();
+    }
+    const now = this.now(),
+      end = input.ttlSeconds === undefined ? null : now + input.ttlSeconds * 1000;
+    if (end !== null && !isWithinYear9999(end)) throw invalidRequest();
+    const sessionId = crypto.randomUUID(),
+      seed = randomHex(32),
+      token = await this.tokenFor(seed, sessionId),
+      nowIso = new Date(now).toISOString(),
+      expiresAt = end === null ? null : new Date(end).toISOString(),
+      actor = input.actor ?? null,
+      label = input.label ?? null,
+      clientName = input.clientName ?? "";
+    await this.store.createDirectLoginSession({
+      principal: input.principal,
+      actor,
+      label,
+      clientName,
+      sessionId,
+      tokenHash: await sha256Hex(token),
+      sessionCreatedAt: nowIso,
+      sessionExpiresAt: expiresAt,
+    });
+    return {
+      session: {
+        id: sessionId,
+        principal: input.principal,
+        label,
+        actor,
+        clientName: clientName || null,
+        createdAt: nowIso,
+        lastUsedAt: null,
+        expiresAt,
+        current: true,
+      },
+      credential: { scheme: "Bearer", token },
+    };
+  }
   async denyLogin(loginId: string) {
     this.requireLogin();
     return this.store.denyPendingLogin(id(loginId));

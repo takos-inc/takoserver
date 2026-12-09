@@ -1502,21 +1502,67 @@ function createAccountsInternal(
           sessionToken: secret,
         };
       }
-      if (!existing) {
+      let principalId = id;
+      let hasPrincipal = Boolean(existing);
+      if (!hasPrincipal && !localIssuer && provider === "google" && verified.email) {
+        const federatedRows = await issuerSql.query(
+          `SELECT id FROM principals
+           WHERE provider = 'google' AND provider_subject LIKE 'federated:%' AND lower(email) = lower(?)
+           ORDER BY created_at ASC, id ASC
+           LIMIT 1`,
+          [verified.email],
+        );
+        const federatedId = federatedRows[0] ? String(federatedRows[0].id) : null;
+        if (federatedId) {
+          try {
+            const promoted = await issuerSql.run(
+              `UPDATE principals
+               SET provider_subject = ?,
+                   display_name = CASE WHEN trim(display_name) = '' THEN ? ELSE display_name END
+               WHERE id = ? AND provider = 'google' AND provider_subject LIKE 'federated:%'`,
+              [verified.providerSubject, verified.displayName, federatedId],
+            );
+            if (promoted.changes === 1) {
+              principalId = federatedId;
+              hasPrincipal = true;
+            }
+          } catch (error) {
+            if (!(error instanceof SqlError && error.code === "constraint")) throw error;
+          }
+          if (!hasPrincipal) {
+            const raced = await issuerSql.query(
+              "SELECT id FROM principals WHERE provider = ? AND provider_subject = ?",
+              [provider, verified.providerSubject],
+            );
+            if (raced[0]) {
+              principalId = String(raced[0].id);
+              hasPrincipal = true;
+            }
+          }
+        }
+      }
+      if (!hasPrincipal) {
         await issuerSql.run(
           `INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at)
            VALUES (?, ?, ?, ?, ?, ?)`,
-          [id, provider, verified.providerSubject, verified.email, verified.displayName, stamp()],
+          [
+            principalId,
+            provider,
+            verified.providerSubject,
+            verified.email,
+            verified.displayName,
+            stamp(),
+          ],
         );
       }
       if (projection.length > 0) await issuerSql.batch(projection);
       const { secret } = await issueSessionToken({
-        principalId: id,
+        principalId,
         expiresInSeconds: sessionTtlSeconds ?? 12 * 60 * 60,
       });
       return {
         principal: {
-          id,
+          id: principalId,
           provider,
           providerSubject: verified.providerSubject,
           email: verified.email,

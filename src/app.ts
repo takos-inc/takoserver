@@ -232,6 +232,10 @@ export interface AppPorts extends RetainedHostPorts {
   readonly v1SimulateMissingBackends?: true;
   readonly v1EnsureOperationAlarm?: TakoformV1HostOptions["ensureOperationAlarm"];
   readonly v1MaxRunWallClockMs?: TakoformV1HostOptions["maxRunWallClockMs"];
+  /** Optional operator-allowlisted trusted OIDC issuers for `POST {basePath}/login/federated`. */
+  readonly v1FederatedLoginIssuers?: TakoformV1HostOptions["federatedLoginIssuers"];
+  /** Optional fetch override for federated OIDC JWKS retrieval (primarily for tests). */
+  readonly v1FederatedLoginFetch?: TakoformV1HostOptions["federatedLoginFetch"];
   /** Optional read-only Worker runtime log provider for `/account?tab=resources&logs=<workerUid>`. */
   readonly v1ListWorkerLogs?: TakoformV1AccountConsole["listWorkerLogs"];
   /** Explicit v2 wire identity and supported Form composition; optional when `v1` is configured. */
@@ -917,6 +921,12 @@ export function buildApp(ports: AppPorts): App {
       ...(ports.v1EnsureOperationAlarm && { ensureOperationAlarm: ports.v1EnsureOperationAlarm }),
       ...(ports.v1MaxRunWallClockMs !== undefined && {
         maxRunWallClockMs: ports.v1MaxRunWallClockMs,
+      }),
+      ...(ports.v1FederatedLoginIssuers !== undefined && {
+        federatedLoginIssuers: ports.v1FederatedLoginIssuers,
+      }),
+      ...(ports.v1FederatedLoginFetch !== undefined && {
+        federatedLoginFetch: ports.v1FederatedLoginFetch,
       }),
     });
   }

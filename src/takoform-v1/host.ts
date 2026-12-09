@@ -14,6 +14,11 @@ import {
   type SimulatedEdgeBackendOptions,
   type TakoformV1EdgeFormSpec,
 } from "./edge-forms.ts";
+import {
+  createTakoformV1FederatedLoginHandler,
+  type FederatedLoginFetch,
+  type FederatedLoginIssuerConfig,
+} from "./federated-login.ts";
 import { createTakoformV1LoginApproval } from "./login-approval.ts";
 import { createTakoserverOrgWalletRailDeps } from "./org-wallet-bridge.ts";
 import {
@@ -121,6 +126,10 @@ export interface TakoformV1HostOptions {
   readonly authenticateBrowser?: (request: Request) => Promise<PrincipalInfo | null>;
   readonly loginTtlSeconds?: number;
   readonly pollIntervalSeconds?: number;
+  /** Optional operator-allowlisted trusted OIDC issuers for `POST {basePath}/login/federated`. */
+  readonly federatedLoginIssuers?: readonly FederatedLoginIssuerConfig[];
+  /** Optional fetch implementation for federated OIDC JWKS retrieval (primarily for tests). */
+  readonly federatedLoginFetch?: FederatedLoginFetch;
   readonly limits?: Partial<Discovery["limits"]>;
   readonly maxPageSize?: number;
   readonly maxRequestBytes?: number;
@@ -600,15 +609,31 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       }),
     autoExecute: false,
   } satisfies TakoformV1CoreEngineOptions);
+  const discovery = core.getDiscovery();
+  const federatedLogin =
+    discovery.login &&
+    options.accounts &&
+    options.federatedLoginIssuers &&
+    options.federatedLoginIssuers.length > 0
+      ? createTakoformV1FederatedLoginHandler({
+          issuers: options.federatedLoginIssuers,
+          sql: options.sql,
+          core,
+          accounts: options.accounts,
+          ...(settlement && { settlement }),
+          ...(clock && { clock }),
+          ...(options.federatedLoginFetch && { fetch: options.federatedLoginFetch }),
+        })
+      : undefined;
   const routes = createTakoformV1Routes({
     core,
     baseUrl,
     auth,
     accountSessionAuth: options.accounts !== undefined,
     ...(settlement && { settlement }),
+    ...(federatedLogin && { federatedLogin }),
     ...(options.allowedOrigins && { allowedOrigins: options.allowedOrigins }),
   });
-  const discovery = core.getDiscovery();
   const approvalUrl = options.verificationUrl ?? `${baseUrl}/login/approve`;
   const approval =
     discovery.login &&

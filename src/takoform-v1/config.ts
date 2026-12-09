@@ -305,3 +305,185 @@ function optionalNumberFields(config: Record<string, unknown>) {
     ...(exitGraceSeconds !== undefined && { exitGraceSeconds }),
   };
 }
+
+export interface FederatedLoginIssuerConfig {
+  readonly issuer: string;
+  readonly jwksUrl: string;
+  readonly audience: string;
+  readonly requireVerifiedEmail: boolean;
+}
+
+const FEDERATED_ISSUER_KEYS = new Set(["issuer", "jwksUrl", "audience", "requireVerifiedEmail"]);
+const MAX_FEDERATED_ISSUERS_COUNT = 32;
+const MAX_FEDERATED_ISSUER_LENGTH = 512;
+const MAX_FEDERATED_JWKS_URL_LENGTH = 2048;
+const MAX_FEDERATED_AUDIENCE_LENGTH = 512;
+const PUBLIC_DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const PUBLIC_DNS_TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/u;
+const RESERVED_PRIVATE_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".localdomain",
+  ".home.arpa",
+];
+
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 31 || code === 127) return true;
+  }
+  return false;
+}
+
+function invalidFederatedIssuers(): never {
+  throw new TypeError("Invalid TAKOSERVER_FEDERATED_LOGIN_ISSUERS configuration");
+}
+
+function isLoopbackAuthorityHost(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+function isPublicHttpsDnsHostname(host: string): boolean {
+  if (host.length === 0 || host.length > 253 || host.endsWith(".")) return false;
+  if (host.startsWith("[") || host.includes(":")) return false;
+  if (host === "localhost") return false;
+  if (RESERVED_PRIVATE_SUFFIXES.some((suffix) => host.endsWith(suffix))) return false;
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1];
+  if (!tld || !PUBLIC_DNS_TLD.test(tld)) return false;
+  return labels.every((label) => PUBLIC_DNS_LABEL.test(label));
+}
+
+function parseFederatedUrl(
+  value: unknown,
+  options: {
+    readonly maxLength: number;
+    readonly allowQuery: boolean;
+    readonly allowTrailingSlash: boolean;
+    readonly allowLoopbackHttp: boolean;
+  },
+): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > options.maxLength) {
+    return invalidFederatedIssuers();
+  }
+  if (new TextEncoder().encode(value).byteLength > options.maxLength) {
+    return invalidFederatedIssuers();
+  }
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code <= 32 || code === 127 || code === 92) return invalidFederatedIssuers();
+  }
+  const match = /^(https?):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$/u.exec(value);
+  if (!match) return invalidFederatedIssuers();
+  const [, scheme, authority, path, query, fragment] = match;
+  if (!scheme || !authority || path === undefined || authority.includes("@")) {
+    return invalidFederatedIssuers();
+  }
+  if (fragment !== undefined) return invalidFederatedIssuers();
+  if (!options.allowQuery && query !== undefined) return invalidFederatedIssuers();
+  if (!options.allowTrailingSlash && path.endsWith("/")) return invalidFederatedIssuers();
+  const authorityMatch = /^(\[[^\]]+\]|[^:]+)(?::([1-9][0-9]{0,4}))?$/u.exec(authority);
+  if (!authorityMatch?.[1]) return invalidFederatedIssuers();
+  const host = authorityMatch[1];
+  const port = authorityMatch[2] ?? null;
+  if (port !== null && Number(port) > 65_535) return invalidFederatedIssuers();
+  if (scheme === "https" && port !== null && Number(port) === 443) {
+    return invalidFederatedIssuers();
+  }
+  if (scheme === "http" && port !== null && Number(port) === 80) {
+    return invalidFederatedIssuers();
+  }
+  if (path && (!path.startsWith("/") || path.includes("//"))) return invalidFederatedIssuers();
+  if (/%(?![0-9a-fA-F]{2})/u.test(path)) return invalidFederatedIssuers();
+  for (const segment of path.split("/")) {
+    const decoded = segment.replace(/%2e/giu, ".");
+    if (decoded === "." || decoded === "..") return invalidFederatedIssuers();
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return invalidFederatedIssuers();
+  }
+  if (url.protocol !== `${scheme}:` || url.username || url.password || url.hostname !== host) {
+    return invalidFederatedIssuers();
+  }
+  const loopback = isLoopbackAuthorityHost(host);
+  if (scheme === "http") {
+    if (!options.allowLoopbackHttp || !loopback) return invalidFederatedIssuers();
+  } else if (loopback) {
+    if (!options.allowLoopbackHttp) return invalidFederatedIssuers();
+  } else if (!isPublicHttpsDnsHostname(host)) {
+    return invalidFederatedIssuers();
+  }
+  return value;
+}
+
+/**
+ * Parses operator-configured trusted OIDC issuers for `POST /takoform/v1/login/federated`.
+ * Disabled (empty array) when unset or empty.
+ */
+export function parseFederatedLoginIssuers(
+  raw: string | undefined,
+  options: { readonly allowLoopbackHttp?: boolean } = {},
+): readonly FederatedLoginIssuerConfig[] {
+  if (raw === undefined || raw.trim() === "") return Object.freeze([]);
+  const encoded = new TextEncoder().encode(raw);
+  if (encoded.byteLength > MAX_CONFIG_BYTES) {
+    return invalidFederatedIssuers();
+  }
+  let parsed: unknown;
+  try {
+    parsed = parseStrictJson(encoded, MAX_CONFIG_BYTES);
+  } catch {
+    return invalidFederatedIssuers();
+  }
+  if (!Array.isArray(parsed) || parsed.length > MAX_FEDERATED_ISSUERS_COUNT) {
+    return invalidFederatedIssuers();
+  }
+  const allowLoopbackHttp = options.allowLoopbackHttp === true;
+  const seenIssuers = new Set<string>();
+  const result: FederatedLoginIssuerConfig[] = [];
+  for (const entry of parsed) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      return invalidFederatedIssuers();
+    }
+    const obj = entry as Record<string, unknown>;
+    for (const key of Object.keys(obj)) {
+      if (!FEDERATED_ISSUER_KEYS.has(key)) return invalidFederatedIssuers();
+    }
+    const issuer = parseFederatedUrl(obj.issuer, {
+      maxLength: MAX_FEDERATED_ISSUER_LENGTH,
+      allowQuery: false,
+      allowTrailingSlash: false,
+      allowLoopbackHttp,
+    });
+    const jwksUrl = parseFederatedUrl(obj.jwksUrl, {
+      maxLength: MAX_FEDERATED_JWKS_URL_LENGTH,
+      allowQuery: true,
+      allowTrailingSlash: true,
+      allowLoopbackHttp,
+    });
+    const audience = obj.audience;
+    if (
+      typeof audience !== "string" ||
+      audience.length === 0 ||
+      audience.length > MAX_FEDERATED_AUDIENCE_LENGTH ||
+      audience.trim() !== audience ||
+      hasControlChar(audience)
+    ) {
+      return invalidFederatedIssuers();
+    }
+    let requireVerifiedEmail = true;
+    if (Object.hasOwn(obj, "requireVerifiedEmail")) {
+      if (typeof obj.requireVerifiedEmail !== "boolean") return invalidFederatedIssuers();
+      requireVerifiedEmail = obj.requireVerifiedEmail;
+    }
+    if (seenIssuers.has(issuer)) return invalidFederatedIssuers();
+    seenIssuers.add(issuer);
+    result.push(Object.freeze({ issuer, jwksUrl, audience, requireVerifiedEmail }));
+  }
+  return Object.freeze(result);
+}

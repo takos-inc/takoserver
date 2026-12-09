@@ -271,6 +271,16 @@ export interface LoginApproval {
   sessionExpiresAt: string | null;
   nowIso: string;
 }
+export interface DirectLoginSessionInput {
+  principal: string;
+  actor: string | null;
+  label: string | null;
+  clientName: string;
+  sessionId: string;
+  tokenHash: string;
+  sessionCreatedAt: string;
+  sessionExpiresAt: string | null;
+}
 export interface StoreOptions {
   sql: Sql;
   cursorKey: Uint8Array;
@@ -2295,6 +2305,21 @@ export class TakoformV1Store {
       return true;
     });
   }
+  async createDirectLoginSession(p: DirectLoginSessionInput) {
+    await this.sql.run(
+      `INSERT INTO tf_v1_login_sessions (id,principal,actor,label,token_hash,client_name,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)`,
+      [
+        p.sessionId,
+        p.principal,
+        p.actor,
+        p.label,
+        p.tokenHash,
+        p.clientName,
+        iso(p.sessionCreatedAt),
+        p.sessionExpiresAt === null ? null : iso(p.sessionExpiresAt),
+      ],
+    );
+  }
   async denyPendingLogin(id: string) {
     return (
       (
@@ -3703,6 +3728,18 @@ export class TakoformV1Store {
          LIMIT ?
        )`,
       [retryCutoff, batchLimit],
+    );
+    // 2c. Expired single-use federated OIDC jti replay guards in tf_v1_payment_rail_journal.
+    await this.sql.run(
+      `DELETE FROM tf_v1_payment_rail_journal
+       WHERE key IN (
+         SELECT key FROM tf_v1_payment_rail_journal
+         WHERE key>='federated-jti:' AND key<'federated-jti;'
+           AND CAST(json_extract(value_json,'$.expiresAtMs') AS INTEGER)<=?
+         ORDER BY key
+         LIMIT ?
+       )`,
+      [nowMs, batchLimit],
     );
 
     // 3. Expired terminal operations with no remaining live/FK references.

@@ -110,6 +110,12 @@ export interface LoginApproved {
   readonly credential: { readonly scheme: "Bearer"; readonly token: string };
 }
 
+export interface FederatedLoginResponse extends LoginApproved {
+  readonly organizationId: string;
+  readonly allowanceId: Identifier | null;
+  readonly expiresAt: Timestamp | null;
+}
+
 export type LoginStartResponse = LoginPending | LoginApproved;
 
 export interface RevokeLoginSessionResponse {

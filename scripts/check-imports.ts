@@ -120,7 +120,7 @@ const LAYERS: readonly Layer[] = [
   },
   {
     name: "takoform-v1-approval",
-    match: /^src\/takoform-v1\/login-approval\.ts$/u,
+    match: /^src\/takoform-v1\/(?:login-approval|federated-login)\.ts$/u,
     may: ["core", "domain", "takoform-v1-primitives", "takoform-v1-store", "takoform-v1-engine"],
   },
   {

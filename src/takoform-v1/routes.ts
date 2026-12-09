@@ -10,7 +10,7 @@ import {
 } from "./problem.ts";
 import type { TakoformV1SettlementEngine } from "./settlement-engine.ts";
 import type { RequestFingerprint } from "./store.ts";
-import type { PrincipalInfo, TakoformV1PrincipalAuth } from "./types.ts";
+import type { FederatedLoginResponse, PrincipalInfo, TakoformV1PrincipalAuth } from "./types.ts";
 import {
   canonicalDeterministicJson,
   isIdempotencyKey,
@@ -26,6 +26,9 @@ export interface TakoformV1HttpOptions {
   readonly baseUrl: string;
   readonly auth: TakoformV1PrincipalAuth;
   readonly settlement?: TakoformV1SettlementEngine | undefined;
+  readonly federatedLogin?:
+    | ((request: Request, body: JsonObject) => Promise<FederatedLoginResponse>)
+    | undefined;
   readonly accountSessionAuth?: boolean;
   /** Browser origins trusted by this Host. The API origin is always allowed. */
   readonly allowedOrigins?: readonly string[] | undefined;
@@ -95,6 +98,14 @@ const routes: readonly Route[] = [
     pattern: /^\/login$/u,
     methods: ["POST"],
     body: "optional",
+    auth: "public",
+    feature: "login",
+  },
+  {
+    name: "loginFederated",
+    pattern: /^\/login\/federated$/u,
+    methods: ["POST"],
+    body: "required",
     auth: "public",
     feature: "login",
   },
@@ -427,6 +438,7 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
         const { route, match } = candidate;
         if (
           (route.feature === "login" && !discovery.login) ||
+          (route.name === "loginFederated" && !options.federatedLogin) ||
           (route.feature === "settlement" && !options.settlement)
         )
           throw notFound();
@@ -571,6 +583,18 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
           case "login": {
             const result = await options.core.startLogin(body ?? {});
             response = json(result, 202, false, result.pollIntervalSeconds);
+            break;
+          }
+          case "loginFederated": {
+            if (!options.federatedLogin) throw notFound();
+            if (request.headers.get("Authorization") !== null) {
+              throw invalidRequest({
+                detail:
+                  "Pass the federated assertion in the JSON request body, not the Authorization header.",
+              });
+            }
+            if (!body) throw invalidRequest();
+            response = json(await options.federatedLogin(request, body));
             break;
           }
           case "loginPoll": {

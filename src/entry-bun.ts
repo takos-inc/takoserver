@@ -193,7 +193,10 @@ import { assertStripeBillingSchema } from "./stripe-billing.ts";
 import { createStripeBillingClient } from "./stripe-billing-client.ts";
 import { assertStripeModeRealm, parseStripeMode } from "./stripe-mode-realm.ts";
 import { createTakoformArtifacts } from "./takoform/artifacts/transport.ts";
-import { parseTakoformV1ApplicationConfig } from "./takoform-v1/config.ts";
+import {
+  parseFederatedLoginIssuers,
+  parseTakoformV1ApplicationConfig,
+} from "./takoform-v1/config.ts";
 import { parseTakoformV2ApplicationConfig } from "./takoform-v2/config.ts";
 import { selectClosedGraphWorkerd } from "./workerd-artifact.ts";
 import { spawnWorkerdWithParentDeath, workerPortOwnership } from "./workerd-linux-process.ts";
@@ -344,6 +347,10 @@ if (
 ) {
   throw new Error("TAKOSERVER_PUBLIC_ORIGIN must be a canonical HTTPS bare origin");
 }
+const federatedLoginIssuers = parseFederatedLoginIssuers(
+  process.env.TAKOSERVER_FEDERATED_LOGIN_ISSUERS,
+  { allowLoopbackHttp: v1LoopbackHttpOrigin },
+);
 const port = Number(process.env.PORT ?? 8787);
 // Loopback unless the operator names an interface: see selfhost-listen-address.
 // Read before any state opens, so a mistyped address refuses to start rather
@@ -1834,6 +1841,9 @@ try {
           v1Forms: takoformV1Composition.forms,
           v1Backends: takoformV1Composition.v2Backends,
           v1Observers: takoformV1Composition.v2Observers,
+          ...(federatedLoginIssuers.length > 0
+            ? { v1FederatedLoginIssuers: federatedLoginIssuers }
+            : {}),
         }
       : {}),
     ...(takoformV2Config

@@ -64,6 +64,7 @@ import type {
   TakoformV1PrincipalAuth,
 } from "./types.ts";
 import {
+  canonicalDeterministicJson,
   decodeCursor,
   encodeCursor,
   isExactUrl,
@@ -75,6 +76,7 @@ import {
   isWithinYear9999,
   ownGet,
   parseTimestampMs,
+  sha256Hex,
 } from "./validation.ts";
 
 export type { FreeTierMonthlyRolloverGrant, FreeTierMonthlyRolloverProvider };
@@ -1443,6 +1445,7 @@ export class TakoformV1SettlementEngine {
   private async ensureFreeRolloverAllowance(
     p: PrincipalInfo,
     month: string,
+    maxAmountScaled?: bigint,
   ): Promise<Allowance | null> {
     const rolloverProvider = this.options.freeTierMonthlyRollover;
     if (!rolloverProvider) return null;
@@ -1483,8 +1486,13 @@ export class TakoformV1SettlementEngine {
       return null;
     }
 
-    const amountScaled = BigInt(grant.amountMicros) * USD_MICRO_DECIMAL_SCALE;
+    const grantScaled = BigInt(grant.amountMicros) * USD_MICRO_DECIMAL_SCALE;
+    const amountScaled =
+      maxAmountScaled !== undefined && maxAmountScaled < grantScaled
+        ? maxAmountScaled
+        : grantScaled;
     if (
+      amountScaled <= 0n ||
       amountScaled > MAX_ALLOWANCE_SCALED ||
       amountScaled < parseDecimalAmount(rail.support.minAmount) ||
       amountScaled > parseDecimalAmount(rail.support.maxAmount)
@@ -1715,6 +1723,84 @@ export class TakoformV1SettlementEngine {
       }
     }
     return { reboundCount, failures };
+  }
+
+  /**
+   * Ensures the current UTC month's pure free-tier org-wallet Allowance exists for a
+   * Principal when free-tier monthly rollover is configured. Idempotent per (principal, month).
+   */
+  async ensureCurrentFreeAllowance(
+    p: PrincipalInfo,
+    options?: { readonly maxAmount?: string },
+  ): Promise<Allowance | null> {
+    if (!this.options.freeTierMonthlyRollover) return null;
+    const month = this.clock().toISOString().slice(0, 7);
+    const maxAmountScaled =
+      options?.maxAmount !== undefined ? decimal(options.maxAmount) : undefined;
+    return this.ensureFreeRolloverAllowance(p, month, maxAmountScaled);
+  }
+
+  /**
+   * Opens an org-wallet USD Allowance for a trusted internal login flow using the
+   * standard `openAllowance` and rail validation paths. Returns `null` when the
+   * organization has insufficient balance (`402`) or no org-wallet rail is enabled.
+   */
+  async openPreferredOrgWalletAllowance(
+    p: PrincipalInfo,
+    options: {
+      readonly limit: string;
+      readonly window: "utc-month" | "standing";
+      readonly idempotencyKey: string;
+    },
+  ): Promise<Allowance | null> {
+    const method = TAKOFORM_V1_PAYMENT_METHODS.orgWallet;
+    const asset = "USD";
+    const rail = this.rail(method, asset);
+    if (!rail) return null;
+    const now = this.clock();
+    const nowMs = now.getTime();
+    let windowSeconds: number | null;
+    if (options.window === "standing") {
+      if (!rail.support.supportsStanding) return null;
+      windowSeconds = null;
+    } else {
+      const nextMonthMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+      const remainingSeconds = Math.floor((nextMonthMs - nowMs) / 1000);
+      if (remainingSeconds < 1) return null;
+      const slackSeconds = remainingSeconds > 20 ? 10 : remainingSeconds > 1 ? 1 : 0;
+      const uncapped = remainingSeconds - slackSeconds;
+      windowSeconds =
+        rail.support.maxWindowSeconds !== null
+          ? Math.min(uncapped, rail.support.maxWindowSeconds)
+          : uncapped;
+      if (!positiveInteger(windowSeconds) || !isWithinYear9999(nowMs + windowSeconds * 1000)) {
+        return null;
+      }
+    }
+    const body = {
+      method,
+      asset,
+      maxAmount: options.limit,
+      windowSeconds,
+    };
+    const requestFingerprint: RequestFingerprint = {
+      method: "POST",
+      routePath: "/allowances",
+      queryCanonical: "",
+      expectedGeneration: null,
+      bodyFingerprint: await sha256Hex(canonicalDeterministicJson(body)),
+      privateInputsHmac: "none",
+    };
+    try {
+      const result = await this.openAllowance(p, body, {
+        idempotencyKey: options.idempotencyKey,
+        requestFingerprint,
+      });
+      return result.allowance.status === "active" ? result.allowance : null;
+    } catch (error) {
+      if (error instanceof TakoformV1Error && error.status === 402) return null;
+      throw error;
+    }
   }
 
   /**
