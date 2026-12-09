@@ -18,6 +18,7 @@ import { createGoogleIdentity } from "../src/google-identity.ts";
 import { resolveIdentity } from "../src/identity-setup.ts";
 import { base64UrlEncode } from "../src/json.ts";
 import { createMemoryObjectStore } from "../src/objects-mem.ts";
+import { type Sql, SqlError } from "../src/ports.ts";
 import { createSqliteSql } from "../src/sql-sqlite.ts";
 import {
   parseFederatedLoginIssuers,
@@ -134,13 +135,15 @@ async function createSsrFixture(
     readonly freeCreditProviders?: readonly ("google" | "github")[];
     readonly maxOrganizationsPerPrincipal?: number;
     readonly federatedIssuer?: string;
+    readonly wrapSql?: (base: Sql) => Sql;
   } = {},
 ) {
   const publicOrigin = options.publicOrigin ?? ORIGIN;
   const host = new URL(publicOrigin).host;
   const db = migratedDatabase();
-  const sql = createSqliteSql(db);
-  await applyTakoformV1Schema(sql);
+  const rawSql = createSqliteSql(db);
+  await applyTakoformV1Schema(rawSql);
+  const sql = options.wrapSql ? options.wrapSql(rawSql) : rawSql;
   let now = Date.parse("2026-12-10T12:00:00.000Z");
   const clock = () => new Date(now);
 
@@ -359,7 +362,11 @@ async function createSsrFixture(
   });
 
   async function completeGithubOAuth(
-    input: { readonly returnTo?: string; readonly code?: string } = {},
+    input: {
+      readonly returnTo?: string;
+      readonly code?: string;
+      readonly callbackHeaders?: Record<string, string | undefined>;
+    } = {},
   ) {
     const startUrl = new URL(`${publicOrigin}/auth/github/start`);
     if (input.returnTo !== undefined) {
@@ -376,15 +383,23 @@ async function createSsrFixture(
     callbackUrl.searchParams.set("code", input.code ?? `gh_code_${crypto.randomUUID()}`);
     callbackUrl.searchParams.set("state", state);
 
+    const headers = new Headers({
+      host,
+      cookie: cookiePair(oauthSetCookie),
+      "sec-fetch-site": "cross-site",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-dest": "document",
+    });
+    if (input.callbackHeaders) {
+      for (const [key, value] of Object.entries(input.callbackHeaders)) {
+        if (value === undefined) headers.delete(key);
+        else headers.set(key, value);
+      }
+    }
+
     const callbackRes = await app.fetch(
       new Request(callbackUrl.toString(), {
-        headers: {
-          host,
-          cookie: cookiePair(oauthSetCookie),
-          "sec-fetch-site": "cross-site",
-          "sec-fetch-mode": "navigate",
-          "sec-fetch-dest": "document",
-        },
+        headers,
       }),
     );
     return { startRes, authorizeUrl, oauthSetCookie, state, callbackUrl, callbackRes };
@@ -597,6 +612,27 @@ describe("createGithubIdentity unit verification", () => {
         provider: "github",
         method: "oauth",
         assertion: "code-502",
+        audience: ORIGIN,
+      }),
+    ).rejects.toThrow(new GithubIdentityError("upstream_unavailable"));
+
+    const rateLimit429State: MockGithubState = {
+      accessToken: "gho_ok",
+      user: { id: 1, login: "x" },
+      emails: [],
+      emailsStatus: 429,
+      fetchCount: 0,
+    };
+    const rateLimitVerifier = createGithubIdentity({
+      clientId: GITHUB_CLIENT_ID,
+      clientSecret: GITHUB_CLIENT_SECRET,
+      fetch: createMockGithubFetch(rateLimit429State),
+    });
+    await expect(
+      rateLimitVerifier.verify({
+        provider: "github",
+        method: "oauth",
+        assertion: "code-429",
         audience: ORIGIN,
       }),
     ).rejects.toThrow(new GithubIdentityError("upstream_unavailable"));
@@ -892,6 +928,331 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     expect(googleAfterGh.principal.id).toBe(fedBody.session.actor);
     expect(await fx2.sql.query("SELECT id FROM principals")).toHaveLength(1);
     expect(await fx2.sql.query("SELECT id FROM orgs")).toHaveLength(1);
+  });
+
+  test("symmetrically converges GitHub -> Google, GitHub -> Federated, and concurrent GitHub + Google first logins onto 1 principal and 1 personal org without duplicating $1.50 free credit", async () => {
+    // 1. Brand-new GitHub OAuth first -> subsequent Google OIDC with same verified email.
+    const fx1 = await createSsrFixture({
+      freeCreditProviders: ["google", "github"],
+      maxOrganizationsPerPrincipal: 1,
+    });
+    fx1.githubState.user = { id: 666001, login: "alice-sym", name: "Alice Sym" };
+    fx1.githubState.emails = [{ email: "alice-sym@example.com", primary: true, verified: true }];
+    const gh1 = await fx1.completeGithubOAuth();
+    expect(gh1.callbackRes.status).toBe(303);
+    const gh1Session = cookiePair(findSetCookie(gh1.callbackRes, "__Host-takoserver_session"));
+    const gh1Actor = await fx1.accounts.authenticate(`Bearer ${gh1Session.split("=")[1]}`);
+    const gh1PrincipalId = must(gh1Actor?.principalId, "gh1 principalId");
+    const gh1Orgs = await fx1.accounts.organizations(gh1PrincipalId);
+    expect(gh1Orgs).toHaveLength(1);
+    const gh1OrgId = must(gh1Orgs[0]?.id, "gh1 orgId");
+    expect((await fx1.app.orgBilling?.creditBreakdown(gh1OrgId))?.freeAvailableMicros).toBe(
+      1_500_000,
+    );
+
+    const googleAfterGh1 = await fx1.accounts.signIn({
+      provider: "google",
+      method: "oidc",
+      assertion: await fx1.signGoogleIdToken({
+        sub: "google-sub-alice-sym",
+        email: "ALICE-SYM@EXAMPLE.COM",
+        name: "Alice Google",
+      }),
+    });
+    expect(googleAfterGh1.principal.id).toBe(gh1PrincipalId);
+    const googleOrgAttempt = await fx1.accounts.createPersonalOrganization({
+      actor: {
+        principalId: googleAfterGh1.principal.id,
+        hostPrincipalId: googleAfterGh1.principal.id,
+        kind: "session",
+        scopes: [],
+      },
+    });
+    expect(googleOrgAttempt.organization.id).toBe(gh1OrgId);
+    expect(await fx1.sql.query("SELECT id FROM principals")).toHaveLength(1);
+    expect(await fx1.sql.query("SELECT id FROM orgs")).toHaveLength(1);
+    expect(await fx1.sql.query("SELECT org_id FROM personal_organizations")).toHaveLength(1);
+    expect((await fx1.app.orgBilling?.creditBreakdown(gh1OrgId))?.freeAvailableMicros).toBe(
+      1_500_000,
+    );
+
+    // 2. Brand-new GitHub OAuth first -> subsequent Federated OIDC with same verified email.
+    const fx2 = await createSsrFixture({
+      freeCreditProviders: ["google", "github"],
+      maxOrganizationsPerPrincipal: 1,
+    });
+    fx2.githubState.user = { id: 666002, login: "bob-sym", name: "Bob Sym" };
+    fx2.githubState.emails = [{ email: "bob-sym@example.com", primary: true, verified: true }];
+    const gh2 = await fx2.completeGithubOAuth();
+    expect(gh2.callbackRes.status).toBe(303);
+    const gh2Session = cookiePair(findSetCookie(gh2.callbackRes, "__Host-takoserver_session"));
+    const gh2Actor = await fx2.accounts.authenticate(`Bearer ${gh2Session.split("=")[1]}`);
+    const gh2PrincipalId = must(gh2Actor?.principalId, "gh2 principalId");
+    const gh2Orgs = await fx2.accounts.organizations(gh2PrincipalId);
+    expect(gh2Orgs).toHaveLength(1);
+    const gh2OrgId = must(gh2Orgs[0]?.id, "gh2 orgId");
+    expect((await fx2.app.orgBilling?.creditBreakdown(gh2OrgId))?.freeAvailableMicros).toBe(
+      1_500_000,
+    );
+
+    const fedAfterGh2 = await fx2.app.fetch(
+      new Request(`${ORIGIN}/takoform/v1/login/federated`, {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({
+          assertion: await fx2.signFederatedAssertion({
+            sub: "fed-sub-bob-sym",
+            email: "BOB-SYM@EXAMPLE.COM",
+            name: "Bob Fed",
+          }),
+        }),
+      }),
+    );
+    expect(fedAfterGh2.status).toBe(200);
+    const fedBody = (await fedAfterGh2.json()) as {
+      readonly organizationId: string;
+      readonly allowanceId: string | null;
+      readonly session: { readonly actor: string };
+    };
+    expect(fedBody.session.actor).toBe(gh2PrincipalId);
+    expect(fedBody.organizationId).toBe(gh2OrgId);
+    expect(await fx2.sql.query("SELECT id FROM principals")).toHaveLength(1);
+    expect(await fx2.sql.query("SELECT id FROM orgs")).toHaveLength(1);
+    expect(await fx2.sql.query("SELECT org_id FROM personal_organizations")).toHaveLength(1);
+    // Federated login holds the existing $1.50 monthly free lot into the auto-opened Allowance,
+    // minting zero additional free-credit lots.
+    expect(fedBody.allowanceId).toBeString();
+    expect((await fx2.app.orgBilling?.creditBreakdown(gh2OrgId))?.freeAvailableMicros).toBe(0);
+    const fx2Lots = await fx2.sql.query("SELECT amount_micros FROM wallet_credit_lots");
+    expect(fx2Lots).toHaveLength(1);
+    expect(Number(fx2Lots[0]?.amount_micros)).toBe(1_500_000);
+
+    // 3. Deterministic concurrent GitHub OAuth + Google OIDC first sign-ins for brand-new verified email.
+    let barrierArrivals = 0;
+    let releaseBarrier!: () => void;
+    const bothReadEmptyEmailAnchor = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const fxRace = await createSsrFixture({
+      freeCreditProviders: ["google", "github"],
+      maxOrganizationsPerPrincipal: 1,
+      wrapSql: (base) => ({
+        async query(statement, params) {
+          const rows = await base.query(statement, params);
+          if (
+            statement.includes("SELECT value_json FROM tf_v1_payment_rail_journal WHERE key = ?") &&
+            rows.length === 0 &&
+            barrierArrivals < 2
+          ) {
+            barrierArrivals += 1;
+            if (barrierArrivals === 2) releaseBarrier();
+            await bothReadEmptyEmailAnchor;
+          }
+          return rows;
+        },
+        run: (statement, params) => base.run(statement, params),
+        batch: (statements) => base.batch(statements),
+      }),
+    });
+    fxRace.githubState.user = { id: 666003, login: "race-user", name: "Race User" };
+    fxRace.githubState.emails = [{ email: "race-gh-g@example.com", primary: true, verified: true }];
+    const googleRaceToken = await fxRace.signGoogleIdToken({
+      sub: "google-sub-race-1",
+      email: "RACE-GH-G@EXAMPLE.COM",
+      name: "Race Google",
+    });
+
+    const [ghRace, googleRace] = await Promise.all([
+      fxRace.completeGithubOAuth(),
+      fxRace.accounts.signIn({
+        provider: "google",
+        method: "oidc",
+        assertion: googleRaceToken,
+      }),
+    ]);
+    expect(barrierArrivals).toBe(2);
+    expect(ghRace.callbackRes.status).toBe(303);
+    const ghRaceCookie = cookiePair(findSetCookie(ghRace.callbackRes, "__Host-takoserver_session"));
+    const ghRaceActor = await fxRace.accounts.authenticate(`Bearer ${ghRaceCookie.split("=")[1]}`);
+    expect(ghRaceActor?.principalId).toBe(googleRace.principal.id);
+
+    const googleRaceOrg = await fxRace.accounts.createPersonalOrganization({
+      actor: {
+        principalId: googleRace.principal.id,
+        hostPrincipalId: googleRace.principal.id,
+        kind: "session",
+        scopes: [],
+      },
+    });
+    expect(await fxRace.sql.query("SELECT id FROM principals")).toHaveLength(1);
+    expect(await fxRace.sql.query("SELECT id FROM orgs")).toHaveLength(1);
+    expect(await fxRace.sql.query("SELECT org_id FROM personal_organizations")).toHaveLength(1);
+    expect(
+      (await fxRace.app.orgBilling?.creditBreakdown(googleRaceOrg.organization.id))
+        ?.freeAvailableMicros,
+    ).toBe(1_500_000);
+
+    // 4. Synthetic/noreply addresses (@users.noreply.github.com and @invalid.local) never converge.
+    const fxNoreply = await createSsrFixture({ maxOrganizationsPerPrincipal: 1 });
+    fxNoreply.githubState.user = { id: 666004, login: "noreply-user", name: "NoReply" };
+    fxNoreply.githubState.emails = [
+      { email: "666004+noreply-user@users.noreply.github.com", primary: true, verified: true },
+    ];
+    const ghNoreply = await fxNoreply.completeGithubOAuth();
+    expect(ghNoreply.callbackRes.status).toBe(303);
+    const journalEmailRows = await fxNoreply.sql.query(
+      "SELECT key FROM tf_v1_payment_rail_journal WHERE key LIKE 'federated-email:%'",
+    );
+    expect(journalEmailRows).toHaveLength(0);
+
+    const googleNoreply = await fxNoreply.accounts.signIn({
+      provider: "google",
+      method: "oidc",
+      assertion: await fxNoreply.signGoogleIdToken({
+        sub: "google-sub-noreply",
+        email: "666004+noreply-user@users.noreply.github.com",
+        name: "NoReply Google",
+      }),
+    });
+    const ghNoreplyCookie = cookiePair(
+      findSetCookie(ghNoreply.callbackRes, "__Host-takoserver_session"),
+    );
+    const ghNoreplyActor = await fxNoreply.accounts.authenticate(
+      `Bearer ${ghNoreplyCookie.split("=")[1]}`,
+    );
+    expect(googleNoreply.principal.id).not.toBe(ghNoreplyActor?.principalId);
+    expect(await fxNoreply.sql.query("SELECT id FROM principals")).toHaveLength(2);
+  });
+
+  test("allows Safari/WebKit Origin: null top-level document navigation on GET /auth/github/callback while rejecting non-navigation and cross-origin", async () => {
+    const fx = await createSsrFixture();
+
+    // 1. Modern Safari/WebKit consent POST -> 302 -> GET callback with Origin: null + top-level navigate/document -> 303!
+    const safariModern = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: "null",
+        "sec-fetch-site": "cross-site",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+      },
+    });
+    expect(safariModern.callbackRes.status).toBe(303);
+    expect(findSetCookie(safariModern.callbackRes, "__Host-takoserver_session")).toContain(
+      "HttpOnly",
+    );
+
+    // 2. Older Safari without Fetch Metadata headers + Origin: null -> 303!
+    const safariLegacy = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: "null",
+        "sec-fetch-site": undefined,
+        "sec-fetch-mode": undefined,
+        "sec-fetch-dest": undefined,
+      },
+    });
+    expect(safariLegacy.callbackRes.status).toBe(303);
+    expect(findSetCookie(safariLegacy.callbackRes, "__Host-takoserver_session")).toContain(
+      "HttpOnly",
+    );
+
+    const fetchesBeforeRejects = fx.githubState.fetchCount;
+
+    // 3. Non-navigation cross-site fetch with Origin: null -> 403, zero outbound GitHub calls!
+    const corsNullCross = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: "null",
+        "sec-fetch-site": "cross-site",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-dest": "empty",
+      },
+    });
+    expect(corsNullCross.callbackRes.status).toBe(403);
+    expect(fx.githubState.fetchCount).toBe(fetchesBeforeRejects);
+
+    // 4. Non-navigation same-origin fetch with Origin: null -> 403, zero outbound GitHub calls!
+    const corsNullSame = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: "null",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-dest": "empty",
+      },
+    });
+    expect(corsNullSame.callbackRes.status).toBe(403);
+    expect(fx.githubState.fetchCount).toBe(fetchesBeforeRejects);
+
+    // 5. Real cross-origin Origin: https://evil.example even with navigate/document -> 403, zero outbound calls!
+    const evilOrigin = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: "https://evil.example",
+        "sec-fetch-site": "cross-site",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+      },
+    });
+    expect(evilOrigin.callbackRes.status).toBe(403);
+    expect(fx.githubState.fetchCount).toBe(fetchesBeforeRejects);
+  });
+
+  test("returns 503 on GitHub HTTP 429 rate-limit and transient SqlError('unavailable') during callback", async () => {
+    // 1. GitHub HTTP 429 during token exchange -> 503 + clear cookie + no session/principal.
+    const fx429 = await createSsrFixture();
+    fx429.githubState.tokenStatus = 429;
+    const rateLimited = await fx429.completeGithubOAuth();
+    expect(rateLimited.callbackRes.status).toBe(503);
+    expect(findSetCookie(rateLimited.callbackRes, "__Secure-takoserver_oauth_github")).toContain(
+      "Max-Age=0",
+    );
+    expect(
+      rateLimited.callbackRes.headers
+        .getSetCookie()
+        .some((c) => c.startsWith("__Host-takoserver_session=")),
+    ).toBe(false);
+    expect(await fx429.sql.query("SELECT id FROM principals")).toHaveLength(0);
+
+    // 2. Transient SqlError("unavailable") during single-use OAuth state spend -> 503 (NOT 403), zero GitHub calls.
+    const fxSpendUnavailable = await createSsrFixture({
+      wrapSql: (base) => ({
+        query: (statement, params) => base.query(statement, params),
+        run: (statement, params) => {
+          if (statement.includes("runtime_grant_replays")) {
+            return Promise.reject(new SqlError("unavailable", "D1 temporarily overloaded"));
+          }
+          return base.run(statement, params);
+        },
+        batch: (statements) => base.batch(statements),
+      }),
+    });
+    const spendFail = await fxSpendUnavailable.completeGithubOAuth();
+    expect(spendFail.callbackRes.status).toBe(503);
+    expect(findSetCookie(spendFail.callbackRes, "__Secure-takoserver_oauth_github")).toContain(
+      "Max-Age=0",
+    );
+    expect(fxSpendUnavailable.githubState.fetchCount).toBe(0);
+
+    // 3. Transient SqlError("unavailable") during accounts.signIn -> 503 (NOT 401), clear cookie, no session.
+    const fxSignInUnavailable = await createSsrFixture({
+      wrapSql: (base) => ({
+        query: (statement, params) => {
+          if (statement.includes("FROM principals")) {
+            return Promise.reject(new SqlError("unavailable", "D1 temporarily overloaded"));
+          }
+          return base.query(statement, params);
+        },
+        run: (statement, params) => base.run(statement, params),
+        batch: (statements) => base.batch(statements),
+      }),
+    });
+    const signInFail = await fxSignInUnavailable.completeGithubOAuth();
+    expect(signInFail.callbackRes.status).toBe(503);
+    expect(findSetCookie(signInFail.callbackRes, "__Secure-takoserver_oauth_github")).toContain(
+      "Max-Age=0",
+    );
+    expect(
+      signInFail.callbackRes.headers
+        .getSetCookie()
+        .some((c) => c.startsWith("__Host-takoserver_session=")),
+    ).toBe(false);
   });
 
   test("renders /account/signin cleanly for Google-only, GitHub-only, and both configured (strict zero-JS CSP)", async () => {

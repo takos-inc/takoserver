@@ -1502,28 +1502,119 @@ function createAccountsInternal(
           sessionToken: secret,
         };
       }
+      const convergeableEmail = (() => {
+        if (
+          localIssuer ||
+          !verified.email ||
+          !(
+            (provider === "google" && method === "oidc") ||
+            (provider === "github" && method === "oauth")
+          )
+        ) {
+          return null;
+        }
+        const normalized = verified.email.trim().toLowerCase();
+        if (
+          normalized.length === 0 ||
+          normalized.endsWith("@invalid.local") ||
+          normalized.endsWith("@users.noreply.github.com")
+        ) {
+          return null;
+        }
+        return normalized;
+      })();
+
+      const readPrincipalByEmailKey = async (
+        key: string,
+      ): Promise<{
+        readonly id: string;
+        readonly provider: IdentityProvider;
+        readonly providerSubject: string;
+        readonly email: string;
+        readonly displayName: string;
+      } | null> => {
+        const journalRows = await issuerSql.query(
+          "SELECT value_json FROM tf_v1_payment_rail_journal WHERE key = ? LIMIT 1",
+          [key],
+        );
+        if (typeof journalRows[0]?.value_json !== "string") return null;
+        let boundId: string | null = null;
+        try {
+          const parsed = JSON.parse(journalRows[0].value_json) as unknown;
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof (parsed as Record<string, unknown>).principalId === "string"
+          ) {
+            boundId = (parsed as Record<string, unknown>).principalId as string;
+          }
+        } catch {
+          return null;
+        }
+        if (!boundId) return null;
+        const pRows = await issuerSql.query(
+          "SELECT id, provider, provider_subject, email, display_name FROM principals WHERE id = ? LIMIT 1",
+          [boundId],
+        );
+        const row = pRows[0];
+        return row
+          ? {
+              id: String(row.id),
+              provider: String(row.provider) as IdentityProvider,
+              providerSubject: String(row.provider_subject),
+              email: String(row.email),
+              displayName: String(row.display_name),
+            }
+          : null;
+      };
+
+      const emailJournalKey =
+        convergeableEmail !== null &&
+        (
+          await issuerSql.query(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tf_v1_payment_rail_journal' LIMIT 1",
+          )
+        ).length > 0
+          ? `federated-email:${(await bytesDigest(new TextEncoder().encode(convergeableEmail))).slice(7)}`
+          : null;
+
       let principalId = id;
       let resolvedProvider: IdentityProvider = provider;
       let resolvedProviderSubject = verified.providerSubject;
       let resolvedEmail = verified.email;
       let resolvedDisplayName = verified.displayName;
       let hasPrincipal = Boolean(existing);
+
+      if (hasPrincipal && emailJournalKey !== null && convergeableEmail !== null) {
+        const linkedAt = stamp();
+        await issuerSql.run(
+          `INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+           VALUES (?, ?, ?)`,
+          [
+            emailJournalKey,
+            JSON.stringify({ principalId, email: convergeableEmail, linkedAt }),
+            linkedAt,
+          ],
+        );
+      }
+
       if (
         !hasPrincipal &&
         !localIssuer &&
         provider === "google" &&
         method === "oidc" &&
-        verified.email
+        convergeableEmail !== null
       ) {
         const federatedRows = await issuerSql.query(
           `SELECT id FROM principals
            WHERE provider = 'google'
              AND provider_subject >= 'federated:'
              AND provider_subject < 'federated;'
-             AND lower(email) = lower(?)
+             AND lower(email) = ?
            ORDER BY created_at ASC, id ASC
            LIMIT 1`,
-          [verified.email],
+          [convergeableEmail],
         );
         const federatedId = federatedRows[0] ? String(federatedRows[0].id) : null;
         if (federatedId) {
@@ -1555,18 +1646,42 @@ function createAccountsInternal(
               hasPrincipal = true;
             }
           }
+          if (hasPrincipal && emailJournalKey !== null) {
+            const linkedAt = stamp();
+            await issuerSql.run(
+              `INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+               VALUES (?, ?, ?)`,
+              [
+                emailJournalKey,
+                JSON.stringify({ principalId, email: convergeableEmail, linkedAt }),
+                linkedAt,
+              ],
+            );
+          }
         }
       }
-      // Verified primary-email GitHub OAuth sign-in converges onto an existing
-      // verified-email Google/Federated principal so users share one account and
-      // personal organization without duplicating orgs or monthly free credit.
+
+      // Symmetric 3-way verified-email convergence via shared federated-email:<sha256> anchor
+      // (covers Google <-> GitHub <-> Federated in every direction without touching unverified rows).
+      if (!hasPrincipal && emailJournalKey !== null) {
+        const bound = await readPrincipalByEmailKey(emailJournalKey);
+        if (bound) {
+          principalId = bound.id;
+          resolvedProvider = bound.provider;
+          resolvedProviderSubject = bound.providerSubject;
+          resolvedEmail = bound.email;
+          resolvedDisplayName = bound.displayName;
+          hasPrincipal = true;
+        }
+      }
+
+      // Fallback for pre-existing verified Google principals created before federated-email:* existed.
       if (
         !hasPrincipal &&
         !localIssuer &&
         provider === "github" &&
         method === "oauth" &&
-        verified.email &&
-        !verified.email.toLowerCase().endsWith("@users.noreply.github.com")
+        convergeableEmail !== null
       ) {
         const hasPersonalOrgs =
           (
@@ -1580,21 +1695,19 @@ function createAccountsInternal(
                FROM principals p
                LEFT JOIN personal_organizations po ON po.principal_id = p.id
                WHERE p.provider = 'google'
-                 AND lower(p.email) = lower(?)
-                 AND lower(p.email) NOT LIKE '%@invalid.local'
+                 AND lower(p.email) = ?
                ORDER BY (po.org_id IS NULL) ASC, p.created_at ASC, p.id ASC
                LIMIT 1`,
-              [verified.email],
+              [convergeableEmail],
             )
           : await issuerSql.query(
               `SELECT id, provider, provider_subject, email, display_name
                FROM principals
                WHERE provider = 'google'
-                 AND lower(email) = lower(?)
-                 AND lower(email) NOT LIKE '%@invalid.local'
+                 AND lower(email) = ?
                ORDER BY created_at ASC, id ASC
                LIMIT 1`,
-              [verified.email],
+              [convergeableEmail],
             );
         const matchedGoogle = matchedGoogleRows[0];
         if (matchedGoogle) {
@@ -1604,32 +1717,97 @@ function createAccountsInternal(
           resolvedEmail = String(matchedGoogle.email);
           resolvedDisplayName = String(matchedGoogle.display_name);
           hasPrincipal = true;
+          if (emailJournalKey !== null) {
+            const linkedAt = stamp();
+            await issuerSql.run(
+              `INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+               VALUES (?, ?, ?)`,
+              [
+                emailJournalKey,
+                JSON.stringify({ principalId, email: convergeableEmail, linkedAt }),
+                linkedAt,
+              ],
+            );
+          }
         }
       }
+
       if (!hasPrincipal) {
-        const inserted = await issuerSql.run(
-          `INSERT OR IGNORE INTO principals (id, provider, provider_subject, email, display_name, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            principalId,
-            provider,
-            verified.providerSubject,
-            verified.email,
-            verified.displayName,
-            stamp(),
-          ],
-        );
-        if (inserted.changes === 0) {
-          const raced = await issuerSql.query(
-            "SELECT id, provider, provider_subject, email, display_name FROM principals WHERE provider = ? AND provider_subject = ?",
-            [provider, verified.providerSubject],
+        if (emailJournalKey !== null && convergeableEmail !== null) {
+          // Atomically claim federated-email:<hash> and create the principal in one batch so
+          // concurrent first logins across Google, GitHub, and Federated converge on 1 principal.
+          const createdAt = stamp();
+          try {
+            await issuerSql.batch([
+              {
+                sql: `INSERT INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+                      VALUES (?, ?, ?)`,
+                params: [
+                  emailJournalKey,
+                  JSON.stringify({ principalId, email: convergeableEmail, linkedAt: createdAt }),
+                  createdAt,
+                ],
+              },
+              {
+                sql: `INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at)
+                      VALUES (?, ?, ?, ?, ?, ?)`,
+                params: [
+                  principalId,
+                  provider,
+                  verified.providerSubject,
+                  verified.email,
+                  verified.displayName,
+                  createdAt,
+                ],
+              },
+            ]);
+          } catch (error) {
+            if (!(error instanceof SqlError && error.code === "constraint")) throw error;
+            const racedByEmail = await readPrincipalByEmailKey(emailJournalKey);
+            if (racedByEmail) {
+              principalId = racedByEmail.id;
+              resolvedProvider = racedByEmail.provider;
+              resolvedProviderSubject = racedByEmail.providerSubject;
+              resolvedEmail = racedByEmail.email;
+              resolvedDisplayName = racedByEmail.displayName;
+            } else {
+              const racedBySubject = await issuerSql.query(
+                "SELECT id, provider, provider_subject, email, display_name FROM principals WHERE provider = ? AND provider_subject = ?",
+                [provider, verified.providerSubject],
+              );
+              if (!racedBySubject[0]) throw error;
+              principalId = String(racedBySubject[0].id);
+              resolvedProvider = String(racedBySubject[0].provider) as IdentityProvider;
+              resolvedProviderSubject = String(racedBySubject[0].provider_subject);
+              resolvedEmail = String(racedBySubject[0].email);
+              resolvedDisplayName = String(racedBySubject[0].display_name);
+            }
+          }
+        } else {
+          const inserted = await issuerSql.run(
+            `INSERT OR IGNORE INTO principals (id, provider, provider_subject, email, display_name, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              principalId,
+              provider,
+              verified.providerSubject,
+              verified.email,
+              verified.displayName,
+              stamp(),
+            ],
           );
-          if (!raced[0]) throw new AuthError("invalid");
-          principalId = String(raced[0].id);
-          resolvedProvider = String(raced[0].provider) as IdentityProvider;
-          resolvedProviderSubject = String(raced[0].provider_subject);
-          resolvedEmail = String(raced[0].email);
-          resolvedDisplayName = String(raced[0].display_name);
+          if (inserted.changes === 0) {
+            const raced = await issuerSql.query(
+              "SELECT id, provider, provider_subject, email, display_name FROM principals WHERE provider = ? AND provider_subject = ?",
+              [provider, verified.providerSubject],
+            );
+            if (!raced[0]) throw new AuthError("invalid");
+            principalId = String(raced[0].id);
+            resolvedProvider = String(raced[0].provider) as IdentityProvider;
+            resolvedProviderSubject = String(raced[0].provider_subject);
+            resolvedEmail = String(raced[0].email);
+            resolvedDisplayName = String(raced[0].display_name);
+          }
         }
       }
       if (projection.length > 0) await issuerSql.batch(projection);

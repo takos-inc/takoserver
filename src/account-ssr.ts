@@ -980,6 +980,40 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return false;
   }
 
+  function passesOAuthCallbackReadGuard(request: Request, url: URL): boolean {
+    if (url.origin !== publicOrigin) return false;
+    if ((request.headers.get("host") ?? url.host) !== publicUrl.host) return false;
+    const origin = request.headers.get("origin");
+    if (origin !== null && origin !== "null" && origin !== publicOrigin) return false;
+    const fetchSite = request.headers.get("sec-fetch-site");
+    const isTopLevelDocumentNav =
+      request.method === "GET" &&
+      request.headers.get("sec-fetch-mode") === "navigate" &&
+      request.headers.get("sec-fetch-dest") === "document";
+    if (origin === "null") {
+      // Safari/WebKit may send literal `Origin: null` after a cross-site OAuth consent
+      // POST -> 302 -> GET redirect back to the callback URL.
+      const hasFetchMetadata =
+        fetchSite !== null ||
+        request.headers.get("sec-fetch-mode") !== null ||
+        request.headers.get("sec-fetch-dest") !== null;
+      if (!hasFetchMetadata) return request.method === "GET";
+      return (
+        isTopLevelDocumentNav &&
+        (fetchSite === "same-origin" ||
+          fetchSite === "none" ||
+          fetchSite === "same-site" ||
+          fetchSite === "cross-site")
+      );
+    }
+    if (fetchSite === null || fetchSite === "same-origin" || fetchSite === "none") return true;
+    return (
+      origin === null &&
+      (fetchSite === "same-site" || fetchSite === "cross-site") &&
+      isTopLevelDocumentNav
+    );
+  }
+
   function passesSameOriginPostGuard(request: Request, url: URL): boolean {
     if (url.origin !== publicOrigin) return false;
     if ((request.headers.get("host") ?? url.host) !== publicUrl.host) return false;
@@ -3375,7 +3409,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   }
 
   async function handleTakosIdCallbackGet(request: Request, url: URL): Promise<Response> {
-    if (!passesSameOriginReadGuard(request, url)) {
+    if (!passesOAuthCallbackReadGuard(request, url)) {
       return htmlResponse("Forbidden", "<p>Request origin is not permitted.</p>", 403);
     }
     const provider = takosIdProvider();
@@ -3697,7 +3731,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   }
 
   async function handleGithubCallbackGet(request: Request, url: URL): Promise<Response> {
-    if (!passesSameOriginReadGuard(request, url)) {
+    if (!passesOAuthCallbackReadGuard(request, url)) {
       return htmlResponse("Forbidden", "<p>Request origin is not permitted.</p>", 403);
     }
     const provider = githubProvider();
@@ -3750,7 +3784,15 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         digest: await sha256PrefixedHex(stored.state),
         expiresAtEpochSeconds: Math.ceil(stored.exp / 1000),
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof SqlError && error.code === "unavailable") {
+        return htmlResponse(
+          "Sign-in unavailable",
+          '<p>GitHub sign-in is temporarily unavailable. <a href="/account/signin">Try again</a>.</p>',
+          503,
+          [clearCookie],
+        );
+      }
       return htmlResponse("Forbidden", "<p>Sign-in state has already been used.</p>", 403, [
         clearCookie,
       ]);
@@ -3782,6 +3824,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         audience: publicOrigin,
       });
     } catch (error) {
+      if (error instanceof SqlError && error.code === "unavailable") {
+        return htmlResponse(
+          "Sign-in unavailable",
+          '<p>GitHub sign-in is temporarily unavailable. <a href="/account/signin">Try again</a>.</p>',
+          503,
+          [clearCookie],
+        );
+      }
       if (error instanceof GithubIdentityError) {
         if (error.code === "unverified_email") {
           return htmlResponse(

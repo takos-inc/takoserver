@@ -157,7 +157,7 @@ async function fetchBoundedJson(
       await response.body?.cancel().catch(() => undefined);
       throw new GithubIdentityError("upstream_unavailable");
     }
-    if (response.status >= 500) {
+    if (response.status === 429 || response.status >= 500) {
       await response.body?.cancel().catch(() => undefined);
       throw new GithubIdentityError("upstream_unavailable");
     }

@@ -768,8 +768,14 @@ async function resolveOrCreatePrincipal(
   }
 
   // 3. Verified-email link & multi-issuer first-login serialization.
-  //    Restrict auto-linking strictly to provider='google' (GitHub does not enforce email_verified).
-  if (verified.emailVerified && verified.email !== null) {
+  //    Restrict auto-linking strictly to provider='google' (or verified-OAuth federated-email: bindings).
+  //    Exclude non-convergeable synthetic/noreply domains.
+  if (
+    verified.emailVerified &&
+    verified.email !== null &&
+    !verified.email.endsWith("@invalid.local") &&
+    !verified.email.endsWith("@users.noreply.github.com")
+  ) {
     const emailHash = await sha256Hex(verified.email);
     const emailKey = `${FEDERATED_EMAIL_PREFIX}${emailHash}`;
 
