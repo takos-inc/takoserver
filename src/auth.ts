@@ -1503,6 +1503,10 @@ function createAccountsInternal(
         };
       }
       let principalId = id;
+      let resolvedProvider: IdentityProvider = provider;
+      let resolvedProviderSubject = verified.providerSubject;
+      let resolvedEmail = verified.email;
+      let resolvedDisplayName = verified.displayName;
       let hasPrincipal = Boolean(existing);
       if (
         !hasPrincipal &&
@@ -1553,9 +1557,58 @@ function createAccountsInternal(
           }
         }
       }
+      // Verified primary-email GitHub OAuth sign-in converges onto an existing
+      // verified-email Google/Federated principal so users share one account and
+      // personal organization without duplicating orgs or monthly free credit.
+      if (
+        !hasPrincipal &&
+        !localIssuer &&
+        provider === "github" &&
+        method === "oauth" &&
+        verified.email &&
+        !verified.email.toLowerCase().endsWith("@users.noreply.github.com")
+      ) {
+        const hasPersonalOrgs =
+          (
+            await issuerSql.query(
+              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'personal_organizations' LIMIT 1",
+            )
+          ).length > 0;
+        const matchedGoogleRows = hasPersonalOrgs
+          ? await issuerSql.query(
+              `SELECT p.id, p.provider, p.provider_subject, p.email, p.display_name
+               FROM principals p
+               LEFT JOIN personal_organizations po ON po.principal_id = p.id
+               WHERE p.provider = 'google'
+                 AND lower(p.email) = lower(?)
+                 AND lower(p.email) NOT LIKE '%@invalid.local'
+               ORDER BY (po.org_id IS NULL) ASC, p.created_at ASC, p.id ASC
+               LIMIT 1`,
+              [verified.email],
+            )
+          : await issuerSql.query(
+              `SELECT id, provider, provider_subject, email, display_name
+               FROM principals
+               WHERE provider = 'google'
+                 AND lower(email) = lower(?)
+                 AND lower(email) NOT LIKE '%@invalid.local'
+               ORDER BY created_at ASC, id ASC
+               LIMIT 1`,
+              [verified.email],
+            );
+        const matchedGoogle = matchedGoogleRows[0];
+        if (matchedGoogle) {
+          principalId = String(matchedGoogle.id);
+          resolvedProvider = String(matchedGoogle.provider) as IdentityProvider;
+          resolvedProviderSubject = String(matchedGoogle.provider_subject);
+          resolvedEmail = String(matchedGoogle.email);
+          resolvedDisplayName = String(matchedGoogle.display_name);
+          hasPrincipal = true;
+        }
+      }
       if (!hasPrincipal) {
-        await issuerSql.run(
-          `INSERT INTO principals (id, provider, provider_subject, email, display_name, created_at)
+        const inserted = await issuerSql.run(
+          `INSERT OR IGNORE INTO principals (id, provider, provider_subject, email, display_name, created_at)
            VALUES (?, ?, ?, ?, ?, ?)`,
           [
             principalId,
@@ -1566,6 +1619,18 @@ function createAccountsInternal(
             stamp(),
           ],
         );
+        if (inserted.changes === 0) {
+          const raced = await issuerSql.query(
+            "SELECT id, provider, provider_subject, email, display_name FROM principals WHERE provider = ? AND provider_subject = ?",
+            [provider, verified.providerSubject],
+          );
+          if (!raced[0]) throw new AuthError("invalid");
+          principalId = String(raced[0].id);
+          resolvedProvider = String(raced[0].provider) as IdentityProvider;
+          resolvedProviderSubject = String(raced[0].provider_subject);
+          resolvedEmail = String(raced[0].email);
+          resolvedDisplayName = String(raced[0].display_name);
+        }
       }
       if (projection.length > 0) await issuerSql.batch(projection);
       const { secret } = await issueSessionToken({
@@ -1575,10 +1640,10 @@ function createAccountsInternal(
       return {
         principal: {
           id: principalId,
-          provider,
-          providerSubject: verified.providerSubject,
-          email: verified.email,
-          displayName: verified.displayName,
+          provider: resolvedProvider,
+          providerSubject: resolvedProviderSubject,
+          email: resolvedEmail,
+          displayName: resolvedDisplayName,
         },
         sessionToken: secret,
       };

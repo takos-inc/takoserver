@@ -3,6 +3,7 @@ import {
   type ExternalIdentityVerifier,
   type IdentityProviderDescriptor,
 } from "./auth-contract.ts";
+import { createGithubIdentity } from "./github-identity.ts";
 import { createGoogleIdentity, GOOGLE_IDENTITY_ISSUERS } from "./google-identity.ts";
 import {
   createOperatorIdentity,
@@ -34,6 +35,18 @@ export interface IdentitySetupOptions {
   readonly takosId?: { readonly issuer: string; readonly clientId: string } | undefined;
   /** Public OAuth client id. Its presence is what turns Google sign-in on. */
   readonly googleClientId?: string | undefined;
+  /**
+   * GitHub OAuth App credentials. Both `clientId` and `clientSecret` must be
+   * non-empty; if either is missing or blank, GitHub sign-in stays disabled.
+   */
+  readonly github?:
+    | {
+        readonly clientId?: string | undefined;
+        readonly clientSecret?: string | undefined;
+        readonly redirectUri?: string | undefined;
+        readonly fetch?: ((request: Request) => Promise<Response>) | undefined;
+      }
+    | undefined;
   /** Public half of the operator key, as an Ed25519 JWK. */
   readonly operatorPublicKeyJwk?:
     | { readonly kty: string; readonly crv: string; readonly x: string }
@@ -60,6 +73,10 @@ export type IdentityVerificationAuthority =
       readonly clientId: string;
     }
   | {
+      readonly kind: "github-oauth";
+      readonly clientId: string;
+    }
+  | {
       readonly kind: "operator-assertion";
       readonly audience: string;
       readonly publicKeyJwk: { readonly kty: string; readonly crv: string; readonly x: string };
@@ -78,6 +95,7 @@ type IdentityVerificationDomainBody =
       (typeof GOOGLE_IDENTITY_ISSUERS)[1],
       string,
     ]
+  | readonly [typeof IDENTITY_VERIFICATION_DOMAIN_TAG, "github", "oauth", string]
   | readonly [
       typeof IDENTITY_VERIFICATION_DOMAIN_TAG,
       (typeof OPERATOR_PROVIDERS)[number],
@@ -111,6 +129,14 @@ function verificationDomainBody(
         method,
         authority.acceptedIssuerPolicy[0],
         authority.acceptedIssuerPolicy[1],
+        authority.clientId,
+      ] as const);
+    case "github-oauth":
+      if (provider !== "github" || method !== "oauth") throw new AuthError("invalid");
+      return Object.freeze([
+        IDENTITY_VERIFICATION_DOMAIN_TAG,
+        provider,
+        method,
         authority.clientId,
       ] as const);
     case "operator-assertion":
@@ -185,11 +211,18 @@ export function resolveIdentity(options: IdentitySetupOptions): IdentitySetup {
   // verifier and describe the authority retained by a successful capture.
   const takosIdOption = options.takosId;
   const googleClientId = options.googleClientId;
+  const githubOption = options.github;
+  const githubClientId = githubOption?.clientId?.trim() || undefined;
+  const githubClientSecret = githubOption?.clientSecret?.trim() || undefined;
+  const githubActive = Boolean(githubClientId && githubClientSecret);
   const operatorKeyOption = options.operatorPublicKeyJwk;
   const operatorAudience = options.operatorAudience;
   const clock = options.clock;
   if (takosIdOption && googleClientId) {
     throw new TypeError("Takos ID and direct Google sign-in cannot both be configured");
+  }
+  if (takosIdOption && githubActive) {
+    throw new TypeError("Takos ID and direct GitHub sign-in cannot both be configured");
   }
   const byProviderMethod = new Map<string, ExternalIdentityVerifier>();
   const authorityByProviderMethod = new Map<string, IdentityVerificationAuthority>();
@@ -247,6 +280,34 @@ export function resolveIdentity(options: IdentitySetupOptions): IdentitySetup {
     });
   }
 
+  if (githubActive && githubClientId && githubClientSecret) {
+    const githubRedirectUri = githubOption?.redirectUri;
+    const githubFetch = githubOption?.fetch;
+    byProviderMethod.set(
+      "github:oauth",
+      createGithubIdentity({
+        clientId: githubClientId,
+        clientSecret: githubClientSecret,
+        ...(githubRedirectUri !== undefined ? { redirectUri: githubRedirectUri } : {}),
+        ...(githubFetch !== undefined ? { fetch: githubFetch } : {}),
+        ...(clock ? { clock } : {}),
+      }),
+    );
+    authorityByProviderMethod.set(
+      "github:oauth",
+      Object.freeze({
+        kind: "github-oauth",
+        clientId: githubClientId,
+      }),
+    );
+    providers.push({
+      id: "github",
+      displayName: "GitHub",
+      method: "oauth",
+      clientId: githubClientId,
+    });
+  }
+
   if (operatorKeyOption) {
     if (!operatorAudience) {
       throw new TypeError("operator identity public JWK requires its canonical Host audience");
@@ -287,7 +348,7 @@ export function resolveIdentity(options: IdentitySetupOptions): IdentitySetup {
     // It keeps working on the wire either way, named explicitly. That is
     // deliberate: it is how the operator gets in when the identity provider is
     // misconfigured, which is exactly when nobody can sign in the normal way.
-    if (!googleClientId && !takosIdOption) {
+    if (!googleClientId && !githubActive && !takosIdOption) {
       for (const provider of OPERATOR_PROVIDERS) {
         providers.push({
           id: provider,
@@ -298,7 +359,8 @@ export function resolveIdentity(options: IdentitySetupOptions): IdentitySetup {
     }
   }
 
-  const fallback = providers[0]?.method;
+  // Never auto-fallback an omitted method to browser-callback-only OAuth code exchange.
+  const fallback = providers.find((item) => item.method !== "oauth")?.method;
 
   const captures = new WeakMap<object, IdentityVerificationObservation>();
   const observationClock = clock ?? (() => new Date());

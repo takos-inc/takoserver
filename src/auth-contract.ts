@@ -11,8 +11,8 @@ export type IdentityProvider = "takos-id" | "google" | "github";
 export interface IdentityProviderDescriptor {
   readonly id: IdentityProvider;
   readonly displayName: string;
-  readonly method: "oidc" | "operator-assertion";
-  /** Public OAuth client id, present only for `oidc`. */
+  readonly method: "oidc" | "oauth" | "operator-assertion";
+  /** Public OAuth client id, present only for `oidc` and `oauth`. */
   readonly clientId?: string;
   /** Exact OIDC issuer, when discovery rather than a provider-specific SDK owns sign-in. */
   readonly issuer?: string;

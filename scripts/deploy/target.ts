@@ -139,6 +139,11 @@ export interface DeployTarget {
    * rather than in the repository.
    */
   readonly googleClientId?: string;
+  /**
+   * Public GitHub OAuth App client id. Its paired `GITHUB_CLIENT_SECRET` stays
+   * strictly in Worker secrets and is never realized into `wrangler.jsonc`.
+   */
+  readonly githubClientId?: string;
   /** Exact Takos ID issuer and this deployment's public OIDC client id. */
   readonly takosId?: { readonly issuer: string; readonly clientId: string };
   /** Requires the deployed Worker to offer customer Stripe Checkout funding. */
@@ -305,6 +310,7 @@ const WORKER_NAME = /^[a-z0-9][a-z0-9-]{1,62}$/u;
 const BUCKET_NAME = /^[a-z0-9][a-z0-9-]{2,62}$/u;
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$/u;
 const GOOGLE_CLIENT_ID = /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/u;
+const GITHUB_CLIENT_ID = /^[A-Za-z0-9_.-]{8,128}$/u;
 const HOSTNAME =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
 const BASE64URL_32 = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u;
@@ -396,6 +402,7 @@ const DEPLOY_TARGET_OPTIONAL_KEYS: readonly string[] = [
   "aliases",
   "consoleOrigin",
   "googleClientId",
+  "githubClientId",
   "takosId",
   "stripeCheckout",
   "stripeWebhook",
@@ -606,6 +613,9 @@ export function parseDeployTarget(
     ...(value.googleClientId === undefined
       ? {}
       : { googleClientId: pattern(value.googleClientId, GOOGLE_CLIENT_ID, "googleClientId") }),
+    ...(value.githubClientId === undefined
+      ? {}
+      : { githubClientId: pattern(value.githubClientId, GITHUB_CLIENT_ID, "githubClientId") }),
     ...(value.takosId === undefined ? {} : { takosId: takosId(value.takosId) }),
     ...(value.stripeCheckout === undefined
       ? {}
@@ -876,6 +886,9 @@ export function parseDeployTarget(
   }
   if (target.takosId && target.googleClientId) {
     throw preflightError("deploy target cannot configure both `takosId` and `googleClientId`");
+  }
+  if (target.takosId && target.githubClientId) {
+    throw preflightError("deploy target cannot configure both `takosId` and `githubClientId`");
   }
   if (target.integrationE2eCredentialAuthority && environment !== "integration") {
     throw preflightError("deploy target `integrationE2eCredentialAuthority` is integration-only");

@@ -2,6 +2,7 @@ import {
   type Accounts,
   type Actor,
   AuthError,
+  createSingleUseCredentials,
   type IdentityProvider,
   type IdentityProviderDescriptor,
   type Organization,
@@ -14,6 +15,7 @@ import {
   selectCurrentBillingConfig,
 } from "./billing-config.ts";
 import { CONSOLE_STYLES_CSS, takoMarkSvg } from "./console-styles.ts";
+import { GITHUB_AUTHORIZE_URL, GithubIdentityError } from "./github-identity.ts";
 import { base64UrlDecode, base64UrlEncode } from "./json.ts";
 import type { FundingSettlementVerifier, Ledger } from "./ledger.ts";
 import { minorToMicros } from "./money.ts";
@@ -211,6 +213,8 @@ const SHARED_SESSION_COOKIE = "__Host-takoserver_shared_session";
 const SIGNIN_CSRF_COOKIE_BASE = "takoserver_signin_csrf";
 const TAKOS_ID_OIDC_COOKIE_BASE = "takoserver_oidc_takos_id";
 const GOOGLE_OIDC_COOKIE_BASE = "takoserver_oidc_google";
+const GITHUB_OAUTH_COOKIE_BASE = "takoserver_oauth_github";
+const GITHUB_CALLBACK_PATH = "/auth/github/callback";
 
 const PREAUTH_TTL_MS = 15 * 60 * 1000;
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
@@ -250,10 +254,10 @@ function hasControlChar(value: string): boolean {
   return false;
 }
 
-/** Accepts only same-origin relative paths starting with `/`; defaults to `/account`. */
-export function sanitizeReturnTo(value: string | null | undefined, publicOrigin: string): string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
-    return "/account";
+/** Accepts only same-origin relative paths starting with `/`; returns `null` when unsafe. */
+function parseSafeReturnTo(value: string, publicOrigin: string): string | null {
+  if (value.length === 0 || value.length > 2048) {
+    return null;
   }
   if (
     !value.startsWith("/") ||
@@ -263,19 +267,19 @@ export function sanitizeReturnTo(value: string | null | undefined, publicOrigin:
     hasControlChar(value) ||
     /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(value)
   ) {
-    return "/account";
+    return null;
   }
   let resolved: URL;
   try {
     resolved = new URL(value, publicOrigin);
   } catch {
-    return "/account";
+    return null;
   }
   if (resolved.origin !== publicOrigin) {
-    return "/account";
+    return null;
   }
   if (!resolved.pathname.startsWith("/") || resolved.pathname.startsWith("//")) {
-    return "/account";
+    return null;
   }
   const path = resolved.pathname;
   if (
@@ -286,9 +290,17 @@ export function sanitizeReturnTo(value: string | null | undefined, publicOrigin:
     path === "/auth" ||
     path.startsWith("/auth/")
   ) {
-    return "/account";
+    return null;
   }
   return `${resolved.pathname}${resolved.search}`;
+}
+
+/** Accepts only same-origin relative paths starting with `/`; defaults to `/account`. */
+export function sanitizeReturnTo(value: string | null | undefined, publicOrigin: string): string {
+  if (typeof value !== "string") {
+    return "/account";
+  }
+  return parseSafeReturnTo(value, publicOrigin) ?? "/account";
 }
 
 function escapeHtml(value: string): string {
@@ -498,6 +510,13 @@ async function sha256Base64Url(value: string): Promise<string> {
     await crypto.subtle.digest("SHA-256", encoder.encode(value) as unknown as BufferSource),
   );
   return base64UrlEncode(digest);
+}
+
+async function sha256PrefixedHex(value: string): Promise<`sha256:${string}`> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", encoder.encode(value) as unknown as BufferSource),
+  );
+  return `sha256:${hexOf(digest)}`;
 }
 
 function formatUsdMicros(micros: number): string {
@@ -851,12 +870,17 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   const googleOidcCookie = secureCookies
     ? `__Host-${GOOGLE_OIDC_COOKIE_BASE}`
     : GOOGLE_OIDC_COOKIE_BASE;
+  // Scoped strictly to Path=/auth/github/callback (RFC 6265bis __Secure- prefix allows scoped paths).
+  const githubOAuthCookie = secureCookies
+    ? `__Secure-${GITHUB_OAUTH_COOKIE_BASE}`
+    : GITHUB_OAUTH_COOKIE_BASE;
   const transientCookiePath = "/";
   if (options.signingKey.byteLength < 32) {
     throw new TypeError("Account SSR requires a signing key of at least 32 bytes");
   }
   const clock = options.clock ?? (() => new Date());
   const nowMs = () => clock().getTime();
+  const singleUse = createSingleUseCredentials(options.sql, clock);
   const send = options.fetch ?? ((request: Request) => fetch(request));
 
   const keyCopy = new Uint8Array(options.signingKey);
@@ -995,6 +1019,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return provider ?? null;
   }
 
+  function githubProvider(): (IdentityProviderDescriptor & { readonly clientId: string }) | null {
+    const provider = options.identityProviders.find(
+      (item): item is IdentityProviderDescriptor & { clientId: string } =>
+        item.id === "github" && item.method === "oauth" && typeof item.clientId === "string",
+    );
+    return provider ?? null;
+  }
+
   const v1BasePath = options.takoformV1Console?.basePath || "/takoform/v1";
   const hasSettlement = Boolean(options.takoformV1Console?.settlement);
   const pageShell = (
@@ -1110,6 +1142,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
 
     const takosId = takosIdProvider();
     const google = googleProvider();
+    const github = githubProvider();
     const operatorProviders = options.identityProviders.filter(
       (item) => item.method === "operator-assertion",
     );
@@ -1141,7 +1174,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         `<div class="banner banner-error" role="alert"><strong>${escapeHtml(optionsInput.errorMessage)}</strong></div>`,
       );
     }
-    if (takosId || google) {
+    if (takosId || google || github) {
       const providerLinks: string[] = [];
       if (takosId) {
         providerLinks.push(
@@ -1151,6 +1184,11 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       if (google) {
         providerLinks.push(
           `<a class="pill ${takosId ? "secondary" : "primary"} full" href="/auth/google/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(google.displayName)}</a>`,
+        );
+      }
+      if (github) {
+        providerLinks.push(
+          `<a class="pill ${takosId || google ? "secondary" : "primary"} full" href="/auth/github/start?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(github.displayName)}</a>`,
         );
       }
       parts.push(`<div class="auth-providers">${providerLinks.join("")}</div>`);
@@ -1167,7 +1205,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       `<div class="action-row"><button class="pill primary" type="submit">Sign in</button></div>` +
       `</form>`;
 
-    if (operatorProviders.length > 0 || (!takosId && !google)) {
+    if (operatorProviders.length > 0 || (!takosId && !google && !github)) {
       parts.push(
         `<section class="auth-divider"><h2>Operator assertion</h2>${operatorFormHtml}</section>`,
       );
@@ -3609,6 +3647,181 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return redirectResponse(returnTo, cookies);
   }
 
+  async function handleGithubStartGet(request: Request, url: URL): Promise<Response> {
+    if (!passesSameOriginReadGuard(request, url)) {
+      return htmlResponse("Forbidden", "<p>Request origin is not permitted.</p>", 403);
+    }
+    const provider = githubProvider();
+    if (!provider) {
+      return htmlResponse("Not found", "<p>GitHub sign-in is not configured.</p>", 404);
+    }
+    if (!secureCookies) {
+      return htmlResponse("HTTPS required", "<p>GitHub sign-in requires HTTPS.</p>", 400);
+    }
+    const rawReturnToParam = uniqueParam(url.searchParams, "returnTo");
+    if (!rawReturnToParam.ok) {
+      return htmlResponse("Invalid request", "<p>Invalid returnTo parameter.</p>", 400);
+    }
+    let returnTo = "/account";
+    if (rawReturnToParam.value !== null && rawReturnToParam.value !== "") {
+      const safe = parseSafeReturnTo(rawReturnToParam.value, publicOrigin);
+      if (safe === null) {
+        return htmlResponse("Invalid request", "<p>Invalid returnTo path.</p>", 400);
+      }
+      returnTo = safe;
+    }
+    const state = randomBase64Url(24);
+    const codeVerifier = randomBase64Url(32);
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const exp = nowMs() + OIDC_STATE_TTL_MS;
+    const sealed = await sealCookiePayload("takoserver:account-ssr:github-oauth:v1", {
+      state,
+      codeVerifier,
+      returnTo,
+      exp,
+    });
+    const cookie = transientCookieHeader(githubOAuthCookie, sealed, {
+      path: GITHUB_CALLBACK_PATH,
+      maxAgeSeconds: Math.floor(OIDC_STATE_TTL_MS / 1000),
+      secure: secureCookies,
+      sameSite: "Lax",
+    });
+    const authorize = new URL(GITHUB_AUTHORIZE_URL);
+    authorize.searchParams.set("client_id", provider.clientId);
+    authorize.searchParams.set("redirect_uri", `${publicOrigin}${GITHUB_CALLBACK_PATH}`);
+    authorize.searchParams.set("scope", "read:user user:email");
+    authorize.searchParams.set("state", state);
+    authorize.searchParams.set("code_challenge", codeChallenge);
+    authorize.searchParams.set("code_challenge_method", "S256");
+    return redirectResponse(authorize.toString(), [cookie]);
+  }
+
+  async function handleGithubCallbackGet(request: Request, url: URL): Promise<Response> {
+    if (!passesSameOriginReadGuard(request, url)) {
+      return htmlResponse("Forbidden", "<p>Request origin is not permitted.</p>", 403);
+    }
+    const provider = githubProvider();
+    if (!provider) {
+      return htmlResponse("Not found", "<p>GitHub sign-in is not configured.</p>", 404);
+    }
+    if (!secureCookies) {
+      return htmlResponse("HTTPS required", "<p>GitHub sign-in requires HTTPS.</p>", 400);
+    }
+    const clearCookie = transientCookieHeader(githubOAuthCookie, "", {
+      path: GITHUB_CALLBACK_PATH,
+      maxAgeSeconds: 0,
+      secure: secureCookies,
+      sameSite: "Lax",
+    });
+    const stored = await unsealCookiePayload<{
+      readonly state?: unknown;
+      readonly codeVerifier?: unknown;
+      readonly returnTo?: unknown;
+      readonly exp?: unknown;
+    }>("takoserver:account-ssr:github-oauth:v1", cookieValue(request, githubOAuthCookie));
+    if (
+      !stored ||
+      typeof stored.state !== "string" ||
+      typeof stored.codeVerifier !== "string" ||
+      typeof stored.returnTo !== "string" ||
+      typeof stored.exp !== "number" ||
+      !Number.isSafeInteger(stored.exp) ||
+      nowMs() > stored.exp
+    ) {
+      return htmlResponse("Forbidden", "<p>Invalid or expired sign-in state.</p>", 403, [
+        clearCookie,
+      ]);
+    }
+    const stateParam = uniqueParam(url.searchParams, "state");
+    const codeParam = uniqueParam(url.searchParams, "code");
+    const errorParam = uniqueParam(url.searchParams, "error");
+    if (
+      !stateParam.ok ||
+      !stateParam.value ||
+      !timingSafeEqualString(stateParam.value, stored.state)
+    ) {
+      return htmlResponse("Forbidden", "<p>Invalid sign-in state.</p>", 403, [clearCookie]);
+    }
+    // Single-use durable state burn prevents replaying the same state cookie even
+    // if a caller ignores Set-Cookie: Max-Age=0 or substitutes another code.
+    try {
+      await singleUse.spend({
+        namespace: "github-oauth-state",
+        digest: await sha256PrefixedHex(stored.state),
+        expiresAtEpochSeconds: Math.ceil(stored.exp / 1000),
+      });
+    } catch {
+      return htmlResponse("Forbidden", "<p>Sign-in state has already been used.</p>", 403, [
+        clearCookie,
+      ]);
+    }
+    if (!codeParam.ok || !errorParam.ok) {
+      return htmlResponse("Invalid request", "<p>Malformed OAuth callback query.</p>", 400, [
+        clearCookie,
+      ]);
+    }
+    if (errorParam.value) {
+      return htmlResponse(
+        "Sign-in failed",
+        '<p>GitHub sign-in was cancelled or refused. <a href="/account/signin">Try again</a>.</p>',
+        400,
+        [clearCookie],
+      );
+    }
+    const code = codeParam.value ?? "";
+    if (!code) {
+      return htmlResponse("Forbidden", "<p>Missing authorization code.</p>", 403, [clearCookie]);
+    }
+    let signedIn: Awaited<ReturnType<Accounts["signIn"]>>;
+    try {
+      signedIn = await options.accounts.signIn({
+        provider: "github",
+        method: "oauth",
+        assertion: code,
+        nonce: stored.codeVerifier,
+        audience: publicOrigin,
+      });
+    } catch (error) {
+      if (error instanceof GithubIdentityError) {
+        if (error.code === "unverified_email") {
+          return htmlResponse(
+            "Sign-in failed",
+            '<p>Your GitHub account requires a verified primary email address to sign in. <a href="/account/signin">Try again</a>.</p>',
+            403,
+            [clearCookie],
+          );
+        }
+        if (error.code === "upstream_unavailable") {
+          return htmlResponse(
+            "Sign-in unavailable",
+            '<p>GitHub sign-in is temporarily unavailable. <a href="/account/signin">Try again</a>.</p>',
+            503,
+            [clearCookie],
+          );
+        }
+      }
+      return htmlResponse(
+        "Sign-in failed",
+        '<p>GitHub sign-in verification failed. <a href="/account/signin">Try again</a>.</p>',
+        401,
+        [clearCookie],
+      );
+    }
+    await tryEnsurePersonalOrganization({
+      hostPrincipalId: signedIn.principal.id,
+      principalId: signedIn.principal.id,
+      scopes: [],
+      kind: "session",
+    });
+    const returnTo = sanitizeReturnTo(stored.returnTo, publicOrigin);
+    const cookies = [
+      sessionCookieHeader(signedIn.sessionToken, secureCookies),
+      clearCookie,
+      ...(secureCookies ? [clearSharedSessionCookieHeader()] : []),
+    ];
+    return redirectResponse(returnTo, cookies);
+  }
+
   async function handleCloseAllowancePost(
     request: Request,
     url: URL,
@@ -3739,6 +3952,12 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       case "/auth/google/callback":
         if (request.method !== "POST") return methodNotAllowed("POST");
         return await handleGoogleCallbackPost(request, url);
+      case "/auth/github/start":
+        if (request.method !== "GET") return methodNotAllowed("GET");
+        return await handleGithubStartGet(request, url);
+      case "/auth/github/callback":
+        if (request.method !== "GET") return methodNotAllowed("GET");
+        return await handleGithubCallbackGet(request, url);
       default: {
         const closeAllowanceMatch = /^\/account\/takoform-v1\/allowances\/([^/]+)\/close$/u.exec(
           url.pathname,

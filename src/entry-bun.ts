@@ -1532,12 +1532,16 @@ const identityOnlyPublicKeyJwk = process.env.TAKOSERVER_OPERATOR_IDENTITY_PUBLIC
       "TAKOSERVER_OPERATOR_IDENTITY_PUBLIC_JWK",
     )
   : undefined;
+const githubClientId = process.env.GITHUB_CLIENT_ID?.trim() || undefined;
+const githubClientSecret = process.env.GITHUB_CLIENT_SECRET?.trim() || undefined;
+const githubConfigured = Boolean(githubClientId && githubClientSecret);
 const legacyPublicKeyJwk = await ensureOperatorKey({
   configured: process.env.TAKOSERVER_OPERATOR_PUBLIC_JWK,
   hasIdentityProvider:
     Boolean(identityOnlyPublicKeyJwk) ||
     Boolean(process.env.TAKOS_ID_ISSUER && process.env.TAKOS_ID_CLIENT_ID) ||
-    Boolean(process.env.GOOGLE_CLIENT_ID),
+    Boolean(process.env.GOOGLE_CLIENT_ID) ||
+    githubConfigured,
   path: operatorKeyPath,
   readFile: (path) =>
     readFile(path, "utf8").then(
@@ -1581,6 +1585,14 @@ const identity = resolveIdentity({
       }
     : {}),
   googleClientId: process.env.GOOGLE_CLIENT_ID,
+  ...(githubConfigured && githubClientId && githubClientSecret
+    ? {
+        github: {
+          clientId: githubClientId,
+          clientSecret: githubClientSecret,
+        },
+      }
+    : {}),
   operatorPublicKeyJwk: identityPublicKeyJwk,
   operatorAudience: publicOrigin,
 });

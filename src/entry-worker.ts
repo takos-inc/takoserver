@@ -179,6 +179,9 @@ export interface WorkerEnv {
   readonly OPERATOR_IDENTITY_PUBLIC_JWK?: string;
   /** Public OAuth client id. Its presence turns Google sign-in on. */
   readonly GOOGLE_CLIENT_ID?: string;
+  /** GitHub OAuth App client id & secret. Both must be non-empty to enable GitHub sign-in. */
+  readonly GITHUB_CLIENT_ID?: string;
+  readonly GITHUB_CLIENT_SECRET?: string;
   /** Shared company identity issuer and this product's public OIDC client. */
   readonly TAKOS_ID_ISSUER?: string;
   readonly TAKOS_ID_CLIENT_ID?: string;
@@ -264,6 +267,8 @@ export function workerCredentials(
     | "TAKOS_ID_ISSUER"
     | "TAKOS_ID_CLIENT_ID"
     | "GOOGLE_CLIENT_ID"
+    | "GITHUB_CLIENT_ID"
+    | "GITHUB_CLIENT_SECRET"
     | "STRIPE_SECRET_KEY"
     | "TAKOSERVER_STRIPE_MODE"
     | "TAKOSERVER_STRIPE_CHECKOUT_ENABLED"
@@ -291,6 +296,14 @@ export function workerCredentials(
         }
       : {}),
     googleClientId: env.GOOGLE_CLIENT_ID,
+    ...(env.GITHUB_CLIENT_ID?.trim() && env.GITHUB_CLIENT_SECRET?.trim()
+      ? {
+          github: {
+            clientId: env.GITHUB_CLIENT_ID.trim(),
+            clientSecret: env.GITHUB_CLIENT_SECRET.trim(),
+          },
+        }
+      : {}),
     operatorPublicKeyJwk: operatorKeys.identity,
     operatorAudience,
   });

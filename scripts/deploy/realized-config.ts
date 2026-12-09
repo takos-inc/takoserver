@@ -298,6 +298,7 @@ export function deploymentVariables(
   }
   if (target.consoleOrigin !== undefined) vars.TAKOSERVER_CONSOLE_ORIGIN = target.consoleOrigin;
   if (target.googleClientId !== undefined) vars.GOOGLE_CLIENT_ID = target.googleClientId;
+  if (target.githubClientId !== undefined) vars.GITHUB_CLIENT_ID = target.githubClientId;
   if (target.takosId !== undefined) {
     vars.TAKOS_ID_ISSUER = target.takosId.issuer;
     vars.TAKOS_ID_CLIENT_ID = target.takosId.clientId;
@@ -405,6 +406,7 @@ export function expectedWorkerSecrets(target: DeployTarget): readonly string[] {
   if (target.edgeSupplies !== undefined) {
     names.add("TAKOSERVER_RUNTIME_INPUT_SEAL_KEYRING");
   }
+  if (target.githubClientId !== undefined) names.add("GITHUB_CLIENT_SECRET");
   if (target.stripeCheckout === true || target.hostedBilling !== undefined)
     names.add("STRIPE_SECRET_KEY");
   if (target.stripeWebhook === true || target.hostedBilling !== undefined)
