@@ -1,6 +1,9 @@
 import { isValidArtifactPath } from "../artifact-path.ts";
 import type { JsonObject, JsonValue } from "../ports.ts";
-import { WORKER_BUNDLE_MEDIA_TYPES } from "../takoform-v2/forms/worker-bundle.ts";
+import {
+  isReservedWorkerBundleModulePath,
+  WORKER_BUNDLE_MEDIA_TYPES,
+} from "../takoform-v2/forms/worker-bundle.ts";
 import { EDGE_FORM_URLS as forms } from "./edge-catalog.ts";
 import { isEdgeCron } from "./edge-cron.ts";
 import { temporarilyUnavailable } from "./problem.ts";
@@ -72,14 +75,22 @@ function artifact(form: string, spec: JsonObject, o: JsonObject): boolean {
       /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(value)
     );
   };
-  const fileFields = { ...entryFields, mediaType, byteSize: integer(0, 16_777_216) };
+  const filePath: Field = isWorker
+    ? (value) => path(value) && !isReservedWorkerBundleModulePath(value as string)
+    : path;
+  const fileFields = {
+    path: filePath,
+    sha256: digest,
+    mediaType,
+    byteSize: integer(0, 16_777_216),
+  };
   return (
     closed(o, {
       manifestSha256: digest,
       fileCount: integer(1, 512),
       totalBytes: integer(0, 134_217_728),
       files: (v) => rows(v, 1, 512, fileFields),
-      ...(isWorker ? { entrypoint: path } : {}),
+      ...(isWorker ? { entrypoint: filePath } : {}),
     }) &&
     o.manifestSha256 === ownGet(spec.artifact, "sha256") &&
     Array.isArray(o.files) &&

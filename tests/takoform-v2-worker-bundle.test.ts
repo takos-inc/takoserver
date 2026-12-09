@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 import { bytesDigest } from "../src/json.ts";
 import {
+  isReservedWorkerBundleModulePath,
   parseWorkerBundleManifest,
   parseWorkerBundleSpec,
   validateWorkerBundlePayload,
   validateWorkerBundleUpdate,
   WORKER_BUNDLE_LIMITS,
+  WORKER_BUNDLE_RESERVED_HOST_MODULE_NAMES,
+  WORKER_BUNDLE_RESERVED_HOST_MODULE_PREFIXES,
   type WorkerBundleErrorCode,
   type WorkerBundleMediaType,
   WorkerBundleValidationError,
@@ -255,4 +258,118 @@ test("payload validation rejects digest mismatch, mismatched file count, and byt
       fileBytes: Array.from({ length: 9 }, () => maxFile),
     }),
   ).rejects.toMatchObject({ code: "invalid_artifact" });
+});
+
+test("manifest rejects Host-reserved wrapper/runtime module names and prefixes case-insensitively and after normalization", () => {
+  expect(WORKER_BUNDLE_RESERVED_HOST_MODULE_PREFIXES).toEqual([
+    "__takos_",
+    "__takos-",
+    "__takoserver_",
+    "__takoserver-",
+    "__takoform_",
+    "__takoform-",
+  ]);
+  expect(WORKER_BUNDLE_RESERVED_HOST_MODULE_NAMES).toEqual(["metadata"]);
+
+  const reservedValidArtifactPaths = [
+    // Hosted v1 & v2 Cloudflare WFP wrapper & actor host modules
+    "__takos_v1_wfp_entry.mjs",
+    "__takos_v2_wfp_entry.mjs",
+    "__takos_v2_actor_addressing.mjs",
+    "__takos_v2_actor_namespace.mjs",
+    "__takos_v2_actor_handoff.mjs",
+    "__takos-custom.mjs",
+    // Core OSS workerd + WFP host runtime modules
+    "__takoserver-selfhost-entrypoint.js",
+    "__takoserver-selfhost-data.js",
+    "__takoserver-selfhost-actor-forward-entrypoint.js",
+    "__takoserver-selfhost-actor-forward-runtime.js",
+    "__takoserver_managed_worker_entrypoint",
+    "__takoserver_actor_handoff",
+    // Takoform reserved prefix
+    "__takoform_entry.mjs",
+    "__takoform-internal.js",
+    // Cloudflare multipart upload control part name
+    "metadata",
+    // Case-insensitive variants
+    "__TAKOS_V1_WFP_ENTRY.MJS",
+    "__Takos_v2_Actor_Namespace.mjs",
+    "__TAKOSERVER-selfhost-entrypoint.js",
+    "__TakoServer_runtime.mjs",
+    "__TAKOFORM_wrapper.mjs",
+    "METADATA",
+    "MeTaDaTa",
+    // Nested path segments using reserved prefixes
+    "src/__takos_v1_wfp_entry.mjs",
+    "__takos_internal/entry.mjs",
+    "nested/dir/__takoserver_prelude.mjs",
+    "nested/__takoform-shim.mjs",
+  ];
+
+  for (const reservedPath of reservedValidArtifactPaths) {
+    expect(isReservedWorkerBundleModulePath(reservedPath), reservedPath).toBe(true);
+    // Rejected as entrypoint
+    expectValidationCode(
+      () => parseWorkerBundleManifest(manifest([file(reservedPath)], reservedPath)),
+      "invalid_manifest",
+    );
+    // Rejected as secondary module alongside a benign entrypoint
+    expectValidationCode(
+      () =>
+        parseWorkerBundleManifest(
+          manifest(
+            [file("src/main.mjs"), file(reservedPath, HASH_A, "text/plain")],
+            "src/main.mjs",
+          ),
+        ),
+      "invalid_manifest",
+    );
+  }
+
+  // Standalone helper also normalizes non-canonical POSIX/Windows paths and case before matching
+  for (const nonCanonical of [
+    "./__takos_v1_wfp_entry.mjs",
+    "/__takos_v1_wfp_entry.mjs",
+    "src/../__takos_v1_wfp_entry.mjs",
+    "src\\..\\__TAKOSERVER_entry.mjs",
+    "./metadata",
+    "/METADATA",
+    "a/../metadata",
+    "../outside.mjs",
+    "",
+  ]) {
+    expect(isReservedWorkerBundleModulePath(nonCanonical), nonCanonical).toBe(true);
+  }
+
+  // Ordinary tenant paths (including metadata.json or src/metadata.mjs) remain permitted
+  const benignPaths = [
+    "src/main.mjs",
+    "src/metadata.mjs",
+    "metadata.json",
+    "lib/takos-client.mjs",
+    "src/_internal.mjs",
+    "src/takoserver_helper.mjs",
+  ];
+  for (const benign of benignPaths) {
+    expect(isReservedWorkerBundleModulePath(benign), benign).toBe(false);
+  }
+  expect(
+    parseWorkerBundleManifest(
+      manifest(
+        [
+          file("src/main.mjs"),
+          file("metadata.json", HASH_A, "text/plain"),
+          file("src/metadata.mjs"),
+          file("lib/takos-client.mjs"),
+        ],
+        "src/main.mjs",
+      ),
+    ).files.map((entry) => entry.path),
+  ).toEqual(["src/main.mjs", "metadata.json", "src/metadata.mjs", "lib/takos-client.mjs"]);
+
+  // Duplicate module paths remain strictly rejected
+  expectValidationCode(
+    () => parseWorkerBundleManifest(manifest([file("src/main.mjs"), file("src/main.mjs")])),
+    "invalid_manifest",
+  );
 });

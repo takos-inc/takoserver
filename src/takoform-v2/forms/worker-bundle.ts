@@ -27,6 +27,58 @@ export const WORKER_BUNDLE_MEDIA_TYPES = [
   "application/wasm",
 ] as const;
 
+/**
+ * Module path prefixes and exact names reserved for Host-generated Worker
+ * wrapper/runtime modules (OSS workerd + Hosted Cloudflare WFP v1/v2) and
+ * multipart upload control parts. Tenant WorkerBundle manifests must never
+ * collide with these names.
+ */
+export const WORKER_BUNDLE_RESERVED_HOST_MODULE_PREFIXES = [
+  "__takos_",
+  "__takos-",
+  "__takoserver_",
+  "__takoserver-",
+  "__takoform_",
+  "__takoform-",
+] as const;
+
+export const WORKER_BUNDLE_RESERVED_HOST_MODULE_NAMES = ["metadata"] as const;
+
+const RESERVED_HOST_MODULE_NAME_SET = new Set<string>(WORKER_BUNDLE_RESERVED_HOST_MODULE_NAMES);
+
+function normalizeWorkerBundlePathSegments(rawPath: string): readonly string[] | null {
+  const replaced = rawPath.replaceAll("\\", "/");
+  const segments: string[] = [];
+  for (const part of replaced.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (segments.length === 0) return null;
+      segments.pop();
+      continue;
+    }
+    segments.push(part.toLowerCase());
+  }
+  return segments;
+}
+
+/**
+ * Returns true if `path` collides with a Host-reserved Worker module prefix or
+ * multipart upload control name, checked case-insensitively after POSIX path
+ * normalization.
+ */
+export function isReservedWorkerBundleModulePath(path: string): boolean {
+  const segments = normalizeWorkerBundlePathSegments(path);
+  if (segments === null || segments.length === 0) return true;
+  const normalized = segments.join("/");
+  if (RESERVED_HOST_MODULE_NAME_SET.has(normalized)) return true;
+  for (const segment of segments) {
+    for (const prefix of WORKER_BUNDLE_RESERVED_HOST_MODULE_PREFIXES) {
+      if (segment.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
 export type WorkerBundleMediaType = (typeof WORKER_BUNDLE_MEDIA_TYPES)[number];
 export type WorkerBundleErrorCode = "invalid_spec" | "invalid_manifest" | "invalid_artifact";
 
@@ -128,6 +180,7 @@ export function parseWorkerBundleManifest(bytes: Uint8Array): WorkerBundleManife
   if (
     typeof manifest.entrypoint !== "string" ||
     !isValidArtifactPath(manifest.entrypoint) ||
+    isReservedWorkerBundleModulePath(manifest.entrypoint) ||
     !Array.isArray(manifest.files) ||
     manifest.files.length < 1 ||
     manifest.files.length > WORKER_BUNDLE_LIMITS.fileCount
@@ -143,6 +196,7 @@ export function parseWorkerBundleManifest(bytes: Uint8Array): WorkerBundleManife
     if (
       typeof file.path !== "string" ||
       !isValidArtifactPath(file.path) ||
+      isReservedWorkerBundleModulePath(file.path) ||
       !isArtifactUrl(file.url) ||
       typeof file.sha256 !== "string" ||
       !SHA256.test(file.sha256) ||

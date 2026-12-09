@@ -2255,12 +2255,17 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       if (noticeMessage) banners.push(noticeMessage);
     }
 
+    const checkoutVerificationAvailable =
+      options.settlement !== undefined &&
+      (options.hostedBilling
+        ? options.creditFunding !== undefined
+        : options.checkout !== undefined);
     let checkoutConfirmationHtml = "";
     const checkoutParam = url.searchParams.get("checkout");
     if (checkoutParam === "cancelled") {
       banners.push("Checkout was cancelled. No charge was made.");
     } else if (checkoutParam !== null && CHECKOUT_SESSION_ID.test(checkoutParam)) {
-      if (selectedOrg && options.settlement && !(options.hostedBilling && !options.creditFunding)) {
+      if (selectedOrg && checkoutVerificationAvailable) {
         const verifyCsrf = await csrfFor(
           session.sessionBinding,
           "billing.checkout.verify",
@@ -2981,7 +2986,12 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
     const session = await authenticateBrowserSession(request);
     if (!session) return htmlResponse("Sign in required", "<p>Sign in to continue.</p>", 401);
-    if (!options.settlement || (options.hostedBilling && !options.creditFunding)) {
+    const checkoutVerificationAvailable =
+      options.settlement !== undefined &&
+      (options.hostedBilling
+        ? options.creditFunding !== undefined
+        : options.checkout !== undefined);
+    if (!checkoutVerificationAvailable) {
       return htmlResponse("Not found", "<p>Payment verification is not configured.</p>", 404);
     }
     const params = await parseFormBody(

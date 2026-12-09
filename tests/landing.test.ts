@@ -178,6 +178,8 @@ describe("Takoserver Takoform-native PaaS public landing page", () => {
       expect(html).toContain("https://takoserver.com/payment-methods/org-wallet/1.0.0");
       expect(html).toContain("<code>USD</code>");
       expect(html).toContain("<code>prepaid</code>");
+      expect(html).toContain("<code>9007199254.740991</code>");
+      expect(html).not.toContain("90071992547409.91");
       expect(html).toContain("supportsStanding");
       expect(html).toContain("maxWindowSeconds");
       expect(html).toContain("<code>null</code>");

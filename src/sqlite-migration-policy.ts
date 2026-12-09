@@ -27,6 +27,27 @@ const READ_ONLY_MIGRATION_PRAGMAS = new Set([
   "index_info",
 ]);
 
+/**
+ * Edge Forms SQLiteMigrationApplication/1.0.0 permits only these two read-only
+ * table-valued introspection functions inside SELECT FROM/JOIN clauses.
+ */
+const ALLOWED_SELECT_PRAGMA_FUNCTIONS = new Set(["pragma_table_info", "pragma_foreign_key_list"]);
+
+const FROM_CLAUSE_TERMINATORS = new Set([
+  "where",
+  "group",
+  "having",
+  "order",
+  "limit",
+  "window",
+  "union",
+  "intersect",
+  "except",
+  "values",
+  "set",
+  "returning",
+]);
+
 export function isMigrationIntrospectionPragma(value: string | null): boolean {
   return (
     value !== null &&
@@ -248,7 +269,7 @@ export function prepareMigrationSql(
   maximumStatementBytes?: number,
 ): readonly string[] {
   return scanMigrationSql(sql, maximumStatementBytes, {
-    identifier(value) {
+    identifier(value, allowSelectPragmaFunction) {
       const lower = value.toLowerCase();
       // Preserve the provider adapters' existing conservative identifier fence.
       if (
@@ -256,7 +277,7 @@ export function prepareMigrationSql(
         lower.startsWith("_cf_") ||
         lower === "__cf_kv" ||
         lower === "load_extension" ||
-        lower.startsWith("pragma_")
+        (lower.startsWith("pragma_") && !allowSelectPragmaFunction)
       ) {
         refuseMigrationSql();
       }
@@ -299,7 +320,7 @@ function scanMigrationSql(
   sql: string,
   maximumStatementBytes?: number,
   authority?: {
-    readonly identifier: (value: string) => void;
+    readonly identifier: (value: string, allowSelectPragmaFunction: boolean) => void;
     readonly command: (value: string) => void;
   },
   pragmaPolicy: "deny" | "defer" | "introspection" = "defer",
@@ -336,6 +357,11 @@ function scanMigrationSql(
   let head: string[] = [];
   let triggerHeader = false;
   let triggerBody = false;
+  let createTargetPending = false;
+  let viewStatement = false;
+  let selectDepths: boolean[] = [false];
+  let fromDepths: boolean[] = [false];
+  let recentTokens: { readonly kind: "word" | "quoted" | "symbol"; readonly value: string }[] = [];
   // 0: none; 1: name; 2: '='; 3: value; 4: defer end;
   // 5: read arguments (SQLite parses them); 6: schema '.'; 7: read name.
   const pragma: { state: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 } = { state: 0 };
@@ -343,6 +369,41 @@ function scanMigrationSql(
   let pragmaCount = 0;
   let pragmaStart = 0;
   let pragmaEnd = 0;
+
+  const pushRecentToken = (kind: "word" | "quoted" | "symbol", value: string): void => {
+    recentTokens.push({ kind, value });
+    if (recentTokens.length > 3) recentTokens.shift();
+  };
+
+  const isAllowedSelectPragmaFunction = (lower: string, tokenEnd: number): boolean => {
+    if (!ALLOWED_SELECT_PRAGMA_FUNCTIONS.has(lower)) return false;
+    if (pragma.state !== 0 || triggerHeader || triggerBody || viewStatement) return false;
+    const top = selectDepths.length - 1;
+    if (!selectDepths[top] || !fromDepths[top]) return false;
+    if (nextNonTriviaChar(sql, tokenEnd) !== "(") return false;
+    const prev1 = recentTokens[recentTokens.length - 1];
+    if (!prev1) return false;
+    if (
+      (prev1.kind === "word" && (prev1.value === "from" || prev1.value === "join")) ||
+      (prev1.kind === "symbol" && prev1.value === ",")
+    ) {
+      return true;
+    }
+    if (prev1.kind === "symbol" && prev1.value === ".") {
+      const prev2 = recentTokens[recentTokens.length - 2];
+      const prev3 = recentTokens[recentTokens.length - 3];
+      if (
+        prev2?.kind === "word" &&
+        prev2.value === "main" &&
+        prev3 &&
+        ((prev3.kind === "word" && (prev3.value === "from" || prev3.value === "join")) ||
+          (prev3.kind === "symbol" && prev3.value === ","))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const resetCommand = (): void => {
     commandPending = true;
@@ -386,10 +447,10 @@ function scanMigrationSql(
     }
   };
 
-  const identifier = (value: string): void => {
+  const identifier = (value: string, allowSelectPragmaFunction = false): void => {
     // SQLite accepts quoted strings in some identifier positions. Reserve
     // provider-owned names there as well as in ordinary identifier tokens.
-    authority?.identifier(value);
+    authority?.identifier(value, allowSelectPragmaFunction);
   };
 
   const pragmaName = (value: string, quoted = false): void => {
@@ -414,18 +475,20 @@ function scanMigrationSql(
     refuse();
   };
 
-  const word = (value: string): void => {
+  const word = (value: string, tokenEnd: number): void => {
     const lower = value.toLowerCase();
-    identifier(lower);
+    identifier(lower, isAllowedSelectPragmaFunction(lower, tokenEnd));
 
     if (pragma.state !== 0 && pragma.state !== 5) {
       if (pragma.state === 1 || pragma.state === 7) {
         pragmaName(value);
+        pushRecentToken("word", lower);
         return;
       }
       if (pragma.state === 3 && isMigrationDeferForeignKeysValue(value)) {
         pragma.state = 4;
         pragmaEnd = index + value.length;
+        pushRecentToken("word", lower);
         return;
       }
       refuse();
@@ -446,12 +509,20 @@ function scanMigrationSql(
         commandPending = false;
         command = lower;
         outerCommand ??= lower;
+        if (!triggerBody && lower === "create") {
+          createTargetPending = true;
+        }
         if (triggerBody && lower === "end") {
           triggerBody = false;
           triggerHeader = false;
         } else {
           authority?.command(lower);
         }
+      }
+    } else if (createTargetPending) {
+      if (lower !== "temp" && lower !== "temporary") {
+        if (lower === "view") viewStatement = true;
+        createTargetPending = false;
       }
     }
 
@@ -471,6 +542,18 @@ function scanMigrationSql(
       }
     }
 
+    if (pragma.state === 0 && !triggerBody) {
+      const top = selectDepths.length - 1;
+      if (lower === "select") {
+        selectDepths[top] = true;
+        fromDepths[top] = false;
+      } else if (lower === "from" && selectDepths[top]) {
+        fromDepths[top] = true;
+      } else if (FROM_CLAUSE_TERMINATORS.has(lower)) {
+        fromDepths[top] = false;
+      }
+    }
+
     if (admitMigrationPragmas && lower === "pragma" && command === "pragma" && pragma.state === 0) {
       if (explainPrefix !== 0 || pragmaPolicy === "deny") refuse();
       pragmaCount += 1;
@@ -478,6 +561,8 @@ function scanMigrationSql(
       pragmaKeywordEnd = index + value.length;
       pragma.state = 1;
     }
+
+    pushRecentToken("word", lower);
   };
 
   const semicolon = (): void => {
@@ -486,7 +571,14 @@ function scanMigrationSql(
     pragma.state = 0;
     resetCommand();
     head = [];
-    if (!triggerBody) triggerHeader = false;
+    selectDepths = [false];
+    fromDepths = [false];
+    recentTokens = [];
+    if (!triggerBody) {
+      triggerHeader = false;
+      createTargetPending = false;
+      viewStatement = false;
+    }
   };
 
   const emit = (end: number): void => {
@@ -513,6 +605,11 @@ function scanMigrationSql(
     tableTokens = [];
     captureTable = true;
     tableDepth = 0;
+    createTargetPending = false;
+    viewStatement = false;
+    selectDepths = [false];
+    fromDepths = [false];
+    recentTokens = [];
   };
 
   while (index < sql.length) {
@@ -568,6 +665,7 @@ function scanMigrationSql(
       if (pragma.state === 1 || pragma.state === 7) pragmaName(value, true);
       else identifier(value);
       tableToken({ kind: "quoted", value, quote: "[" });
+      pushRecentToken("quoted", value);
       end = close + 1;
     } else if (character === "'" || character === '"' || character === "`") {
       if (
@@ -593,6 +691,7 @@ function scanMigrationSql(
       if (pragma.state === 1 || pragma.state === 7) pragmaName(value, true);
       else identifier(value);
       tableToken({ kind: "quoted", value, quote: character });
+      pushRecentToken("quoted", value);
     } else {
       const codePoint = sql.codePointAt(index);
       if (codePoint !== undefined && isSqliteIdentifierCodePoint(codePoint)) {
@@ -603,7 +702,7 @@ function scanMigrationSql(
           cursor += codePointWidth(next);
         }
         const value = sql.slice(index, cursor);
-        word(value);
+        word(value, cursor);
         tableToken({ kind: "word", value });
         token = completeKeyword(value);
         end = cursor;
@@ -614,8 +713,17 @@ function scanMigrationSql(
       } else if (pragma.state !== 0 && pragma.state !== 5) {
         refuse();
       }
-      if (codePoint === undefined || !isSqliteIdentifierCodePoint(codePoint))
+      if (codePoint === undefined || !isSqliteIdentifierCodePoint(codePoint)) {
         tableToken({ kind: "symbol", value: character });
+        if (character === "(") {
+          selectDepths.push(false);
+          fromDepths.push(false);
+        } else if (character === ")" && selectDepths.length > 1) {
+          selectDepths.pop();
+          fromDepths.pop();
+        }
+        pushRecentToken("symbol", character);
+      }
     }
 
     state = completeTransition(state, token);
@@ -748,6 +856,31 @@ function migrationTableMetadata(
 function onlyPragmaWhitespace(value: string): boolean {
   for (const character of value) if (!isPragmaWhitespace(character)) return false;
   return true;
+}
+
+function nextNonTriviaChar(sql: string, start: number): string | null {
+  let cursor = start;
+  while (cursor < sql.length) {
+    const ch = sql[cursor] as string;
+    if (isCompleteWhitespace(ch)) {
+      cursor += 1;
+      continue;
+    }
+    if (ch === "-" && sql[cursor + 1] === "-") {
+      const newline = sql.indexOf("\n", cursor + 2);
+      if (newline < 0) return null;
+      cursor = newline + 1;
+      continue;
+    }
+    if (ch === "/" && sql[cursor + 1] === "*") {
+      const close = sql.indexOf("*/", cursor + 2);
+      if (close < 0) return null;
+      cursor = close + 2;
+      continue;
+    }
+    return ch;
+  }
+  return null;
 }
 
 /** Applies the shared authority/completeness policy without an execution cap. */

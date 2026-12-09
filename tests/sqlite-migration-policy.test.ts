@@ -139,6 +139,109 @@ test("migration preparation refuses incomplete frames and every authority escape
   ).not.toThrow();
 });
 
+test("Edge Forms 1.0.0 permits read-only pragma_table_info and pragma_foreign_key_list in SELECT while rejecting all other pragma_* and non-SELECT uses", () => {
+  // Exact shape-guard pattern from Yurucommu v2.5.2 migration 0036_notification_push_actor_fk_repair.sql
+  const yurucommu0036Guard = [
+    "CREATE TABLE actors (ap_id TEXT PRIMARY KEY);",
+    "CREATE TABLE notification_pushers (id TEXT PRIMARY KEY, actor_ap_id TEXT NOT NULL, FOREIGN KEY (actor_ap_id) REFERENCES actors(ap_id) ON DELETE CASCADE);",
+    "CREATE TABLE notification_push_jobs (id TEXT PRIMARY KEY, actor_ap_id TEXT NOT NULL, FOREIGN KEY (actor_ap_id) REFERENCES actors(ap_id) ON DELETE CASCADE);",
+    "CREATE TABLE shape_guard_0036 (supported INTEGER NOT NULL CHECK (supported = 1));",
+    `INSERT INTO shape_guard_0036 (supported)
+SELECT CASE WHEN
+  (SELECT COUNT(*) FROM pragma_table_info('notification_pushers')) = 2
+  AND NOT EXISTS (SELECT 1 FROM pragma_table_info('notification_pushers') WHERE name NOT IN ('id', 'actor_ap_id'))
+  AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list('notification_pushers') WHERE "table" <> 'actors' OR "from" <> 'actor_ap_id' OR "to" <> 'ap_id' OR on_delete <> 'CASCADE' OR on_update <> 'NO ACTION')
+  AND (SELECT COUNT(*) FROM pragma_foreign_key_list('notification_pushers')) <= 1
+  AND (SELECT COUNT(*) FROM main.pragma_table_info('notification_push_jobs')) = 2
+  AND (SELECT COUNT(*) FROM PRAGMA_FOREIGN_KEY_LIST('notification_push_jobs')) = 1
+  AND NOT EXISTS (
+    SELECT 1 FROM sqlite_master AS source
+    JOIN pragma_foreign_key_list(source.name) AS edge
+    WHERE source.type = 'table'
+      AND (instr(lower(source.sql), 'notification_pushers') > 0
+        OR instr(lower(source.sql), 'notification_push_jobs') > 0)
+      AND lower(edge."table") IN ('notification_pushers', 'notification_push_jobs')
+  )
+THEN 1 ELSE 0 END;`,
+    "DROP TABLE shape_guard_0036;",
+  ].join("\n");
+
+  const prepared0036 = prepareMigrationSql(yurucommu0036Guard);
+  expect(prepared0036).toHaveLength(6);
+  const db = new Database(":memory:");
+  try {
+    for (const stmt of prepared0036) db.exec(stmt);
+  } finally {
+    db.close();
+  }
+
+  const allowedSelects = [
+    "SELECT * FROM pragma_table_info('users');",
+    "SELECT * FROM pragma_foreign_key_list('orders');",
+    "SELECT * FROM main.pragma_table_info('users');",
+    "SELECT * FROM MAIN.PRAGMA_FOREIGN_KEY_LIST('orders');",
+    "SELECT * FROM pragma_table_info /* comment */ ('users');",
+    "SELECT * FROM sqlite_master AS s, pragma_foreign_key_list(s.name) AS fk;",
+    "WITH cols AS (SELECT name FROM pragma_table_info('users')) SELECT * FROM cols;",
+    "SELECT 1 WHERE EXISTS (SELECT 1 FROM pragma_table_info('users')) AND EXISTS (SELECT 1 FROM pragma_foreign_key_list('orders'));",
+    "EXPLAIN SELECT * FROM pragma_table_info('users');",
+    "CREATE TABLE snapshot AS SELECT name FROM pragma_table_info('users');",
+  ];
+  for (const sql of allowedSelects) {
+    expect(prepareMigrationSql(sql), sql).toEqual([sql]);
+  }
+
+  const rejectedUses = [
+    // PRAGMA statements (still forbidden except bare defer_foreign_keys assignments)
+    "PRAGMA table_info('users');",
+    "PRAGMA foreign_key_list('orders');",
+    "PRAGMA main.table_info('users');",
+    "PRAGMA pragma_table_info = 1;",
+    // All other pragma_* table-valued functions remain strictly forbidden
+    "SELECT * FROM pragma_database_list;",
+    "SELECT * FROM pragma_database_list();",
+    "SELECT * FROM pragma_compile_options;",
+    "SELECT * FROM pragma_compile_options();",
+    "SELECT * FROM pragma_table_list;",
+    "SELECT * FROM pragma_table_list();",
+    "SELECT * FROM pragma_table_xinfo('users');",
+    "SELECT * FROM pragma_index_list('users');",
+    "SELECT * FROM pragma_index_info('idx_users');",
+    "SELECT * FROM pragma_function_list;",
+    "SELECT * FROM pragma_module_list;",
+    "SELECT * FROM pragma_foreign_keys;",
+    "SELECT * FROM pragma_defer_foreign_keys;",
+    // Protected internal tables as arguments still rejected
+    "SELECT * FROM pragma_table_info('_takoform_sqlite_migrations');",
+    "SELECT * FROM pragma_foreign_key_list('_cf_METADATA');",
+    "SELECT * FROM pragma_table_info('__cf_kv');",
+    // Non-main schema qualifier rejected
+    "SELECT * FROM temp.pragma_table_info('users');",
+    "SELECT * FROM other.pragma_foreign_key_list('orders');",
+    // Must be called as a table-valued function with '(' in FROM/JOIN position
+    "SELECT * FROM pragma_table_info;",
+    "SELECT name FROM pragma_table_info WHERE arg = 'users';",
+    "SELECT pragma_table_info('users');",
+    "SELECT a, pragma_table_info('users') FROM t;",
+    "SELECT (SELECT 1 FROM t), pragma_table_info('users') FROM u;",
+    "SELECT * FROM pragma_table_info('a') WHERE x IN (1, pragma_table_info('b'));",
+    "SELECT 'pragma_table_info';",
+    // Non-SELECT DDL/DML and persisted trigger/view contexts rejected
+    "CREATE TABLE pragma_table_info (id INTEGER);",
+    "CREATE TABLE pragma_foreign_key_list (id INTEGER);",
+    "INSERT INTO pragma_table_info (name) VALUES ('x');",
+    "SELECT 1; CREATE TABLE pragma_table_info (id INTEGER);",
+    "CREATE VIEW v AS SELECT * FROM pragma_table_info('users');",
+    "CREATE TEMP VIEW v AS SELECT * FROM pragma_foreign_key_list('orders');",
+    "EXPLAIN CREATE VIEW v AS SELECT * FROM pragma_table_info('users');",
+    "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT name FROM pragma_table_info(NEW.name); END;",
+    "CREATE TRIGGER tr AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM pragma_table_info('t')) BEGIN SELECT 1; END;",
+  ];
+  for (const sql of rejectedUses) {
+    expect(() => prepareMigrationSql(sql), sql).toThrow();
+  }
+});
+
 test("the native statement capacity is counted from exact UTF-8 slices after full policy scan", () => {
   const maximum = 100_000;
   const shellBytes = utf8("SELECT ''");

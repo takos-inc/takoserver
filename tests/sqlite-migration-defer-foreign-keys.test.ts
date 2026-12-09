@@ -54,7 +54,8 @@ const FORBIDDEN_PRAGMAS = [
   "EXPLAIN QUERY PLAN PRAGMA defer_foreign_keys=ON",
   "SELECT * FROM pragma_defer_foreign_keys",
   "SELECT * FROM pragma_foreign_keys",
-  "SELECT * FROM pragma_table_info('actors')",
+  "SELECT * FROM pragma_database_list",
+  "SELECT * FROM pragma_compile_options",
 ] as const;
 
 test("parser compatibility path shares the exact neutral parser and capacity error identity", () => {

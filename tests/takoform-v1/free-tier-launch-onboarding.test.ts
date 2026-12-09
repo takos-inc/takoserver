@@ -2354,4 +2354,49 @@ describe("Free-tier-only launch onboarding ($1.50/month Google personal-org + Ta
       db.close();
     }
   });
+
+  test("free-tier-only mode with Stripe Checkout disabled does not render Stripe return confirmation form and rejects checkout verify POST with 404", async () => {
+    const f = await createFreeTierLaunchFixture();
+    try {
+      const { cookie } = await f.completeGoogleOidcSignIn({
+        sub: "google-no-stripe-checkout",
+        email: "nostripe@example.test",
+        name: "No Stripe User",
+      });
+      const personalRow = (
+        await f.sql.query("SELECT org_id FROM personal_organizations LIMIT 1")
+      )[0];
+      const orgId = String(must(personalRow?.org_id, "personal org id"));
+
+      // GET /account?org=...&checkout=cs_test_... must NOT render Stripe Checkout verification form
+      const res = await f.app.fetch(
+        new Request(
+          `${ORIGIN}/account?org=${encodeURIComponent(orgId)}&checkout=cs_test_disabled_checkout_01`,
+          { headers: { host: HOST, cookie } },
+        ),
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      assertStrictZeroJsPage(res, html);
+      expect(html).not.toContain("/account/billing/checkout/verify");
+      expect(html).not.toContain("Verify Checkout Payment");
+      expect(html).toContain("Payment verification is unavailable for this account.");
+
+      // POST /account/billing/checkout/verify must return 404 when Stripe Checkout is disabled
+      const verifyRes = await f.app.fetch(
+        formPost(
+          "/account/billing/checkout/verify",
+          {
+            organizationId: orgId,
+            checkoutSessionId: "cs_test_disabled_checkout_01",
+            csrf: "unused",
+          },
+          { cookie },
+        ),
+      );
+      expect(verifyRes.status).toBe(404);
+    } finally {
+      f.db.close();
+    }
+  });
 });

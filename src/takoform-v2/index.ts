@@ -248,8 +248,11 @@ export {
   type StaticAssetBundleCustody,
 } from "./forms/static-asset-bundle-backend.ts";
 export {
+  isReservedWorkerBundleModulePath,
   parseWorkerBundleManifest,
   validateWorkerBundlePayload,
+  WORKER_BUNDLE_RESERVED_HOST_MODULE_NAMES,
+  WORKER_BUNDLE_RESERVED_HOST_MODULE_PREFIXES,
 } from "./forms/worker-bundle.ts";
 export {
   createWorkerBundleCustody,
