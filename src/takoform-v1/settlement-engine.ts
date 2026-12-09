@@ -48,6 +48,8 @@ import type {
   AllowanceSettlement,
   BillingSummary,
   FormSupport,
+  FreeTierMonthlyRolloverGrant,
+  FreeTierMonthlyRolloverProvider,
   Offering,
   OfferingRef,
   Operation,
@@ -75,26 +77,7 @@ import {
   parseTimestampMs,
 } from "./validation.ts";
 
-export interface FreeTierMonthlyRolloverGrant {
-  /** Exact UTC month string (YYYY-MM), e.g. "2027-01". */
-  readonly month: string;
-  /** Available current-month free credit in USD micros, strictly bounded by monthly freeIncludedMinor. */
-  readonly amountMicros: number;
-  /** Canonical ISO expiry timestamp of the current-month free credit lot. */
-  readonly expiresAt: string;
-}
-
-export interface FreeTierMonthlyRolloverProvider {
-  /**
-   * Checks whether `principal` is eligible for fresh current-month personal-org
-   * free credit, materializes the current month's grant with zero prior-month
-   * carryover, and returns the bounded grant or `null`.
-   */
-  ensureCurrentMonthFreeCredit(
-    principal: PrincipalInfo,
-    now: Date,
-  ): Promise<FreeTierMonthlyRolloverGrant | null>;
-}
+export type { FreeTierMonthlyRolloverGrant, FreeTierMonthlyRolloverProvider };
 
 export interface TakoformV1SettlementEngineOptions {
   store: TakoformV1Store;

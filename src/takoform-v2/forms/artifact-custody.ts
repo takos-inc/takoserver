@@ -21,6 +21,10 @@ const DEFAULT_MAX_TRANSIENT_CONTINUATIONS = 3;
 const MAX_TRANSIENT_CONTINUATIONS_LIMIT = 10;
 const MAX_V2_TRANSIENT_TRACKERS = 512;
 const ARTIFACT_FETCH_RETRY_KEY_PREFIX = "artifact-fetch-retry:";
+// Bound total wall-clock acquisition across manifest + multi-file passes so a
+// multi-file verify() cooperatively yields strictly before Workers' 18s budget.
+const DEFAULT_VERIFY_PASS_WALL_CLOCK_MS = 14_000;
+const MIN_VERIFY_ACQUIRE_BUDGET_MS = 2_000;
 
 class WorkBudgetExhausted extends Error {}
 
@@ -265,6 +269,8 @@ export interface SqlArtifactCustodyOptions {
   readonly now?: Clock;
   /** Maximum bounded pending continuation slices for transient upstream acquisition errors. */
   readonly maxTransientContinuations?: number;
+  /** Cooperative wall-clock budget for a single multi-file verify() pass (default 14_000ms). */
+  readonly maxVerifyPassWallClockMs?: number;
 }
 
 export interface SqlArtifactCustody<M extends { readonly files: readonly ArtifactFile[] }> {
@@ -333,6 +339,15 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
   ) {
     throw new TypeError("invalid artifact custody maxTransientContinuations");
   }
+  const maxVerifyPassWallClockMs =
+    options.maxVerifyPassWallClockMs ?? DEFAULT_VERIFY_PASS_WALL_CLOCK_MS;
+  if (!Number.isSafeInteger(maxVerifyPassWallClockMs) || maxVerifyPassWallClockMs <= 0) {
+    throw new TypeError("invalid artifact custody maxVerifyPassWallClockMs");
+  }
+  const minVerifyAcquireBudgetMs = Math.min(
+    MIN_VERIFY_ACQUIRE_BUDGET_MS,
+    Math.floor(maxVerifyPassWallClockMs / 4),
+  );
   const tables = v1 ? V1_TABLES : TABLES[options.layout];
   const progressTable = v1 ? "tf_v1_artifact_progress" : "tf_v2_artifact_progress";
   const v2TransientAttempts = new Map<string, number>();
@@ -419,7 +434,13 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       null) as OwnerRow | null;
   }
 
-  async function acquire(input: V2Execution, url: string, sha256: string, maxBytes: number) {
+  async function acquire(
+    input: V2Execution,
+    url: string,
+    sha256: string,
+    maxBytes: number,
+    timeoutMilliseconds?: number,
+  ) {
     let supplied: Uint8Array | null;
     try {
       supplied = await source.read({
@@ -428,6 +449,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         url,
         sha256,
         maxBytes,
+        ...(timeoutMilliseconds === undefined ? {} : { timeoutMilliseconds }),
       });
     } catch (error) {
       if (error instanceof SqlError) throw error;
@@ -578,6 +600,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     mayAcquire = true,
     acquisition?: V2Execution,
     db: Sql = sql,
+    timeoutMilliseconds?: number,
   ) {
     const spec = options.parseSpec(input.spec);
     let current = await owner(input.resourceUid, db);
@@ -588,6 +611,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         spec.artifact.url,
         spec.artifact.sha256,
         options.limits.manifestBytes,
+        timeoutMilliseconds,
       );
       options.parseManifest(bytes);
       const [, selected] = await db.batch([
@@ -857,6 +881,8 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
   }
 
   async function verify(input: V2Execution, mayAcquire = true): Promise<V2BackendResult> {
+    const passStartMs = now().getTime();
+    const passDeadlineMs = passStartMs + maxVerifyPassWallClockMs;
     let remainingSql = VERIFY_SQL_STATEMENTS_PER_PASS;
     const spend = (statements = 1) => {
       if (remainingSql < statements) throw new WorkBudgetExhausted();
@@ -876,7 +902,13 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         return sql.batch(statements);
       },
     };
-    const { current, manifestBytes, manifest } = await ensureManifest(input, mayAcquire, input, db);
+    const { current, manifestBytes, manifest } = await ensureManifest(
+      input,
+      mayAcquire,
+      input,
+      db,
+      maxVerifyPassWallClockMs,
+    );
     const observedFiles = current.observation_json
       ? (JSON.parse(current.observation_json) as { files?: readonly { byteSize?: number }[] }).files
       : undefined;
@@ -937,12 +969,20 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       if (!bytes) {
         if (!mayAcquire) throw options.invalidArtifact();
         if (current.state === "verified") throw options.invalidArtifact();
+        const remainingPassMs = passDeadlineMs - now().getTime();
+        if (remainingPassMs <= minVerifyAcquireBudgetMs) {
+          if (pendingFinish !== null && remainingSql >= 1) {
+            await flushPendingFinish();
+          }
+          return { kind: "continue", yieldSlice: true };
+        }
         const remaining = options.limits.aggregateBytes - checkpoint.total_bytes;
         const sourceBytes = await acquire(
           input,
           file.url,
           file.sha256,
           Math.min(options.limits.fileBytes, remaining),
+          remainingPassMs,
         );
         if (!(await validFile(sourceBytes, file.sha256, file))) throw options.invalidArtifact();
         if (checkpoint.current_file_bytes === null && sourceBytes.byteLength <= CHUNK_BYTES) {

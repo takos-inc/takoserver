@@ -20,6 +20,8 @@ export interface V2ArtifactSource {
     readonly url: string;
     readonly sha256: string;
     readonly maxBytes: number;
+    /** Optional per-call budget ceiling; sources clamp to min(configured, timeoutMilliseconds). */
+    readonly timeoutMilliseconds?: number;
   }): Promise<Uint8Array>;
 }
 

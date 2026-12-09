@@ -19,8 +19,7 @@ import {
   type StripeCheckoutClient,
   type StripeCheckoutRailDependencies,
 } from "./payment-rails.ts";
-import type { FreeTierMonthlyRolloverProvider } from "./settlement-engine.ts";
-import type { PrincipalInfo } from "./types.ts";
+import type { FreeTierMonthlyRolloverProvider, PrincipalInfo } from "./types.ts";
 import { isIdempotencyKey, isIdentifier, isSafeBrowserUrl } from "./validation.ts";
 
 function organizationIdFromPrincipal(principal: PrincipalInfo): string {

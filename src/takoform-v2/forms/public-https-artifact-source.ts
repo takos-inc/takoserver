@@ -80,17 +80,59 @@ function discard(body: ReadableStream<Uint8Array> | null): void {
   }
 }
 
+const MAX_ERROR_CAUSE_HOPS = 6;
+const PERMANENT_TLS_CERT_CODES = new Set([
+  "CERT_HAS_EXPIRED",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
+const PERMANENT_TLS_CERT_MESSAGE =
+  /\b(?:CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_CERT_ALTNAME_INVALID)\b/u;
+
 function isPermanentTransportRefusal(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    /^public artifact (?:request|DNS|protocol upgrade) refused$/u.test(error.message)
-  );
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (
+    let hop = 0;
+    hop <= MAX_ERROR_CAUSE_HOPS && current !== undefined && current !== null;
+    hop += 1
+  ) {
+    if (typeof current === "object") {
+      if (seen.has(current)) break;
+      seen.add(current);
+      if ("code" in current) {
+        const code = (current as { code?: unknown }).code;
+        if (typeof code === "string" && PERMANENT_TLS_CERT_CODES.has(code)) {
+          return true;
+        }
+      }
+    }
+    if (current instanceof Error) {
+      if (
+        /^public artifact (?:request|DNS|protocol upgrade) refused$/u.test(current.message) ||
+        PERMANENT_TLS_CERT_MESSAGE.test(current.message)
+      ) {
+        return true;
+      }
+      current = current.cause;
+    } else if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
 }
 
 function parseRetryAfterMilliseconds(header: string | null, nowMs: number): number | undefined {
   if (header === null) return undefined;
   const trimmed = header.trim();
   if (trimmed.length === 0 || trimmed.length > 64) return undefined;
+  // Reject signed/negative numeric strings before Date.parse so values like "-5"
+  // fall back to jittered backoff rather than parsing as an old date (0ms).
+  if (/^[+-]\d+(?:\.\d+)?$/u.test(trimmed)) return undefined;
   if (/^\d+$/u.test(trimmed)) {
     const seconds = Number(trimmed);
     return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1_000 : undefined;
@@ -179,7 +221,13 @@ export function createV2PublicHttpsArtifactSource(
       const url = input.url;
       const sha256 = input.sha256;
       const maxBytes = input.maxBytes;
-      const passDeadline = now() + timeoutMilliseconds;
+      const effectivePassBudgetMs =
+        typeof input.timeoutMilliseconds === "number" &&
+        Number.isSafeInteger(input.timeoutMilliseconds) &&
+        input.timeoutMilliseconds > 0
+          ? Math.min(timeoutMilliseconds, input.timeoutMilliseconds)
+          : timeoutMilliseconds;
+      const passDeadline = now() + effectivePassBudgetMs;
       let lastError: V2ArtifactSourceError | undefined;
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -209,6 +257,7 @@ export function createV2PublicHttpsArtifactSource(
               try {
                 response = await fetchPublic(request);
               } catch (error) {
+                if (error instanceof V2ArtifactSourceError) throw error;
                 if (isPermanentTransportRefusal(error)) {
                   throw new V2ArtifactSourceError("unavailable", { retryable: false });
                 }

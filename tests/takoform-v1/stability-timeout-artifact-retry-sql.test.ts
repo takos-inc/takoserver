@@ -453,6 +453,181 @@ describe("Deliverable 2: Public HTTPS artifact fetch retries & bounded pending c
       retryable: false,
     });
     expect(hashCalls).toBe(1);
+
+    // Embedder fetchPublic throwing non-retryable V2ArtifactSourceError (e.g., SSRF policy guard): 0 retries.
+    let embedderCalls = 0;
+    const embedderSource = createV2PublicHttpsArtifactSource({
+      sleep: async () => {
+        throw new Error("must not sleep on embedder non-retryable refusal");
+      },
+      async fetchPublic() {
+        embedderCalls++;
+        throw new V2ArtifactSourceError("unavailable", { retryable: false });
+      },
+    });
+    await expect(embedderSource.read(claim)).rejects.toMatchObject({
+      code: "unavailable",
+      retryable: false,
+    });
+    expect(embedderCalls).toBe(1);
+
+    // TLS certificate verification failures (direct code and nested cause): 0 retries.
+    for (const tlsCode of [
+      "CERT_HAS_EXPIRED",
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "SELF_SIGNED_CERT_IN_CHAIN",
+      "DEPTH_ZERO_SELF_SIGNED_CERT",
+      "ERR_TLS_CERT_ALTNAME_INVALID",
+    ] as const) {
+      let tlsCalls = 0;
+      const tlsSource = createV2PublicHttpsArtifactSource({
+        sleep: async () => {
+          throw new Error("must not sleep on TLS cert verification failure");
+        },
+        async fetchPublic() {
+          tlsCalls++;
+          const root = Object.assign(new Error("TLS verification failed"), { code: tlsCode });
+          throw new TypeError("fetch failed", { cause: root });
+        },
+      });
+      await expect(tlsSource.read(claim)).rejects.toMatchObject({
+        code: "unavailable",
+        retryable: false,
+      });
+      expect(tlsCalls).toBe(1);
+    }
+  });
+
+  test("negative Retry-After falls back to jittered backoff instead of 0ms tight retry", async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    let clockMs = 3_000_000;
+    const source = createV2PublicHttpsArtifactSource({
+      now: () => clockMs,
+      random: () => 0.5,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clockMs += ms;
+      },
+      async fetchPublic() {
+        calls++;
+        if (calls === 1) {
+          return new Response(null, { status: 429, headers: { "retry-after": "-5" } });
+        }
+        return new Response(payload);
+      },
+    });
+    expect(await source.read(claim)).toEqual(payload);
+    expect(calls).toBe(2);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThan(0);
+  });
+
+  test("multi-file artifact-custody verify() yields cooperatively before exceeding pass wall-clock budget", async () => {
+    const { db, sql } = await createV1Db();
+    try {
+      let nowMs = Date.now() + 60_000;
+      const clock = () => new Date(nowMs);
+      const blobs = new Map<string, Uint8Array>();
+      const files: { path: string; url: string; sha256: string; mediaType: string }[] = [];
+      for (let i = 0; i < 7; i += 1) {
+        const url = `https://artifacts.example.com/multi/file-${i}.mjs`;
+        const content = new TextEncoder().encode(`export const file${i} = ${i};\n`);
+        blobs.set(url, content);
+        files.push({
+          path: `file-${i}.mjs`,
+          url,
+          sha256: sha256Hex(content),
+          mediaType: "application/javascript+module",
+        });
+      }
+      const manifestBytes = new TextEncoder().encode(
+        JSON.stringify({ entrypoint: "file-0.mjs", files }),
+      );
+      const manifestDigest = sha256Hex(manifestBytes);
+      blobs.set(MANIFEST_URL, manifestBytes);
+
+      const seenUrls: string[] = [];
+      const seenTimeouts: (number | undefined)[] = [];
+      const source = {
+        async read(input: {
+          readonly principal: string;
+          readonly space: string;
+          readonly url: string;
+          readonly sha256: string;
+          readonly maxBytes: number;
+          readonly timeoutMilliseconds?: number;
+        }) {
+          seenUrls.push(input.url);
+          seenTimeouts.push(input.timeoutMilliseconds);
+          // Manifest takes 1s; each file fetch takes 5.5s (so after manifest + 2 files = 12s,
+          // remaining budget <= 2s and verify() must yield before starting file 2!).
+          nowMs += input.url === MANIFEST_URL ? 1_000 : 5_500;
+          const bytes = blobs.get(input.url);
+          if (!bytes) throw new V2ArtifactSourceError("unavailable", { retryable: false });
+          return bytes;
+        },
+      };
+      const native = createTakoformV1NativeBackends({
+        sql,
+        targetKey: "multi-file-pass-budget",
+        artifactSource: source,
+        clock,
+      });
+      const host = createTakoformV1Host({
+        sql,
+        objects: createMemoryObjectStore(),
+        ...native,
+        clock,
+        autoExecute: false,
+        auth: { authenticate: async () => OWNER, authorize: async () => true },
+        cursorKey: CURSOR_KEY,
+        baseUrl: BASE_URL,
+      });
+
+      const created = await host.core.createResource(
+        OWNER,
+        {
+          form: EDGE_FORM_URLS.WorkerBundle,
+          name: "multi-file-budget-bundle",
+          spec: { artifact: { url: MANIFEST_URL, sha256: manifestDigest } },
+        },
+        { idempotencyKey: "stability-multi-file-budget-0001" },
+      );
+
+      // Slice 1 fetches manifest + 2 files (elapsed = 12s >= 12s threshold), then yields cooperatively!
+      const slice1 = await host.runNext();
+      expect(slice1).toMatchObject({
+        id: created.operation.id,
+        status: "pending",
+        reconciling: false,
+        effect: "partial",
+      });
+      expect(seenUrls).toEqual([
+        MANIFEST_URL,
+        "https://artifacts.example.com/multi/file-0.mjs",
+        "https://artifacts.example.com/multi/file-1.mjs",
+      ]);
+      // Remaining timeout passed to each subsequent file shrinks monotonically within 14s budget.
+      expect(seenTimeouts[0]).toBe(14_000);
+      expect(seenTimeouts[1]).toBe(13_000);
+      expect(seenTimeouts[2]).toBe(7_500);
+
+      // Subsequent slices resume from file-2 without re-fetching manifest/file-0/file-1 and finish succeeded.
+      let finalOp = slice1;
+      for (let step = 0; step < 5 && finalOp?.status === "pending"; step += 1) {
+        finalOp = await host.runNext();
+      }
+      expect(finalOp).toMatchObject({
+        id: created.operation.id,
+        status: "succeeded",
+        effect: "complete",
+      });
+      // Exact 8 unique fetches total (1 manifest + 7 files, zero duplicate fetches!).
+      expect(seenUrls).toHaveLength(8);
+    } finally {
+      db.close();
+    }
   });
 
   test("artifact-custody bounds pending continuations durably across restarts and fails terminally with artifact_unavailable", async () => {
@@ -694,11 +869,32 @@ describe("Deliverable 3: Transient SQL/D1 overload normalization", () => {
       });
     }
 
-    // Wrapped Error.cause from D1 runtime is inspected too.
+    // Wrapped Error.cause (single hop, 3-hop nested, and circular) are inspected safely.
     const wrapped = new Error("D1_ERROR", {
       cause: new Error("SQLITE_BUSY: database is locked (check retry)"),
     });
     expect(classifySqlError(wrapped).code).toBe("unavailable");
+
+    const deepBusy = new Error("D1 outer", {
+      cause: new Error("layer 1", {
+        cause: new Error("layer 2", {
+          cause: Object.assign(new Error("inner locked"), { code: "SQLITE_BUSY" }),
+        }),
+      }),
+    });
+    expect(classifySqlError(deepBusy).code).toBe("unavailable");
+
+    const deepConstraint = new Error("D1 outer", {
+      cause: new Error("layer 1", {
+        cause: new Error("constraint: immutable enrollment original"),
+      }),
+    });
+    expect(classifySqlError(deepConstraint).code).toBe("constraint");
+
+    const cycleA: Error & { cause?: unknown } = new Error("cyclic error A");
+    const cycleB: Error & { cause?: unknown } = new Error("cyclic error B", { cause: cycleA });
+    cycleA.cause = cycleB;
+    expect(classifySqlError(cycleA).code).toBe("unavailable");
 
     // D1 HTTP adapter uses the same normalization.
     const d1Http = createD1HttpSql({
@@ -720,10 +916,14 @@ describe("Deliverable 3: Transient SQL/D1 overload normalization", () => {
     });
   });
 
-  test("keeps permanent constraint violations and SQL syntax errors non-retryable", async () => {
+  test("keeps permanent constraint violations, D1 trigger aborts, and SQL syntax/size/type errors non-retryable", async () => {
     for (const message of [
       "UNIQUE constraint failed: users.email",
       "CHECK constraint failed: amount >= 0",
+      "D1_ERROR: CHECK constraint failed: timeout > 0",
+      "D1_ERROR: CHECK constraint failed: timeout > 0: SQLITE_CONSTRAINT",
+      "D1_ERROR: constraint: immutable enrollment original",
+      "D1_ERROR: constraint: timeout_ms must be positive",
       "FOREIGN KEY constraint failed",
       "NOT NULL constraint failed: resources.name",
       "D1_ERROR: tf_v2_reference_target_unavailable: SQLITE_CONSTRAINT",
@@ -736,9 +936,22 @@ describe("Deliverable 3: Transient SQL/D1 overload normalization", () => {
       'D1_ERROR: near "FROM": syntax error: SQLITE_ERROR',
       "datatype mismatch",
       "wrong number of arguments to function json_extract()",
+      "D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'",
+      "D1_ERROR: too many SQL variables",
+      "D1_ERROR: string or blob too big: SQLITE_TOOBIG",
+      "SQLITE_MISUSE: bad parameter or other API misuse",
+      "SQLITE_MISMATCH: datatype mismatch",
+      "SQLITE_RANGE: column index out of range",
     ]) {
       expect(classifySqlError(new Error(message)).code).toBe("invalid");
     }
+
+    expect(
+      classifySqlError(Object.assign(new Error("type mismatch"), { code: "D1_TYPE_ERROR" })).code,
+    ).toBe("invalid");
+    expect(
+      classifySqlError(Object.assign(new Error("value oversized"), { code: "SQLITE_TOOBIG" })).code,
+    ).toBe("invalid");
 
     // Real bun:sqlite syntax error -> SqlError("invalid"), and locked batch BEGIN IMMEDIATE -> SqlError("unavailable").
     using db = new Database(":memory:");
