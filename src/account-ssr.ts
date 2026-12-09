@@ -3758,7 +3758,13 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       try {
         return await dispatch(request, url);
       } catch {
-        return htmlResponse("Account temporarily unavailable", "<p>Try again shortly.</p>", 503);
+        const response = htmlResponse(
+          "Account temporarily unavailable",
+          "<p>Try again shortly.</p>",
+          503,
+        );
+        response.headers.set("Retry-After", "1");
+        return response;
       }
     },
   };

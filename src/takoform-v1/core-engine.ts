@@ -1355,6 +1355,7 @@ export class TakoformV1CoreEngine {
             const at = this.now();
             if (at >= renewalDeadline) break;
             if (
+              result.yieldSlice === true ||
               passes === MAX_OPERATION_PASSES ||
               (this.maxRunWallClockMs !== undefined &&
                 at - wallClockStartMs >= this.maxRunWallClockMs)

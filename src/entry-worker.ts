@@ -572,7 +572,12 @@ export function workerStartupFailureResponse(error: unknown): Response {
     "backend_unavailable",
     503,
     { reason },
-    { headers: { "cache-control": "no-store" } },
+    {
+      headers: {
+        "cache-control": "no-store",
+        ...(reason === "unavailable" ? { "retry-after": "1" } : {}),
+      },
+    },
     refusal,
   );
 }

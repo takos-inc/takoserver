@@ -4,7 +4,7 @@ import { bytesDigest, canonicalJson } from "../../json.ts";
 import type { Clock, JsonObject, Row, Sql, SqlStatement } from "../../ports.ts";
 import { SqlError } from "../../ports.ts";
 import type { V2BackendResult, V2Execution } from "../types.ts";
-import type { V2ArtifactSource } from "./artifact-source.ts";
+import { type V2ArtifactSource, V2ArtifactSourceError } from "./artifact-source.ts";
 
 const CHUNK_BYTES = 65_536;
 const CHUNKS_PER_WRITE = 15; // six bindings each; D1 permits at most 100.
@@ -17,6 +17,10 @@ const CHUNKS_PER_READ = 16;
 const OBSERVE_CHUNKS_PER_READ = 80;
 // Reserve at least twelve D1 queries for the surrounding Host claim/settle.
 const VERIFY_SQL_STATEMENTS_PER_PASS = 38;
+const DEFAULT_MAX_TRANSIENT_CONTINUATIONS = 3;
+const MAX_TRANSIENT_CONTINUATIONS_LIMIT = 10;
+const MAX_V2_TRANSIENT_TRACKERS = 512;
+const ARTIFACT_FETCH_RETRY_KEY_PREFIX = "artifact-fetch-retry:";
 
 class WorkBudgetExhausted extends Error {}
 
@@ -259,6 +263,8 @@ export interface SqlArtifactCustodyOptions {
   readonly ledgerMode?: "v1" | "v2";
   /** Host-owned clock for SQL lease checks. */
   readonly now?: Clock;
+  /** Maximum bounded pending continuation slices for transient upstream acquisition errors. */
+  readonly maxTransientContinuations?: number;
 }
 
 export interface SqlArtifactCustody<M extends { readonly files: readonly ArtifactFile[] }> {
@@ -318,10 +324,95 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
   const { sql, source } = options;
   const now = options.now ?? (() => new Date());
   const v1 = options.ledgerMode === "v1";
+  const maxTransientContinuations =
+    options.maxTransientContinuations ?? DEFAULT_MAX_TRANSIENT_CONTINUATIONS;
+  if (
+    !Number.isSafeInteger(maxTransientContinuations) ||
+    maxTransientContinuations < 0 ||
+    maxTransientContinuations > MAX_TRANSIENT_CONTINUATIONS_LIMIT
+  ) {
+    throw new TypeError("invalid artifact custody maxTransientContinuations");
+  }
   const tables = v1 ? V1_TABLES : TABLES[options.layout];
   const progressTable = v1 ? "tf_v1_artifact_progress" : "tf_v2_artifact_progress";
+  const v2TransientAttempts = new Map<string, number>();
   class ArtifactUnavailableError extends Error {}
+  class ArtifactTransientUnavailableError extends Error {}
   class ArtifactTooLargeError extends Error {}
+
+  const retryKey = (operationId: string): string =>
+    `${ARTIFACT_FETCH_RETRY_KEY_PREFIX}${operationId}`;
+
+  async function recordTransientContinuation(input: V2Execution): Promise<number> {
+    if (!v1) {
+      const next = (v2TransientAttempts.get(input.operationId) ?? 0) + 1;
+      if (
+        !v2TransientAttempts.has(input.operationId) &&
+        v2TransientAttempts.size >= MAX_V2_TRANSIENT_TRACKERS
+      ) {
+        const oldest = v2TransientAttempts.keys().next().value;
+        if (oldest !== undefined) v2TransientAttempts.delete(oldest);
+      }
+      v2TransientAttempts.set(input.operationId, next);
+      return next;
+    }
+    const key = retryKey(input.operationId);
+    const atMs = now().getTime();
+    const atIso = new Date(atMs).toISOString();
+    const claim = v1Claim(input);
+    const guard = `EXISTS (
+      SELECT 1 FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+      WHERE ${claim.where} AND r.form_url = ?
+    )`;
+    const guardParams = [...claim.params, options.formUrl];
+    const [, updated, selected] = await sql.batch([
+      {
+        sql: `INSERT OR IGNORE INTO tf_v1_payment_rail_journal (key, value_json, updated_at)
+              SELECT ?, json_object('attempts', 0, 'updatedAtMs', ?), ?
+              WHERE ${guard}`,
+        params: [key, atMs, atIso, ...guardParams],
+      },
+      {
+        sql: `UPDATE tf_v1_payment_rail_journal
+              SET value_json = json_object(
+                    'attempts',
+                    COALESCE(CAST(json_extract(value_json, '$.attempts') AS INTEGER), 0) + 1,
+                    'updatedAtMs', ?
+                  ),
+                  updated_at = ?
+              WHERE key = ? AND ${guard}`,
+        params: [atMs, atIso, key, ...guardParams],
+      },
+      {
+        sql: "SELECT CAST(json_extract(value_json, '$.attempts') AS INTEGER) AS attempts FROM tf_v1_payment_rail_journal WHERE key = ?",
+        params: [key],
+      },
+    ]);
+    if (updated?.changes !== 1) {
+      throw new SqlError("unavailable", "artifact claim was lost");
+    }
+    const attempts = Number(selected?.rows[0]?.attempts);
+    if (!Number.isSafeInteger(attempts) || attempts < 1) {
+      throw new SqlError("unavailable", "artifact retry counter unavailable");
+    }
+    return attempts;
+  }
+
+  async function clearTransientContinuation(input: V2Execution): Promise<void> {
+    if (!v1) {
+      v2TransientAttempts.delete(input.operationId);
+      return;
+    }
+    const claim = v1Claim(input);
+    await sql.run(
+      `DELETE FROM tf_v1_payment_rail_journal
+       WHERE key = ? AND EXISTS (
+         SELECT 1 FROM tf_v1_operations op JOIN tf_v1_resources r ON r.uid = op.resource_uid
+         WHERE ${claim.where} AND r.form_url = ?
+       )`,
+      [retryKey(input.operationId), ...claim.params, options.formUrl],
+    );
+  }
 
   async function owner(uid: string, db: Sql = sql): Promise<OwnerRow | null> {
     return ((await db.query(`SELECT * FROM ${tables.owners} WHERE resource_uid = ?`, [uid]))[0] ??
@@ -340,6 +431,11 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       });
     } catch (error) {
       if (error instanceof SqlError) throw error;
+      if (error instanceof V2ArtifactSourceError) {
+        if (error.code === "too_large") throw new ArtifactTooLargeError();
+        if (error.code === "integrity_failure") throw options.invalidArtifact();
+        if (error.retryable) throw new ArtifactTransientUnavailableError();
+      }
       throw new ArtifactUnavailableError();
     }
     if (!(supplied instanceof Uint8Array)) {
@@ -919,6 +1015,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     if (current.state === "verified") {
       await flushPendingFinish();
       if (current.observation_json !== observedJson) throw options.invalidArtifact();
+      if (!v1) v2TransientAttempts.delete(input.operationId);
     } else {
       const finalizeStatement: SqlStatement = {
         sql: `UPDATE ${tables.owners} SET state = 'verified', observation_json = ?,
@@ -926,15 +1023,27 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
          WHERE resource_uid = ? AND state = 'staging'`,
         params: [observedJson, input.operationId, input.leaseToken, input.resourceUid],
       };
+      const clearRetryStatement: SqlStatement | null = v1
+        ? {
+            sql: "DELETE FROM tf_v1_payment_rail_journal WHERE key = ?",
+            params: [retryKey(input.operationId)],
+          }
+        : null;
       if (pendingFinish !== null) {
-        if (remainingSql < 2 && remainingSql >= 1) {
-          await flushPendingFinish();
+        const needed = clearRetryStatement ? 3 : 2;
+        if (remainingSql < needed) {
+          if (remainingSql >= 1) await flushPendingFinish();
           return { kind: "continue" };
         }
-        const [finished, finalized] = await db.batch([
-          finishFileStatement(input, pendingFinish).statement,
-          finalizeStatement,
-        ]);
+        const [finished, finalized] = await db.batch(
+          clearRetryStatement
+            ? [
+                finishFileStatement(input, pendingFinish).statement,
+                finalizeStatement,
+                clearRetryStatement,
+              ]
+            : [finishFileStatement(input, pendingFinish).statement, finalizeStatement],
+        );
         if (finished?.changes !== 1) {
           throw new SqlError("unavailable", "artifact claim was lost");
         }
@@ -942,12 +1051,19 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
           throw new SqlError("unavailable", "custody finalization not confirmed");
         }
         pendingFinish = null;
+      } else if (clearRetryStatement) {
+        if (remainingSql < 2) return { kind: "continue" };
+        const [finalized] = await db.batch([finalizeStatement, clearRetryStatement]);
+        if (finalized?.changes !== 1) {
+          throw new SqlError("unavailable", "custody finalization not confirmed");
+        }
       } else {
         const written = await db.run(finalizeStatement.sql, finalizeStatement.params);
         if (written.changes !== 1) {
           throw new SqlError("unavailable", "custody finalization not confirmed");
         }
       }
+      if (!v1) v2TransientAttempts.delete(input.operationId);
     }
     return {
       kind: "complete",
@@ -1666,6 +1782,20 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
           message: `${options.failureNoun} bytes could not be verified`,
         };
       }
+      if (error instanceof ArtifactTransientUnavailableError) {
+        if (maxTransientContinuations > 0) {
+          const attempts = await recordTransientContinuation(input);
+          if (attempts <= maxTransientContinuations) {
+            return { kind: "continue", yieldSlice: true };
+          }
+          await clearTransientContinuation(input);
+        }
+        return {
+          kind: "no_effect",
+          code: "artifact_unavailable",
+          message: `${options.failureNoun} bytes could not be acquired`,
+        };
+      }
       if (v1) {
         if (error instanceof ArtifactUnavailableError) {
           return {
@@ -1696,12 +1826,19 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
   }
 
   async function fenceTimedOut(execution: V2Execution): Promise<boolean> {
-    if (!v1 || execution.action === "delete") return false;
+    if (!v1) return false;
     try {
       // Re-read the current fenced claim. This implementation has only held
       // SQL writes, all guarded by that lease; an origin read cannot mutate it.
       const { input } = await v1AcceptedExecution(execution);
       const held = await owner(input.resourceUid);
+      if (input.action === "delete") {
+        // When the owner row is already absent, release() succeeded and reconcile
+        // must settle succeeded rather than failing with effect "unknown". When
+        // it still exists, all DELETE writes are guarded by v1Claim, so failing
+        // permanently fences any stale attempt.
+        return held !== null;
+      }
       // A completed custody write can still need its Host settlement after an
       // interrupted acknowledgement. That replay uses the verified bytes.
       return held?.verified_operation_id !== input.operationId;

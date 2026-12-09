@@ -49,7 +49,7 @@ export type V2BackendResult =
    * The next scheduled pass reconciles this same Operation with a fresh lease.
    * This is not Resource readiness or permission to repeat the initial send.
    */
-  | { kind: "continue" }
+  | { kind: "continue"; readonly yieldSlice?: boolean }
   /** code/message are safe public classifications, never raw provider responses. */
   | { kind: "no_effect"; code: string; message: string; observed?: JsonObject; output?: JsonObject }
   | { kind: "partial"; code: string; message: string; observed?: JsonObject; output?: JsonObject }
@@ -85,6 +85,11 @@ export interface V2Backend {
   /** Optional Host timeout fence. A true result proves this accepted SQL claim
    * has no outstanding external mutation and all future writes are lease-fenced. */
   fenceTimedOut?(input: V2Execution): Promise<boolean>;
+  /**
+   * True only when `fenceTimedOut` can permanently fence every accepted action
+   * (create, update, and delete) for this target before timeout settlement.
+   */
+  readonly supportsTargetFencing?: boolean;
   /**
    * Dispatch once with the accepted backendKey. An expired SQL lease only fences
    * settlement; external effect fencing requires this backend's own protocol.

@@ -210,7 +210,11 @@ function backendFrom(options: TakoformV1HostOptions, forms: readonly TakoformV1E
     if (!backend) throw new TypeError("No backend for retained Resource Form");
     return backend;
   };
+  const supportsTargetFencing =
+    forms.length > 0 &&
+    forms.every((form) => byForm.get(form.form)?.supportsTargetFencing === true);
   return {
+    ...(supportsTargetFencing && { supportsTargetFencing: true }),
     create: (context) => select(context.resource.form).create(context),
     update: (context) => select(context.resource.form).update(context),
     delete: (context) => select(context.resource.form).delete(context),

@@ -186,10 +186,23 @@ export async function fetchPinnedArtifact(
         settled = true;
         const status = incoming.statusCode ?? 502;
         if (status !== 200) {
+          const responseHeaders = new Headers();
+          const retryAfter = incoming.headers["retry-after"];
+          if (
+            typeof retryAfter === "string" &&
+            retryAfter.length > 0 &&
+            retryAfter.length <= 64 &&
+            !/[\r\n\0]/u.test(retryAfter)
+          ) {
+            responseHeaders.set("retry-after", retryAfter);
+          }
           incoming.destroy();
           request.signal.removeEventListener("abort", abort);
           resolveResponse(
-            new Response(null, { status: status >= 200 && status <= 599 ? status : 502 }),
+            new Response(null, {
+              status: status >= 200 && status <= 599 ? status : 502,
+              headers: responseHeaders,
+            }),
           );
           return;
         }

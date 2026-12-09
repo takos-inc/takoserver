@@ -517,7 +517,11 @@ export function createTakoformV1NativeBackends(options: TakoformV1NativeBackendO
       const { form, custody } = hosts[kind];
       register(
         kind,
-        { ...form.backend, fenceTimedOut: (input) => custody.fenceTimedOut(input) },
+        {
+          ...form.backend,
+          supportsTargetFencing: true,
+          fenceTimedOut: (input) => custody.fenceTimedOut(input),
+        },
         (context) => custody.observe(context.resource.uid),
       );
     }

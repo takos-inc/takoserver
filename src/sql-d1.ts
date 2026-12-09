@@ -6,6 +6,7 @@ import {
   type SqlStatement,
   type SqlWrite,
 } from "./ports.ts";
+import { classifySqlError } from "./sql-error.ts";
 
 /**
  * The D1 shape this adapter needs. It is declared structurally rather than
@@ -146,7 +147,5 @@ function write(result: D1ResultLike): SqlWrite {
  * distinguishable from a database that is merely unreachable.
  */
 function sqlError(error: unknown): SqlError {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/constraint|unique|check/iu.test(message)) return new SqlError("constraint", message);
-  return new SqlError("unavailable", message);
+  return classifySqlError(error);
 }

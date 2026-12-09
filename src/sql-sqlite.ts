@@ -7,6 +7,7 @@ import {
   type SqlStatement,
   type SqlWrite,
 } from "./ports.ts";
+import { classifySqlError } from "./sql-error.ts";
 
 /**
  * `Sql` over `bun:sqlite`, for the self-hosted entry and for tests.
@@ -38,16 +39,17 @@ export function createSqliteSql(database: Database): Sql {
   const execute = (statement: SqlStatement): SqlWrite => {
     const params = [...(statement.params ?? [])].map(bindable);
     let rows: Row[];
+    let changed: { changes?: unknown } | null;
     try {
       rows = database.query(statement.sql).all(...params) as Row[];
+      // `changes` is connection-global, so it is read immediately after the
+      // statement that produced it and never across an await.
+      changed = database.query("SELECT changes() AS changes").get() as {
+        changes?: unknown;
+      } | null;
     } catch (error) {
       throw sqlError(error);
     }
-    // `changes` is connection-global, so it is read immediately after the
-    // statement that produced it and never across an await.
-    const changed = database.query("SELECT changes() AS changes").get() as {
-      changes?: unknown;
-    } | null;
     const changes = changed?.changes;
     return {
       rows,
@@ -66,13 +68,21 @@ export function createSqliteSql(database: Database): Sql {
 
     async batch(statements): Promise<readonly SqlWrite[]> {
       if (statements.length === 0) return [];
-      database.exec("BEGIN IMMEDIATE");
+      try {
+        database.exec("BEGIN IMMEDIATE");
+      } catch (error) {
+        throw sqlError(error);
+      }
       try {
         const results = statements.map(execute);
         database.exec("COMMIT");
         return results;
       } catch (error) {
-        database.exec("ROLLBACK");
+        try {
+          database.exec("ROLLBACK");
+        } catch {
+          // Preserve the original failure when SQLite already aborted the transaction.
+        }
         throw error instanceof SqlError ? error : sqlError(error);
       }
     },
@@ -89,14 +99,8 @@ function bindable(value: SqlParam): string | number | null | Uint8Array {
 }
 
 function sqlError(error: unknown): SqlError {
-  const message = error instanceof Error ? error.message : String(error);
-  if (
-    error instanceof SQLiteError &&
-    typeof error.code === "string" &&
-    /^SQLITE_CONSTRAINT(?:_|$)/u.test(error.code)
-  ) {
-    return new SqlError("constraint", message);
-  }
-  if (/constraint|unique|check/iu.test(message)) return new SqlError("constraint", message);
-  return new SqlError("unavailable", message);
+  return classifySqlError(
+    error,
+    error instanceof SQLiteError && typeof error.code === "string" ? error.code : undefined,
+  );
 }

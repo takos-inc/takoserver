@@ -69,7 +69,7 @@ import {
   PaymentEventError,
   type PaymentEvents,
 } from "./payment-events.ts";
-import type { Clock } from "./ports.ts";
+import { type Clock, SqlError } from "./ports.ts";
 import {
   HTTP_SESSION_COOKIE,
   requestAuthorization,
@@ -2411,12 +2411,22 @@ export function controlErrorResponse(error: unknown): Response {
   const { code, status } = classify(error);
   const message =
     error instanceof WorkerEndpointOriginReservationError ? error.publicMessage : undefined;
-  return Response.json(errorEnvelope(code, undefined, undefined, message), { status });
+  const headers =
+    status === 503 && error instanceof SqlError && error.code === "unavailable"
+      ? { "retry-after": "1" }
+      : undefined;
+  return Response.json(errorEnvelope(code, undefined, undefined, message), {
+    status,
+    ...(headers ? { headers } : {}),
+  });
 }
 
 function classify(error: unknown): { code: string; status: number } {
   const billingFailure = stripeBillingFailure(error);
   if (billingFailure) return { code: billingFailure.code, status: billingFailure.status };
+  if (error instanceof SqlError && error.code === "unavailable") {
+    return { code: "backend_unavailable", status: 503 };
+  }
   if (error instanceof ControlError) return { code: error.code, status: error.status };
   if (error instanceof HostedBrowserContinuationError)
     return error.code === "invalid"

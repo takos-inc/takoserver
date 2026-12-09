@@ -1,4 +1,4 @@
-import type { JsonObject } from "../ports.ts";
+import { type JsonObject, SqlError } from "../ports.ts";
 import { parseStrictJson, StrictJsonError } from "../strict-json.ts";
 import type { TakoformV2Engine } from "./engine.ts";
 import { isV2FormUrl, isV2HttpsUrl, parseV2BaseUrl } from "./identity.ts";
@@ -376,6 +376,9 @@ function operationResponse(operation: V2Operation, config: HttpConfig): Response
 function asProblem(error: unknown, options: TakoformV2HttpOptions): Response {
   if (error instanceof HttpInputError) return problem(error.status, error.code);
   if (error instanceof StrictJsonError) return problem(400, "invalid_request");
+  if (error instanceof SqlError && error.code === "unavailable") {
+    return problem(503, "temporarily_unavailable", { retryAfter: "1" });
+  }
   if (error && typeof error === "object" && "code" in error && "status" in error) {
     const candidate = error as TakoformV2Error;
     const status =
@@ -391,6 +394,7 @@ function asProblem(error: unknown, options: TakoformV2HttpOptions): Response {
         : "internal_error";
     return problem(status, code, {
       ...(status === 401 ? { wwwAuthenticate: options.authenticationSchemes.join(", ") } : {}),
+      ...(status === 503 ? { retryAfter: "1" } : {}),
       ...(error instanceof TakoformV2Error &&
       typeof candidate.operationId === "string" &&
       ID.test(candidate.operationId)
@@ -409,7 +413,13 @@ function asProblem(error: unknown, options: TakoformV2HttpOptions): Response {
 function problem(
   status: number,
   code: string,
-  headers: { allow?: string; wwwAuthenticate?: string; operationId?: string; detail?: string } = {},
+  headers: {
+    allow?: string;
+    wwwAuthenticate?: string;
+    retryAfter?: string;
+    operationId?: string;
+    detail?: string;
+  } = {},
 ): Response {
   const title = statusTitle(status);
   const responseHeaders = new Headers({
@@ -418,6 +428,7 @@ function problem(
   });
   if (headers.allow) responseHeaders.set("allow", headers.allow);
   if (headers.wwwAuthenticate) responseHeaders.set("www-authenticate", headers.wwwAuthenticate);
+  if (headers.retryAfter) responseHeaders.set("retry-after", headers.retryAfter);
   return new Response(
     JSON.stringify({
       type: "about:blank",

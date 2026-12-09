@@ -476,6 +476,8 @@ export type TakoformV1BackendResult =
       readonly status: "pending";
       readonly effect: "none" | "partial" | "unknown";
       readonly error?: OperationError;
+      /** Cooperative hint to release the claim after this pass rather than looping immediately. */
+      readonly yieldSlice?: boolean;
     }
   | {
       readonly status: "failed";

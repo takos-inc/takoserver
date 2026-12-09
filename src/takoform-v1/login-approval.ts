@@ -512,7 +512,13 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       try {
         return await handle(request, url);
       } catch {
-        return page("Login approval temporarily unavailable", "<p>Try again shortly.</p>", 503);
+        const response = page(
+          "Login approval temporarily unavailable",
+          "<p>Try again shortly.</p>",
+          503,
+        );
+        response.headers.set("Retry-After", "1");
+        return response;
       }
     },
   };

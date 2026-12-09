@@ -1,4 +1,5 @@
 import { type Row, type SqlAccess, SqlError, type SqlParam, type SqlWrite } from "./ports.ts";
+import { classifySqlError } from "./sql-error.ts";
 
 /**
  * `SqlAccess` over the D1 HTTP API, for a host that has no binding.
@@ -62,10 +63,7 @@ export function createD1HttpSql(options: D1HttpOptions): SqlAccess {
     if (!response.ok || envelope.success !== true) {
       const message = envelope.errors?.[0]?.message ?? `status ${response.status}`;
       // Constraint violations are load-bearing: they are how a guard aborts.
-      throw new SqlError(
-        /constraint|unique|check/iu.test(message) ? "constraint" : "unavailable",
-        message,
-      );
+      throw classifySqlError(new Error(message));
     }
     const first = envelope.result?.[0];
     const changes = first?.meta?.changes;

@@ -51,9 +51,14 @@ export type V2ArtifactSourceErrorCode =
 
 /** Safe, payload-free failure from the Host-held artifact source. */
 export class V2ArtifactSourceError extends Error {
-  constructor(readonly code: V2ArtifactSourceErrorCode) {
+  readonly retryable: boolean;
+  constructor(
+    readonly code: V2ArtifactSourceErrorCode,
+    options?: { readonly retryable?: boolean },
+  ) {
     super(code);
     this.name = "V2ArtifactSourceError";
+    this.retryable = options?.retryable ?? code === "timeout";
   }
 }
 
@@ -166,6 +171,8 @@ export async function readV2BoundedArtifactBytes(input: {
   readonly maxBytes: number;
   readonly timeoutMilliseconds: number;
   readonly onTimeout?: () => void;
+  /** When true, unexpected open/stream transport failures are marked retryable. */
+  readonly retryableTransportErrors?: boolean;
 }): Promise<Uint8Array> {
   let timedOut = false;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -184,12 +191,15 @@ export async function readV2BoundedArtifactBytes(input: {
   };
 
   const work = async (): Promise<Uint8Array> => {
+    const retryableTransport = input.retryableTransportErrors === true;
     let opened: { readonly body: ReadableStream<Uint8Array> } | null;
     try {
       bodyPromise = input.open();
       opened = await bodyPromise;
-    } catch {
-      throw new V2ArtifactSourceError("unavailable");
+    } catch (error) {
+      if (timedOut || Date.now() >= deadline) throw expire();
+      if (error instanceof V2ArtifactSourceError) throw error;
+      throw new V2ArtifactSourceError("unavailable", { retryable: retryableTransport });
     }
     if (timedOut || Date.now() >= deadline) {
       if (opened) cancelBody(opened.body);
@@ -200,7 +210,7 @@ export async function readV2BoundedArtifactBytes(input: {
     try {
       reader = opened.body.getReader();
     } catch {
-      throw new V2ArtifactSourceError("unavailable");
+      throw new V2ArtifactSourceError("unavailable", { retryable: retryableTransport });
     }
     const chunks: Uint8Array[] = [];
     const pendingChunks: Uint8Array[] = [];
@@ -241,8 +251,9 @@ export async function readV2BoundedArtifactBytes(input: {
         if (iterations % READ_YIELD_INTERVAL === 0) await yieldToTimers();
       }
     } catch (error) {
+      if (timedOut || Date.now() >= deadline) throw expire();
       if (error instanceof V2ArtifactSourceError) throw error;
-      throw new V2ArtifactSourceError("unavailable");
+      throw new V2ArtifactSourceError("unavailable", { retryable: retryableTransport });
     }
 
     if (timedOut || Date.now() >= deadline) throw expire();

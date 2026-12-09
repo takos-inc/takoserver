@@ -815,7 +815,11 @@ function backendResult(
 ): TakoformV1BackendResult {
   switch (result.kind) {
     case "continue":
-      return { status: "pending", effect: "partial" };
+      return {
+        status: "pending",
+        effect: "partial",
+        ...(result.yieldSlice === true && { yieldSlice: true }),
+      };
     case "unknown":
       return {
         status: "pending",
@@ -944,7 +948,10 @@ export function adaptV2BackendToV1(
       ctx,
       execution(ctx, ctx.operation.action === "delete" ? undefined : ctx.privateInputs),
     );
+  const supportsTargetFencing =
+    backend.supportsTargetFencing === true && typeof backend.fenceTimedOut === "function";
   return {
+    ...(supportsTargetFencing && { supportsTargetFencing: true }),
     create: execute,
     update: execute,
     delete: execute,

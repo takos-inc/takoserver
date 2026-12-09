@@ -3685,6 +3685,25 @@ export class TakoformV1Store {
        )`,
       [approvalCutoff, batchLimit],
     );
+    // 2b. Stale or settled artifact fetch retry counters in tf_v1_payment_rail_journal.
+    const retryCutoff = nowMs - 86_400_000;
+    await this.sql.run(
+      `DELETE FROM tf_v1_payment_rail_journal
+       WHERE key IN (
+         SELECT j.key FROM tf_v1_payment_rail_journal j
+         WHERE j.key>='artifact-fetch-retry:' AND j.key<'artifact-fetch-retry;'
+           AND (
+             CAST(json_extract(j.value_json,'$.updatedAtMs') AS INTEGER)<?
+             OR NOT EXISTS (
+               SELECT 1 FROM tf_v1_operations o
+               WHERE o.id=substr(j.key, 22) AND o.status='pending'
+             )
+           )
+         ORDER BY j.key
+         LIMIT ?
+       )`,
+      [retryCutoff, batchLimit],
+    );
 
     // 3. Expired terminal operations with no remaining live/FK references.
     const opExclusions: string[] = [
