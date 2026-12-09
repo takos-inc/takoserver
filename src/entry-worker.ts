@@ -1626,6 +1626,7 @@ async function composeApp(
     | "v1Backends"
     | "v1Observers"
     | "v1EnsureOperationAlarm"
+    | "v1MaxRunWallClockMs"
     | "v1PaymentRails"
     | "v1PricingConfig"
   > = {};
@@ -1649,6 +1650,9 @@ async function composeApp(
       hasComposedV1PricingConfig = true;
       v1Ports = {
         v1,
+        // Yield cooperatively before Cloudflare Workers' 30s waitUntil cutoff so
+        // pending operations release their claim cleanly and resume on the next poll/wake.
+        v1MaxRunWallClockMs: 18_000,
         ...(backends && {
           v1Forms: backends.forms,
           v1Backends: backends.v2Backends,
@@ -2084,9 +2088,11 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
               waitUntil: (work) => context.waitUntil(work),
               wakeTakoformV1: () => {
                 let registered = false;
-                const work = Promise.resolve().then(() =>
-                  registered ? app.drainTakoformV1() : undefined,
-                );
+                const work = Promise.resolve()
+                  .then(() => (registered ? app.drainTakoformV1() : undefined))
+                  .catch(() => {
+                    console.error("v1 Operation wake failed");
+                  });
                 context.waitUntil(work);
                 registered = true;
               },

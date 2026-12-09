@@ -79,7 +79,17 @@ test("native D1 resumes one accepted artifact Operation within each invocation q
       },
       async batch(statements) {
         count(statements.length);
-        return await baseSql.batch(statements);
+        const results = await baseSql.batch(statements);
+        if (
+          loseChunkAck &&
+          statements.some((statement) =>
+            statement.sql.includes("INSERT OR IGNORE INTO tf_v2_artifact_chunks"),
+          )
+        ) {
+          loseChunkAck = false;
+          throw new SqlError("unavailable", "simulated lost chunk acknowledgement");
+        }
+        return results;
       },
     };
     const fileSha256 = (await bytesDigest(FILE_BYTES)).slice(7);

@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { bytesDigest, canonicalJson } from "../../json.ts";
-import type { Clock, JsonObject, Row, Sql } from "../../ports.ts";
+import type { Clock, JsonObject, Row, Sql, SqlStatement } from "../../ports.ts";
 import { SqlError } from "../../ports.ts";
 import type { V2BackendResult, V2Execution } from "../types.ts";
 import type { V2ArtifactSource } from "./artifact-source.ts";
@@ -494,26 +494,32 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
         options.limits.manifestBytes,
       );
       options.parseManifest(bytes);
-      await db.run(
-        tables.hasFormUrl
-          ? `INSERT OR IGNORE INTO ${tables.owners}
-               (resource_uid, form_url, manifest_sha256, manifest_bytes,
-                staged_operation_id, staged_lease_token, state)
-             VALUES (?, ?, ?, ?, ?, ?, 'staging')`
-          : `INSERT OR IGNORE INTO ${tables.owners}
-               (resource_uid, manifest_sha256, manifest_bytes,
-                staged_operation_id, staged_lease_token, state)
-             VALUES (?, ?, ?, ?, ?, 'staging')`,
-        [
-          input.resourceUid,
-          ...(tables.hasFormUrl ? [options.formUrl] : []),
-          spec.artifact.sha256,
-          exactBuffer(bytes),
-          acquisition.operationId,
-          acquisition.leaseToken,
-        ],
-      );
-      current = await owner(input.resourceUid, db);
+      const [, selected] = await db.batch([
+        {
+          sql: tables.hasFormUrl
+            ? `INSERT OR IGNORE INTO ${tables.owners}
+                 (resource_uid, form_url, manifest_sha256, manifest_bytes,
+                  staged_operation_id, staged_lease_token, state)
+               VALUES (?, ?, ?, ?, ?, ?, 'staging')`
+            : `INSERT OR IGNORE INTO ${tables.owners}
+                 (resource_uid, manifest_sha256, manifest_bytes,
+                  staged_operation_id, staged_lease_token, state)
+               VALUES (?, ?, ?, ?, ?, 'staging')`,
+          params: [
+            input.resourceUid,
+            ...(tables.hasFormUrl ? [options.formUrl] : []),
+            spec.artifact.sha256,
+            exactBuffer(bytes),
+            acquisition.operationId,
+            acquisition.leaseToken,
+          ],
+        },
+        {
+          sql: `SELECT * FROM ${tables.owners} WHERE resource_uid = ?`,
+          params: [input.resourceUid],
+        },
+      ]);
+      current = (selected?.rows[0] ?? null) as OwnerRow | null;
     }
     if (
       !current ||
@@ -533,35 +539,94 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     input: Pick<V2Execution, "resourceUid" | "spec">,
     manifest: M,
   ): Promise<readonly Uint8Array[]> {
+    if (manifest.files.length === 0) throw options.invalidManifest();
     const held: Uint8Array[] = [];
     let total = 0;
-    for (let index = 0; index < manifest.files.length; index += 1) {
-      const file = manifest.files[index];
+    let fileIndex = 0;
+    let nextChunk = 0;
+    let lastLength = CHUNK_BYTES;
+    let parts: Uint8Array[] = [];
+    let fileSize = 0;
+    let cursorFile = 0;
+    let cursorChunk = 0;
+
+    async function finishCurrentFile(): Promise<void> {
+      const file = manifest.files[fileIndex];
       if (!file) throw options.invalidManifest();
-      const remainingBytes = options.limits.aggregateBytes - total;
-      const bytes: Uint8Array<ArrayBufferLike> | null = await heldFile(
-        input.resourceUid,
-        index,
-        file,
-      );
-      if (bytes && bytes.byteLength > remainingBytes) throw options.invalidArtifact();
-      if (!bytes) throw options.invalidArtifact();
-      total += bytes.byteLength;
-      if (total > options.limits.aggregateBytes) throw options.invalidArtifact();
+      if (parts.length === 0) throw options.invalidArtifact();
+      const bytes = new Uint8Array(fileSize);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.byteLength;
+      }
+      if (!(await validFile(bytes, file.sha256, file))) throw options.invalidArtifact();
       held.push(bytes);
+      fileIndex += 1;
+      nextChunk = 0;
+      lastLength = CHUNK_BYTES;
+      parts = [];
+      fileSize = 0;
+    }
+
+    for (;;) {
+      const page = await sql.query(
+        `SELECT chunk_index, bytes, file_index FROM ${tables.chunks}
+         WHERE resource_uid = ? AND (file_index > ? OR (file_index = ? AND chunk_index >= ?))
+         ORDER BY file_index, chunk_index LIMIT ?`,
+        [input.resourceUid, cursorFile, cursorFile, cursorChunk, OBSERVE_CHUNKS_PER_READ],
+      );
+      for (const row of page) {
+        const index = row.file_index;
+        const chunkIndex = row.chunk_index;
+        if (!Number.isSafeInteger(index) || !Number.isSafeInteger(chunkIndex)) {
+          throw options.invalidArtifact();
+        }
+        if (index !== fileIndex) {
+          if (index !== fileIndex + 1) throw options.invalidArtifact();
+          await finishCurrentFile();
+        }
+        if (index >= manifest.files.length) throw options.invalidArtifact();
+        if (chunkIndex !== nextChunk || lastLength !== CHUNK_BYTES) {
+          throw options.invalidArtifact();
+        }
+        const bytes = asBytes(row.bytes);
+        if (bytes.byteLength > CHUNK_BYTES || (bytes.byteLength === 0 && nextChunk !== 0)) {
+          throw options.invalidArtifact();
+        }
+        fileSize += bytes.byteLength;
+        total += bytes.byteLength;
+        if (fileSize > options.limits.fileBytes || total > options.limits.aggregateBytes) {
+          throw options.invalidArtifact();
+        }
+        parts.push(bytes);
+        lastLength = bytes.byteLength;
+        nextChunk += 1;
+        cursorFile = index;
+        cursorChunk = chunkIndex + 1;
+      }
+      if (page.length < OBSERVE_CHUNKS_PER_READ) break;
+    }
+    await finishCurrentFile();
+    if (fileIndex !== manifest.files.length || held.length !== manifest.files.length) {
+      throw options.invalidArtifact();
     }
     return held;
   }
 
   async function progress(input: V2Execution, fileCount: number, db: Sql): Promise<ProgressRow> {
-    await db.run(
-      `INSERT OR IGNORE INTO ${progressTable}
-         (operation_id, resource_uid, form_url, lease_token) VALUES (?, ?, ?, ?)`,
-      [input.operationId, input.resourceUid, options.formUrl, input.leaseToken],
-    );
-    let row = (
-      await db.query(`SELECT * FROM ${progressTable} WHERE operation_id = ?`, [input.operationId])
-    )[0] as ProgressRow | undefined;
+    const [, selected] = await db.batch([
+      {
+        sql: `INSERT OR IGNORE INTO ${progressTable}
+                (operation_id, resource_uid, form_url, lease_token) VALUES (?, ?, ?, ?)`,
+        params: [input.operationId, input.resourceUid, options.formUrl, input.leaseToken],
+      },
+      {
+        sql: `SELECT * FROM ${progressTable} WHERE operation_id = ?`,
+        params: [input.operationId],
+      },
+    ]);
+    let row = selected?.rows[0] as ProgressRow | undefined;
     if (!row || row.resource_uid !== input.resourceUid || row.form_url !== options.formUrl) {
       throw new SqlError("unavailable", "artifact progress is unavailable");
     }
@@ -590,6 +655,27 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     return row;
   }
 
+  function beginFileStatement(
+    input: V2Execution,
+    row: ProgressRow,
+    fileSha256: string,
+    size: number,
+  ): { readonly statement: SqlStatement; readonly next: ProgressRow } {
+    if (size > options.limits.fileBytes || row.total_bytes + size > options.limits.aggregateBytes) {
+      throw options.invalidArtifact();
+    }
+    return {
+      statement: {
+        sql: `UPDATE ${progressTable}
+         SET current_file_bytes = ?, current_file_sha256 = ?
+         WHERE operation_id = ? AND lease_token = ? AND next_file_index = ?
+           AND current_file_bytes IS NULL`,
+        params: [size, fileSha256, input.operationId, input.leaseToken, row.next_file_index],
+      },
+      next: { ...row, current_file_bytes: size, current_file_sha256: fileSha256 },
+    };
+  }
+
   async function beginFile(
     input: V2Execution,
     row: ProgressRow,
@@ -597,25 +683,20 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     size: number,
     db: Sql,
   ): Promise<ProgressRow> {
-    if (size > options.limits.fileBytes || row.total_bytes + size > options.limits.aggregateBytes) {
-      throw options.invalidArtifact();
-    }
-    const written = await db.run(
-      `UPDATE ${progressTable}
-       SET current_file_bytes = ?, current_file_sha256 = ?
-       WHERE operation_id = ? AND lease_token = ? AND next_file_index = ?
-         AND current_file_bytes IS NULL`,
-      [size, fileSha256, input.operationId, input.leaseToken, row.next_file_index],
-    );
+    const { statement, next } = beginFileStatement(input, row, fileSha256, size);
+    const written = await db.run(statement.sql, statement.params);
     if (written.changes !== 1) throw new SqlError("unavailable", "artifact claim was lost");
-    return { ...row, current_file_bytes: size, current_file_sha256: fileSha256 };
+    return next;
   }
 
-  async function finishFile(input: V2Execution, row: ProgressRow, db: Sql): Promise<ProgressRow> {
+  function finishFileStatement(
+    input: V2Execution,
+    row: ProgressRow,
+  ): { readonly statement: SqlStatement; readonly next: ProgressRow } {
     const size = row.current_file_bytes;
     if (size === null) throw options.invalidArtifact();
     const sizes = JSON.parse(row.file_sizes_json) as number[];
-    const updated = {
+    const updated: ProgressRow = {
       ...row,
       next_file_index: row.next_file_index + 1,
       current_file_bytes: null,
@@ -623,24 +704,60 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       file_sizes_json: JSON.stringify([...sizes, size]),
       total_bytes: row.total_bytes + size,
     };
-    const written = await db.run(
-      `UPDATE ${progressTable} SET next_file_index = ?,
-         current_file_bytes = NULL, current_file_sha256 = NULL,
-         file_sizes_json = ?, total_bytes = ?
-       WHERE operation_id = ? AND lease_token = ? AND next_file_index = ?
-         AND current_file_bytes = ?`,
-      [
-        updated.next_file_index,
-        updated.file_sizes_json,
-        updated.total_bytes,
+    return {
+      statement: {
+        sql: `UPDATE ${progressTable} SET next_file_index = ?,
+           current_file_bytes = NULL, current_file_sha256 = NULL,
+           file_sizes_json = ?, total_bytes = ?
+         WHERE operation_id = ? AND lease_token = ? AND next_file_index = ?
+           AND current_file_bytes = ?`,
+        params: [
+          updated.next_file_index,
+          updated.file_sizes_json,
+          updated.total_bytes,
+          input.operationId,
+          input.leaseToken,
+          row.next_file_index,
+          size,
+        ],
+      },
+      next: updated,
+    };
+  }
+
+  async function finishFile(input: V2Execution, row: ProgressRow, db: Sql): Promise<ProgressRow> {
+    const { statement, next } = finishFileStatement(input, row);
+    const written = await db.run(statement.sql, statement.params);
+    if (written.changes !== 1) throw new SqlError("unavailable", "artifact claim was lost");
+    return next;
+  }
+
+  function stageSingleChunkStatement(
+    input: V2Execution,
+    fileIndex: number,
+    bytes: Uint8Array,
+  ): SqlStatement {
+    return {
+      sql: `INSERT OR IGNORE INTO ${tables.chunks}
+         (resource_uid, file_index, chunk_index, bytes, operation_id, lease_token)
+       VALUES (?, ?, 0, ?, ?, ?)`,
+      params: [
+        input.resourceUid,
+        fileIndex,
+        exactBuffer(bytes),
         input.operationId,
         input.leaseToken,
-        row.next_file_index,
-        size,
       ],
-    );
-    if (written.changes !== 1) throw new SqlError("unavailable", "artifact claim was lost");
-    return updated;
+    };
+  }
+
+  function readSingleChunkStatement(uid: string, fileIndex: number): SqlStatement {
+    return {
+      sql: `SELECT chunk_index, bytes FROM ${tables.chunks}
+       WHERE resource_uid = ? AND file_index = ?
+       ORDER BY chunk_index LIMIT 2`,
+      params: [uid, fileIndex],
+    };
   }
 
   async function verify(input: V2Execution, mayAcquire = true): Promise<V2BackendResult> {
@@ -668,10 +785,20 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
       ? (JSON.parse(current.observation_json) as { files?: readonly { byteSize?: number }[] }).files
       : undefined;
     let checkpoint = await progress(input, manifest.files.length, db);
+    // Pipelined single-chunk file whose chunk 0 is already committed and
+    // verified by readback; its finishFile UPDATE is folded into the next
+    // file's atomic batch or flushed at pass/manifest completion.
+    let pendingFinish: ProgressRow | null = null;
+    const flushPendingFinish = async (): Promise<void> => {
+      if (pendingFinish === null) return;
+      await finishFile(input, pendingFinish, db);
+      pendingFinish = null;
+    };
     let advanced = 0;
     let chunkWrites = 0;
     while (checkpoint.next_file_index < manifest.files.length) {
       if (advanced >= FILES_PER_PASS || chunkWrites >= CHUNK_WRITES_PER_PASS) {
+        await flushPendingFinish();
         return { kind: "continue" };
       }
       const index = checkpoint.next_file_index;
@@ -694,6 +821,7 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
           if (!bytes) throw options.invalidArtifact();
         }
       } else if (current.state === "verified") {
+        await flushPendingFinish();
         const recordedSize = observedFiles?.[index]?.byteSize;
         bytes = await heldFile(
           input.resourceUid,
@@ -721,6 +849,49 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
           Math.min(options.limits.fileBytes, remaining),
         );
         if (!(await validFile(sourceBytes, file.sha256, file))) throw options.invalidArtifact();
+        if (checkpoint.current_file_bytes === null && sourceBytes.byteLength <= CHUNK_BYTES) {
+          const batchSize = pendingFinish !== null ? 4 : 3;
+          if (remainingSql < batchSize) {
+            if (pendingFinish !== null && remainingSql >= 1) {
+              await flushPendingFinish();
+            }
+            return { kind: "continue" };
+          }
+          const begin = beginFileStatement(input, checkpoint, file.sha256, sourceBytes.byteLength);
+          const chunkInsert = stageSingleChunkStatement(input, index, sourceBytes);
+          const chunkRead = readSingleChunkStatement(input.resourceUid, index);
+          const results = await db.batch(
+            pendingFinish !== null
+              ? [
+                  finishFileStatement(input, pendingFinish).statement,
+                  begin.statement,
+                  chunkInsert,
+                  chunkRead,
+                ]
+              : [begin.statement, chunkInsert, chunkRead],
+          );
+          const offset = pendingFinish !== null ? 1 : 0;
+          if (pendingFinish !== null && results[0]?.changes !== 1) {
+            throw new SqlError("unavailable", "artifact claim was lost");
+          }
+          if (results[offset]?.changes !== 1) {
+            throw new SqlError("unavailable", "artifact claim was lost");
+          }
+          const readResult = results[offset + 2];
+          const readRow = readResult?.rows[0];
+          if (
+            readResult?.rows.length !== 1 ||
+            readRow?.chunk_index !== 0 ||
+            !sameBytes(asBytes(readRow.bytes), sourceBytes)
+          ) {
+            throw options.invalidArtifact();
+          }
+          pendingFinish = begin.next;
+          checkpoint = finishFileStatement(input, begin.next).next;
+          advanced += 1;
+          continue;
+        }
+        await flushPendingFinish();
         if (checkpoint.current_file_bytes === null) {
           checkpoint = await beginFile(input, checkpoint, file.sha256, sourceBytes.byteLength, db);
         } else if (checkpoint.current_file_bytes !== sourceBytes.byteLength) {
@@ -746,16 +917,36 @@ export function createSqlArtifactCustody<M extends { readonly files: readonly Ar
     });
     const observedJson = canonicalJson(result.observed);
     if (current.state === "verified") {
+      await flushPendingFinish();
       if (current.observation_json !== observedJson) throw options.invalidArtifact();
     } else {
-      const written = await db.run(
-        `UPDATE ${tables.owners} SET state = 'verified', observation_json = ?,
+      const finalizeStatement: SqlStatement = {
+        sql: `UPDATE ${tables.owners} SET state = 'verified', observation_json = ?,
            verified_operation_id = ?, verified_lease_token = ?
          WHERE resource_uid = ? AND state = 'staging'`,
-        [observedJson, input.operationId, input.leaseToken, input.resourceUid],
-      );
-      if (written.changes !== 1) {
-        throw new SqlError("unavailable", "custody finalization not confirmed");
+        params: [observedJson, input.operationId, input.leaseToken, input.resourceUid],
+      };
+      if (pendingFinish !== null) {
+        if (remainingSql < 2 && remainingSql >= 1) {
+          await flushPendingFinish();
+          return { kind: "continue" };
+        }
+        const [finished, finalized] = await db.batch([
+          finishFileStatement(input, pendingFinish).statement,
+          finalizeStatement,
+        ]);
+        if (finished?.changes !== 1) {
+          throw new SqlError("unavailable", "artifact claim was lost");
+        }
+        if (finalized?.changes !== 1) {
+          throw new SqlError("unavailable", "custody finalization not confirmed");
+        }
+        pendingFinish = null;
+      } else {
+        const written = await db.run(finalizeStatement.sql, finalizeStatement.params);
+        if (written.changes !== 1) {
+          throw new SqlError("unavailable", "custody finalization not confirmed");
+        }
       }
     }
     return {

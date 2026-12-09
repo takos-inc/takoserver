@@ -132,6 +132,12 @@ export interface TakoformV1CoreEngineOptions {
   limits?: Partial<Discovery["limits"]>;
   privateInputsTtlSeconds?: number;
   leaseMs?: number;
+  /**
+   * Optional soft wall-clock budget (ms) for one multi-pass operation run or drain.
+   * When reached between cooperative `partial` passes, the claim is released immediately
+   * (`lease_until_ms = finishMs`) so a fresh worker wake can resume before platform timeouts.
+   */
+  maxRunWallClockMs?: number;
   autoExecute?: boolean;
   /** Pass the Worker's waitUntil to keep the execution driver alive after acceptance. */
   scheduleExecution?: (work: Promise<void>) => void;
@@ -289,6 +295,7 @@ export class TakoformV1CoreEngine {
   private readonly limits: Discovery["limits"];
   private readonly verificationUrl: string;
   private readonly leaseMs: number;
+  private readonly maxRunWallClockMs: number | undefined;
   private readonly resourceQuotas: NormalizedTakoformV1ResourceQuotas | undefined;
   constructor(private readonly options: TakoformV1CoreEngineOptions) {
     const o = options;
@@ -308,6 +315,7 @@ export class TakoformV1CoreEngine {
     // A public artifact read may take 30 seconds. Keep its first lease alive
     // through that deadline, then renew it while the backend is still working.
     this.leaseMs = o.leaseMs ?? 35000;
+    this.maxRunWallClockMs = o.maxRunWallClockMs;
     this.verificationUrl = o.verificationUrl ?? `${o.baseUrl}/login/verify`;
     const base = parseBaseUrl(o.baseUrl, { allowLoopbackHttp: o.allowLoopbackHttp === true });
     const urlPolicy = { allowLoopbackHttp: base?.protocol === "http:" };
@@ -322,6 +330,7 @@ export class TakoformV1CoreEngine {
       !Object.values(this.limits).every(positive) ||
       this.limits.maxRequestBytes > maxSpecBytes ||
       !positive(this.leaseMs) ||
+      (this.maxRunWallClockMs !== undefined && !positive(this.maxRunWallClockMs)) ||
       !positive(o.loginTtlSeconds ?? 600) ||
       !positive(o.pollIntervalSeconds ?? 2) ||
       !positive(o.privateInputsTtlSeconds ?? 900) ||
@@ -1188,8 +1197,12 @@ export class TakoformV1CoreEngine {
       2,
     );
   }
-  async runNextOperation(excludeIds?: readonly string[]): Promise<Operation | null> {
+  async runNextOperation(
+    excludeIds?: readonly string[],
+    runStartMs?: number,
+  ): Promise<Operation | null> {
     const now = this.now(),
+      wallClockStartMs = runStartMs ?? now,
       leaseToken = crypto.randomUUID();
     const claim = await this.store.claimNextPendingOperation(
       now,
@@ -1341,7 +1354,11 @@ export class TakoformV1CoreEngine {
             if (renewalFailed) return operation;
             const at = this.now();
             if (at >= renewalDeadline) break;
-            if (passes === MAX_OPERATION_PASSES) {
+            if (
+              passes === MAX_OPERATION_PASSES ||
+              (this.maxRunWallClockMs !== undefined &&
+                at - wallClockStartMs >= this.maxRunWallClockMs)
+            ) {
               releaseCooperativeClaim = true;
               break;
             }
@@ -1503,10 +1520,21 @@ export class TakoformV1CoreEngine {
   }
   async drainPendingOperations(limit = 100): Promise<number> {
     if (!positive(limit)) throw invalidRequest();
+    const drainStartMs = this.now();
     let count = 0;
     const yielded: string[] = [];
     while (count < limit) {
-      const operation = await this.runNextOperation(yielded.length ? yielded : undefined);
+      if (
+        count > 0 &&
+        this.maxRunWallClockMs !== undefined &&
+        this.now() - drainStartMs >= this.maxRunWallClockMs
+      ) {
+        break;
+      }
+      const operation = await this.runNextOperation(
+        yielded.length ? yielded : undefined,
+        drainStartMs,
+      );
       if (!operation) break;
       count++;
       // A cooperative release is eligible for the next wake. Exclude it from

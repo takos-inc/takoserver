@@ -32,7 +32,11 @@ export interface TakoformV1HttpOptions {
 }
 
 export interface TakoformV1Router {
-  fetch(request: Request, wake?: () => void | Promise<void>): Promise<Response>;
+  fetch(
+    request: Request,
+    wake?: () => void | Promise<void>,
+    fetchOptions?: { readonly onPendingOperationPoll?: () => void },
+  ): Promise<Response>;
 }
 
 type Route = {
@@ -385,7 +389,7 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
   const strictOrigin = base.protocol === "http:" || discovery.authentication.schemes.length === 0;
 
   return {
-    async fetch(request, wake) {
+    async fetch(request, wake, fetchOptions) {
       const headOnly = request.method === "HEAD";
       const raw = rawTarget(request.url);
       const origin = request.headers.get("Origin");
@@ -552,9 +556,18 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
           case "operations":
             response = json(await options.core.listOperations(p, pageQuery(query)));
             break;
-          case "operation":
-            response = json(await options.core.getOperation(p, routeId(params, 0)));
+          case "operation": {
+            const operation = await options.core.getOperation(p, routeId(params, 0));
+            response = json(operation);
+            if (!headOnly && operation.status === "pending") {
+              try {
+                fetchOptions?.onPendingOperationPoll?.();
+              } catch {
+                // Never fail a committed operation read on wake signaling.
+              }
+            }
             break;
+          }
           case "login": {
             const result = await options.core.startLogin(body ?? {});
             response = json(result, 202, false, result.pollIntervalSeconds);

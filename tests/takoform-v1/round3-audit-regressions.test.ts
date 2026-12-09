@@ -24,6 +24,7 @@ import { createTakoformV1SettlementEngine } from "../../src/takoform-v1/settleme
 import { createTakoformV1Store } from "../../src/takoform-v1/store.ts";
 import type {
   PaymentMethodSupport,
+  PrincipalInfo,
   TakoformV1PaymentRailAdapter,
 } from "../../src/takoform-v1/types.ts";
 import {
@@ -1257,5 +1258,332 @@ describe("Round-3 Audit Regressions: D1 Runtime, Performance & GC", () => {
     expect(totalQueryCalls).toBe(0);
     expect(totalBatchCalls).toBe(0);
     expect(probeRuns).toBe(3);
+  });
+
+  test("[Workers P0] maxRunWallClockMs cooperatively releases partial claims before waitUntil cutoff and poll-wake resumes pending GET /operations/{id}", async () => {
+    using db = new Database(":memory:");
+    const sql = createSqliteSql(db);
+    await applyTakoformV1Schema(sql);
+    let nowMs = Date.parse("2026-12-09T06:00:00.000Z");
+    const clock = () => new Date(nowMs);
+    const objects = createMemoryObjectStore();
+    const cursorKey = Buffer.alloc(32, 0x51);
+    const owner: PrincipalInfo = { principal: "org:org_p0_wake", label: "Owner" };
+    const other: PrincipalInfo = { principal: "org:org_other", label: "Other" };
+
+    // Reject non-positive or non-integer maxRunWallClockMs fail-closed
+    for (const badBudget of [0, -1, 1.5, Number.NaN]) {
+      expect(() =>
+        createTakoformV1Host({
+          sql,
+          objects,
+          cursorKey,
+          clock,
+          baseUrl: "https://api.example.test/takoform/v1",
+          auth: {
+            authenticate: async () => owner,
+            authorize: async () => true,
+          },
+          simulateMissingBackends: true,
+          autoExecute: false,
+          maxRunWallClockMs: badBudget,
+        }),
+      ).toThrow(TypeError);
+    }
+
+    let passCount = 0;
+    let shouldFailNext = false;
+    const backgroundErrors: unknown[] = [];
+    const host = createTakoformV1Host({
+      sql,
+      objects,
+      cursorKey,
+      clock,
+      baseUrl: "https://api.example.test/takoform/v1",
+      auth: {
+        authenticate: async (request) => {
+          const auth = request.headers.get("authorization");
+          if (auth === "Bearer owner-tok") return owner;
+          if (auth === "Bearer other-tok") return other;
+          return null;
+        },
+        authorize: async () => true,
+      },
+      backend: {
+        async create() {
+          passCount += 1;
+          if (shouldFailNext) {
+            return {
+              status: "failed",
+              effect: "none",
+              error: { code: "execution_failed", message: "boom" },
+            };
+          }
+          nowMs += 7_000;
+          return { status: "pending", effect: "partial" };
+        },
+        async update() {
+          return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+        },
+        async delete() {
+          return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+        },
+        async reconcile() {
+          passCount += 1;
+          nowMs += 7_000;
+          if (passCount < 4) {
+            return { status: "pending", effect: "partial" };
+          }
+          return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+        },
+        async observe() {
+          return { observed: {}, output: {} };
+        },
+      },
+      leaseMs: 35_000,
+      maxRunWallClockMs: 18_000,
+      autoExecute: false,
+      onBackgroundError: (error) => backgroundErrors.push(error),
+    });
+
+    // 1. Create resource -> 202 pending
+    const created = await host.core.createResource(
+      owner,
+      { form: forms.EdgeKVNamespace, name: "kv-yield", spec: {} },
+      key(),
+    );
+    expect(created.operation.status).toBe("pending");
+
+    // 2. First runNext executes 3 passes (7s -> 14s -> 21s >= 18s maxRunWallClockMs)
+    // and cooperatively releases the claim with lease_until_ms === finishMs and lease_token === null!
+    const yielded = await host.runNext();
+    expect(yielded).toMatchObject({
+      id: created.operation.id,
+      status: "pending",
+      effect: "partial",
+    });
+    expect(passCount).toBe(3);
+    const finishMs = nowMs;
+    const opRow = db
+      .query(
+        "SELECT status, effect, lease_token, lease_until_ms FROM tf_v1_operations WHERE id = ?",
+      )
+      .get(created.operation.id) as {
+      status: string;
+      effect: string;
+      lease_token: string | null;
+      lease_until_ms: number | null;
+    };
+    expect(opRow).toEqual({
+      status: "pending",
+      effect: "partial",
+      lease_token: null,
+      lease_until_ms: finishMs,
+    });
+
+    // 3. Poll-Wake checks on GET /takoform/v1/operations/{id}
+    const opUrl = `https://api.example.test/takoform/v1/operations/${created.operation.id}`;
+    let wakes = 0;
+    const wakeSpy = () => {
+      wakes += 1;
+    };
+
+    // Unauthenticated (401) -> no wake
+    const unauth = await host.fetchOrNull(new Request(opUrl), wakeSpy);
+    expect(unauth?.status).toBe(401);
+    expect(wakes).toBe(0);
+
+    // Wrong principal (404) -> no wake
+    const wrongPrincipal = await host.fetchOrNull(
+      new Request(opUrl, { headers: { authorization: "Bearer other-tok" } }),
+      wakeSpy,
+    );
+    expect(wrongPrincipal?.status).toBe(404);
+    expect(wakes).toBe(0);
+
+    // HEAD while pending -> no wake
+    const headPending = await host.fetchOrNull(
+      new Request(opUrl, { method: "HEAD", headers: { authorization: "Bearer owner-tok" } }),
+      wakeSpy,
+    );
+    expect(headPending?.status).toBe(200);
+    expect(wakes).toBe(0);
+
+    // Authenticated GET while status === "pending" -> 200 AND triggers externalWake!
+    const pollPending = await host.fetchOrNull(
+      new Request(opUrl, { headers: { authorization: "Bearer owner-tok" } }),
+      wakeSpy,
+    );
+    expect(pollPending?.status).toBe(200);
+    expect((await pollPending?.json()) as Record<string, unknown>).toMatchObject({
+      id: created.operation.id,
+      status: "pending",
+    });
+    expect(wakes).toBe(1);
+
+    // Throwing externalWake must NOT fail the 200 GET response and routes to onBackgroundError
+    const pollThrowingWake = await host.fetchOrNull(
+      new Request(opUrl, { headers: { authorization: "Bearer owner-tok" } }),
+      () => {
+        throw new Error("wake failed");
+      },
+    );
+    expect(pollThrowingWake?.status).toBe(200);
+    expect(backgroundErrors).toHaveLength(1);
+
+    // 4. Because cooperative release set lease_until_ms = finishMs, immediate runNext at the EXACT
+    // same timestamp (without advancing clock!) immediately claims and completes pass 4!
+    const completed = await host.runNext();
+    expect(completed).toMatchObject({
+      id: created.operation.id,
+      status: "succeeded",
+      effect: "complete",
+    });
+    expect(passCount).toBe(4);
+
+    // 5. Authenticated GET while status === "succeeded" -> 200 and NO wake
+    wakes = 0;
+    const pollSucceeded = await host.fetchOrNull(
+      new Request(opUrl, { headers: { authorization: "Bearer owner-tok" } }),
+      wakeSpy,
+    );
+    expect(pollSucceeded?.status).toBe(200);
+    expect(wakes).toBe(0);
+
+    // 6. Failed operation -> authenticated GET returns 200 and NO wake
+    shouldFailNext = true;
+    const failedCreate = await host.core.createResource(
+      owner,
+      { form: forms.EdgeKVNamespace, name: "kv-fail", spec: {} },
+      key(),
+    );
+    expect((await host.runNext())?.status).toBe("failed");
+    wakes = 0;
+    const pollFailed = await host.fetchOrNull(
+      new Request(`https://api.example.test/takoform/v1/operations/${failedCreate.operation.id}`, {
+        headers: { authorization: "Bearer owner-tok" },
+      }),
+      wakeSpy,
+    );
+    expect(pollFailed?.status).toBe(200);
+    expect(wakes).toBe(0);
+
+    // 7. drainPendingOperations stops between operations once maxRunWallClockMs is reached
+    shouldFailNext = false;
+    passCount = 0;
+    const opA = await host.core.createResource(
+      owner,
+      { form: forms.EdgeKVNamespace, name: "kv-drain-a", spec: {} },
+      key(),
+    );
+    nowMs += 1;
+    const opB = await host.core.createResource(
+      owner,
+      { form: forms.EdgeKVNamespace, name: "kv-drain-b", spec: {} },
+      key(),
+    );
+    // opA takes 3 passes (21s >= 18s), so drainPendingOperations stops after 1 op without touching opB!
+    const drained = await host.drain(10);
+    expect(drained).toBe(1);
+    const opBState = await host.core.getOperation(owner, opB.operation.id);
+    expect(opBState.status).toBe("pending");
+    expect(opBState.effect).toBe("none");
+    expect(opA.operation.id).not.toBe(opB.operation.id);
+  });
+
+  test("[Workers P0] drainPendingOperations shares cumulative maxRunWallClockMs across sequential operations", async () => {
+    using db = new Database(":memory:");
+    const sql = createSqliteSql(db);
+    await applyTakoformV1Schema(sql);
+    const startMs = Date.parse("2026-12-09T06:30:00.000Z");
+    let nowMs = startMs;
+    const owner: PrincipalInfo = { principal: "org:org_p1_cumulative", label: "Owner" };
+    let op2Passes = 0;
+
+    const host = createTakoformV1Host({
+      sql,
+      objects: createMemoryObjectStore(),
+      cursorKey: Buffer.alloc(32, 0x52),
+      clock: () => new Date(nowMs),
+      baseUrl: "https://api.example.test/takoform/v1",
+      auth: {
+        authenticate: async () => owner,
+        authorize: async () => true,
+      },
+      backend: {
+        async create(ctx) {
+          if (ctx.resource.name === "kv-op1-12s") {
+            nowMs += 12_000;
+            return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+          }
+          op2Passes += 1;
+          nowMs += 7_000;
+          return { status: "pending", effect: "partial" };
+        },
+        async update() {
+          return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+        },
+        async delete() {
+          return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+        },
+        async reconcile() {
+          op2Passes += 1;
+          nowMs += 7_000;
+          if (op2Passes < 4) {
+            return { status: "pending", effect: "partial" };
+          }
+          return { status: "succeeded", effect: "complete", observed: {}, output: {} };
+        },
+        async observe() {
+          return { observed: {}, output: {} };
+        },
+      },
+      leaseMs: 35_000,
+      maxRunWallClockMs: 18_000,
+      autoExecute: false,
+    });
+
+    const op1 = await host.core.createResource(
+      owner,
+      { form: forms.EdgeKVNamespace, name: "kv-op1-12s", spec: {} },
+      key(),
+    );
+    nowMs += 1;
+    const op2 = await host.core.createResource(
+      owner,
+      { form: forms.EdgeKVNamespace, name: "kv-op2-multipass", spec: {} },
+      key(),
+    );
+
+    const drainStartMs = nowMs;
+    const drained = await host.drain(10);
+    // Op 1 completes in 12s; Op 2 runs pass 1 (+7s -> 19s >= 18s cumulative budget)
+    // and cooperatively yields immediately instead of resetting the budget and blowing past 30s.
+    expect(drained).toBe(2);
+    expect(op2Passes).toBe(1);
+    expect(nowMs - drainStartMs).toBe(19_000);
+    expect((await host.core.getOperation(owner, op1.operation.id)).status).toBe("succeeded");
+    const op2Row = db
+      .query(
+        "SELECT status, effect, lease_token, lease_until_ms FROM tf_v1_operations WHERE id = ?",
+      )
+      .get(op2.operation.id) as {
+      status: string;
+      effect: string;
+      lease_token: string | null;
+      lease_until_ms: number | null;
+    };
+    expect(op2Row).toEqual({
+      status: "pending",
+      effect: "partial",
+      lease_token: null,
+      lease_until_ms: nowMs,
+    });
+
+    // Next wake immediately claims Op 2 at the same timestamp and runs passes 2..4 (21s) to completion.
+    const nextDrained = await host.drain(10);
+    expect(nextDrained).toBe(1);
+    expect(op2Passes).toBe(4);
+    expect((await host.core.getOperation(owner, op2.operation.id)).status).toBe("succeeded");
   });
 });

@@ -39,7 +39,11 @@ export const V1_SQLITE_MIGRATION_APPLICATION_BACKEND_ID =
 const V1_SQLITE_DATABASE_FORM_URL = "https://edge.forms.takoform.com/forms/SQLiteDatabase/1.0.0/";
 const DB_NOW_MS =
   "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
-type MigrationRunResult = SQLiteMigrationApplicationResult;
+/** Bound newly applied migration files per backend pass so leases renew and Workers yield cleanly. */
+const MIGRATIONS_PER_PASS = 8;
+type MigrationPassResult =
+  | SQLiteMigrationApplicationResult
+  | { readonly kind: "continue"; readonly appliedEntries: readonly SQLiteMigrationEntry[] };
 
 export function createSQLiteMigrationApplicationForm(options: {
   readonly sql: Sql;
@@ -52,9 +56,15 @@ export function createSQLiteMigrationApplicationForm(options: {
   readonly backendId?: string;
   /** Exact code-selected contract; retained 0.2 identities are never relabelled. */
   readonly formUrl?: SQLiteMigrationApplicationFormUrl | SQLiteMigrationApplicationV1FormUrl;
+  /** Maximum newly applied migration files per pass before returning `{ kind: "continue" }`. */
+  readonly maxFilesPerPass?: number;
 }): V2Form {
   if (!options.targetKey || !options.migrationPort || !options.custody) {
     throw new TypeError("SQLiteMigrationApplication backend is incomplete");
+  }
+  const maxFilesPerPass = options.maxFilesPerPass ?? MIGRATIONS_PER_PASS;
+  if (!Number.isSafeInteger(maxFilesPerPass) || maxFilesPerPass < 1) {
+    throw new TypeError("SQLiteMigrationApplication maxFilesPerPass must be a positive integer");
   }
   const ledgerMode = options.ledgerMode ?? "v2";
   const v1 = ledgerMode === "v1";
@@ -269,18 +279,25 @@ export function createSQLiteMigrationApplicationForm(options: {
         stillAuthorized: () => stillAuthorized(input, databaseUid),
         targetEntries,
       };
-      const result =
+      const result: MigrationPassResult =
         batchPort && "fileSizes" in held
           ? await batchPort.applyAuthorizedMigration({
               ...migrationInput,
               fileSizes: held.fileSizes,
             })
           : "withAuthorizedMigrationSession" in options.migrationPort && "files" in held
-            ? await runSQLiteMigrationApplication(options.migrationPort, {
-                ...migrationInput,
-                files: held.files,
-              })
+            ? await runSQLiteMigrationApplicationPass(
+                options.migrationPort,
+                {
+                  ...migrationInput,
+                  files: held.files,
+                },
+                maxFilesPerPass,
+              )
             : ({ kind: "unknown", code: "backend_unavailable" } as const);
+      if (result.kind === "continue") {
+        return { kind: "continue" };
+      }
       if (result.kind === "unknown") {
         return {
           kind: "unknown",
@@ -493,6 +510,15 @@ export async function runSQLiteMigrationApplication(
   port: SQLiteMigrationApplicationPort,
   input: SQLiteMigrationApplicationInput,
 ): Promise<SQLiteMigrationApplicationResult> {
+  const result = await runSQLiteMigrationApplicationPass(port, input, undefined);
+  return result.kind === "continue" ? { kind: "unknown", code: "backend_unavailable" } : result;
+}
+
+async function runSQLiteMigrationApplicationPass(
+  port: SQLiteMigrationApplicationPort,
+  input: SQLiteMigrationApplicationInput,
+  maxFilesPerPass: number | undefined,
+): Promise<MigrationPassResult> {
   const invalid = (): SQLiteMigrationApplicationResult => ({
     kind: "failure",
     code: "artifact_invalid",
@@ -595,6 +621,7 @@ export async function runSQLiteMigrationApplication(
         captured.targetEntries,
         captured.files,
         captured.execution.operationId,
+        maxFilesPerPass,
       ),
   });
 }
@@ -629,7 +656,8 @@ async function applyHeldMigrations(
   target: readonly SQLiteMigrationEntry[],
   files: readonly Uint8Array[],
   operationId: string,
-): Promise<MigrationRunResult> {
+  maxFilesPerPass?: number,
+): Promise<MigrationPassResult> {
   const initial = await session.readLedger();
   if (initial.kind === "unknown") {
     return { kind: "unknown", code: "migration_history_conflict" };
@@ -647,7 +675,11 @@ async function applyHeldMigrations(
       appliedEntries: applied,
     };
   }
+  let appliedThisPass = 0;
   for (let index = applied.length; index < target.length; index += 1) {
+    if (maxFilesPerPass !== undefined && appliedThisPass >= maxFilesPerPass) {
+      return { kind: "continue", appliedEntries: applied };
+    }
     const entry = target[index];
     const bytes = files[index];
     if (!entry || !bytes) {
@@ -692,6 +724,7 @@ async function applyHeldMigrations(
       }
     }
     newlyApplied += 1;
+    appliedThisPass += 1;
     applied = [...applied, { ...entry, sequence: index + 1, operationId }];
   }
   return { kind: "complete", appliedEntries: applied };

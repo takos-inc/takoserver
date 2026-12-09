@@ -127,6 +127,7 @@ export interface TakoformV1HostOptions {
   readonly operationTimeoutSeconds?: number;
   readonly privateInputsTtlSeconds?: number;
   readonly leaseMs?: number;
+  readonly maxRunWallClockMs?: number;
   readonly allowedOrigins?: readonly string[];
   /** Optional operator-configured per-Principal resource creation caps. */
   readonly resourceQuotas?: TakoformV1ResourceQuotas;
@@ -579,6 +580,9 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
       privateInputsTtlSeconds: options.privateInputsTtlSeconds,
     }),
     ...(options.leaseMs !== undefined && { leaseMs: options.leaseMs }),
+    ...(options.maxRunWallClockMs !== undefined && {
+      maxRunWallClockMs: options.maxRunWallClockMs,
+    }),
     ...(options.resourceQuotas !== undefined && { resourceQuotas: options.resourceQuotas }),
     // Register recovery before the admission commit. Even if a request dies
     // after commit and before its immediate wake, the idle sweep will see it.
@@ -705,11 +709,25 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
     if (approvalResponse) return approvalResponse;
     // The routes await recovery scheduling before acknowledging a Resource
     // mutation. A request-local wake can then drive the committed work.
-    const response = await routes.fetch(request, externalWake ? armNext : () => wake());
+    // On an authenticated GET /operations/{id} whose operation is still pending,
+    // also trigger externalWake non-blockingly so a cooperatively yielded or
+    // crash-recovered operation resumes immediately in a fresh waitUntil slice.
+    let pendingOperationPolled = false;
+    const response = await routes.fetch(
+      request,
+      externalWake ? armNext : () => wake(),
+      externalWake
+        ? {
+            onPendingOperationPoll: () => {
+              pendingOperationPolled = true;
+            },
+          }
+        : undefined,
+    );
     if (
       externalWake &&
-      response.status === 202 &&
-      !["GET", "HEAD", "OPTIONS"].includes(request.method)
+      ((response.status === 202 && !["GET", "HEAD", "OPTIONS"].includes(request.method)) ||
+        (pendingOperationPolled && response.status === 200 && request.method === "GET"))
     ) {
       try {
         externalWake();

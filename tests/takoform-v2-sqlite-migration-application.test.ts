@@ -17,7 +17,10 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM_URL_0_3_0,
   type SQLiteMigrationApplicationFormUrl,
 } from "../src/takoform-v2/forms/sqlite-migration-application.ts";
-import { createSQLiteMigrationApplicationForm } from "../src/takoform-v2/forms/sqlite-migration-application-backend.ts";
+import {
+  createSQLiteMigrationApplicationForm,
+  runSQLiteMigrationApplication,
+} from "../src/takoform-v2/forms/sqlite-migration-application-backend.ts";
 import type { SQLiteMigrationApplicationPort } from "../src/takoform-v2/forms/sqlite-migration-application-port.ts";
 import {
   SQLITE_MIGRATION_SET_FORM_URL,
@@ -981,6 +984,126 @@ test("MigrationSet held-byte reader refuses missing, deleted, and unconfirmed au
     });
     expect((await f.drive(deletion.id)).status).toBe("succeeded");
     await expect(f.custody.readHeldVerified(request)).rejects.toThrow();
+  } finally {
+    f.close();
+  }
+});
+
+test("SQLiteMigrationApplication yields cooperatively after 8 newly applied files and resumes durably to completion", async () => {
+  const migrations = Array.from(
+    { length: 19 },
+    (_, index) => `CREATE TABLE step_${index + 1} (id INTEGER PRIMARY KEY);`,
+  );
+  const appliedSequences: number[] = [];
+  const f = await fixture(migrations, (native) => ({
+    withAuthorizedMigrationSession(input) {
+      return native.withAuthorizedMigrationSession({
+        ...input,
+        use: (session) =>
+          input.use({
+            readLedger: () => session.readLedger(),
+            async applyOneHeldFile(file) {
+              appliedSequences.push(file.sequence);
+              return session.applyOneHeldFile(file);
+            },
+          }),
+      });
+    },
+  }));
+  try {
+    const { databaseUid, setUid } = await f.prepare();
+    const application = await f.createApplication(databaseUid, setUid);
+
+    // Pass 1: applies 1..8 durably, yields cooperatively with no error
+    const pass1 = await f.engine.runNext();
+    expect(pass1).toMatchObject({ id: application.id, status: "reconciling", effect: "unknown" });
+    expect(pass1?.error).toBeUndefined();
+    expect(appliedSequences).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Pass 2: resumes from durable ledger (never re-runs 1..8!), applies 9..16, yields again
+    f.advance(1_001);
+    const pass2 = await f.engine.runNext();
+    expect(pass2).toMatchObject({ id: application.id, status: "reconciling", effect: "unknown" });
+    expect(pass2?.error).toBeUndefined();
+    expect(appliedSequences).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+    // Pass 3: applies 17..19 and completes cleanly with all 19 tables and exact ledger
+    f.advance(1_001);
+    const pass3 = await f.engine.runNext();
+    expect(pass3).toMatchObject({ id: application.id, status: "succeeded", effect: "complete" });
+    expect(appliedSequences).toEqual(Array.from({ length: 19 }, (_, i) => i + 1));
+
+    const resource = await f.engine.getResource({
+      principal: "alice",
+      uid: application.resourceUid,
+    });
+    expect(resource.observed).toMatchObject({
+      databaseUid,
+      migrationSetUid: setUid,
+      ready: true,
+    });
+    expect((resource.observed.appliedEntries as readonly unknown[]).length).toBe(19);
+
+    const tableCount = await f.store.withAuthorizedDatabase({
+      resourceUid: databaseUid,
+      stillAuthorized: async () => true,
+      use(database) {
+        return database
+          .prepare(
+            "SELECT COUNT(*) AS n FROM sqlite_schema WHERE type = 'table' AND name LIKE 'step_%'",
+          )
+          .get() as { n: number };
+      },
+    });
+    expect(tableCount).toEqual({ n: 19 });
+
+    // Direct runSQLiteMigrationApplication without maxFilesPerPass remains backward-compatible and runs all files in one call
+    const directDb = new DatabaseSync(":memory:");
+    try {
+      directDb.exec("PRAGMA foreign_keys=ON");
+      directDb.exec(`CREATE TABLE _takoform_sqlite_migrations (
+        sequence INTEGER PRIMARY KEY CHECK(sequence BETWEEN 1 AND 512),
+        path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+        operation_id TEXT NOT NULL
+      )`);
+      const directPort = createSQLiteMigrationApplicationNativePort({
+        withAuthorizedDatabase: ({ use }) => Promise.resolve(use(directDb)),
+      });
+      const files = migrations.map((sql) => new TextEncoder().encode(sql));
+      const targetEntries = await Promise.all(
+        files.map(async (bytes, index) => ({
+          path: `migrations/${String(index + 1).padStart(4, "0")}.sql`,
+          sha256: (await bytesDigest(bytes)).slice(7),
+        })),
+      );
+      const directResult = await runSQLiteMigrationApplication(directPort, {
+        resourceUid: "direct-db",
+        execution: {
+          operationId: "op_direct_19",
+          leaseToken: "lease_direct",
+          backendKey: "bk",
+          backendId: "selfhost-v2-sqlite-migration-application-native-v1",
+          targetKey: "tk",
+          resourceUid: "app_direct",
+          principal: "alice",
+          action: "create",
+          generation: 1,
+          form: SQLITE_MIGRATION_APPLICATION_FORM_URL,
+          space: "default",
+          name: "direct",
+          spec: { database: { resourceUid: "direct-db" }, migrationSet: { resourceUid: "set" } },
+        },
+        stillAuthorized: async () => true,
+        targetEntries,
+        files,
+      });
+      expect(directResult.kind).toBe("complete");
+      if (directResult.kind === "complete") {
+        expect(directResult.appliedEntries).toHaveLength(19);
+      }
+    } finally {
+      directDb.close();
+    }
   } finally {
     f.close();
   }

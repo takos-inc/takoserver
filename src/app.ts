@@ -227,6 +227,7 @@ export interface AppPorts extends RetainedHostPorts {
   readonly v1PricingConfig?: TakoformV1HostOptions["pricingConfig"];
   readonly v1SimulateMissingBackends?: true;
   readonly v1EnsureOperationAlarm?: TakoformV1HostOptions["ensureOperationAlarm"];
+  readonly v1MaxRunWallClockMs?: TakoformV1HostOptions["maxRunWallClockMs"];
   /** Explicit v2 wire identity and supported Form composition; optional when `v1` is configured. */
   readonly v2?: V2ApplicationConfig;
   /** Code-selected complete and retained-only v2 backends on one Host authority. */
@@ -899,6 +900,9 @@ export function buildApp(ports: AppPorts): App {
       // Without an alarm, the embedding runtime owns progress via request wakes and ticks.
       autoExecute: ports.v1EnsureOperationAlarm !== undefined,
       ...(ports.v1EnsureOperationAlarm && { ensureOperationAlarm: ports.v1EnsureOperationAlarm }),
+      ...(ports.v1MaxRunWallClockMs !== undefined && {
+        maxRunWallClockMs: ports.v1MaxRunWallClockMs,
+      }),
     });
   }
   const paymentContext: PaymentEventContext = {
