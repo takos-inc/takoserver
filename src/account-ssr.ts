@@ -2592,6 +2592,13 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     } else {
       selectedOrg = ownedOrgs.find((org) => org.id === personalOrgId) ?? ownedOrgs[0] ?? null;
     }
+    if (selectedOrg) {
+      const verifiedOrg = await requireOwnedOrganization(session.actor, selectedOrg.id);
+      if (!verifiedOrg) {
+        return htmlResponse("Forbidden", "<p>Organization not found or not owned by you.</p>", 403);
+      }
+      selectedOrg = verifiedOrg;
+    }
     const isSelectedPersonalOrg = selectedOrg !== null && selectedOrg.id === personalOrgId;
 
     const activeTab = parseConsoleTab(url.searchParams.get("tab"));
@@ -2998,7 +3005,17 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         assertion,
         audience: publicOrigin,
       });
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof AuthError &&
+        (error.code === "account_suspended" || error.code === "organization_suspended")
+      ) {
+        return htmlResponse(
+          "Account suspended",
+          "<p>This account has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
+          403,
+        );
+      }
       return renderSignInPage(returnTo, {
         status: 401,
         errorMessage: "Sign-in failed. Check your assertion and try again.",
@@ -3636,7 +3653,18 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         ...(secureCookies ? [clearSharedSessionCookieHeader()] : []),
       ];
       return redirectResponse(returnTo, cookies);
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof AuthError &&
+        (error.code === "account_suspended" || error.code === "organization_suspended")
+      ) {
+        return htmlResponse(
+          "Account suspended",
+          "<p>This account has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
+          403,
+          [clearCookie],
+        );
+      }
       return htmlResponse("Sign-in failed", "<p>Takos ID verification failed.</p>", 401, [
         clearCookie,
       ]);
@@ -4055,10 +4083,39 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       label: org.name,
       sessionId: `account-ssr:${session.sessionBinding}`,
     };
-    const opened = await v1Settlement.openAllowance(v1Principal, {
-      maxAmount,
-      window: rawWindow,
-    });
+    let opened: Awaited<ReturnType<NonNullable<typeof v1Settlement.openAllowance>>>;
+    try {
+      opened = await v1Settlement.openAllowance(v1Principal, {
+        maxAmount,
+        window: rawWindow,
+      });
+    } catch (error) {
+      const status = problemStatus(error);
+      if (status === 400) {
+        return htmlResponse("Invalid request", "<p>Invalid allowance request.</p>", 400);
+      }
+      if (status === 403) {
+        return htmlResponse("Forbidden", "<p>Allowance access denied.</p>", 403);
+      }
+      if (status === 404) {
+        return htmlResponse("Not found", "<p>Allowance service not found.</p>", 404);
+      }
+      if (status === 409) {
+        return htmlResponse(
+          "Allowance conflict",
+          "<p>This allowance request conflicts with an existing allowance.</p>",
+          409,
+        );
+      }
+      if (status === 503) {
+        return htmlResponse(
+          "Settlement temporarily unavailable",
+          "<p>Try creating this allowance again shortly.</p>",
+          503,
+        );
+      }
+      throw error;
+    }
     if (!opened) {
       return htmlResponse(
         "Insufficient balance",
@@ -4250,7 +4307,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
               : "Account suspended",
             "<p>This account or organization has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
             403,
-            [clearSessionCookieHeader(secureCookies)],
+            error.code === "account_suspended" ? [clearSessionCookieHeader(secureCookies)] : [],
           );
         }
         const response = htmlResponse(

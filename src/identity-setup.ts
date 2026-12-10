@@ -3,7 +3,10 @@ import {
   type ExternalIdentityVerifier,
   type IdentityProviderDescriptor,
 } from "./auth-contract.ts";
-import { createGithubIdentity } from "./github-identity.ts";
+import { createGithubIdentity, parseGithubMinAccountAgeDays } from "./github-identity.ts";
+
+export { parseGithubMinAccountAgeDays };
+
 import { createGoogleIdentity, GOOGLE_IDENTITY_ISSUERS } from "./google-identity.ts";
 import {
   createOperatorIdentity,

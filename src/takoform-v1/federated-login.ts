@@ -9,7 +9,7 @@
  * Bearer session credential.
  */
 import { type Accounts, type Actor, AuthError, PersonalOrganizationError } from "../auth.ts";
-import { canonicalConvergenceEmail } from "../email-canonical.ts";
+import { canonicalConvergenceEmail, canonicalEmailSqlPredicate } from "../email-canonical.ts";
 import { base64UrlDecode } from "../json.ts";
 import { type Clock, type JsonObject, type Sql, SqlError } from "../ports.ts";
 import { parseStrictJson } from "../strict-json.ts";
@@ -785,43 +785,26 @@ async function resolveOrCreatePrincipal(
       return persistSubjectBinding(sql, subjectKey, boundByEmail, verified, nowIso);
     }
 
-    const gmailLocal = canonicalEmail.endsWith("@gmail.com")
-      ? canonicalEmail.slice(0, -"@gmail.com".length)
-      : null;
-    const emailMatchSql = gmailLocal
-      ? `(lower(p.email) = ? OR (
-           (substr(lower(p.email), -10) = '@gmail.com' OR substr(lower(p.email), -15) = '@googlemail.com')
-           AND replace(
-             CASE
-               WHEN instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') > 0
-                 THEN substr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), 1, instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') - 1)
-               ELSE substr(lower(p.email), 1, instr(lower(p.email), '@') - 1)
-             END,
-             '.',
-             ''
-           ) = ?
-         ))`
-      : `lower(p.email) = ?`;
-    const emailMatchParams = gmailLocal ? [canonicalEmail, gmailLocal] : [canonicalEmail];
+    const emailMatch = canonicalEmailSqlPredicate("p.email", canonicalEmail);
     const hasPersonalOrgs = await hasTable(sql, "personal_organizations");
     const emailRows = hasPersonalOrgs
       ? await sql.query(
           `SELECT p.id
            FROM principals p
            LEFT JOIN personal_organizations po ON po.principal_id = p.id
-           WHERE ${emailMatchSql} AND p.provider = 'google'
+           WHERE ${emailMatch.sql} AND p.provider = 'google'
            ORDER BY (po.org_id IS NULL) ASC,
                     p.created_at ASC,
                     p.id ASC
            LIMIT 1`,
-          emailMatchParams,
+          emailMatch.params,
         )
       : await sql.query(
           `SELECT p.id FROM principals p
-           WHERE ${emailMatchSql} AND p.provider = 'google'
+           WHERE ${emailMatch.sql} AND p.provider = 'google'
            ORDER BY p.created_at ASC, p.id ASC
            LIMIT 1`,
-          emailMatchParams,
+          emailMatch.params,
         );
     const matchedId = typeof emailRows[0]?.id === "string" ? emailRows[0].id : null;
     if (matchedId) {
@@ -968,7 +951,12 @@ async function resolveOrCreateOrganization(
     const verifiedOrg = await accounts.requireOwner(actor, selected.id);
     return { id: verifiedOrg.id, name: verifiedOrg.name };
   } catch (error) {
-    if (error instanceof AuthError && error.code === "not_found") throw forbidden();
+    if (error instanceof AuthError) {
+      if (error.code === "not_found") throw forbidden();
+      if (error.code === "account_suspended" || error.code === "organization_suspended") {
+        throw forbidden({ detail: error.code });
+      }
+    }
     throw error;
   }
 }

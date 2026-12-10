@@ -24,7 +24,7 @@ import {
   verifyHostedBillingFinancialRealm,
 } from "./hosted-billing-realm.ts";
 import { assertHostedPricingMatchesBilling, parseHostedPricing } from "./hosted-pricing.ts";
-import { resolveIdentity } from "./identity-setup.ts";
+import { parseGithubMinAccountAgeDays, resolveIdentity } from "./identity-setup.ts";
 import {
   INTEGRATION_E2E_ORGANIZATION_ID,
   type IntegrationE2eCredentialAuthorityConfig,
@@ -296,6 +296,9 @@ export function workerCredentials(
   operatorAudience: string,
 ) {
   const operatorKeys = operatorCredentialKeys(env);
+  const githubMinAccountAgeDays = parseGithubMinAccountAgeDays(
+    env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS,
+  );
   const identity = resolveIdentity({
     ...(env.TAKOS_ID_ISSUER && env.TAKOS_ID_CLIENT_ID
       ? {
@@ -311,9 +314,8 @@ export function workerCredentials(
           github: {
             clientId: env.GITHUB_CLIENT_ID.trim(),
             clientSecret: env.GITHUB_CLIENT_SECRET.trim(),
-            ...(env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS?.trim() &&
-            /^[0-9]+$/u.test(env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS.trim())
-              ? { minAccountAgeDays: Number(env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS.trim()) }
+            ...(githubMinAccountAgeDays !== undefined
+              ? { minAccountAgeDays: githubMinAccountAgeDays }
               : {}),
           },
         }

@@ -28,7 +28,7 @@ import {
 } from "./hosted-billing-composition.ts";
 import { verifyHostedBillingFinancialRealm } from "./hosted-billing-realm.ts";
 import { assertHostedPricingMatchesBilling, parseHostedPricing } from "./hosted-pricing.ts";
-import { resolveIdentity } from "./identity-setup.ts";
+import { parseGithubMinAccountAgeDays, resolveIdentity } from "./identity-setup.ts";
 import {
   type MigrationOptions,
   migrateSqlite,
@@ -1535,6 +1535,9 @@ const identityOnlyPublicKeyJwk = process.env.TAKOSERVER_OPERATOR_IDENTITY_PUBLIC
   : undefined;
 const githubClientId = process.env.GITHUB_CLIENT_ID?.trim() || undefined;
 const githubClientSecret = process.env.GITHUB_CLIENT_SECRET?.trim() || undefined;
+const githubMinAccountAgeDays = parseGithubMinAccountAgeDays(
+  process.env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS,
+);
 const githubConfigured = Boolean(githubClientId && githubClientSecret);
 const legacyPublicKeyJwk = await ensureOperatorKey({
   configured: process.env.TAKOSERVER_OPERATOR_PUBLIC_JWK,
@@ -1591,6 +1594,9 @@ const identity = resolveIdentity({
         github: {
           clientId: githubClientId,
           clientSecret: githubClientSecret,
+          ...(githubMinAccountAgeDays !== undefined
+            ? { minAccountAgeDays: githubMinAccountAgeDays }
+            : {}),
         },
       }
     : {}),

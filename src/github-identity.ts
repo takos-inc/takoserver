@@ -29,6 +29,30 @@ const MAX_EMAIL_LENGTH = 320;
 const MAX_DISPLAY_NAME_LENGTH = 128;
 const CODE_REPLAY_TTL_SECONDS = 600;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
+const MAX_MIN_ACCOUNT_AGE_DAYS = 36_500;
+
+/**
+ * Strictly parses `TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS`.
+ *
+ * Returns `undefined` when unset or blank; fails closed with `TypeError` on
+ * malformed, negative, fractional, or out-of-range values so misconfiguration
+ * never silently disables the account-age gate.
+ */
+export function parseGithubMinAccountAgeDays(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (!/^[0-9]+$/u.test(trimmed)) {
+    throw new TypeError("TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS must be a non-negative integer");
+  }
+  const days = Number(trimmed);
+  if (!Number.isSafeInteger(days) || days > MAX_MIN_ACCOUNT_AGE_DAYS) {
+    throw new TypeError(
+      `TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS must be between 0 and ${MAX_MIN_ACCOUNT_AGE_DAYS}`,
+    );
+  }
+  return days;
+}
 
 export type GithubIdentityErrorCode =
   | "wrong_provider"

@@ -7,7 +7,11 @@ import {
   PERSONAL_ORG_FREE_CREDIT_PROVIDERS,
   parseBillingConfig,
 } from "./billing-config.ts";
-import { canonicalConvergenceEmail, isSyntheticOrNoreplyEmail } from "./email-canonical.ts";
+import {
+  canonicalConvergenceEmail,
+  canonicalEmailSqlPredicate,
+  isSyntheticOrNoreplyEmail,
+} from "./email-canonical.ts";
 import { base64UrlDecode, base64UrlEncode, canonicalDigest, canonicalJson } from "./json.ts";
 import {
   hostedPaidFreeBlockedForRefundSourceSql,
@@ -566,34 +570,23 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
     const canonical = canonicalConvergenceEmail(row.email);
     if (canonical === null) return false;
     const createdAt = typeof row.created_at === "string" ? row.created_at : "";
-    const gmailLocal = canonical.endsWith("@gmail.com")
-      ? canonical.slice(0, -"@gmail.com".length)
-      : null;
-    const matchSql = gmailLocal
-      ? `(lower(p.email) = ? OR (
-           (substr(lower(p.email), -10) = '@gmail.com' OR substr(lower(p.email), -15) = '@googlemail.com')
-           AND replace(
-             CASE
-               WHEN instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') > 0
-                 THEN substr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), 1, instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') - 1)
-               ELSE substr(lower(p.email), 1, instr(lower(p.email), '@') - 1)
-             END,
-             '.',
-             ''
-           ) = ?
-         ))`
-      : `lower(p.email) = ?`;
-    const matchParams = gmailLocal ? [canonical, gmailLocal] : [canonical];
-    const earlier = await sql.query(
-      `SELECT 1
-       FROM personal_organizations po
-       JOIN principals p ON p.id = po.principal_id
-       WHERE po.org_id <> ?
-         AND (po.created_at < ? OR (po.created_at = ? AND po.org_id < ?))
-         AND ${matchSql}
-       LIMIT 1`,
-      [org, createdAt, createdAt, org, ...matchParams],
-    );
+    const emailMatch = canonicalEmailSqlPredicate("p.email", canonical);
+    let earlier: readonly Row[];
+    try {
+      earlier = await sql.query(
+        `SELECT 1
+         FROM personal_organizations po
+         JOIN principals p ON p.id = po.principal_id
+         WHERE po.org_id <> ?
+           AND (po.created_at < ? OR (po.created_at = ? AND po.org_id < ?))
+           AND ${emailMatch.sql}
+         LIMIT 1`,
+        [org, createdAt, createdAt, org, ...emailMatch.params],
+      );
+    } catch (error) {
+      if (error instanceof SqlError) orgBillingFail("billing_unavailable", 503);
+      throw error;
+    }
     return earlier.length === 0;
   }
 

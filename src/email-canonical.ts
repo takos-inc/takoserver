@@ -38,3 +38,37 @@ export function canonicalConvergenceEmail(email: string): string | null {
   }
   return `${local}@${domain}`;
 }
+
+/**
+ * Builds a D1-safe SQLite predicate (no `LIKE`, bounded parameters) matching a
+ * column against a canonical convergence email, including Gmail / Googlemail
+ * dot-insensitivity and `+alias` folding.
+ */
+export function canonicalEmailSqlPredicate(
+  columnExpr: string,
+  canonicalEmail: string,
+): { readonly sql: string; readonly params: readonly string[] } {
+  const gmailLocal = canonicalEmail.endsWith("@gmail.com")
+    ? canonicalEmail.slice(0, -"@gmail.com".length)
+    : null;
+  if (!gmailLocal) {
+    return { sql: `lower(${columnExpr}) = ?`, params: [canonicalEmail] };
+  }
+  const lowered = `lower(${columnExpr})`;
+  const localExpr = `substr(${lowered}, 1, instr(${lowered}, '@') - 1)`;
+  return {
+    sql: `(${lowered} = ? OR (
+      (substr(${lowered}, -10) = '@gmail.com' OR substr(${lowered}, -15) = '@googlemail.com')
+      AND replace(
+        CASE
+          WHEN instr(${localExpr}, '+') > 0
+            THEN substr(${localExpr}, 1, instr(${localExpr}, '+') - 1)
+          ELSE ${localExpr}
+        END,
+        '.',
+        ''
+      ) = ?
+    ))`,
+    params: [canonicalEmail, gmailLocal],
+  };
+}

@@ -1524,6 +1524,16 @@ export class TakoformV1SettlementEngine {
   ): Promise<Allowance | null> {
     const rolloverProvider = this.options.freeTierMonthlyRollover;
     if (!rolloverProvider) return null;
+    const organizationId = extractOrganizationIdFromV1Principal(p.principal);
+    if (
+      (organizationId !== null || p.actor) &&
+      (await readEffectiveSuspension(this.sql, {
+        principalId: p.actor ?? null,
+        organizationId,
+      })) !== null
+    ) {
+      return null;
+    }
     const rolloverKey = `${FREE_ROLLOVER_KEY_PREFIX}${month}`;
     const existing = await this.findExistingRolloverAllowance(p, rolloverKey);
     if (existing.found) return existing.allowance;
@@ -1773,6 +1783,13 @@ export class TakoformV1SettlementEngine {
     const failures: unknown[] = [];
     for (const [principalId, allowanceIds] of byPrincipal) {
       try {
+        const organizationId = extractOrganizationIdFromV1Principal(principalId);
+        if (
+          organizationId !== null &&
+          (await readEffectiveSuspension(this.sql, { organizationId })) !== null
+        ) {
+          continue;
+        }
         const eligibleOldIds: string[] = [];
         for (const oldId of allowanceIds) {
           if (await this.isPureFreeIncludedOrgWalletAllowance(principalId, oldId)) {

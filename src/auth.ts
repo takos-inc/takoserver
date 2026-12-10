@@ -14,7 +14,7 @@ import {
   directCredentialCurrentness,
   type TokenAuthorityRecord,
 } from "./credential-authority-class.ts";
-import { canonicalConvergenceEmail } from "./email-canonical.ts";
+import { canonicalConvergenceEmail, canonicalEmailSqlPredicate } from "./email-canonical.ts";
 import {
   assertIdentityVerificationCaptureReader,
   type IdentityVerificationCaptureReader,
@@ -1606,15 +1606,16 @@ function createAccountsInternal(
         method === "oidc" &&
         convergeableEmail !== null
       ) {
+        const emailMatch = canonicalEmailSqlPredicate("email", convergeableEmail);
         const federatedRows = await issuerSql.query(
           `SELECT id FROM principals
            WHERE provider = 'google'
              AND provider_subject >= 'federated:'
              AND provider_subject < 'federated;'
-             AND lower(email) = ?
+             AND ${emailMatch.sql}
            ORDER BY created_at ASC, id ASC
            LIMIT 1`,
-          [convergeableEmail],
+          emailMatch.params,
         );
         const federatedId = federatedRows[0] ? String(federatedRows[0].id) : null;
         if (federatedId) {
@@ -1689,43 +1690,26 @@ function createAccountsInternal(
               "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'personal_organizations' LIMIT 1",
             )
           ).length > 0;
-        const gmailLocal = convergeableEmail.endsWith("@gmail.com")
-          ? convergeableEmail.slice(0, -"@gmail.com".length)
-          : null;
-        const emailMatchSql = gmailLocal
-          ? `(lower(p.email) = ? OR (
-               (substr(lower(p.email), -10) = '@gmail.com' OR substr(lower(p.email), -15) = '@googlemail.com')
-               AND replace(
-                 CASE
-                   WHEN instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') > 0
-                     THEN substr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), 1, instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') - 1)
-                   ELSE substr(lower(p.email), 1, instr(lower(p.email), '@') - 1)
-                 END,
-                 '.',
-                 ''
-               ) = ?
-             ))`
-          : `lower(p.email) = ?`;
-        const emailMatchParams = gmailLocal ? [convergeableEmail, gmailLocal] : [convergeableEmail];
+        const emailMatch = canonicalEmailSqlPredicate("p.email", convergeableEmail);
         const matchedGoogleRows = hasPersonalOrgs
           ? await issuerSql.query(
               `SELECT p.id, p.provider, p.provider_subject, p.email, p.display_name
                FROM principals p
                LEFT JOIN personal_organizations po ON po.principal_id = p.id
                WHERE p.provider = 'google'
-                 AND ${emailMatchSql}
+                 AND ${emailMatch.sql}
                ORDER BY (po.org_id IS NULL) ASC, p.created_at ASC, p.id ASC
                LIMIT 1`,
-              emailMatchParams,
+              emailMatch.params,
             )
           : await issuerSql.query(
               `SELECT p.id, p.provider, p.provider_subject, p.email, p.display_name
                FROM principals p
                WHERE p.provider = 'google'
-                 AND ${emailMatchSql}
+                 AND ${emailMatch.sql}
                ORDER BY p.created_at ASC, p.id ASC
                LIMIT 1`,
-              emailMatchParams,
+              emailMatch.params,
             );
         const matchedGoogle = matchedGoogleRows[0];
         if (matchedGoogle) {
@@ -2243,6 +2227,15 @@ function createAccountsInternal(
       // same way, so ownership cannot be probed by watching status codes.
       if (!organization) {
         throw new AuthError("not_found");
+      }
+      const suspended = await readEffectiveSuspension(sql, {
+        principalId: actor.principalId,
+        organizationId,
+      });
+      if (suspended) {
+        throw new AuthError(
+          suspended.subjectKind === "organization" ? "organization_suspended" : "account_suspended",
+        );
       }
       return organization;
     },

@@ -48,7 +48,7 @@ const DEFAULT_RULES: Readonly<Record<RateLimitBucket, RateLimitRule>> = {
 const DEFAULT_MAX_TRACKED_KEYS = 4_096;
 
 interface WindowCounter {
-  windowStartMs: number;
+  expiresAtMs: number;
   count: number;
 }
 
@@ -106,10 +106,10 @@ export function createRequestRateLimiter(
   const v1BasePath = options.v1BasePath ?? "/takoform/v1";
   const counters = new Map<string, WindowCounter>();
 
-  function evictIfFull(nowMs: number, windowMs: number): void {
+  function evictIfFull(nowMs: number): void {
     if (counters.size < maxTrackedKeys) return;
     for (const [key, entry] of counters) {
-      if (nowMs - entry.windowStartMs >= windowMs) {
+      if (nowMs >= entry.expiresAtMs) {
         counters.delete(key);
         if (counters.size < maxTrackedKeys) return;
       }
@@ -129,24 +129,35 @@ export function createRequestRateLimiter(
 
       const binding = bindings[bucket];
       if (binding) {
-        const result = await binding.limit({ key });
-        return {
-          allowed: result.success,
-          retryAfterSeconds: rule.windowSeconds,
-          bucket,
-        };
+        try {
+          const result = await binding.limit({ key });
+          return {
+            allowed: result.success,
+            retryAfterSeconds: rule.windowSeconds,
+            bucket,
+          };
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.warn(
+            JSON.stringify({
+              event: "takoserver.rate_limit.binding_failed",
+              bucket,
+              errorName,
+            }),
+          );
+        }
       }
 
       const nowMs = clock().getTime();
       const windowMs = rule.windowSeconds * 1_000;
       const existing = counters.get(key);
-      if (!existing || nowMs - existing.windowStartMs >= windowMs) {
-        if (!existing) evictIfFull(nowMs, windowMs);
-        counters.set(key, { windowStartMs: nowMs, count: 1 });
+      if (!existing || nowMs >= existing.expiresAtMs) {
+        if (!existing) evictIfFull(nowMs);
+        counters.set(key, { expiresAtMs: nowMs + windowMs, count: 1 });
         return { allowed: true, retryAfterSeconds: rule.windowSeconds, bucket };
       }
       if (existing.count >= rule.maxRequests) {
-        const remainingMs = Math.max(1_000, windowMs - (nowMs - existing.windowStartMs));
+        const remainingMs = Math.max(1_000, existing.expiresAtMs - nowMs);
         return {
           allowed: false,
           retryAfterSeconds: Math.ceil(remainingMs / 1_000),

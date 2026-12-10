@@ -598,7 +598,19 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       if (url.origin !== approvalUrl.origin) return page("Forbidden", "", 403);
       try {
         return await handle(request, url);
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof AuthError &&
+          (error.code === "account_suspended" || error.code === "organization_suspended")
+        ) {
+          return page(
+            error.code === "organization_suspended"
+              ? "Organization suspended"
+              : "Account suspended",
+            "<p>This account or organization has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
+            403,
+          );
+        }
         const response = page(
           "Login approval temporarily unavailable",
           "<p>Try again shortly.</p>",

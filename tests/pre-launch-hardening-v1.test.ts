@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import pricing from "../config/shared-hosted-pricing.json";
+import { createAccountSsr } from "../src/account-ssr.ts";
 import { buildApp } from "../src/app.ts";
 import { createAccounts, createSingleUseCredentials } from "../src/auth.ts";
 import { type BillingConfig, parseBillingConfig } from "../src/billing-config.ts";
@@ -10,22 +11,28 @@ import {
   GITHUB_USER_API_URL,
   GITHUB_USER_EMAILS_API_URL,
   GithubIdentityError,
+  parseGithubMinAccountAgeDays,
 } from "../src/github-identity.ts";
 import { createGoogleIdentity } from "../src/google-identity.ts";
 import { resolveIdentity } from "../src/identity-setup.ts";
 import { base64UrlEncode } from "../src/json.ts";
+import { createLedger } from "../src/ledger.ts";
 import { createMemoryObjectStore } from "../src/objects-mem.ts";
 import {
   createOperatorAbuseControlVerifier,
   OPERATOR_ABUSE_CONTROL_PURPOSE,
 } from "../src/operator-credentials.ts";
+import { OrgBillingError } from "../src/org-billing.ts";
 import { type Sql, SqlError } from "../src/ports.ts";
+import { createRequestRateLimiter } from "../src/rate-limit.ts";
 import { isTransientSqlUnavailable } from "../src/sql-error.ts";
 import { createSqliteSql } from "../src/sql-sqlite.ts";
+import { writeSuspension } from "../src/suspension.ts";
 import {
   parseFederatedLoginIssuers,
   parseTakoformV1ApplicationConfig,
 } from "../src/takoform-v1/config.ts";
+import { allowanceStateConflict, forbidden, invalidRequest } from "../src/takoform-v1/problem.ts";
 import { applyTakoformV1Schema } from "../src/takoform-v1/schema.ts";
 import { createTakoformV1Store } from "../src/takoform-v1/store.ts";
 import { migratedDatabase } from "./helpers/migrated-database.ts";
@@ -94,13 +101,15 @@ async function createHardeningFixture(
     readonly rateLimits?: Parameters<typeof buildApp>[0]["rateLimits"];
     readonly wrapSql?: (base: Sql) => Sql;
     readonly requireFederatedVerifiedEmail?: boolean;
+    readonly initialNowIso?: string;
+    readonly enableOperatorSignIn?: boolean;
   } = {},
 ) {
   const db = migratedDatabase();
   const rawSql = createSqliteSql(db);
   await applyTakoformV1Schema(rawSql);
   const sql = options.wrapSql ? options.wrapSql(rawSql) : rawSql;
-  let now = Date.parse("2026-12-10T12:00:00.000Z");
+  let now = Date.parse(options.initialNowIso ?? "2026-12-10T12:00:00.000Z");
   const clock = () => new Date(now);
 
   // Operator Ed25519 key pair for Abuse Kill-Switch tests.
@@ -225,18 +234,22 @@ async function createHardeningFixture(
       }),
   });
 
-  const resolved = resolveIdentity({
-    googleClientId: GOOGLE_CLIENT_ID,
-    github: {
-      clientId: GITHUB_CLIENT_ID,
-      clientSecret: GITHUB_CLIENT_SECRET,
-      ...(options.githubMinAccountAgeDays !== undefined
-        ? { minAccountAgeDays: options.githubMinAccountAgeDays }
-        : {}),
-      fetch: githubFetch,
-    },
-    clock,
-  });
+  const resolved = resolveIdentity(
+    options.enableOperatorSignIn
+      ? { operatorPublicKeyJwk: operatorPub, operatorAudience: ORIGIN, clock }
+      : {
+          googleClientId: GOOGLE_CLIENT_ID,
+          github: {
+            clientId: GITHUB_CLIENT_ID,
+            clientSecret: GITHUB_CLIENT_SECRET,
+            ...(options.githubMinAccountAgeDays !== undefined
+              ? { minAccountAgeDays: options.githubMinAccountAgeDays }
+              : {}),
+            fetch: githubFetch,
+          },
+          clock,
+        },
+  );
   const identity = {
     async verify(input: Parameters<typeof resolved.verifier.verify>[0]) {
       if (input.provider === "google" && input.method === "oidc") {
@@ -392,6 +405,29 @@ async function createHardeningFixture(
     githubState,
     clock,
     signOperatorAbuse,
+    signOperatorIdentity: async (claims: Record<string, unknown>) => {
+      const nowSec = Math.floor(now / 1_000);
+      const payload = base64UrlEncode(
+        new TextEncoder().encode(
+          JSON.stringify({
+            aud: ORIGIN,
+            purpose: "sign-in",
+            jti: `idjti_${crypto.randomUUID().replaceAll("-", "")}`,
+            iat: nowSec - 1,
+            exp: nowSec + 55,
+            ...claims,
+          }),
+        ),
+      );
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          "Ed25519",
+          operatorKeyPair.privateKey,
+          new TextEncoder().encode(payload),
+        ),
+      );
+      return `${payload}.${base64UrlEncode(sig)}`;
+    },
     signGoogleIdToken,
     signFederatedAssertion,
     completeGithubOAuth,
@@ -1297,5 +1333,532 @@ describe("P1-6, P1-8, P2-2: Console Create Allowance, Confirm Close, Quickstart,
     expect(confirmedClose.headers.get("location")).toBe(
       `/account?org=${encodeURIComponent(orgId)}&tab=billing&notice=allowance_closed`,
     );
+  });
+});
+
+describe("Review regression checks (P0-1, P1-1, P1-2, P1-3, P2)", () => {
+  test("P0-1: organization suspension blocks active browser sessions across v1, /v1/organizations/:id/api-keys, /account, and /takoform/v1/login/approve (403, no Retry-After) without leaking existence to non-owners", async () => {
+    const fx = await createHardeningFixture();
+
+    // Owner signs in via Google and gets personal org + active browser session.
+    const ownerSignIn = await fx.accounts.signIn({
+      provider: "google",
+      method: "oidc",
+      assertion: await fx.signGoogleIdToken({
+        sub: "google-org-susp-owner",
+        email: "org-owner@example.com",
+        name: "Org Owner",
+      }),
+    });
+    const ownerOrg = (
+      await fx.accounts.createPersonalOrganization({
+        actor: {
+          principalId: ownerSignIn.principal.id,
+          hostPrincipalId: ownerSignIn.principal.id,
+          kind: "session",
+          scopes: [],
+        },
+      })
+    ).organization;
+
+    // Unrelated user (non-owner) signs in to verify suspension status cannot be probed.
+    const otherSignIn = await fx.accounts.signIn({
+      provider: "google",
+      method: "oidc",
+      assertion: await fx.signGoogleIdToken({
+        sub: "google-org-susp-other",
+        email: "other-user@example.com",
+        name: "Other User",
+      }),
+    });
+
+    // Start a device login to obtain a live userCode for /takoform/v1/login/approve.
+    const startLoginRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/takoform/v1/login`, {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({ clientName: "cli-test" }),
+      }),
+    );
+    expect(startLoginRes.status).toBe(202);
+    const loginPayload = (await startLoginRes.json()) as { readonly userCode: string };
+
+    // Suspend ONLY the organization (NOT the principal) while browser session remains active.
+    const suspendOrgRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/v1/operator/abuse/suspend`, {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({
+          assertion: await fx.signOperatorAbuse({
+            action: "suspend",
+            subjectKind: "organization",
+            subjectId: ownerOrg.id,
+            reason: "Org abuse",
+          }),
+        }),
+      }),
+    );
+    expect(suspendOrgRes.status).toBe(200);
+
+    // 1. Browser-session + Takoform-Organization v1 route -> 403 organization_suspended!
+    const v1Res = await fx.app.fetch(
+      new Request(`${ORIGIN}/takoform/v1/allowances`, {
+        headers: {
+          host: HOST,
+          authorization: `Bearer ${ownerSignIn.sessionToken}`,
+          "takoform-organization": ownerOrg.id,
+        },
+      }),
+    );
+    expect(v1Res.status).toBe(403);
+    expect(await v1Res.text()).toContain("organization_suspended");
+
+    // 2. Control API POST /v1/organizations/:id/api-keys with browser session -> 403 organization_suspended!
+    const apiKeyRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/v1/organizations/${encodeURIComponent(ownerOrg.id)}/api-keys`, {
+        method: "POST",
+        headers: {
+          host: HOST,
+          authorization: `Bearer ${ownerSignIn.sessionToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ name: "blocked-key", scopes: ["resources:read"] }),
+      }),
+    );
+    expect(apiKeyRes.status).toBe(403);
+    expect(await apiKeyRes.text()).toContain("organization_suspended");
+
+    // 3. Non-owner calling /v1/organizations/:id/api-keys STILL gets 404 (cannot probe suspension!).
+    const nonOwnerRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/v1/organizations/${encodeURIComponent(ownerOrg.id)}/api-keys`, {
+        method: "POST",
+        headers: {
+          host: HOST,
+          authorization: `Bearer ${otherSignIn.sessionToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ name: "probe-key", scopes: ["resources:read"] }),
+      }),
+    );
+    expect(nonOwnerRes.status).toBe(404);
+
+    // 4. GET /account?org=<suspendedOrg> -> 403 Organization suspended (without clearing browser session cookie)!
+    const accountRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/account?org=${encodeURIComponent(ownerOrg.id)}`, {
+        headers: {
+          host: HOST,
+          cookie: `__Host-takoserver_session=${ownerSignIn.sessionToken}`,
+        },
+      }),
+    );
+    expect(accountRes.status).toBe(403);
+    expect(await accountRes.text()).toContain("Organization suspended");
+    expect(accountRes.headers.getSetCookie().join(";")).not.toContain("Max-Age=0");
+
+    // 5. GET /takoform/v1/login/approve with org suspension -> 403 and NO Retry-After!
+    const approveOrgRes = await fx.app.fetch(
+      new Request(
+        `${ORIGIN}/takoform/v1/login/approve?userCode=${encodeURIComponent(loginPayload.userCode)}&organizationId=${encodeURIComponent(ownerOrg.id)}`,
+        {
+          headers: {
+            host: HOST,
+            cookie: `__Host-takoserver_session=${ownerSignIn.sessionToken}`,
+          },
+        },
+      ),
+    );
+    expect(approveOrgRes.status).toBe(403);
+    expect(approveOrgRes.headers.get("retry-after")).toBeNull();
+    expect(await approveOrgRes.text()).toContain("Organization suspended");
+
+    // 6. Principal suspension with a still-present session -> /takoform/v1/login/approve returns 403 with NO Retry-After!
+    await writeSuspension(fx.sql, {
+      subjectKind: "principal",
+      subjectId: otherSignIn.principal.id,
+      reason: "Principal abuse",
+      suspendedAt: fx.clock().toISOString(),
+    });
+    const approvePrincipalRes = await fx.app.fetch(
+      new Request(
+        `${ORIGIN}/takoform/v1/login/approve?userCode=${encodeURIComponent(loginPayload.userCode)}`,
+        {
+          headers: {
+            host: HOST,
+            cookie: `__Host-takoserver_session=${otherSignIn.sessionToken}`,
+          },
+        },
+      ),
+    );
+    expect(approvePrincipalRes.status).toBe(403);
+    expect(approvePrincipalRes.headers.get("retry-after")).toBeNull();
+    expect(await approvePrincipalRes.text()).toContain("Account suspended");
+  });
+
+  test("P1-1: federated: principal with dotted/aliased Gmail promotes provider_subject on subsequent Google OIDC login", async () => {
+    const fx = await createHardeningFixture();
+
+    // First login via Federated OIDC with aliased dotted Gmail -> creates federated:<hash> principal + 1 personal org.
+    const fedRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/takoform/v1/login/federated`, {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({
+          assertion: await fx.signFederatedAssertion({
+            sub: "fed-gmail-promote-1",
+            email: "first.last+cli@gmail.com",
+            name: "First Last",
+          }),
+        }),
+      }),
+    );
+    expect(fedRes.status).toBe(200);
+    const fedBody = (await fedRes.json()) as {
+      readonly organizationId: string;
+      readonly session: { readonly actor: string };
+    };
+    const beforeRow = (
+      await fx.sql.query("SELECT id, provider_subject FROM principals WHERE id = ?", [
+        fedBody.session.actor,
+      ])
+    )[0];
+    expect(String(beforeRow?.provider_subject)).toStartWith("federated:");
+
+    // Subsequent Google OIDC login with canonical-equivalent dotted Gmail promotes provider_subject in place!
+    const googleSignIn = await fx.accounts.signIn({
+      provider: "google",
+      method: "oidc",
+      assertion: await fx.signGoogleIdToken({
+        sub: "google-sub-promoted-1",
+        email: "first.last@gmail.com",
+        name: "First Last",
+      }),
+    });
+    expect(googleSignIn.principal.id).toBe(fedBody.session.actor);
+    const afterRow = (
+      await fx.sql.query("SELECT id, provider_subject FROM principals WHERE id = ?", [
+        fedBody.session.actor,
+      ])
+    )[0];
+    expect(afterRow?.provider_subject).toBe("google-sub-promoted-1");
+    expect(await fx.sql.query("SELECT id FROM principals")).toHaveLength(1);
+    expect(await fx.sql.query("SELECT id FROM orgs")).toHaveLength(1);
+  });
+
+  test("P1-2: monthly free-tier cron rollover skips suspended organizations cleanly with zero failures", async () => {
+    const fx = await createHardeningFixture({ initialNowIso: "2026-11-15T12:00:00.000Z" });
+    const settlement = must(fx.app.takoformV1Host?.settlement, "v1 settlement");
+
+    // User obtains a Nov 2026 free-tier Allowance via federated login.
+    const fedRes = await fx.app.fetch(
+      new Request(`${ORIGIN}/takoform/v1/login/federated`, {
+        method: "POST",
+        headers: { host: HOST, "content-type": "application/json" },
+        body: JSON.stringify({
+          assertion: await fx.signFederatedAssertion({
+            sub: "fed-rollover-susp-1",
+            email: "rollover-susp@example.com",
+          }),
+        }),
+      }),
+    );
+    expect(fedRes.status).toBe(200);
+    const fedBody = (await fedRes.json()) as {
+      readonly organizationId: string;
+      readonly allowanceId: string;
+      readonly session: { readonly actor: string };
+    };
+    const principalInfo = {
+      principal: `org:${fedBody.organizationId}`,
+      actor: fedBody.session.actor,
+      label: "Suspended Org",
+    };
+
+    // Bind a running resource row to that Nov allowance so reconcilePendingAllowances selects it as a rollover candidate.
+    const nowIso = fx.clock().toISOString();
+    await fx.sql.run(
+      `INSERT INTO tf_v1_resources (
+         uid, principal, form_url, name, generation, phase,
+         spec_json, observed_json, output_json, last_operation,
+         created_at, backend_id, target_key
+       ) VALUES ('res_rollover_susp', ?, 'https://takoform.com/forms/edge-worker', 'w', 1, 'idle', '{}', '{}', '{}', 'op_1', ?, 'sim', 'sim:w')`,
+      [principalInfo.principal, nowIso],
+    );
+    await fx.sql.run(
+      `INSERT INTO tf_v1_resource_billing (
+         resource_uid, principal, offering_id, offering_revision,
+         pricing, allowance_id, updated_at
+       ) VALUES ('res_rollover_susp', ?, 'edge-worker-free', '1', 'metered', ?, ?)`,
+      [principalInfo.principal, fedBody.allowanceId, nowIso],
+    );
+
+    // Record organization suspension and advance past UTC month boundary into Dec 2026.
+    await writeSuspension(fx.sql, {
+      subjectKind: "organization",
+      subjectId: fedBody.organizationId,
+      reason: "Abuse suspension before rollover",
+      suspendedAt: fx.clock().toISOString(),
+    });
+    fx.advanceMs(Date.parse("2026-12-01T00:05:00.000Z") - fx.clock().getTime());
+
+    // Cron reconcilePendingAllowances, rolloverFreeAllowancesForPrincipal, and ensureCurrentFreeAllowance all succeed cleanly!
+    expect(await settlement.reconcilePendingAllowances()).toBeGreaterThanOrEqual(0);
+    expect(await settlement.rolloverFreeAllowancesForPrincipal(principalInfo)).toBe(0);
+    expect(await settlement.ensureCurrentFreeAllowance(principalInfo)).toBeNull();
+
+    // Still only the original Nov allowance exists (no Dec rollover allowance opened for suspended org).
+    const allAllowances = await fx.sql.query(
+      "SELECT id FROM tf_v1_allowances WHERE principal = ?",
+      [principalInfo.principal],
+    );
+    expect(allAllowances).toHaveLength(1);
+    expect(allAllowances[0]?.id).toBe(fedBody.allowanceId);
+  });
+
+  test("P1-3: handleCreateAllowancePost maps TakoformV1Error statuses cleanly (not 503) and isEligibleForFreeGrant wraps transient SqlError as OrgBillingError(503)", async () => {
+    // 1. handleCreateAllowancePost maps 403/409/400 TakoformV1Error instead of falling through to 503.
+    const fx = await createHardeningFixture();
+    fx.githubState.emails = [{ email: "err-class@example.com", primary: true, verified: true }];
+    const gh = await fx.completeGithubOAuth();
+    expect(gh.callbackRes.status).toBe(303);
+    const sessionCookie = cookiePair(findSetCookie(gh.callbackRes, "__Host-takoserver_session"));
+    const orgId = String(
+      (await fx.sql.query("SELECT org_id FROM personal_organizations LIMIT 1"))[0]?.org_id,
+    );
+
+    let injectedError: Error = forbidden({ detail: "organization_suspended" });
+    const ssr = createAccountSsr({
+      publicOrigin: ORIGIN,
+      sql: fx.sql,
+      accounts: fx.accounts,
+      identityProviders: [],
+      ledger: createLedger(fx.sql, fx.clock),
+      orgBilling: must(fx.app.orgBilling, "orgBilling"),
+      signingKey: new Uint8Array(32).fill(0x51),
+      clock: fx.clock,
+      takoformV1Console: {
+        basePath: "/takoform/v1",
+        discovery: {
+          api: "takoform.com/v1",
+          baseUrl: `${ORIGIN}/takoform/v1`,
+          authentication: { schemes: ["bearer"] },
+          publicForms: true,
+          login: true,
+          privateInputs: false,
+          extensions: {},
+          limits: {
+            maxRequestBytes: 1_048_576,
+            maxPageSize: 100,
+            replayWindowSeconds: 86_400,
+          },
+        },
+        forms: [],
+        listResources: async () => ({ items: [], nextCursor: null }),
+        listOperations: async () => ({ items: [], nextCursor: null }),
+        settlement: {
+          getBillingSummary: async (principal) => ({
+            principal: principal.principal,
+            periodStart: "2026-12-01T00:00:00.000Z",
+            periodEnd: "2027-01-01T00:00:00.000Z",
+            asOf: fx.clock().toISOString(),
+            currencies: [],
+            latestReceipts: [],
+          }),
+          listAllowances: async () => ({ items: [], nextCursor: null }),
+          listAllowanceUsage: async () => ({ items: [], nextCursor: null }),
+          closeAllowance: async () => ({}) as never,
+          openAllowance: async () => {
+            throw injectedError;
+          },
+        },
+      },
+    });
+    const billingRes = await ssr.fetchOrNull(
+      new Request(`${ORIGIN}/account?org=${encodeURIComponent(orgId)}&tab=billing`, {
+        headers: { host: HOST, cookie: sessionCookie },
+      }),
+    );
+    const billingHtml = await must(billingRes).text();
+    const createCsrf = extractFormInput(billingHtml, "/account/takoform-v1/allowances", "csrf");
+
+    for (const [err, expectedStatus] of [
+      [forbidden({ detail: "organization_suspended" }), 403],
+      [allowanceStateConflict({ detail: "duplicate" }), 409],
+      [invalidRequest({ detail: "bad amount" }), 400],
+    ] as const) {
+      injectedError = err;
+      const postRes = await ssr.fetchOrNull(
+        new Request(`${ORIGIN}/account/takoform-v1/allowances`, {
+          method: "POST",
+          headers: {
+            host: HOST,
+            origin: ORIGIN,
+            cookie: sessionCookie,
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            organizationId: orgId,
+            csrf: createCsrf,
+            maxAmount: "1.00",
+            window: "utc-month",
+          }).toString(),
+        }),
+      );
+      expect(must(postRes).status).toBe(expectedStatus);
+    }
+
+    // 2. isEligibleForFreeGrant wraps transient SqlError on earlier-org dedup query as OrgBillingError("billing_unavailable", 503).
+    let failEarlierDedup = false;
+    const fxBilling = await createHardeningFixture({
+      wrapSql: (base) => ({
+        query: (statement, params) => {
+          if (failEarlierDedup && statement.includes("WHERE po.org_id <> ?")) {
+            return Promise.reject(new SqlError("unavailable", "D1_OVERLOAD: busy"));
+          }
+          return base.query(statement, params);
+        },
+        run: (statement, params) => base.run(statement, params),
+        batch: (statements) => base.batch(statements),
+      }),
+    });
+    const g = await fxBilling.accounts.signIn({
+      provider: "google",
+      method: "oidc",
+      assertion: await fxBilling.signGoogleIdToken({
+        sub: "google-billing-err-1",
+        email: "billing-err@gmail.com",
+        name: "Billing Err",
+      }),
+    });
+    const billingOrg = (
+      await fxBilling.accounts.createPersonalOrganization({
+        actor: {
+          principalId: g.principal.id,
+          hostPrincipalId: g.principal.id,
+          kind: "session",
+          scopes: [],
+        },
+      })
+    ).organization;
+
+    failEarlierDedup = true;
+    await expect(fxBilling.app.orgBilling?.wallet(billingOrg.id)).rejects.toThrow(
+      new OrgBillingError("billing_unavailable", 503),
+    );
+  });
+
+  test("P2: parseGithubMinAccountAgeDays fails closed, rate limiter guards throwing binding + per-entry expiresAtMs, and POST /account/signin returns 403 for suspended principals", async () => {
+    // 1. Strict fail-closed parsing for TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS.
+    expect(parseGithubMinAccountAgeDays(undefined)).toBeUndefined();
+    expect(parseGithubMinAccountAgeDays("")).toBeUndefined();
+    expect(parseGithubMinAccountAgeDays("   ")).toBeUndefined();
+    expect(parseGithubMinAccountAgeDays("0")).toBe(0);
+    expect(parseGithubMinAccountAgeDays("14")).toBe(14);
+    for (const bad of ["-1", "abc", "1.5", "1e2", "999999"]) {
+      expect(() => parseGithubMinAccountAgeDays(bad)).toThrow(TypeError);
+    }
+
+    // 2. Rate limiter catches Cloudflare binding.limit() failures, logs redacted warning, and falls back to per-isolate limiter.
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(" "));
+    };
+    try {
+      let nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+      const limiter = createRequestRateLimiter({
+        clock: () => new Date(nowMs),
+        rules: {
+          auth: { maxRequests: 1, windowSeconds: 10 },
+          login: { maxRequests: 1, windowSeconds: 60 },
+        },
+        bindings: {
+          login: {
+            async limit() {
+              throw new Error("CF_RATE_LIMIT_UNAVAILABLE secret-ip=203.0.113.77");
+            },
+          },
+        },
+      });
+      const loginReq = () =>
+        new Request(`${ORIGIN}/takoform/v1/login/federated`, {
+          method: "POST",
+          headers: { "cf-connecting-ip": "203.0.113.77" },
+        });
+      const loginUrl = new URL(`${ORIGIN}/takoform/v1/login/federated`);
+      const first = await limiter.check(loginReq(), loginUrl);
+      expect(first?.allowed).toBe(true);
+      const second = await limiter.check(loginReq(), loginUrl);
+      expect(second?.allowed).toBe(false);
+      expect(warnings.length).toBe(2);
+      const parsedWarn = JSON.parse(must(warnings[0])) as Record<string, unknown>;
+      expect(parsedWarn.event).toBe("takoserver.rate_limit.binding_failed");
+      expect(parsedWarn.bucket).toBe("login");
+      expect(parsedWarn.errorName).toBe("Error");
+      expect(JSON.stringify(parsedWarn)).not.toContain("203.0.113.77");
+
+      // Verify per-entry expiresAtMs allows auth (10s window) to expire independently of login (60s window).
+      const authUrl = new URL(`${ORIGIN}/auth/github/start`);
+      const authReq = () =>
+        new Request(authUrl.toString(), { headers: { "cf-connecting-ip": "203.0.113.78" } });
+      expect((await limiter.check(authReq(), authUrl))?.allowed).toBe(true);
+      expect((await limiter.check(authReq(), authUrl))?.allowed).toBe(false);
+      nowMs += 11_000;
+      expect((await limiter.check(authReq(), authUrl))?.allowed).toBe(true);
+      // Login entry (60s window) is still active at +11s!
+      expect((await limiter.check(loginReq(), loginUrl))?.allowed).toBe(false);
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // 3. POST /account/signin (operator assertion) returns 403 (not 401) for a suspended principal.
+    const fxOp = await createHardeningFixture({ enableOperatorSignIn: true });
+    const firstAssertion = await fxOp.signOperatorIdentity({
+      provider: "google",
+      subject: "op-susp-sub-1",
+      email: "op-susp@example.com",
+      displayName: "Op Susp",
+    });
+    const signedIn = await fxOp.accounts.signIn({
+      provider: "google",
+      method: "operator-assertion",
+      assertion: firstAssertion,
+      audience: ORIGIN,
+    });
+    await writeSuspension(fxOp.sql, {
+      subjectKind: "principal",
+      subjectId: signedIn.principal.id,
+      reason: "Suspended operator user",
+      suspendedAt: fxOp.clock().toISOString(),
+    });
+    const signinGet = await fxOp.app.fetch(
+      new Request(`${ORIGIN}/account/signin`, { headers: { host: HOST } }),
+    );
+    const signinCsrfCookie = cookiePair(findSetCookie(signinGet, "__Host-takoserver_signin_csrf"));
+    const signinCsrf = extractFormInput(await signinGet.text(), "/account/signin", "csrf");
+    const secondAssertion = await fxOp.signOperatorIdentity({
+      provider: "google",
+      subject: "op-susp-sub-1",
+      email: "op-susp@example.com",
+      displayName: "Op Susp",
+    });
+    const signinPost = await fxOp.app.fetch(
+      new Request(`${ORIGIN}/account/signin`, {
+        method: "POST",
+        headers: {
+          host: HOST,
+          origin: ORIGIN,
+          cookie: signinCsrfCookie,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          provider: "google",
+          assertion: secondAssertion,
+          returnTo: "/account",
+          csrf: signinCsrf,
+        }).toString(),
+      }),
+    );
+    expect(signinPost.status).toBe(403);
+    expect(await signinPost.text()).toContain("Account suspended");
   });
 });

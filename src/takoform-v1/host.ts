@@ -277,7 +277,12 @@ export function createTakoformV1AccountAccess(
         try {
           await accounts.requireOwner(actor, selected);
         } catch (error) {
-          if (error instanceof AuthError && error.code === "not_found") return null;
+          if (error instanceof AuthError) {
+            if (error.code === "not_found") return null;
+            if (error.code === "account_suspended" || error.code === "organization_suspended") {
+              throw forbidden({ detail: error.code });
+            }
+          }
           throw error;
         }
         organizationId = selected;
@@ -308,7 +313,12 @@ export function createTakoformV1AccountAccess(
             organizationId,
           );
         } catch (error) {
-          if (error instanceof AuthError && error.code === "not_found") return false;
+          if (error instanceof AuthError) {
+            if (error.code === "not_found") return false;
+            if (error.code === "account_suspended" || error.code === "organization_suspended") {
+              throw forbidden({ detail: error.code });
+            }
+          }
           throw error;
         }
         return true;
@@ -550,7 +560,12 @@ export function createTakoformV1Host(options: TakoformV1HostOptions) {
                 direct.principal.slice(4),
               );
             } catch (error) {
-              if (error instanceof AuthError && error.code === "not_found") return null;
+              if (error instanceof AuthError) {
+                if (error.code === "not_found") return null;
+                if (error.code === "account_suspended" || error.code === "organization_suspended") {
+                  throw forbidden({ detail: error.code });
+                }
+              }
               throw error;
             }
           }
