@@ -1,90 +1,34 @@
-# Takoserver
+# Takoserver Architecture Context
 
-Takoserver turns provider capacity into independently managed cloud resources. Takoform
-describes resource meaning and relationships; Takoserver owns placement, commercial
-availability, provider execution, credentials, metering, and migration.
+Takoserver turns operator-owned infrastructure capacity into independently managed cloud resources. [Takoform](https://takoform.com) defines portable resource meaning and relationships; Takoserver owns placement, commercial availability, provider execution, credentials, metering, and migration.
 
-## Current Host API boundary
+## Host API Boundary
 
-The normal public Takoform entry is Host API v2. Forms are exact, versioned HTTPS
-contract URLs. The organization owns v2 Resources and Operations; each request
-still checks the current credential's read/write grant. One SQL ledger accepts
-changes and records their execution/reconciliation. The normal router does not
-mount v1 HTTP or translate v2 into the old package/admission protocol.
+- **Primary Host API — Takoform v1 (`takoform.com/v1`):** Mounted at `/.well-known/takoform` and `/takoform/v1` on both the Cloudflare Worker entry (`api.takoserver.com`) and the Bun/Docker self-host entry. Serves Edge Forms `1.0.0` (exact versioned HTTPS URLs under `https://edge.forms.takoform.com/forms/<Kind>/1.0.0/`) with Direct Login, Allowances, Org Wallet settlement (`https://takoserver.com/payment-methods/org-wallet/1.0.0`), and fail-closed capability discovery.
+- **Retained Host API v2 (`forms.takoform.com/v2`):** Retained on the Bun self-host entry for existing native Linux x86-64 `workerd` deployments (see [Takoform Host API v2 adoption](docs/takoform-v2.md)).
+- **Product APIs (`/v1` and `/account`):** Separate Host-owned routes for account management, zero-JS browser console, browser OAuth sign-in, organization API keys, wallet/billing, and AI inference.
+- **Ownership & ledger:** Organizations own Resources and Operations (`org:<id>`). Every request checks the current credential's read/write scopes and active organization status. One atomic SQL ledger records acceptance, execution, and reconciliation.
 
-The concrete composition and its current limits are documented in
-[Takoform v2 adoption](docs/takoform-v2.md). The model below also describes
-retained provider and legacy resource internals; it is not a declaration that
-all those capabilities are implemented or offered through v2. Old state and
-pending repair remain protected until an explicit installation cutover.
+The domain terms below cover both the active Takoform v1 runtime and retained internal provider/resource abstractions; they are vocabulary definitions, not claims that every capability is advertised on every Host profile.
 
-## Resource model
+## Resource Model
 
-**Form**:
-The provider-neutral meaning and lifecycle of one resource class, such as
-`SqliteDatabase`, `PostgresDatabase`, or `S3Bucket`.
-_Avoid_: Provider Form, Cloudflare Form, product SKU
+- **Form:** Provider-neutral meaning and lifecycle of one resource class (for example `SQLiteDatabase`, `ModuleWorker`, `ObjectBucket`). *Avoid: Provider Form, Cloudflare Form, product SKU.*
+- **Interface:** Versioned data-plane contract a Resource provides to consumers, independent of provider deployment. *Avoid: protocol flag, provider API name.*
+- **Logical Resource:** Customer-owned resource identity with a stable UID and generation, independent of any single provider instance. *Avoid: provider resource, native resource.*
+- **Deployment:** One provider-backed realization of a Logical Resource under one exact Offering. Multiple Deployments may coexist during migration. *Avoid: Resource, placement record.*
+- **Attachment:** Declared connection from one Logical Resource to an Interface provided by another. *Avoid: raw binding, embedded credential, child resource.*
+- **Migration:** Explicit operation that creates and verifies a candidate Deployment, cuts Attachments over, and retains or deletes the previous Deployment. *Avoid: provider update, transparent move.*
 
-**Interface**:
-A versioned data-plane contract a Resource provides to consumers, independent of how
-the Resource is deployed.
-_Avoid_: Protocol flag, provider API name
+## Supply Model
 
-**Logical Resource**:
-A customer-owned resource identity with its own UID and revision, independent of any
-one provider instance.
-_Avoid_: Provider resource, native resource
+- **Provider Pack:** Technical implementation of provisioning, attachment, transfer, credential, metering, and cost capabilities for a provider family. *Avoid: Provider Form, Offering.*
+- **Provider Installation:** Configured upstream account, project, or self-hosted substrate usable by a Provider Pack. *Avoid: Provider Pack, customer account.*
+- **Supply Contract:** Operator authority to serve specified provider capacity through defined delivery modes and regions. *Avoid: API credential, provider capability.*
+- **Offering:** Orderable configuration binding one exact Form to a Provider Pack, Provider Installation, Supply Contract, price plan, regions, isolation, and portability claims. *Avoid: Form, provider, deployment.*
+- **Price Plan:** Recurring and usage meters applied to an Offering. *Avoid: unit price, provider invoice.*
 
-**Deployment**:
-One provider-backed realization of a Logical Resource under one exact Offering. A
-Logical Resource may have multiple Deployments while migrating.
-_Avoid_: Resource, placement record
+## Access Model
 
-**Attachment**:
-A declared connection from one Logical Resource to an Interface provided by another
-Logical Resource.
-_Avoid_: Raw binding, embedded credential, child resource
-
-**Migration**:
-An explicit operation that creates and verifies a candidate Deployment, cuts
-Attachments over, and retains or deletes the previous Deployment.
-_Avoid_: Provider update, transparent move
-
-## Supply model
-
-**Provider Pack**:
-A technical implementation of provisioning, attachment, transfer, credential,
-metering, and cost capabilities for a provider family.
-_Avoid_: Provider Form, Offering
-
-**Provider Installation**:
-One configured upstream account, project, or self-hosted substrate usable by a
-Provider Pack.
-_Avoid_: Provider Pack, customer account
-
-**Supply Contract**:
-The operator's authority to sell specified provider capacity through specified
-delivery modes and regions.
-_Avoid_: API credential, provider capability
-
-**Offering**:
-A customer-orderable product that binds one exact Form to a Provider Pack,
-Provider Installation, Supply Contract, price plan, regions, isolation, and
-portability claims.
-_Avoid_: Form, provider, deployment
-
-**Price Plan**:
-The recurring and usage meters applied to an Offering.
-_Avoid_: Unit price, provider invoice
-
-## Access model
-
-**Credential Grant**:
-A bounded authority issued for an Attachment or direct Interface session without
-placing a long-lived credential in Resource outputs.
-_Avoid_: Password output, native access key output
-
-**Binding Resolution**:
-The act of resolving an Attachment against the provider Resource's active Deployment
-and the consumer Deployment to choose a concrete connection method.
-_Avoid_: Hard-coded Worker binding
+- **Credential Grant:** Bounded authority issued for an Attachment or direct Interface session without placing long-lived secrets in Resource outputs. *Avoid: password output, native access key output.*
+- **Binding Resolution:** Resolving an Attachment against the provider Resource's active Deployment and consumer Deployment to select a concrete connection method. *Avoid: hard-coded Worker binding.*

@@ -1,30 +1,25 @@
 # Security Policy
 
-## 脆弱性の報告
+## Reporting a Vulnerability
 
-セキュリティ上の問題を見つけた場合は、公開 issue ではなく **security@takos.jp** に
-非公開で報告してください。修正が完了するまで詳細を公開しないようお願いします。
+Report security issues privately to **security@takos.jp** rather than opening a public issue. Please do not disclose details publicly until a fix is released.
 
-## 報告に含めてほしい情報
+Include:
+- Affected component or endpoint
+- Reproduction steps
+- Expected impact
 
-- 影響を受ける機能やコンポーネント
-- 再現手順
-- 想定される影響
+## Supported Versions
 
-## サポート対象バージョン
+Security fixes are released only for the latest version of the current major line.
 
-セキュリティ修正は、現行のメジャーバージョン系列の最新リリースにだけ提供します。
+| Version | Support |
+| --- | --- |
+| 2.x | Supported. Security fixes ship on the latest 2.x release. |
+| 1.0.0 | End of life (2026-12-08, upon the 2.0.0 release). |
 
-| バージョン | サポート |
-|---|---|
-| 2.x | 現行です。セキュリティ修正は最新の 2.x リリースに提供します。 |
-| 1.0.0 | サポート終了（2026-12-08、2.0.0 のリリースをもって終了）。 |
+No fixes are backported to prior major lines. Upgrade to the latest release in the current major series to receive security updates.
 
-2.0.0 のリリースをもって 1.0.0 のサポートは終了し、修正の backport はしません。
-以後も、新しいメジャー系列がリリースされた時点で一つ前の系列はサポート対象外になります。
-修正を受け取るには、現行系列の最新リリースへ更新してください。
+## Self-Host Trust Boundaries
 
-## Self-host の信頼境界
-
-Self-host で何が保護され、何が保護されないか、推奨する OS の hardening は
-[docs/self-host-security.md](docs/self-host-security.md) にまとめています。
+See [docs/self-host-security.md](docs/self-host-security.md) for what a self-hosted deployment isolates, what it does not isolate, and recommended OS hardening.
