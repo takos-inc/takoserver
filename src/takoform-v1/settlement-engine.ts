@@ -1,5 +1,6 @@
 /** Settlement Profile policy. The store owns the atomic cap, hold and ledger transitions. */
 import { type Clock, type JsonObject, type Sql, SqlError, type SqlStatement } from "../ports.ts";
+import { extractOrganizationIdFromV1Principal, readEffectiveSuspension } from "../suspension.ts";
 import { checkVisibleIdempotency } from "./core-engine.ts";
 import { listEdgeFormDefinitions } from "./edge-forms.ts";
 import {
@@ -596,11 +597,82 @@ export class TakoformV1SettlementEngine {
     }
   }
 
+  private async assertNotSuspended(p: PrincipalInfo): Promise<void> {
+    const organizationId = extractOrganizationIdFromV1Principal(p.principal);
+    if (!organizationId && !p.actor) return;
+    const suspended = await readEffectiveSuspension(this.sql, {
+      principalId: p.actor ?? null,
+      organizationId,
+    });
+    if (suspended) {
+      throw forbidden({
+        detail:
+          suspended.subjectKind === "organization" ? "organization_suspended" : "account_suspended",
+      });
+    }
+  }
+
+  /**
+   * Immediately terminates all open/active/exhausted Allowances for a suspended
+   * organization with `closeReason: "host_terminated"`, draining holds and
+   * returning unused escrow without permitting free-tier auto-rollover.
+   */
+  async terminateAllowancesForSuspension(organizationId: string): Promise<number> {
+    const principal = `org:${organizationId}`;
+    const rows = await this.sql.query(
+      `SELECT id FROM tf_v1_allowances
+       WHERE principal = ? AND state IN ('active', 'pending', 'exhausted')
+       ORDER BY id ASC
+       LIMIT 200`,
+      [principal],
+    );
+    if (rows.length === 0) return 0;
+    const nowIso = this.clock().toISOString();
+    const p: PrincipalInfo = { principal, label: null };
+    let terminated = 0;
+    for (const row of rows) {
+      const id = String(row.id);
+      const m: SettlementMutationOptions = {
+        idempotencyKey: `@suspension/${id}`,
+        requestFingerprint: {
+          method: "INTERNAL",
+          routePath: "suspension",
+          queryCanonical: "",
+          expectedGeneration: null,
+          bodyFingerprint: "suspension",
+          privateInputsHmac: "internal",
+        },
+      };
+      try {
+        await this.store.requestCloseAllowanceAtomic({
+          principal,
+          allowanceId: id,
+          nowIso,
+          idempotency: await this.closeRecord(p, m, id),
+        });
+        terminated += 1;
+      } catch (error) {
+        if (
+          !(
+            error instanceof TakoformV1Error &&
+            (error.problemName === "allowance-state-conflict" ||
+              error.problemName === "idempotency-conflict")
+          )
+        ) {
+          throw error;
+        }
+      }
+      await this.reconcileAllowance(p, id);
+    }
+    return terminated;
+  }
+
   async openAllowance(
     p: PrincipalInfo,
     input: unknown,
     m: SettlementMutationOptions,
   ): Promise<AllowanceOutcome> {
+    await this.assertNotSuspended(p);
     const replay = await this.replayOpen(p, m);
     if (replay) return this.outcome(p, m, replay.targetId);
     fields(input, [
@@ -672,6 +744,7 @@ export class TakoformV1SettlementEngine {
     input: unknown,
     m: SettlementMutationOptions,
   ): Promise<AllowanceOutcome> {
+    await this.assertNotSuspended(p);
     let a = await this.allowance(p, id);
     if (await this.replay(p, m)) return this.outcome(p, m, id);
     await this.allow(p, { kind: "allowance.fund", allowance: a });
@@ -1100,9 +1173,11 @@ export class TakoformV1SettlementEngine {
     const reason: CloseReason =
       row.close_route === "backing"
         ? "funding_failed"
-        : row.close_method === "INTERNAL"
-          ? "expired"
-          : "client_requested";
+        : row.close_route === "suspension"
+          ? "host_terminated"
+          : row.close_method === "INTERNAL"
+            ? "expired"
+            : "client_requested";
     // Usage is frozen by the close reservation. Pin its tax policy before
     // rail dispatch so a config change cannot alter a retried collection.
     const taxPolicyKey = `settlement-close-tax:${a.id}`;
@@ -1809,6 +1884,13 @@ export class TakoformV1SettlementEngine {
    */
   async rolloverFreeAllowancesForPrincipal(p: PrincipalInfo): Promise<number> {
     if (!this.options.freeTierMonthlyRollover) return 0;
+    const organizationId = extractOrganizationIdFromV1Principal(p.principal);
+    if (
+      organizationId &&
+      (await readEffectiveSuspension(this.sql, { principalId: p.actor ?? null, organizationId }))
+    ) {
+      return 0;
+    }
     const month = this.clock().toISOString().slice(0, 7);
     const currentMonthStart = `${month}-01T00:00:00.000Z`;
     const rolloverKey = `${FREE_ROLLOVER_KEY_PREFIX}${month}`;
@@ -1990,6 +2072,7 @@ export class TakoformV1SettlementEngine {
     allowanceId: unknown,
     action?: "create" | "update",
   ): Promise<BindingPlan> {
+    await this.assertNotSuspended(p);
     const billing: BillingBinding = {
       offering: { id: o.id, revision: o.revision },
       pricing: o.pricing,

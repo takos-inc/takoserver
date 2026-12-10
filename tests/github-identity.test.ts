@@ -377,7 +377,7 @@ async function createSsrFixture(
     const authorizeLocation = must(startRes.headers.get("location"), "authorize location");
     const authorizeUrl = new URL(authorizeLocation);
     const state = must(authorizeUrl.searchParams.get("state"), "oauth state");
-    const oauthSetCookie = findSetCookie(startRes, "__Secure-takoserver_oauth_github");
+    const oauthSetCookie = findSetCookie(startRes, "__Host-takoserver_oauth_github");
 
     const callbackUrl = new URL(`${publicOrigin}/auth/github/callback`);
     callbackUrl.searchParams.set("code", input.code ?? `gh_code_${crypto.randomUUID()}`);
@@ -670,7 +670,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     expect(dupRes.status).toBe(400);
   });
 
-  test("sets HttpOnly Secure SameSite=Lax Path=/auth/github/callback cookie, rejects CSRF state mismatch/expiry/replay, and refuses non-HTTPS", async () => {
+  test("sets __Host- HttpOnly Secure SameSite=Lax Path=/ (no Domain) cookie, rejects CSRF state mismatch/expiry/replay, and refuses non-HTTPS", async () => {
     const fx = await createSsrFixture();
     const startRes = await fx.app.fetch(
       new Request(`${ORIGIN}/auth/github/start?returnTo=%2Faccount`, {
@@ -687,8 +687,9 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     expect(authorize.searchParams.get("code_challenge")).toBeString();
     const state = must(authorize.searchParams.get("state"), "state");
 
-    const setCookie = findSetCookie(startRes, "__Secure-takoserver_oauth_github");
-    expect(setCookie).toContain("Path=/auth/github/callback");
+    const setCookie = findSetCookie(startRes, "__Host-takoserver_oauth_github");
+    expect(setCookie).toContain("Path=/;");
+    expect(setCookie).not.toMatch(/Domain=/iu);
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
     expect(setCookie).toContain("SameSite=Lax");
@@ -701,7 +702,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
       }),
     );
     expect(mismatchRes.status).toBe(403);
-    expect(findSetCookie(mismatchRes, "__Secure-takoserver_oauth_github")).toContain("Max-Age=0");
+    expect(findSetCookie(mismatchRes, "__Host-takoserver_oauth_github")).toContain("Max-Age=0");
     expect(fx.githubState.fetchCount).toBe(0);
 
     // 2. Missing cookie -> 403.
@@ -749,7 +750,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     const start2 = await fx.app.fetch(
       new Request(`${ORIGIN}/auth/github/start`, { headers: { host: HOST } }),
     );
-    const cookie2 = findSetCookie(start2, "__Secure-takoserver_oauth_github");
+    const cookie2 = findSetCookie(start2, "__Host-takoserver_oauth_github");
     const state2 = must(new URL(must(start2.headers.get("location"))).searchParams.get("state"));
     fx.advanceMs(11 * 60 * 1_000);
     const expiredRes = await fx.app.fetch(
@@ -798,7 +799,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     const sessionSetCookie = findSetCookie(callbackRes, "__Host-takoserver_session");
     expect(sessionSetCookie).toContain("HttpOnly");
     expect(sessionSetCookie).toContain("Secure");
-    expect(findSetCookie(callbackRes, "__Secure-takoserver_oauth_github")).toContain("Max-Age=0");
+    expect(findSetCookie(callbackRes, "__Host-takoserver_oauth_github")).toContain("Max-Age=0");
 
     const principals = await fx.sql.query(
       "SELECT id, provider, provider_subject, email FROM principals",
@@ -1192,6 +1193,28 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     });
     expect(evilOrigin.callbackRes.status).toBe(403);
     expect(fx.githubState.fetchCount).toBe(fetchesBeforeRejects);
+
+    // 6. Same-site tenant subdomain navigation (sec-fetch-site: same-site) MUST be rejected 403
+    //    both without Origin and with Origin: null (legitimate GitHub callbacks are cross-site/none).
+    const sameSiteNoOrigin = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: undefined,
+        "sec-fetch-site": "same-site",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+      },
+    });
+    expect(sameSiteNoOrigin.callbackRes.status).toBe(403);
+    const sameSiteNullOrigin = await fx.completeGithubOAuth({
+      callbackHeaders: {
+        origin: "null",
+        "sec-fetch-site": "same-site",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+      },
+    });
+    expect(sameSiteNullOrigin.callbackRes.status).toBe(403);
+    expect(fx.githubState.fetchCount).toBe(fetchesBeforeRejects);
   });
 
   test("returns 503 on GitHub HTTP 429 rate-limit and transient SqlError('unavailable') during callback", async () => {
@@ -1200,7 +1223,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     fx429.githubState.tokenStatus = 429;
     const rateLimited = await fx429.completeGithubOAuth();
     expect(rateLimited.callbackRes.status).toBe(503);
-    expect(findSetCookie(rateLimited.callbackRes, "__Secure-takoserver_oauth_github")).toContain(
+    expect(findSetCookie(rateLimited.callbackRes, "__Host-takoserver_oauth_github")).toContain(
       "Max-Age=0",
     );
     expect(
@@ -1225,7 +1248,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     });
     const spendFail = await fxSpendUnavailable.completeGithubOAuth();
     expect(spendFail.callbackRes.status).toBe(503);
-    expect(findSetCookie(spendFail.callbackRes, "__Secure-takoserver_oauth_github")).toContain(
+    expect(findSetCookie(spendFail.callbackRes, "__Host-takoserver_oauth_github")).toContain(
       "Max-Age=0",
     );
     expect(fxSpendUnavailable.githubState.fetchCount).toBe(0);
@@ -1245,7 +1268,7 @@ describe("GitHub OAuth browser sign-in HTTP & SSR integration", () => {
     });
     const signInFail = await fxSignInUnavailable.completeGithubOAuth();
     expect(signInFail.callbackRes.status).toBe(503);
-    expect(findSetCookie(signInFail.callbackRes, "__Secure-takoserver_oauth_github")).toContain(
+    expect(findSetCookie(signInFail.callbackRes, "__Host-takoserver_oauth_github")).toContain(
       "Max-Age=0",
     );
     expect(

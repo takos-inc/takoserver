@@ -49,7 +49,16 @@ import {
 } from "./ledger.ts";
 import { createMetering, type MeteringRates } from "./metering.ts";
 import { minorToMicros } from "./money.ts";
-import type { OperatorPaymentsReconcileVerifier } from "./operator-credentials.ts";
+import type {
+  OperatorAbuseControlVerifier,
+  OperatorPaymentsReconcileVerifier,
+} from "./operator-credentials.ts";
+import {
+  clearSuspension,
+  readSuspension,
+  revokeSubjectCredentials,
+  writeSuspension,
+} from "./suspension.ts";
 import { createOrgBilling, type OrgBilling } from "./org-billing.ts";
 import { type MidMonthFreeGrant, orgUsageSummaryReadStatement } from "./org-usage-summary.ts";
 import {
@@ -70,6 +79,7 @@ import {
   createResourceMigrationService,
   createResourceMigrationStore,
 } from "./resource-migrations.ts";
+import { type CreateRequestRateLimiterOptions, createRequestRateLimiter } from "./rate-limit.ts";
 import { createRouter, type Router } from "./router.ts";
 import type { RuntimeInputAuthority } from "./runtime-input-preparations.ts";
 import { SHARED_AUTH_STAGING_PROFILE } from "./shared-auth-oidc-client.ts";
@@ -202,6 +212,13 @@ export interface AppPorts extends RetainedHostPorts {
    * is not served.
    */
   readonly operatorPaymentsReconcile?: OperatorPaymentsReconcileVerifier | undefined;
+  /**
+   * Verifies offline Ed25519 operator assertions for Day-1 abuse takedown
+   * (suspend / unsuspend / status). Absent disables the operator abuse routes.
+   */
+  readonly operatorAbuseControl?: OperatorAbuseControlVerifier | undefined;
+  /** Optional Cloudflare Rate Limiter bindings and/or per-isolate fallback rules. */
+  readonly rateLimits?: CreateRequestRateLimiterOptions | undefined;
   /**
    * Lets concurrent callers join one in-flight reconcile pass. Only a
    * long-lived process whose pending I/O outlives the request that started it
@@ -977,6 +994,68 @@ export function buildApp(ports: AppPorts): App {
           return report;
         }
       : undefined;
+  const operatorAbuseVerifier = ports.operatorAbuseControl;
+  const operatorAbuseControl = operatorAbuseVerifier
+    ? {
+        async suspend(assertion: string) {
+          const verified = await operatorAbuseVerifier.verify(assertion, "suspend");
+          await singleUseCredentials.spend(verified.singleUse);
+          const suspendedAt = clock().toISOString();
+          const reason = verified.reason ?? "Abuse policy violation";
+          await writeSuspension(ports.sql, {
+            subjectKind: verified.subjectKind,
+            subjectId: verified.subjectId,
+            reason,
+            suspendedAt,
+          });
+          const revoked = await revokeSubjectCredentials(ports.sql, clock, {
+            subjectKind: verified.subjectKind,
+            subjectId: verified.subjectId,
+            closeOrgAllowances: takoformV1Host?.settlement
+              ? (orgId) =>
+                  takoformV1Host.settlement?.terminateAllowancesForSuspension(orgId) ??
+                  Promise.resolve(0)
+              : undefined,
+          });
+          return {
+            suspension: {
+              subjectKind: verified.subjectKind,
+              subjectId: verified.subjectId,
+              suspended: true as const,
+              reason,
+              suspendedAt,
+            },
+            revoked,
+          };
+        },
+        async unsuspend(assertion: string) {
+          const verified = await operatorAbuseVerifier.verify(assertion, "unsuspend");
+          await singleUseCredentials.spend(verified.singleUse);
+          await clearSuspension(ports.sql, verified.subjectKind, verified.subjectId);
+          return {
+            suspension: {
+              subjectKind: verified.subjectKind,
+              subjectId: verified.subjectId,
+              suspended: false as const,
+              unsuspendedAt: clock().toISOString(),
+            },
+          };
+        },
+        async status(assertion: string) {
+          const verified = await operatorAbuseVerifier.verify(assertion, "status");
+          await singleUseCredentials.spend(verified.singleUse);
+          const current = await readSuspension(ports.sql, verified.subjectKind, verified.subjectId);
+          return {
+            suspension: {
+              subjectKind: verified.subjectKind,
+              subjectId: verified.subjectId,
+              suspended: current !== null,
+              ...(current ? { reason: current.reason, suspendedAt: current.suspendedAt } : {}),
+            },
+          };
+        },
+      }
+    : undefined;
   const catalog = createCatalog(ports.offerings);
   const { deployments, inventory } = resourceStores;
   const originReservations =
@@ -1261,6 +1340,7 @@ export function buildApp(ports: AppPorts): App {
         : {}),
     ...(paymentEvents?.receive ? { paymentNotifications: paymentEvents.receive } : {}),
     ...(operatorPaymentsReconcile ? { operatorPaymentsReconcile } : {}),
+    ...(operatorAbuseControl ? { operatorAbuseControl } : {}),
     ...(hostedPayments
       ? {
           subscriptionCustody: hostedPayments.subscriptionCustody,
@@ -1411,6 +1491,12 @@ export function buildApp(ports: AppPorts): App {
                       v1Settlement.listAllowances(principal, query),
                     listAllowanceUsage: (principal, allowanceId, query) =>
                       v1Settlement.listAllowanceUsage(principal, allowanceId, query),
+                    openAllowance: async (principal, input) =>
+                      v1Settlement.openPreferredOrgWalletAllowance(principal, {
+                        limit: input.maxAmount,
+                        window: input.window,
+                        idempotencyKey: `account-ssr-open:${crypto.randomUUID()}`,
+                      }),
                     closeAllowance: async (principal, allowanceId) =>
                       v1Settlement.closeAllowance(principal, allowanceId, {
                         idempotencyKey: `account-ssr-close:${crypto.randomUUID()}`,
@@ -1434,6 +1520,11 @@ export function buildApp(ports: AppPorts): App {
     clock,
     ...(ports.oidcFetch ? { fetch: ports.oidcFetch } : {}),
   });
+  const rateLimiter = createRequestRateLimiter({
+    clock,
+    ...(takoformV1Host ? { v1BasePath: takoformV1Host.basePath } : {}),
+    ...ports.rateLimits,
+  });
   const router = createRouter({
     ...(ports.selfhostEndpointIngressFactory
       ? {
@@ -1443,6 +1534,8 @@ export function buildApp(ports: AppPorts): App {
           }),
         }
       : {}),
+    sql: ports.sql,
+    rateLimiter,
     control,
     accountSsr,
     dataAi,

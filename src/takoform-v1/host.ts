@@ -28,7 +28,7 @@ import {
   type StripeCheckoutRailDependencies,
   TAKOFORM_V1_PAYMENT_METHODS,
 } from "./payment-rails.ts";
-import { temporarilyUnavailable } from "./problem.ts";
+import { forbidden, temporarilyUnavailable } from "./problem.ts";
 import type { TakoformV1ResourceQuotas } from "./resource-quotas.ts";
 import { createTakoformV1Routes } from "./routes.ts";
 import {
@@ -241,9 +241,20 @@ export function createTakoformV1AccountAccess(
   const actorsByRequest = new WeakMap<PrincipalInfo, Actor>();
   return {
     async authenticate(request) {
-      const actor = await accounts.authenticate(
-        requestAuthorization(request, consoleOrigin, publicOrigin),
-      );
+      let actor: Awaited<ReturnType<AccountAccess["authenticate"]>>;
+      try {
+        actor = await accounts.authenticate(
+          requestAuthorization(request, consoleOrigin, publicOrigin),
+        );
+      } catch (error) {
+        if (
+          error instanceof AuthError &&
+          (error.code === "account_suspended" || error.code === "organization_suspended")
+        ) {
+          throw forbidden({ detail: error.code });
+        }
+        throw error;
+      }
       if (!actor) return null;
       let organizationId: string;
       if (actor.kind === "api_key") {

@@ -1,5 +1,6 @@
 /** Worker-compatible Takoform v1 HTTP ingress. All business decisions remain in the engines. */
-import { type JsonObject, type JsonValue, SqlError } from "../ports.ts";
+import type { JsonObject, JsonValue } from "../ports.ts";
+import { isTransientSqlUnavailable } from "../sql-error.ts";
 import type { TakoformV1CoreEngine } from "./core-engine.ts";
 import {
   invalidRequest,
@@ -741,12 +742,45 @@ export function createTakoformV1Routes(options: TakoformV1HttpOptions): Takoform
         }
         return cors(headOnly ? head(response) : response, origin, allowed);
       } catch (error) {
-        const known =
-          error instanceof TakoformV1Error
-            ? error
-            : error instanceof SqlError && error.code === "unavailable"
-              ? temporarilyUnavailable()
-              : about(500, "Internal Server Error");
+        let known: TakoformV1Error;
+        if (error instanceof TakoformV1Error) {
+          known = error;
+        } else if (isTransientSqlUnavailable(error)) {
+          known = temporarilyUnavailable();
+        } else {
+          const requestId = crypto.randomUUID();
+          const errorName = error instanceof Error ? error.name : typeof error;
+          const errorCode =
+            error &&
+            typeof error === "object" &&
+            "code" in error &&
+            typeof (error as { code?: unknown }).code === "string"
+              ? (error as { code: string }).code
+              : undefined;
+          const safePath = (() => {
+            try {
+              return new URL(request.url).pathname;
+            } catch {
+              return "<invalid-url>";
+            }
+          })();
+          console.error(
+            JSON.stringify({
+              event: "takoserver.v1.internal_error",
+              requestId,
+              method: request.method,
+              path: safePath,
+              errorName,
+              ...(errorCode ? { errorCode } : {}),
+            }),
+          );
+          known = new TakoformV1Error({
+            problemName: "about:blank",
+            status: 500,
+            title: "Internal Server Error",
+            requestId,
+          });
+        }
         const response = problemResponse(known, { headOnly });
         if (known.status === 503 && !response.headers.has("Retry-After"))
           response.headers.set("Retry-After", "1");

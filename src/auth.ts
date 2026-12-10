@@ -14,6 +14,7 @@ import {
   directCredentialCurrentness,
   type TokenAuthorityRecord,
 } from "./credential-authority-class.ts";
+import { canonicalConvergenceEmail } from "./email-canonical.ts";
 import {
   assertIdentityVerificationCaptureReader,
   type IdentityVerificationCaptureReader,
@@ -34,6 +35,7 @@ import {
   createSharedPrincipalAuthorityStore,
   type PrincipalAnchor,
 } from "./shared-principal-authority.ts";
+import { readEffectiveSuspension, readSuspension } from "./suspension.ts";
 
 export {
   API_KEY_SCOPES,
@@ -718,9 +720,15 @@ export function createSingleUseCredentials(sql: Sql, clock: Clock): SingleUseCre
       const key = singleUseKey(credential);
       const namespace = credential.namespace;
       // `;` sorts immediately after `:`, so this is the namespace's key range.
+      // Keep hot-path pruning strictly bounded so auth never executes an unbounded DELETE.
       await sql.run(
         `DELETE FROM runtime_grant_replays
-         WHERE grant_id > ? AND grant_id < ? AND expires_at_epoch_seconds <= ?`,
+         WHERE grant_id IN (
+           SELECT grant_id FROM runtime_grant_replays
+           WHERE grant_id > ? AND grant_id < ? AND expires_at_epoch_seconds <= ?
+           ORDER BY expires_at_epoch_seconds, grant_id
+           LIMIT 200
+         )`,
         [`${namespace}:`, `${namespace};`, nowSeconds - SINGLE_USE_PRUNE_SKEW_SECONDS],
       );
       const spent = await sql.run(
@@ -1513,15 +1521,7 @@ function createAccountsInternal(
         ) {
           return null;
         }
-        const normalized = verified.email.trim().toLowerCase();
-        if (
-          normalized.length === 0 ||
-          normalized.endsWith("@invalid.local") ||
-          normalized.endsWith("@users.noreply.github.com")
-        ) {
-          return null;
-        }
-        return normalized;
+        return canonicalConvergenceEmail(verified.email);
       })();
 
       const readPrincipalByEmailKey = async (
@@ -1689,25 +1689,43 @@ function createAccountsInternal(
               "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'personal_organizations' LIMIT 1",
             )
           ).length > 0;
+        const gmailLocal = convergeableEmail.endsWith("@gmail.com")
+          ? convergeableEmail.slice(0, -"@gmail.com".length)
+          : null;
+        const emailMatchSql = gmailLocal
+          ? `(lower(p.email) = ? OR (
+               (substr(lower(p.email), -10) = '@gmail.com' OR substr(lower(p.email), -15) = '@googlemail.com')
+               AND replace(
+                 CASE
+                   WHEN instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') > 0
+                     THEN substr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), 1, instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') - 1)
+                   ELSE substr(lower(p.email), 1, instr(lower(p.email), '@') - 1)
+                 END,
+                 '.',
+                 ''
+               ) = ?
+             ))`
+          : `lower(p.email) = ?`;
+        const emailMatchParams = gmailLocal ? [convergeableEmail, gmailLocal] : [convergeableEmail];
         const matchedGoogleRows = hasPersonalOrgs
           ? await issuerSql.query(
               `SELECT p.id, p.provider, p.provider_subject, p.email, p.display_name
                FROM principals p
                LEFT JOIN personal_organizations po ON po.principal_id = p.id
                WHERE p.provider = 'google'
-                 AND lower(p.email) = ?
+                 AND ${emailMatchSql}
                ORDER BY (po.org_id IS NULL) ASC, p.created_at ASC, p.id ASC
                LIMIT 1`,
-              [convergeableEmail],
+              emailMatchParams,
             )
           : await issuerSql.query(
-              `SELECT id, provider, provider_subject, email, display_name
-               FROM principals
-               WHERE provider = 'google'
-                 AND lower(email) = ?
-               ORDER BY created_at ASC, id ASC
+              `SELECT p.id, p.provider, p.provider_subject, p.email, p.display_name
+               FROM principals p
+               WHERE p.provider = 'google'
+                 AND ${emailMatchSql}
+               ORDER BY p.created_at ASC, p.id ASC
                LIMIT 1`,
-              [convergeableEmail],
+              emailMatchParams,
             );
         const matchedGoogle = matchedGoogleRows[0];
         if (matchedGoogle) {
@@ -1811,6 +1829,10 @@ function createAccountsInternal(
         }
       }
       if (projection.length > 0) await issuerSql.batch(projection);
+      const suspendedPrincipal = await readSuspension(issuerSql, "principal", principalId);
+      if (suspendedPrincipal) {
+        throw new AuthError("account_suspended");
+      }
       const { secret } = await issueSessionToken({
         principalId,
         expiresInSeconds: sessionTtlSeconds ?? 12 * 60 * 60,
@@ -2094,11 +2116,20 @@ function createAccountsInternal(
       if (!observed) return null;
       const { row } = observed;
       const organizationId = row.org_id;
+      const principalId = String(row.principal_id);
+      const suspended = await readEffectiveSuspension(sql, {
+        principalId,
+        organizationId: typeof organizationId === "string" ? organizationId : null,
+      });
+      if (suspended) {
+        throw new AuthError(
+          suspended.subjectKind === "organization" ? "organization_suspended" : "account_suspended",
+        );
+      }
       const kind = String(row.kind) === "session" ? "session" : "api_key";
       return {
-        hostPrincipalId:
-          kind === "session" ? String(row.principal_id) : `api-key:${String(row.id)}`,
-        principalId: String(row.principal_id),
+        hostPrincipalId: kind === "session" ? principalId : `api-key:${String(row.id)}`,
+        principalId,
         ...(typeof organizationId === "string" ? { organizationId } : {}),
         scopes: JSON.parse(String(row.scopes_json)) as ApiKeyScope[],
         kind,

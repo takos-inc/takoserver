@@ -271,6 +271,111 @@ export function createOperatorPaymentsReconcileVerifier(
   };
 }
 
+/** The one purpose an operator signs to suspend, unsuspend, or inspect abuse state. */
+export const OPERATOR_ABUSE_CONTROL_PURPOSE = "abuse-control";
+
+/** Where spent abuse-control assertions are remembered, apart from sign-in and reconcile. */
+export const OPERATOR_ABUSE_CONTROL_SINGLE_USE_NAMESPACE = "operator-abuse-control";
+
+export const OPERATOR_ABUSE_CONTROL_MAX_LIFETIME_SECONDS = 60;
+
+export type OperatorAbuseControlAction = "suspend" | "unsuspend" | "status";
+
+export interface VerifiedOperatorAbuseControl {
+  readonly action: OperatorAbuseControlAction;
+  readonly subjectKind: "principal" | "organization";
+  readonly subjectId: string;
+  readonly reason: string | undefined;
+  readonly singleUse: SingleUseCredential;
+}
+
+export interface OperatorAbuseControlVerifier {
+  verify(
+    assertion: string,
+    expectedAction: OperatorAbuseControlAction,
+  ): Promise<VerifiedOperatorAbuseControl>;
+}
+
+const OPERATOR_ABUSE_CONTROL_ALLOWED_KEYS = new Set([
+  "aud",
+  "exp",
+  "iat",
+  "jti",
+  "purpose",
+  "action",
+  "subjectKind",
+  "subjectId",
+  "reason",
+]);
+const OPERATOR_ABUSE_SUBJECT_ID = /^[A-Za-z0-9._:-]{2,128}$/u;
+
+/**
+ * Verifies an offline Ed25519 operator assertion for Day-1 abuse takedown
+ * (suspend / unsuspend / status). Every field (`action`, `subjectKind`,
+ * `subjectId`, optional `reason`) is bound inside the signature itself and
+ * single-use spent before execution.
+ */
+export function createOperatorAbuseControlVerifier(
+  options: Omit<OperatorIdentityCredentialOptions, "maxLifetimeSeconds">,
+): OperatorAbuseControlVerifier {
+  const verify = createVerifier({
+    ...options,
+    maxLifetimeSeconds: OPERATOR_ABUSE_CONTROL_MAX_LIFETIME_SECONDS,
+  });
+  const audience = canonicalOperatorAudience(options.audience);
+  return {
+    async verify(assertion, expectedAction) {
+      const { claims, signedPayload, expiresAtEpochSeconds } = await verify(
+        assertion,
+        OPERATOR_ABUSE_CONTROL_PURPOSE,
+      );
+      if (claims.aud !== audience) throw new OperatorAssertionError("wrong_audience");
+      for (const key of Object.keys(claims)) {
+        if (!OPERATOR_ABUSE_CONTROL_ALLOWED_KEYS.has(key)) {
+          throw new OperatorAssertionError("malformed");
+        }
+      }
+      if (
+        typeof claims.jti !== "string" ||
+        !OPERATOR_ASSERTION_NONCE.test(claims.jti) ||
+        (claims.action !== "suspend" &&
+          claims.action !== "unsuspend" &&
+          claims.action !== "status") ||
+        (claims.subjectKind !== "principal" && claims.subjectKind !== "organization") ||
+        typeof claims.subjectId !== "string" ||
+        !OPERATOR_ABUSE_SUBJECT_ID.test(claims.subjectId)
+      ) {
+        throw new OperatorAssertionError("malformed");
+      }
+      if (claims.action !== expectedAction) {
+        throw new OperatorAssertionError("wrong_purpose");
+      }
+      let reason: string | undefined;
+      if (claims.reason !== undefined) {
+        if (
+          typeof claims.reason !== "string" ||
+          claims.reason.trim().length === 0 ||
+          claims.reason.length > 512
+        ) {
+          throw new OperatorAssertionError("malformed");
+        }
+        reason = claims.reason.trim();
+      }
+      return {
+        action: claims.action,
+        subjectKind: claims.subjectKind,
+        subjectId: claims.subjectId,
+        reason,
+        singleUse: {
+          namespace: OPERATOR_ABUSE_CONTROL_SINGLE_USE_NAMESPACE,
+          digest: await sha256Hex(signedPayload),
+          expiresAtEpochSeconds,
+        },
+      };
+    },
+  };
+}
+
 async function sha256Hex(value: string): Promise<`sha256:${string}`> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return `sha256:${[...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;

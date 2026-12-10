@@ -360,6 +360,8 @@ configured service dependencies may use protected files outside it.
 | `TAKOSERVER_OPERATOR_PUBLIC_JWK` | Public half of the operator key. Generated under the data root if unset. |
 | `TAKOSERVER_OPERATOR_IDENTITY_PUBLIC_JWK` | Optional identity-only operator key. It overrides the login key without granting wallet-funding authority. |
 | `GOOGLE_CLIENT_ID` | Turns on Google sign-in. Its absence leaves the operator path. |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | Turns on GitHub OAuth browser sign-in (`/auth/github/start` and `/auth/github/callback`). Both must be non-empty; requires HTTPS and a verified primary GitHub email. |
+| `TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS` | Optional minimum GitHub account age in days before sign-in is accepted (default `0`). |
 | `STRIPE_SECRET_KEY` | Turns on card payment. Its absence leaves operator-signed funding. |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret (`whsec_…`) of this deployment's Stripe webhook endpoint. With card payment on, it serves `POST /v1/payments/stripe/webhook`; without it the route is 404 and only the reconcile pass credits payments nobody presented. |
 | `TAKOSERVER_STRIPE_CHECKOUT_MINIMUM_MINOR` / `TAKOSERVER_STRIPE_CHECKOUT_MAXIMUM_MINOR` | Smallest and largest single Checkout payment, in cents (defaults 500 and 1000000; bounded by Stripe's 50 to 99999999). |

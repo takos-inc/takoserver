@@ -1,4 +1,5 @@
-import { type JsonObject, SqlError } from "../ports.ts";
+import type { JsonObject } from "../ports.ts";
+import { isTransientSqlUnavailable } from "../sql-error.ts";
 import { parseStrictJson, StrictJsonError } from "../strict-json.ts";
 import type { TakoformV2Engine } from "./engine.ts";
 import { isV2FormUrl, isV2HttpsUrl, parseV2BaseUrl } from "./identity.ts";
@@ -376,7 +377,7 @@ function operationResponse(operation: V2Operation, config: HttpConfig): Response
 function asProblem(error: unknown, options: TakoformV2HttpOptions): Response {
   if (error instanceof HttpInputError) return problem(error.status, error.code);
   if (error instanceof StrictJsonError) return problem(400, "invalid_request");
-  if (error instanceof SqlError && error.code === "unavailable") {
+  if (isTransientSqlUnavailable(error)) {
     return problem(503, "temporarily_unavailable", { retryAfter: "1" });
   }
   if (error && typeof error === "object" && "code" in error && "status" in error) {

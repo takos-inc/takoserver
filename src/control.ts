@@ -69,7 +69,7 @@ import {
   PaymentEventError,
   type PaymentEvents,
 } from "./payment-events.ts";
-import { type Clock, SqlError } from "./ports.ts";
+import type { Clock } from "./ports.ts";
 import {
   HTTP_SESSION_COOKIE,
   requestAuthorization,
@@ -86,6 +86,7 @@ import {
   RuntimeInputPreparationError,
 } from "./runtime-input-preparations.ts";
 import { type SharedAuthSession, SharedAuthSessionError } from "./shared-auth-session.ts";
+import { isTransientSqlUnavailable } from "./sql-error.ts";
 import { parseStrictJson, StrictJsonError } from "./strict-json.ts";
 import { stripeBillingFailure } from "./stripe-billing.ts";
 import {
@@ -142,6 +143,9 @@ import {
 
 const PAYMENT_NOTIFICATION_PATH = "/v1/payments/stripe/webhook";
 const OPERATOR_PAYMENTS_RECONCILE_PATH = "/v1/operator/payments/reconcile";
+const OPERATOR_ABUSE_SUSPEND_PATH = "/v1/operator/abuse/suspend";
+const OPERATOR_ABUSE_UNSUSPEND_PATH = "/v1/operator/abuse/unsuspend";
+const OPERATOR_ABUSE_STATUS_PATH = "/v1/operator/abuse/status";
 const PAYMENT_NOTIFICATION_MAX_BYTES = 256 * 1_024;
 /**
  * The runtime-input handoff carries the exact public apply body it authorizes
@@ -272,6 +276,44 @@ export interface CreateControlRoutesOptions {
    * key to authorize one, and then the route is not served at all.
    */
   readonly operatorPaymentsReconcile?: (assertion: string) => Promise<FundingReconcileReport>;
+  /**
+   * Operator-signed abuse kill-switch (suspend / unsuspend / status). Absent
+   * where no operator identity key is configured; never callable by sessions
+   * or API keys.
+   */
+  readonly operatorAbuseControl?: {
+    suspend(assertion: string): Promise<{
+      readonly suspension: {
+        readonly subjectKind: "principal" | "organization";
+        readonly subjectId: string;
+        readonly suspended: true;
+        readonly reason: string;
+        readonly suspendedAt: string;
+      };
+      readonly revoked: {
+        readonly authTokens: number;
+        readonly loginSessions: number;
+        readonly allowances: number;
+      };
+    }>;
+    unsuspend(assertion: string): Promise<{
+      readonly suspension: {
+        readonly subjectKind: "principal" | "organization";
+        readonly subjectId: string;
+        readonly suspended: false;
+        readonly unsuspendedAt: string;
+      };
+    }>;
+    status(assertion: string): Promise<{
+      readonly suspension: {
+        readonly subjectKind: "principal" | "organization";
+        readonly subjectId: string;
+        readonly suspended: boolean;
+        readonly reason?: string;
+        readonly suspendedAt?: string;
+      };
+    }>;
+  };
   readonly subscriptions?: SubscriptionPayments;
   readonly subscriptionCustody?: CustodiedSubscriptionPayments;
   /** Serve plan changes only when the owning custody adapter has qualified this capability. */
@@ -326,6 +368,7 @@ export function createControlRoutes(options: CreateControlRoutesOptions): Contro
     settlement,
     paymentNotifications,
     operatorPaymentsReconcile,
+    operatorAbuseControl,
     clock,
     consoleOrigin,
     nativeResidual,
@@ -1035,6 +1078,26 @@ export function createControlRoutes(options: CreateControlRoutesOptions): Contro
         { report },
         { headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" } },
       );
+    }
+
+    if (
+      url.pathname === OPERATOR_ABUSE_SUSPEND_PATH ||
+      url.pathname === OPERATOR_ABUSE_UNSUSPEND_PATH ||
+      url.pathname === OPERATOR_ABUSE_STATUS_PATH
+    ) {
+      if (request.method !== "POST" || !operatorAbuseControl) controlError("not_found", 404);
+      const body = await jsonObject(request);
+      exactKeys(body, ["assertion"]);
+      const assertion = bounded(body.assertion, 8 * 1_024);
+      const payload =
+        url.pathname === OPERATOR_ABUSE_SUSPEND_PATH
+          ? await operatorAbuseControl.suspend(assertion)
+          : url.pathname === OPERATOR_ABUSE_UNSUSPEND_PATH
+            ? await operatorAbuseControl.unsuspend(assertion)
+            : await operatorAbuseControl.status(assertion);
+      return Response.json(payload, {
+        headers: { "cache-control": "private, no-store", "x-content-type-options": "nosniff" },
+      });
     }
 
     if (request.method === "POST" && url.pathname === "/v1/sessions") {
@@ -2412,9 +2475,7 @@ export function controlErrorResponse(error: unknown): Response {
   const message =
     error instanceof WorkerEndpointOriginReservationError ? error.publicMessage : undefined;
   const headers =
-    status === 503 && error instanceof SqlError && error.code === "unavailable"
-      ? { "retry-after": "1" }
-      : undefined;
+    status === 503 && isTransientSqlUnavailable(error) ? { "retry-after": "1" } : undefined;
   return Response.json(errorEnvelope(code, undefined, undefined, message), {
     status,
     ...(headers ? { headers } : {}),
@@ -2424,7 +2485,7 @@ export function controlErrorResponse(error: unknown): Response {
 function classify(error: unknown): { code: string; status: number } {
   const billingFailure = stripeBillingFailure(error);
   if (billingFailure) return { code: billingFailure.code, status: billingFailure.status };
-  if (error instanceof SqlError && error.code === "unavailable") {
+  if (isTransientSqlUnavailable(error)) {
     return { code: "backend_unavailable", status: 503 };
   }
   if (error instanceof ControlError) return { code: error.code, status: error.status };
@@ -2480,7 +2541,9 @@ function classify(error: unknown): { code: string; status: number } {
     const status =
       error.code === "unauthenticated"
         ? 401
-        : error.code === "permission_denied"
+        : error.code === "permission_denied" ||
+            error.code === "account_suspended" ||
+            error.code === "organization_suspended"
           ? 403
           : error.code === "not_found"
             ? 404

@@ -65,8 +65,18 @@ describe("Takoserver public site build", () => {
       expect(termsFlat).not.toContain("<script");
       expect(termsFlat).toContain('<link rel="canonical" href="https://takoserver.com/terms">');
       expect(termsFlat).toContain('href="https://api.takoserver.example/account"');
+      expect(termsFlat).toContain("Takos Inc.");
       expect(termsFlat).toContain("credit_only");
       expect(termsFlat).toContain("86400");
+
+      const privacyFlat = readFileSync(join(root, "privacy.html"), "utf8");
+      const privacyDir = readFileSync(join(root, "privacy", "index.html"), "utf8");
+      expect(privacyFlat).toBe(privacyDir);
+      expect(privacyFlat).not.toContain("<script");
+      expect(privacyFlat).toContain('<link rel="canonical" href="https://takoserver.com/privacy">');
+      expect(privacyFlat).toContain("Takos Inc.");
+      expect(privacyFlat).toContain("Cloudflare");
+      expect(privacyFlat).toContain("support@takos.jp");
 
       const walletFlat = readFileSync(
         join(root, "payment-methods", "org-wallet", "1.0.0.html"),

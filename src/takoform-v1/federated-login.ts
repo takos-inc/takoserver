@@ -9,9 +9,11 @@
  * Bearer session credential.
  */
 import { type Accounts, type Actor, AuthError, PersonalOrganizationError } from "../auth.ts";
+import { canonicalConvergenceEmail } from "../email-canonical.ts";
 import { base64UrlDecode } from "../json.ts";
 import { type Clock, type JsonObject, type Sql, SqlError } from "../ports.ts";
 import { parseStrictJson } from "../strict-json.ts";
+import { readEffectiveSuspension } from "../suspension.ts";
 import { type FederatedLoginIssuerConfig, parseFederatedLoginIssuers } from "./config.ts";
 import type { TakoformV1CoreEngine } from "./core-engine.ts";
 import { parseDecimalAmount } from "./money.ts";
@@ -769,14 +771,13 @@ async function resolveOrCreatePrincipal(
 
   // 3. Verified-email link & multi-issuer first-login serialization.
   //    Restrict auto-linking strictly to provider='google' (or verified-OAuth federated-email: bindings).
-  //    Exclude non-convergeable synthetic/noreply domains.
-  if (
-    verified.emailVerified &&
-    verified.email !== null &&
-    !verified.email.endsWith("@invalid.local") &&
-    !verified.email.endsWith("@users.noreply.github.com")
-  ) {
-    const emailHash = await sha256Hex(verified.email);
+  //    Canonicalize Gmail/Googlemail (+alias & dots) and exclude non-convergeable synthetic/noreply domains.
+  const canonicalEmail =
+    verified.emailVerified && verified.email !== null
+      ? canonicalConvergenceEmail(verified.email)
+      : null;
+  if (canonicalEmail !== null && verified.email !== null) {
+    const emailHash = await sha256Hex(canonicalEmail);
     const emailKey = `${FEDERATED_EMAIL_PREFIX}${emailHash}`;
 
     const boundByEmail = await readSubjectBinding(sql, emailKey);
@@ -784,25 +785,43 @@ async function resolveOrCreatePrincipal(
       return persistSubjectBinding(sql, subjectKey, boundByEmail, verified, nowIso);
     }
 
+    const gmailLocal = canonicalEmail.endsWith("@gmail.com")
+      ? canonicalEmail.slice(0, -"@gmail.com".length)
+      : null;
+    const emailMatchSql = gmailLocal
+      ? `(lower(p.email) = ? OR (
+           (substr(lower(p.email), -10) = '@gmail.com' OR substr(lower(p.email), -15) = '@googlemail.com')
+           AND replace(
+             CASE
+               WHEN instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') > 0
+                 THEN substr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), 1, instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') - 1)
+               ELSE substr(lower(p.email), 1, instr(lower(p.email), '@') - 1)
+             END,
+             '.',
+             ''
+           ) = ?
+         ))`
+      : `lower(p.email) = ?`;
+    const emailMatchParams = gmailLocal ? [canonicalEmail, gmailLocal] : [canonicalEmail];
     const hasPersonalOrgs = await hasTable(sql, "personal_organizations");
     const emailRows = hasPersonalOrgs
       ? await sql.query(
           `SELECT p.id
            FROM principals p
            LEFT JOIN personal_organizations po ON po.principal_id = p.id
-           WHERE lower(p.email) = ? AND p.provider = 'google'
+           WHERE ${emailMatchSql} AND p.provider = 'google'
            ORDER BY (po.org_id IS NULL) ASC,
                     p.created_at ASC,
                     p.id ASC
            LIMIT 1`,
-          [verified.email],
+          emailMatchParams,
         )
       : await sql.query(
-          `SELECT id FROM principals
-           WHERE lower(email) = ? AND provider = 'google'
-           ORDER BY created_at ASC, id ASC
+          `SELECT p.id FROM principals p
+           WHERE ${emailMatchSql} AND p.provider = 'google'
+           ORDER BY p.created_at ASC, p.id ASC
            LIMIT 1`,
-          [verified.email],
+          emailMatchParams,
         );
     const matchedId = typeof emailRows[0]?.id === "string" ? emailRows[0].id : null;
     if (matchedId) {
@@ -810,7 +829,7 @@ async function resolveOrCreatePrincipal(
         sql,
         emailKey,
         matchedId,
-        verified.email,
+        canonicalEmail,
         nowIso,
       );
       return persistSubjectBinding(sql, subjectKey, canonicalId, verified, nowIso);
@@ -829,7 +848,7 @@ async function resolveOrCreatePrincipal(
                 VALUES (?, ?, ?)`,
           params: [
             emailKey,
-            JSON.stringify({ principalId: candidateId, email: verified.email, linkedAt: nowIso }),
+            JSON.stringify({ principalId: candidateId, email: canonicalEmail, linkedAt: nowIso }),
             nowIso,
           ],
         },
@@ -1040,11 +1059,25 @@ export function createTakoformV1FederatedLoginHandler(options: TakoformV1Federat
     }
 
     const principalId = await resolveOrCreatePrincipal(options.sql, verified, nowIso);
+    const suspendedPrincipal = await readEffectiveSuspension(options.sql, { principalId });
+    if (suspendedPrincipal) {
+      throw forbidden({ detail: "account_suspended" });
+    }
     const organization = await resolveOrCreateOrganization(
       options.sql,
       options.accounts,
       principalId,
     );
+    const suspended = await readEffectiveSuspension(options.sql, {
+      principalId,
+      organizationId: organization.id,
+    });
+    if (suspended) {
+      throw forbidden({
+        detail:
+          suspended.subjectKind === "organization" ? "organization_suspended" : "account_suspended",
+      });
+    }
     const issuerHost = new URL(verified.issuer).host;
     const issued = await options.core.issueDirectLoginSession({
       principal: `org:${organization.id}`,

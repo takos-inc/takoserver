@@ -3196,11 +3196,24 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
         ).status,
       ).toBe(403);
 
-      // Valid CSRF closes Org A's allowance and redirects to tab=billing&notice=allowance_closed
+      // Missing explicit confirmation checkbox is rejected 400 so one click cannot halt apps.
+      expect(
+        (
+          await f.app.fetch(
+            formPost(
+              closeAction,
+              { organizationId: orgA.orgId, csrf: closeCsrf },
+              { cookie: orgA.cookie },
+            ),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Valid CSRF + explicit confirmation closes Org A's allowance and redirects to tab=billing&notice=allowance_closed
       const closeRes = await f.app.fetch(
         formPost(
           closeAction,
-          { organizationId: orgA.orgId, csrf: closeCsrf },
+          { organizationId: orgA.orgId, csrf: closeCsrf, confirmClose: "yes" },
           { cookie: orgA.cookie },
         ),
       );
@@ -3227,7 +3240,7 @@ describe("Account SSR surface (console-less api.takoserver.com)", () => {
       const reclose = await f.app.fetch(
         formPost(
           closeAction,
-          { organizationId: orgA.orgId, csrf: closeCsrf },
+          { organizationId: orgA.orgId, csrf: closeCsrf, confirmClose: "yes" },
           { cookie: orgA.cookie },
         ),
       );

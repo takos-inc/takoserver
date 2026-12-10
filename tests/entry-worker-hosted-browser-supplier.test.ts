@@ -103,8 +103,13 @@ test("ordinary Worker request leaves an unrelated Hosted binding untouched", asy
         throw new Error("ordinary request inspected Hosted binding");
       },
     });
-    const response = await createWorkerEntry().fetch(
+    const healthz = await createWorkerEntry().fetch(
       new Request(`${env.PUBLIC_ORIGIN}/healthz`),
+      env,
+    );
+    expect(healthz.status).toBe(200);
+    const response = await createWorkerEntry().fetch(
+      new Request(`${env.PUBLIC_ORIGIN}/nonexistent`),
       env,
     );
     // The ordinary App handles this unknown route; startup refusal would be 503.

@@ -1,7 +1,9 @@
 import type { ControlRoutes } from "./control.ts";
 import type { DataAiRoutes } from "./data-ai.ts";
-import { landingHtml, orgWalletPaymentMethodHtml, termsHtml } from "./landing.ts";
+import { landingHtml, orgWalletPaymentMethodHtml, privacyHtml, termsHtml } from "./landing.ts";
 import { createOpenApiDocument } from "./openapi.ts";
+import type { Sql } from "./ports.ts";
+import type { RateLimitDecision, RequestRateLimiter } from "./rate-limit.ts";
 import type { RequestLifetime } from "./request-lifetime.ts";
 
 /**
@@ -18,6 +20,10 @@ import type { RequestLifetime } from "./request-lifetime.ts";
 export interface CreateRouterOptions {
   /** Dedicated qualified HTTPS hostname dispatch, ahead of every Host path and CORS rule. */
   readonly containerEndpointIngress?: (request: Request) => Promise<Response | null>;
+  /** Optional database port for lightweight `/readyz` readiness probes. */
+  readonly sql?: Sql;
+  /** Optional edge/per-isolate rate limiter for auth, login, org/key, and v1 write routes. */
+  readonly rateLimiter?: RequestRateLimiter;
   readonly control: ControlRoutes;
   /** The request-local RP owns only its existing /auth/oidc paths. */
   readonly sharedAuth?: { fetch(request: Request): Promise<Response | null> };
@@ -67,33 +73,49 @@ export function createRouter(options: CreateRouterOptions): Router {
         // Malformed request URLs fall through to normal error handling.
       }
     }
+    if (options.rateLimiter) {
+      let parsedUrl: URL | null = null;
+      try {
+        parsedUrl = new URL(request.url);
+      } catch {
+        parsedUrl = null;
+      }
+      if (parsedUrl) {
+        const decision = await options.rateLimiter.check(request, parsedUrl);
+        if (decision && !decision.allowed) {
+          return withSecurityHeaders(rateLimitedResponse(decision, parsedUrl.pathname));
+        }
+      }
+    }
     // The RP owns its host-cookie CORS and preflight. General bearer-API CORS
     // must neither bypass that admission nor rewrite its credentialed reply.
     const sharedAuth = await options.sharedAuth?.fetch(request);
     if (sharedAuth) return sharedAuth;
     if (options.takoformV1Host) {
       const response = await options.takoformV1Host.fetchOrNull(request, lifetime?.wakeTakoformV1);
-      if (response) return response;
+      if (response) return withSecurityHeaders(response);
     }
     if (options.accountSsr) {
       const response = await options.accountSsr.fetchOrNull(request);
-      if (response) return response;
+      if (response) return withSecurityHeaders(response);
     }
     // A browser asking whether it may make the real call. Answering it is the
     // whole of preflight; nothing is routed and nothing is authenticated.
     if (request.method === "OPTIONS" && request.headers.get("origin")) {
-      return new Response(null, {
-        status: 204,
-        headers: crossOrigin(request, consoleOrigin),
-      });
+      return withSecurityHeaders(
+        new Response(null, {
+          status: 204,
+          headers: crossOrigin(request, consoleOrigin),
+        }),
+      );
     }
     const response = await route(request, lifetime);
-    if (!request.headers.get("origin")) return response;
+    if (!request.headers.get("origin")) return withSecurityHeaders(response);
     const answered = new Response(response.body, response);
     for (const [name, value] of Object.entries(crossOrigin(request, consoleOrigin))) {
       answered.headers.set(name, value);
     }
-    return answered;
+    return withSecurityHeaders(answered);
   };
 }
 
@@ -158,10 +180,64 @@ function dispatch(options: CreateRouterOptions, origin: string): Router {
       );
     }
     if (request.method === "GET" || request.method === "HEAD") {
+      if (url.pathname === "/healthz") {
+        return new Response(
+          request.method === "HEAD" ? null : JSON.stringify({ ok: true, status: "ok" }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          },
+        );
+      }
+      if (url.pathname === "/readyz") {
+        try {
+          if (options.sql) {
+            await options.sql.query("SELECT 1 AS ok");
+          }
+          return new Response(
+            request.method === "HEAD" ? null : JSON.stringify({ ok: true, status: "ready" }),
+            {
+              status: 200,
+              headers: {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "no-store",
+              },
+            },
+          );
+        } catch {
+          return new Response(
+            request.method === "HEAD" ? null : JSON.stringify({ ok: false, status: "unavailable" }),
+            {
+              status: 503,
+              headers: {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "no-store",
+                "retry-after": "1",
+              },
+            },
+          );
+        }
+      }
       if (url.pathname === "/terms" || url.pathname === "/terms/") {
         return staticDocumentResponse(
           request.method,
           termsHtml({
+            apiOrigin: null,
+            hostOrigin: origin,
+            siteAssets: false,
+            ...(options.takoformV1Host?.basePath !== undefined && {
+              v1BasePath: options.takoformV1Host.basePath,
+            }),
+          }),
+        );
+      }
+      if (url.pathname === "/privacy" || url.pathname === "/privacy/") {
+        return staticDocumentResponse(
+          request.method,
+          privacyHtml({
             apiOrigin: null,
             hostOrigin: origin,
             siteAssets: false,
@@ -220,6 +296,51 @@ function notFound(): Response {
   return Response.json({ error: { code: "not_found", message: "not found" } }, { status: 404 });
 }
 
+function rateLimitedResponse(decision: RateLimitDecision, pathname: string): Response {
+  const retryAfter = String(decision.retryAfterSeconds);
+  if (decision.bucket === "login" || decision.bucket === "v1_write") {
+    return new Response(
+      JSON.stringify({
+        type: "https://takoform.com/v1/problems/rate-limited",
+        title: "Too many requests",
+        status: 429,
+        detail: "Rate limit exceeded. Retry after the indicated delay.",
+      }),
+      {
+        status: 429,
+        headers: {
+          "content-type": "application/problem+json; charset=utf-8",
+          "retry-after": retryAfter,
+          "cache-control": "no-store",
+        },
+      },
+    );
+  }
+  if (pathname.startsWith("/auth/")) {
+    return new Response(
+      '<!doctype html><meta charset="utf-8"><title>Too many requests</title><p>Too many requests. Please try again shortly.</p>',
+      {
+        status: 429,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "retry-after": retryAfter,
+          "cache-control": "no-store",
+        },
+      },
+    );
+  }
+  return Response.json(
+    { error: { code: "rate_limited", message: "Too many requests" } },
+    {
+      status: 429,
+      headers: {
+        "retry-after": retryAfter,
+        "cache-control": "no-store",
+      },
+    },
+  );
+}
+
 /**
  * The advertised origin must be a bare HTTPS origin. Loopback is allowed so a
  * self-hosted server can be developed against without inventing a certificate.
@@ -240,9 +361,30 @@ function httpsOrigin(value: string): string {
   return url.origin;
 }
 
+const DEFAULT_SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ["strict-transport-security", "max-age=31536000; includeSubDomains"],
+  ["x-content-type-options", "nosniff"],
+  ["x-frame-options", "DENY"],
+  ["referrer-policy", "strict-origin-when-cross-origin"],
+];
+
+function withSecurityHeaders(response: Response): Response {
+  const missing = DEFAULT_SECURITY_HEADERS.some(([name]) => !response.headers.has(name));
+  if (!missing) return response;
+  const wrapped = new Response(response.body, response);
+  for (const [name, value] of DEFAULT_SECURITY_HEADERS) {
+    if (!wrapped.headers.has(name)) {
+      wrapped.headers.set(name, value);
+    }
+  }
+  return wrapped;
+}
+
 const STATIC_DOCUMENT_HEADERS = {
   "content-type": "text/html; charset=utf-8",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
   "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
   "referrer-policy": "strict-origin-when-cross-origin",
   "content-security-policy":
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'",

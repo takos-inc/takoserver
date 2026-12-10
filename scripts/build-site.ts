@@ -4,6 +4,7 @@ import {
   landingHtml,
   notFoundHtml,
   orgWalletPaymentMethodHtml,
+  privacyHtml,
   termsHtml,
 } from "../src/landing.ts";
 
@@ -60,6 +61,11 @@ const terms = termsHtml(documentOptions);
 await Bun.write(join(outDir, "terms.html"), terms);
 mkdirSync(join(outDir, "terms"), { recursive: true });
 await Bun.write(join(outDir, "terms", "index.html"), terms);
+
+const privacy = privacyHtml(documentOptions);
+await Bun.write(join(outDir, "privacy.html"), privacy);
+mkdirSync(join(outDir, "privacy"), { recursive: true });
+await Bun.write(join(outDir, "privacy", "index.html"), privacy);
 
 const orgWalletSpec = orgWalletPaymentMethodHtml(documentOptions);
 const orgWalletDir = join(outDir, "payment-methods", "org-wallet", "1.0.0");

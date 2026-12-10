@@ -44,6 +44,7 @@ export interface IdentitySetupOptions {
         readonly clientId?: string | undefined;
         readonly clientSecret?: string | undefined;
         readonly redirectUri?: string | undefined;
+        readonly minAccountAgeDays?: number | undefined;
         readonly fetch?: ((request: Request) => Promise<Response>) | undefined;
       }
     | undefined;
@@ -282,6 +283,7 @@ export function resolveIdentity(options: IdentitySetupOptions): IdentitySetup {
 
   if (githubActive && githubClientId && githubClientSecret) {
     const githubRedirectUri = githubOption?.redirectUri;
+    const githubMinAccountAgeDays = githubOption?.minAccountAgeDays;
     const githubFetch = githubOption?.fetch;
     byProviderMethod.set(
       "github:oauth",
@@ -289,6 +291,9 @@ export function resolveIdentity(options: IdentitySetupOptions): IdentitySetup {
         clientId: githubClientId,
         clientSecret: githubClientSecret,
         ...(githubRedirectUri !== undefined ? { redirectUri: githubRedirectUri } : {}),
+        ...(githubMinAccountAgeDays !== undefined
+          ? { minAccountAgeDays: githubMinAccountAgeDays }
+          : {}),
         ...(githubFetch !== undefined ? { fetch: githubFetch } : {}),
         ...(clock ? { clock } : {}),
       }),

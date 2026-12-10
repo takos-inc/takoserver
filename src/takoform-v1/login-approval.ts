@@ -60,9 +60,45 @@ function escapeHtml(value: string): string {
   });
 }
 
-function page(title: string, body: string, status = 200): Response {
+type ApprovalLang = "en" | "ja";
+
+function resolveApprovalLang(request: Request, url: URL): ApprovalLang {
+  const queryLang = url.searchParams.get("lang")?.trim().toLowerCase();
+  if (queryLang === "ja") return "ja";
+  if (queryLang === "en") return "en";
+  const acceptLanguage = request.headers.get("accept-language");
+  if (!acceptLanguage) return "en";
+  let bestLang: ApprovalLang = "en";
+  let bestQ = -1;
+  for (const part of acceptLanguage.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const [rawTag, ...params] = trimmed.split(";");
+    const tag = rawTag?.trim().toLowerCase() ?? "";
+    let q = 1;
+    for (const param of params) {
+      const m = /^q=([0-9]+(?:\.[0-9]+)?)$/iu.exec(param.trim());
+      if (m?.[1]) q = Number(m[1]);
+    }
+    if (!Number.isFinite(q) || q <= 0) continue;
+    if (tag === "ja" || tag.startsWith("ja-")) {
+      if (q > bestQ) {
+        bestQ = q;
+        bestLang = "ja";
+      }
+    } else if (tag === "en" || tag.startsWith("en-")) {
+      if (q > bestQ) {
+        bestQ = q;
+        bestLang = "en";
+      }
+    }
+  }
+  return bestLang;
+}
+
+function page(title: string, body: string, status = 200, lang: ApprovalLang = "en"): Response {
   return new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><link rel="stylesheet" href="/account/styles.css"><title>${escapeHtml(title)} | Takoserver</title></head><body><div class="shell"><header class="top"><div class="top-left"><a class="brand-icon" href="/" aria-hidden="true" tabindex="-1">${takoMarkSvg(26)}</a><nav aria-label="Takoserver"><a href="/">Takoserver</a><a href="/account">Account</a><a href="/terms">Terms</a></nav></div></header><main class="auth-main"><section class="auth-card"><div class="auth-card-head">${takoMarkSvg(28)}<h1>${escapeHtml(title)}</h1></div>${body}</section></main></div></body></html>`,
+    `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><link rel="stylesheet" href="/account/styles.css"><title>${escapeHtml(title)} | Takoserver</title></head><body><div class="shell"><header class="top"><div class="top-left"><a class="brand-icon" href="/" aria-hidden="true" tabindex="-1">${takoMarkSvg(26)}</a><nav aria-label="Takoserver"><a href="/">Takoserver</a><a href="/account">Account</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a></nav></div></header><main class="auth-main"><section class="auth-card"><div class="auth-card-head">${takoMarkSvg(28)}<h1>${escapeHtml(title)}</h1></div>${body}</section></main></div></body></html>`,
     { status, headers },
   );
 }
@@ -358,6 +394,19 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       return page("Sign in required", "<p>Sign in to the Host and return to this page.</p>", 401);
     }
     if (request.method === "GET") {
+      const lang = resolveApprovalLang(request, url);
+      const isJa = lang === "ja";
+      const switchUrlFor = (targetLang: ApprovalLang): string => {
+        const next = new URL(url.toString());
+        next.searchParams.set("lang", targetLang);
+        return `${next.pathname}${next.search}`;
+      };
+      const langSwitcherHtml =
+        `<p class="secondary-text" aria-label="Language">` +
+        (isJa
+          ? `<a class="action-link" href="${escapeHtml(switchUrlFor("en"))}">English</a> / <strong>日本語</strong>`
+          : `<strong>English</strong> / <a class="action-link" href="${escapeHtml(switchUrlFor("ja"))}">日本語</a>`) +
+        `</p>`;
       const code = url.searchParams.get("userCode")?.trim().toUpperCase() ?? "";
       const selectedOrg = url.searchParams.get("organizationId") ?? "";
       const ownedState = actor
@@ -370,13 +419,13 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
         options.authenticateBrowser
           ? ""
           : organizations.length
-            ? `<div class="field"><label class="field-label" for="org-select">Organization</label><select id="org-select" name="organizationId">${organizations
+            ? `<div class="field"><label class="field-label" for="org-select">${isJa ? "Organization" : "Organization"}</label><select id="org-select" name="organizationId">${organizations
                 .map(
                   (organization) =>
-                    `<option value="${escapeHtml(organization.id)}"${organization.id === activeOrgId ? " selected" : ""}>${escapeHtml(organization.name)}${organization.id === personalOrgId ? " (Personal)" : ""}</option>`,
+                    `<option value="${escapeHtml(organization.id)}"${organization.id === activeOrgId ? " selected" : ""}>${escapeHtml(organization.name)}${organization.id === personalOrgId ? (isJa ? " (個人)" : " (Personal)") : ""}</option>`,
                 )
                 .join("")}</select></div>`
-            : `<div class="field"><label class="field-label" for="org-input">Organization ID</label><input id="org-input" name="organizationId" value="${escapeHtml(activeOrgId)}"></div>`;
+            : `<div class="field"><label class="field-label" for="org-input">${isJa ? "Organization ID" : "Organization ID"}</label><input id="org-input" name="organizationId" value="${escapeHtml(activeOrgId)}"></div>`;
       const defaultSelectedOrg =
         selectedOrg ||
         (personalOrgId && organizations.some((org) => org.id === personalOrgId)
@@ -390,13 +439,21 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
           signInPath !== undefined
         ) {
           return page(
-            "Approve device login",
-            `<p class="secondary-text">You do not own an organization yet. <a class="action-link" href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to enter your device code.</p>`,
+            isJa ? "デバイスログインを承認" : "Approve device login",
+            langSwitcherHtml +
+              (isJa
+                ? `<p class="secondary-text">まだ Organization を所有していません。<a class="action-link" href="${escapeHtml(accountCreateHref)}">アカウントページで Organization を作成</a>してから、このページに戻ってデバイスコードを入力してください。</p>`
+                : `<p class="secondary-text">You do not own an organization yet. <a class="action-link" href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to enter your device code.</p>`),
+            200,
+            lang,
           );
         }
         return page(
-          "Approve device login",
-          `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><div class="field"><label class="field-label" for="device-code-input">Code from your device</label><input id="device-code-input" class="mono" name="userCode" value="${escapeHtml(code)}" required></div>${renderOrganizationInput(defaultSelectedOrg)}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
+          isJa ? "デバイスログインを承認" : "Approve device login",
+          langSwitcherHtml +
+            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><div class="field"><label class="field-label" for="device-code-input">${isJa ? "デバイスに表示されたコード" : "Code from your device"}</label><input id="device-code-input" class="mono" name="userCode" value="${escapeHtml(code)}" required></div>${renderOrganizationInput(defaultSelectedOrg)}<div class="action-row"><button class="pill primary" type="submit">${isJa ? "次へ" : "Continue"}</button></div></form>`,
+          200,
+          lang,
         );
       }
       const principal = actor
@@ -405,45 +462,75 @@ export function createTakoformV1LoginApproval(options: TakoformV1LoginApprovalOp
       if (!principal) {
         if (actor && organizations.length > 0 && !selectedOrg) {
           return page(
-            "Select an organization",
-            `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${renderOrganizationInput(defaultSelectedOrg)}<div class="action-row"><button class="pill primary" type="submit">Continue</button></div></form>`,
+            isJa ? "Organization を選択" : "Select an organization",
+            langSwitcherHtml +
+              `<form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${renderOrganizationInput(defaultSelectedOrg)}<div class="action-row"><button class="pill primary" type="submit">${isJa ? "次へ" : "Continue"}</button></div></form>`,
+            200,
+            lang,
           );
         }
         if (actor && organizations.length === 0 && !selectedOrg && signInPath !== undefined) {
           return page(
-            "Select an organization you own to continue.",
-            `<p class="secondary-text">You do not own an organization yet. <a class="action-link" href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to approve your device login.</p>`,
+            isJa
+              ? "続行するには所有する Organization を選択してください。"
+              : "Select an organization you own to continue.",
+            langSwitcherHtml +
+              (isJa
+                ? `<p class="secondary-text">まだ Organization を所有していません。<a class="action-link" href="${escapeHtml(accountCreateHref)}">アカウントページで Organization を作成</a>してから、このページに戻って承認してください。</p>`
+                : `<p class="secondary-text">You do not own an organization yet. <a class="action-link" href="${escapeHtml(accountCreateHref)}">Create an organization in your account</a>, then return to this page to approve your device login.</p>`),
             403,
+            lang,
           );
         }
-        return page("Select an organization you own to continue.", "", 403);
+        return page(
+          isJa
+            ? "続行するには所有する Organization を選択してください。"
+            : "Select an organization you own to continue.",
+          "",
+          403,
+          lang,
+        );
       }
-      if (!(await admitCode(sessionBinding))) return page("Too many attempts", "", 429);
+      if (!(await admitCode(sessionBinding))) {
+        return page(isJa ? "試行回数が多すぎます" : "Too many attempts", "", 429, lang);
+      }
       const pending = await pendingFor(code);
-      if (!pending) return page("Code unavailable", "<p>Check the code and try again.</p>", 404);
+      if (!pending) {
+        return page(
+          isJa ? "コードが無効または期限切れです" : "Code unavailable",
+          isJa
+            ? "<p>コードを確認して、もう一度お試しください。</p>"
+            : "<p>Check the code and try again.</p>",
+          404,
+          lang,
+        );
+      }
       const csrf = await csrfFor(sessionBinding, principal, code, pending.id, pending.expiresAtMs);
       const activeOrgId = actor ? principal.principal.slice(4) : "";
       const isPersonalSelected =
         actor !== null && personalOrgId !== null && activeOrgId === personalOrgId;
       const orgSwitcherHtml =
         actor && organizations.length > 1
-          ? `<div class="auth-divider"><form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${renderOrganizationInput(activeOrgId)}<div class="action-row"><button class="pill secondary sm" type="submit">Switch organization</button></div></form></div>`
+          ? `<div class="auth-divider"><form method="get" action="${escapeHtml(approvalUrl.pathname)}"><input type="hidden" name="userCode" value="${escapeHtml(code)}">${renderOrganizationInput(activeOrgId)}<div class="action-row"><button class="pill secondary sm" type="submit">${isJa ? "Organization を切り替え" : "Switch organization"}</button></div></form></div>`
           : "";
       return page(
-        "Confirm device login",
-        `<div class="device-code-box"><span class="kpi-label">Device code</span><strong class="device-code">${escapeHtml(code)}</strong></div>` +
-          `<dl class="kv-list"><div class="kv-row"><dt>Client</dt><dd>${escapeHtml(pending.clientName || "Unnamed client")}</dd></div>` +
-          `<div class="kv-row"><dt>Principal</dt><dd><code>${escapeHtml(principal.principal)}</code>${principal.label ? ` <span class="muted">(${escapeHtml(principal.label)})</span>` : ""}${isPersonalSelected ? ` <span class="badge badge-ok">Personal</span>` : ""}</dd></div></dl>` +
-          `<p class="secondary-text">Confirm that this code is shown on a device you control.</p>` +
+        isJa ? "デバイスログインの確認" : "Confirm device login",
+        langSwitcherHtml +
+          `<div class="device-code-box"><span class="kpi-label">${isJa ? "デバイスコード" : "Device code"}</span><strong class="device-code">${escapeHtml(code)}</strong></div>` +
+          `<dl class="kv-list"><div class="kv-row"><dt>${isJa ? "クライアント" : "Client"}</dt><dd>${escapeHtml(pending.clientName || (isJa ? "名称未設定のクライアント" : "Unnamed client"))}</dd></div>` +
+          `<div class="kv-row"><dt>${isJa ? "プリンシパル" : "Principal"}</dt><dd><code>${escapeHtml(principal.principal)}</code>${principal.label ? ` <span class="muted">(${escapeHtml(principal.label)})</span>` : ""}${isPersonalSelected ? ` <span class="badge badge-ok">${isJa ? "個人" : "Personal"}</span>` : ""}</dd></div></dl>` +
+          `<p class="secondary-text">${isJa ? "このコードがご自身の操作しているデバイスに表示されていることを確認してください。" : "Confirm that this code is shown on a device you control."}</p>` +
           `<form method="post" action="${escapeHtml(approvalUrl.pathname)}">` +
           `<input type="hidden" name="userCode" value="${escapeHtml(code)}">` +
           `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` +
           (actor
             ? `<input type="hidden" name="organizationId" value="${escapeHtml(activeOrgId)}">`
             : "") +
-          `<div class="action-row"><button class="pill primary" type="submit" name="decision" value="approve">Approve</button><button class="pill secondary" type="submit" name="decision" value="deny">Deny</button></div>` +
+          `<div class="action-row"><button class="pill primary" type="submit" name="decision" value="approve">${isJa ? "承認する" : "Approve"}</button><button class="pill secondary" type="submit" name="decision" value="deny">${isJa ? "拒否する" : "Deny"}</button></div>` +
           `</form>` +
           orgSwitcherHtml,
+        200,
+        lang,
       );
     }
     const contentType = request.headers.get("content-type") ?? "";

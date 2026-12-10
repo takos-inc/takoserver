@@ -1,4 +1,5 @@
 import type { Clock, JsonObject, JsonValue, ObjectStore, Row, Sql, SqlParam } from "../ports.ts";
+import { extractOrganizationIdFromV1Principal, readEffectiveSuspension } from "../suspension.ts";
 import { listEdgeFormDefinitions, type TakoformV1EdgeFormSpec } from "./edge-forms.ts";
 import { admitLoginStart, recordFailedLoginPoll } from "./login-guard.ts";
 import {
@@ -1708,14 +1709,23 @@ export class TakoformV1CoreEngine {
       new Date(now).toISOString(),
       now,
     );
-    return (
-      session && {
-        principal: session.principal,
-        label: session.label,
-        actor: session.actor ?? null,
-        sessionId: session.id,
-      }
-    );
+    if (!session) return null;
+    const suspended = await readEffectiveSuspension(this.options.sql, {
+      principalId: session.actor ?? null,
+      organizationId: extractOrganizationIdFromV1Principal(session.principal),
+    });
+    if (suspended) {
+      throw forbidden({
+        detail:
+          suspended.subjectKind === "organization" ? "organization_suspended" : "account_suspended",
+      });
+    }
+    return {
+      principal: session.principal,
+      label: session.label,
+      actor: session.actor ?? null,
+      sessionId: session.id,
+    };
   }
   async listLoginSessions(
     p: PrincipalInfo,

@@ -25,6 +25,7 @@ import type { PaymentEvents } from "./payment-events.ts";
 import { type Clock, type Sql, SqlError } from "./ports.ts";
 import { HTTP_SESSION_COOKIE, sessionCookieName } from "./request-authorization.ts";
 import { readBoundedRequestBody } from "./request-body.ts";
+import { isTransientSqlUnavailable } from "./sql-error.ts";
 import {
   type BillingPortal,
   isValidStripeCustomerId,
@@ -101,6 +102,13 @@ export interface TakoformV1AccountSettlementConsole {
       readonly cursor?: string;
     },
   ): Promise<Page<UsageRecord>>;
+  openAllowance?(
+    principal: TakoformV1LoginSessionPrincipal,
+    input: {
+      readonly maxAmount: string;
+      readonly window: "utc-month" | "standing";
+    },
+  ): Promise<Allowance | null>;
   closeAllowance(
     principal: TakoformV1LoginSessionPrincipal,
     allowanceId: string,
@@ -239,6 +247,7 @@ const NOTICES: Readonly<Record<string, string>> = {
   sessions_revoked: "All active login sessions revoked.",
   api_key_revoked: "API key revoked.",
   checkout_credited: "Payment verified and credited to your organization wallet.",
+  allowance_created: "Allowance created.",
   allowance_closed: "Allowance close requested.",
 };
 
@@ -320,11 +329,48 @@ function escapeHtml(value: string): string {
   });
 }
 
+type UiLang = "en" | "ja";
+
+function resolveUiLang(request: Request, url: URL): UiLang {
+  const queryLang = url.searchParams.get("lang")?.trim().toLowerCase();
+  if (queryLang === "ja") return "ja";
+  if (queryLang === "en") return "en";
+  const acceptLanguage = request.headers.get("accept-language");
+  if (!acceptLanguage) return "en";
+  let bestLang: UiLang = "en";
+  let bestQ = -1;
+  for (const part of acceptLanguage.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const [rawTag, ...params] = trimmed.split(";");
+    const tag = rawTag?.trim().toLowerCase() ?? "";
+    let q = 1;
+    for (const param of params) {
+      const m = /^q=([0-9]+(?:\.[0-9]+)?)$/iu.exec(param.trim());
+      if (m?.[1]) q = Number(m[1]);
+    }
+    if (!Number.isFinite(q) || q <= 0) continue;
+    if (tag === "ja" || tag.startsWith("ja-")) {
+      if (q > bestQ) {
+        bestQ = q;
+        bestLang = "ja";
+      }
+    } else if (tag === "en" || tag.startsWith("en-")) {
+      if (q > bestQ) {
+        bestQ = q;
+        bestLang = "en";
+      }
+    }
+  }
+  return bestLang;
+}
+
 interface HtmlPageOptions {
   readonly layout?: "default" | "console" | "auth";
   readonly headerRightHtml?: string;
   readonly v1BasePath?: string;
   readonly hasSettlement?: boolean;
+  readonly lang?: UiLang;
 }
 
 function htmlResponse(
@@ -340,6 +386,7 @@ function htmlResponse(
   headers.set("Content-Type", "text/html; charset=utf-8");
   for (const cookie of extraCookies) headers.append("Set-Cookie", cookie);
   const layout = pageOptions.layout ?? "default";
+  const lang = pageOptions.lang ?? "en";
   const v1BasePath = pageOptions.v1BasePath ?? "/takoform/v1";
   const headerRight = pageOptions.headerRightHtml
     ? `<div class="top-right">${pageOptions.headerRightHtml}</div>`
@@ -348,7 +395,7 @@ function htmlResponse(
     `<header class="top">` +
     `<div class="top-left">` +
     `<a class="brand-icon" href="/" aria-hidden="true" tabindex="-1">${takoMarkSvg(26)}</a>` +
-    `<nav aria-label="Takoserver"><a href="/">Takoserver</a><a href="/#deploy">Deploy</a><a href="/terms">Terms</a><a href="/account">Account</a></nav>` +
+    `<nav aria-label="Takoserver"><a href="/">Takoserver</a><a href="/#deploy">Deploy</a><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/account">Account</a></nav>` +
     `</div>` +
     `${headerRight}` +
     `</header>`;
@@ -368,10 +415,11 @@ function htmlResponse(
       ? `<a href="${escapeHtml(v1BasePath)}/offerings">Offerings</a>`
       : "") +
     `<a href="/terms">Terms</a>` +
+    `<a href="/privacy">Privacy</a>` +
     `<a href="/payment-methods/org-wallet/1.0.0">Org Wallet Spec</a>` +
     `</nav></footer>`;
   return new Response(
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><link rel="stylesheet" href="/account/styles.css"><title>${escapeHtml(title)} | Takoserver</title></head><body><a class="skip" href="#main">Skip to content</a><div class="shell">${header}${main}${footer}</div></body></html>`,
+    `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="icon" href="data:,"><link rel="stylesheet" href="/account/styles.css"><title>${escapeHtml(title)} | Takoserver</title></head><body><a class="skip" href="#main">Skip to content</a><div class="shell">${header}${main}${footer}</div></body></html>`,
     { status, headers },
   );
 }
@@ -828,12 +876,12 @@ function renderPrimaryOutput(resource: Resource): string {
     if (resource.form === WORKER_CUSTOM_DOMAIN_FORM && isValidDnsHostname(specHost)) {
       return `<span class="mono muted">${escapeHtml(specHost)} (pending)</span>`;
     }
-    return `<span class="muted">&mdash;</span>`;
+    return `<span class="muted">-</span>`;
   }
   const scalarEntries = Object.entries(resource.output).filter(
     ([, val]) => typeof val === "string" || typeof val === "number" || typeof val === "boolean",
   );
-  if (scalarEntries.length === 0) return `<span class="muted">&mdash;</span>`;
+  if (scalarEntries.length === 0) return `<span class="muted">-</span>`;
   return `<div class="cell-stack">${scalarEntries
     .slice(0, 2)
     .map(([key, val]) => {
@@ -870,9 +918,10 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   const googleOidcCookie = secureCookies
     ? `__Host-${GOOGLE_OIDC_COOKIE_BASE}`
     : GOOGLE_OIDC_COOKIE_BASE;
-  // Scoped strictly to Path=/auth/github/callback (RFC 6265bis __Secure- prefix allows scoped paths).
+  // Use __Host- (Path=/; Secure; HttpOnly; no Domain) so no sibling/same-site
+  // tenant subdomain (e.g. *.apps.takoserver.com) can toss or shadow the state cookie.
   const githubOAuthCookie = secureCookies
-    ? `__Secure-${GITHUB_OAUTH_COOKIE_BASE}`
+    ? `__Host-${GITHUB_OAUTH_COOKIE_BASE}`
     : GITHUB_OAUTH_COOKIE_BASE;
   const transientCookiePath = "/";
   if (options.signingKey.byteLength < 32) {
@@ -992,7 +1041,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       request.headers.get("sec-fetch-dest") === "document";
     if (origin === "null") {
       // Safari/WebKit may send literal `Origin: null` after a cross-site OAuth consent
-      // POST -> 302 -> GET redirect back to the callback URL.
+      // POST -> 302 -> GET redirect back to the callback URL. Legitimate external OAuth
+      // callbacks are `cross-site` or `none`, never `same-site` from a sibling subdomain.
       const hasFetchMetadata =
         fetchSite !== null ||
         request.headers.get("sec-fetch-mode") !== null ||
@@ -1000,18 +1050,11 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       if (!hasFetchMetadata) return request.method === "GET";
       return (
         isTopLevelDocumentNav &&
-        (fetchSite === "same-origin" ||
-          fetchSite === "none" ||
-          fetchSite === "same-site" ||
-          fetchSite === "cross-site")
+        (fetchSite === "same-origin" || fetchSite === "none" || fetchSite === "cross-site")
       );
     }
     if (fetchSite === null || fetchSite === "same-origin" || fetchSite === "none") return true;
-    return (
-      origin === null &&
-      (fetchSite === "same-site" || fetchSite === "cross-site") &&
-      isTopLevelDocumentNav
-    );
+    return origin === null && fetchSite === "cross-site" && isTopLevelDocumentNav;
   }
 
   function passesSameOriginPostGuard(request: Request, url: URL): boolean {
@@ -1066,11 +1109,13 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   const pageShell = (
     layout: HtmlPageOptions["layout"] = "default",
     headerRightHtml?: string,
+    lang: UiLang = "en",
   ): HtmlPageOptions => ({
     layout,
     ...(headerRightHtml !== undefined ? { headerRightHtml } : {}),
     v1BasePath,
     hasSettlement,
+    lang,
   });
 
   function v1PageLimit(desired: number): number {
@@ -1158,8 +1203,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
 
   async function renderSignInPage(
     returnTo: string,
-    optionsInput: { readonly status?: number; readonly errorMessage?: string } = {},
+    optionsInput: {
+      readonly status?: number;
+      readonly errorMessage?: string;
+      readonly lang?: UiLang;
+    } = {},
   ): Promise<Response> {
+    const lang: UiLang = optionsInput.lang ?? "en";
+    const isJa = lang === "ja";
     const nonce = randomBase64Url(16);
     const exp = nowMs() + PREAUTH_TTL_MS;
     const sealedCookie = await sealCookiePayload("takoserver:account-ssr:preauth-cookie:v1", {
@@ -1187,20 +1238,34 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
 
     const freeTier = activeFreeTierPolicy();
     const encodedReturnTo = encodeURIComponent(returnTo);
-    const signInSubtitle = freeTier.isFreeTierOnly
-      ? `<p class="secondary-text">Sign in to manage Takoserver organizations, view your monthly free USD wallet credit, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`
-      : !options.hostedBilling && options.checkout === undefined
-        ? `<p class="secondary-text">Sign in to manage Takoserver organizations, view your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`
-        : `<p class="secondary-text">Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`;
-    const parts: string[] = [signInSubtitle];
+    const switchBase = `/account/signin?returnTo=${escapeHtml(encodedReturnTo)}`;
+    const langSwitcher =
+      `<p class="secondary-text" aria-label="Language">` +
+      (isJa
+        ? `<a class="action-link" href="${switchBase}&amp;lang=en">English</a> / <strong>日本語</strong>`
+        : `<strong>English</strong> / <a class="action-link" href="${switchBase}&amp;lang=ja">日本語</a>`) +
+      `</p>`;
+    const signInSubtitle = isJa
+      ? freeTier.isFreeTierOnly
+        ? `<p class="secondary-text">サインインして Takoserver の Organization 管理、個人向け毎月無料 USD クレジットの確認、Takoform v1 CLI ダイレクトログイン承認、API キー管理を行えます。OpenTofu（<code>takos-inc/edge</code>・<code>takos-inc/takoform</code>）または <code>takoform.com/v1</code> からそのままデプロイできます。</p>`
+        : `<p class="secondary-text">サインインして Takoserver の Organization・USD ウォレット管理、Takoform v1 CLI ダイレクトログイン承認、API キー管理を行えます。</p>`
+      : freeTier.isFreeTierOnly
+        ? `<p class="secondary-text">Sign in to manage Takoserver organizations, view your monthly free USD wallet credit, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`
+        : !options.hostedBilling && options.checkout === undefined
+          ? `<p class="secondary-text">Sign in to manage Takoserver organizations, view your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`
+          : `<p class="secondary-text">Sign in to manage Takoserver organizations, fund your shared USD organization wallet, approve Takoform v1 CLI Direct Login sessions, and manage API keys. Deploy this Host&apos;s advertised Edge Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or HTTP/JSON over <code>takoform.com/v1</code>.</p>`;
+    const parts: string[] = [langSwitcher, signInSubtitle];
     if (freeTier.isFreeTierOnly) {
       const freeLabel = formatUsdMinor(freeTier.freeIncludedMinor);
-      const scopeDetail =
-        freeTier.eligibility === "personal-org-only"
+      const scopeDetail = isJa
+        ? freeTier.eligibility === "personal-org-only"
+          ? `個人 Organization 向けに毎月 ${escapeHtml(freeLabel)} USD の無料クレジットがクレジットカード不要で付与されます。有料プランおよびウォレットチャージは順次提供予定です。`
+          : `毎月 ${escapeHtml(freeLabel)} USD の無料クレジットがクレジットカード不要で付与されます。有料プランおよびウォレットチャージは順次提供予定です。`
+        : freeTier.eligibility === "personal-org-only"
           ? `Monthly Free credit (${escapeHtml(freeLabel)} USD/month) is included for your personal organization with no credit card required. Paid plans and wallet top-ups are not enabled yet.`
           : `Monthly Free credit (${escapeHtml(freeLabel)} USD/month) is included with no credit card required. Paid plans and wallet top-ups are not enabled yet.`;
       parts.push(
-        `<div class="banner banner-status" role="note"><strong>${escapeHtml(freeLabel)}/month Free credit included</strong><p class="secondary-text">${scopeDetail}</p></div>`,
+        `<div class="banner banner-status" role="note"><strong>${escapeHtml(isJa ? `毎月 ${freeLabel} の無料クレジット付き` : `${freeLabel}/month Free credit included`)}</strong><p class="secondary-text">${scopeDetail}</p></div>`,
       );
     }
     if (optionsInput.errorMessage) {
@@ -1212,46 +1277,52 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       const providerLinks: string[] = [];
       if (takosId) {
         providerLinks.push(
-          `<a class="pill primary full" href="/auth/takos-id/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(takosId.displayName)}</a>`,
+          `<a class="pill primary full" href="/auth/takos-id/login?returnTo=${escapeHtml(encodedReturnTo)}">${isJa ? `${escapeHtml(takosId.displayName)} でサインイン` : `Sign in with ${escapeHtml(takosId.displayName)}`}</a>`,
         );
       }
       if (google) {
         providerLinks.push(
-          `<a class="pill ${takosId ? "secondary" : "primary"} full" href="/auth/google/login?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(google.displayName)}</a>`,
+          `<a class="pill ${takosId ? "secondary" : "primary"} full" href="/auth/google/login?returnTo=${escapeHtml(encodedReturnTo)}">${isJa ? `${escapeHtml(google.displayName)} でサインイン` : `Sign in with ${escapeHtml(google.displayName)}`}</a>`,
         );
       }
       if (github) {
         providerLinks.push(
-          `<a class="pill ${takosId || google ? "secondary" : "primary"} full" href="/auth/github/start?returnTo=${escapeHtml(encodedReturnTo)}">Sign in with ${escapeHtml(github.displayName)}</a>`,
+          `<a class="pill ${takosId || google ? "secondary" : "primary"} full" href="/auth/github/start?returnTo=${escapeHtml(encodedReturnTo)}">${isJa ? `${escapeHtml(github.displayName)} でサインイン` : `Sign in with ${escapeHtml(github.displayName)}`}</a>`,
         );
       }
       parts.push(`<div class="auth-providers">${providerLinks.join("")}</div>`);
     }
 
+    parts.push(
+      isJa
+        ? `<p class="secondary-text">サインインすることで、<a class="action-link" href="/terms">利用規約</a>および<a class="action-link" href="/privacy">プライバシーポリシー</a>に同意したものとみなされます。</p>`
+        : `<p class="secondary-text">By signing in, you agree to the <a class="action-link" href="/terms">Terms of Service</a> and <a class="action-link" href="/privacy">Privacy Policy</a>.</p>`,
+    );
+
     const operatorFormHtml =
       `<form method="post" action="/account/signin">` +
       `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` +
       `<input type="hidden" name="returnTo" value="${escapeHtml(returnTo)}">` +
-      `<div class="field"><label class="field-label" for="signin-provider">Provider</label><select id="signin-provider" name="provider">${operatorSelectProviders
+      `<div class="field"><label class="field-label" for="signin-provider">${isJa ? "プロバイダー" : "Provider"}</label><select id="signin-provider" name="provider">${operatorSelectProviders
         .map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`)
         .join("")}</select></div>` +
-      `<div class="field"><label class="field-label" for="signin-assertion">Assertion</label><textarea id="signin-assertion" name="assertion" rows="4" cols="64" required></textarea></div>` +
-      `<div class="action-row"><button class="pill primary" type="submit">Sign in</button></div>` +
+      `<div class="field"><label class="field-label" for="signin-assertion">${isJa ? "アサーション" : "Assertion"}</label><textarea id="signin-assertion" name="assertion" rows="4" cols="64" required></textarea></div>` +
+      `<div class="action-row"><button class="pill primary" type="submit">${isJa ? "サインイン" : "Sign in"}</button></div>` +
       `</form>`;
 
     if (operatorProviders.length > 0 || (!takosId && !google && !github)) {
       parts.push(
-        `<section class="auth-divider"><h2>Operator assertion</h2>${operatorFormHtml}</section>`,
+        `<section class="auth-divider"><h2>${isJa ? "オペレーターアサーション" : "Operator assertion"}</h2>${operatorFormHtml}</section>`,
       );
     }
 
     return htmlResponse(
-      "Sign in",
+      isJa ? "サインイン" : "Sign in",
       parts.join(""),
       optionsInput.status ?? 200,
       [cookie],
       undefined,
-      pageShell("auth"),
+      pageShell("auth", undefined, lang),
     );
   }
 
@@ -1615,6 +1686,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const cliSnippet =
       `export TAKOFORM_ENDPOINT="${publicOrigin}"\n` +
       `export TAKOFORM_TOKEN="<approved-direct-login-token>"\n` +
+      `export TAKOFORM_ALLOWANCE_ID="<active-allowance-id>"\n` +
       `tofu init && tofu apply`;
     return (
       `<section class="panel">` +
@@ -1812,11 +1884,11 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
                     .map((entry) => {
                       const statusText =
                         entry.status === null
-                          ? `<span class="muted">&mdash;</span>`
+                          ? `<span class="muted">-</span>`
                           : escapeHtml(String(entry.status));
                       const durationText =
                         entry.durationMs === null
-                          ? `<span class="muted">&mdash;</span>`
+                          ? `<span class="muted">-</span>`
                           : escapeHtml(`${entry.durationMs} ms`);
                       const messageText = sanitizeWorkerLogMessage(entry.message);
                       return (
@@ -1826,7 +1898,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
                         `<td class="mono">${statusText}</td>` +
                         `<td class="mono">${durationText}</td>` +
                         `<td>${workerLogLevelBadge(entry.level)}</td>` +
-                        `<td>${messageText ? `<code>${escapeHtml(messageText)}</code>` : `<span class="muted">&mdash;</span>`}</td>` +
+                        `<td>${messageText ? `<code>${escapeHtml(messageText)}</code>` : `<span class="muted">-</span>`}</td>` +
                         `</tr>`
                       );
                     })
@@ -2101,7 +2173,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         const diagnostics =
           detailBlocks.length > 0
             ? `<details class="drawer"><summary>${op.error ? "Error diagnostics" : "Settlement hold"}</summary><div class="drawer-body">${detailBlocks.join("")}</div></details>`
-            : `<span class="muted">&mdash;</span>`;
+            : `<span class="muted">-</span>`;
         return (
           `<tr>` +
           `<td><div class="cell-stack"><span>${badge(op.action)}</span><code class="cell-sub">${escapeHtml(op.id)}</code></div></td>` +
@@ -2255,9 +2327,37 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
 
     if (allowancesPage) {
+      const createAllowanceFormHtml = v1Settlement.openAllowance
+        ? await (async () => {
+            const createCsrf = await csrfFor(
+              sessionBinding,
+              "takoform-v1.allowances.create",
+              orgId,
+            );
+            const defaultAmount =
+              wallet.availableMicros >= 1_500_000
+                ? "1.50"
+                : wallet.availableMicros > 0
+                  ? (wallet.availableMicros / 1_000_000).toFixed(2)
+                  : "1.50";
+            return (
+              `<details class="drawer">` +
+              `<summary class="pill primary sm">Create Allowance</summary>` +
+              `<div class="drawer-body">` +
+              `<form method="post" action="/account/takoform-v1/allowances">` +
+              `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
+              `<input type="hidden" name="csrf" value="${escapeHtml(createCsrf)}">` +
+              `<div class="field"><label class="field-label" for="allowance-max-amount">Max amount (USD)</label><input id="allowance-max-amount" name="maxAmount" value="${escapeHtml(defaultAmount)}" pattern="^[0-9]+(?:\\.[0-9]{1,6})?$" required></div>` +
+              `<div class="field"><label class="field-label" for="allowance-window">Window</label><select id="allowance-window" name="window"><option value="utc-month">Current UTC month (supports $1.50 free tier)</option><option value="standing">Standing (purchased balance only)</option></select></div>` +
+              `<div class="action-row"><button class="pill primary sm" type="submit">Open allowance</button></div>` +
+              `</form>` +
+              `</div></details>`
+            );
+          })()
+        : "";
       if (allowancesPage.items.length === 0) {
         parts.push(
-          `<section class="panel"><div class="panel-head"><h2>Allowances</h2></div><p class="secondary-text">No allowances opened for this organization yet.</p></section>`,
+          `<section class="panel"><div class="panel-head"><h2>Allowances</h2></div>${createAllowanceFormHtml}<p class="secondary-text">No allowances opened for this organization yet.</p></section>`,
         );
       } else {
         const usagePages = await Promise.all(
@@ -2320,14 +2420,20 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
                 ? allowance.receiptUrl
                 : null;
             const actionHtml = canClose
-              ? `<form class="inline-form" method="post" action="/account/takoform-v1/allowances/${encodeURIComponent(allowance.id)}/close">` +
+              ? `<details class="drawer">` +
+                `<summary class="pill danger sm">Close allowance</summary>` +
+                `<div class="drawer-body">` +
+                `<p class="secondary-text">Closing this allowance stops new charges and places bound apps into the 24-hour Exit Grace Period.</p>` +
+                `<form method="post" action="/account/takoform-v1/allowances/${encodeURIComponent(allowance.id)}/close">` +
                 `<input type="hidden" name="organizationId" value="${escapeHtml(orgId)}">` +
                 `<input type="hidden" name="csrf" value="${escapeHtml(closeCsrf)}">` +
-                `<button class="pill danger sm" type="submit">Close allowance</button>` +
-                `</form>`
+                `<div class="field"><label><input type="checkbox" name="confirmClose" value="yes" required> I understand bound apps will lose active funding</label></div>` +
+                `<button class="pill danger sm" type="submit">Confirm close</button>` +
+                `</form>` +
+                `</div></details>`
               : receiptHref
                 ? `<a class="action-link" href="${escapeHtml(receiptHref)}" target="_blank" rel="noopener noreferrer">Receipt &rarr;</a>`
-                : `<span class="muted">&mdash;</span>`;
+                : `<span class="muted">-</span>`;
 
             return (
               `<tr>` +
@@ -2353,6 +2459,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         parts.push(
           `<section class="panel">` +
             `<div class="panel-head"><h2>Allowances</h2><span class="badge">${allowancesPage.items.length} shown</span></div>` +
+            `${createAllowanceFormHtml}` +
             `<div class="table-wrap"><table class="data-table"><thead><tr><th>Allowance</th><th>Status &amp; Window</th><th>Amounts</th><th>Usage</th><th>Action</th></tr></thead><tbody>${allowanceRows}</tbody></table></div>` +
             `${pager}` +
             `</section>`,
@@ -2374,7 +2481,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
                   `<td class="mono">${escapeHtml(receipt.subtotal)} ${escapeHtml(receipt.asset)}</td>` +
                   `<td class="mono">${escapeHtml(receipt.taxAmount)} ${escapeHtml(receipt.asset)}</td>` +
                   `<td class="mono"><strong>${escapeHtml(receipt.total)} ${escapeHtml(receipt.asset)}</strong></td>` +
-                  `<td>${safeUrl ? `<a class="action-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Open &rarr;</a>` : `<span class="muted">&mdash;</span>`}</td>` +
+                  `<td>${safeUrl ? `<a class="action-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">Open &rarr;</a>` : `<span class="muted">-</span>`}</td>` +
                   `</tr>`
                 );
               })
@@ -2405,7 +2512,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
   }): Promise<string> {
     const cliEnvSnippet =
       `export TAKOFORM_ENDPOINT="${publicOrigin}"\n` +
-      `export TAKOFORM_TOKEN="<approved-direct-login-token>"`;
+      `export TAKOFORM_TOKEN="<approved-direct-login-token>"\n` +
+      `export TAKOFORM_ALLOWANCE_ID="<active-allowance-id>"`;
     const cliAuthCard =
       `<section class="panel">` +
       `<div class="panel-head"><h2>OpenTofu &amp; CLI Authentication</h2>${options.takoformV1Sessions?.loginEnabled ? `<a class="pill secondary sm" href="${escapeHtml(v1BasePath)}/login/approve">Approve device login</a>` : ""}</div>` +
@@ -2582,8 +2690,8 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       `<h1>${escapeHtml(selectedOrg ? selectedOrg.name : "Account")}</h1>` +
       `<p class="console-sub">${
         selectedOrg
-          ? `${isSelectedPersonalOrg ? `${badge("Personal", "ok")}` : ""}<span>Organization <code>${escapeHtml(selectedOrg.id)}</code></span><span>Principal <code>org:${escapeHtml(selectedOrg.id)}</code></span><span>Signed in as ${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
-          : `<span>${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) &mdash; <code>${escapeHtml(principal.id)}</code></span>`
+          ? `${isSelectedPersonalOrg ? `${badge("Personal", "ok")}` : ""}<span>Organization <code>${escapeHtml(selectedOrg.id)}</code></span><span>Principal <code>org:${escapeHtml(selectedOrg.id)}</code></span><span>Signed in as ${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) : <code>${escapeHtml(principal.id)}</code></span>`
+          : `<span>${escapeHtml(principal.displayName)} (${escapeHtml(principal.email)}) : <code>${escapeHtml(principal.id)}</code></span>`
       }</p>` +
       `<p class="console-lede">Zero-JS developer console for Takoform v1 (<code>takoform.com/v1</code>). Deploy advertised Forms with OpenTofu (<code>takos-inc/edge</code> and <code>takos-inc/takoform</code>) or <code>${escapeHtml(v1BasePath)}</code>; review <a class="action-link" href="/terms">Terms &amp; Policy</a>.</p>` +
       `</div>` +
@@ -2687,7 +2795,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         ).length;
         const resourceCountLabel = resourcesPage
           ? `${resourceItems.length}${resourcesPage.nextCursor ? "+" : ""}`
-          : "—";
+          : "-";
         const resourceSubParts: string[] = [];
         if (resourcesPage) {
           resourceSubParts.push(`${readyCount} ready`);
@@ -2828,7 +2936,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     const returnTo = sanitizeReturnTo(url.searchParams.get("returnTo"), publicOrigin);
     const session = await authenticateBrowserSession(request);
     if (session) return redirectResponse(returnTo);
-    return renderSignInPage(returnTo);
+    return renderSignInPage(returnTo, { lang: resolveUiLang(request, url) });
   }
 
   async function handleSignInPost(request: Request, url: URL): Promise<Response> {
@@ -3661,7 +3769,18 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         nonce: stored.nonce,
         audience: publicOrigin,
       });
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof AuthError &&
+        (error.code === "account_suspended" || error.code === "organization_suspended")
+      ) {
+        return htmlResponse(
+          "Account suspended",
+          "<p>This account has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
+          403,
+          [clearCookie],
+        );
+      }
       return htmlResponse("Sign-in failed", "<p>Google ID token verification failed.</p>", 401, [
         clearCookie,
       ]);
@@ -3715,7 +3834,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       exp,
     });
     const cookie = transientCookieHeader(githubOAuthCookie, sealed, {
-      path: GITHUB_CALLBACK_PATH,
+      path: transientCookiePath,
       maxAgeSeconds: Math.floor(OIDC_STATE_TTL_MS / 1000),
       secure: secureCookies,
       sameSite: "Lax",
@@ -3742,7 +3861,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       return htmlResponse("HTTPS required", "<p>GitHub sign-in requires HTTPS.</p>", 400);
     }
     const clearCookie = transientCookieHeader(githubOAuthCookie, "", {
-      path: GITHUB_CALLBACK_PATH,
+      path: transientCookiePath,
       maxAgeSeconds: 0,
       secure: secureCookies,
       sameSite: "Lax",
@@ -3785,7 +3904,7 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         expiresAtEpochSeconds: Math.ceil(stored.exp / 1000),
       });
     } catch (error) {
-      if (error instanceof SqlError && error.code === "unavailable") {
+      if (isTransientSqlUnavailable(error)) {
         return htmlResponse(
           "Sign-in unavailable",
           '<p>GitHub sign-in is temporarily unavailable. <a href="/account/signin">Try again</a>.</p>',
@@ -3824,11 +3943,22 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
         audience: publicOrigin,
       });
     } catch (error) {
-      if (error instanceof SqlError && error.code === "unavailable") {
+      if (isTransientSqlUnavailable(error)) {
         return htmlResponse(
           "Sign-in unavailable",
           '<p>GitHub sign-in is temporarily unavailable. <a href="/account/signin">Try again</a>.</p>',
           503,
+          [clearCookie],
+        );
+      }
+      if (
+        error instanceof AuthError &&
+        (error.code === "account_suspended" || error.code === "organization_suspended")
+      ) {
+        return htmlResponse(
+          "Account suspended",
+          "<p>This account has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
+          403,
           [clearCookie],
         );
       }
@@ -3837,6 +3967,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
           return htmlResponse(
             "Sign-in failed",
             '<p>Your GitHub account requires a verified primary email address to sign in. <a href="/account/signin">Try again</a>.</p>',
+            403,
+            [clearCookie],
+          );
+        }
+        if (error.code === "account_too_new") {
+          return htmlResponse(
+            "Sign-in unavailable",
+            '<p>Your GitHub account does not meet the minimum account age requirement for this Host. <a href="/account/signin">Try again</a>.</p>',
             403,
             [clearCookie],
           );
@@ -3872,6 +4010,67 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     return redirectResponse(returnTo, cookies);
   }
 
+  async function handleCreateAllowancePost(request: Request, url: URL): Promise<Response> {
+    if (!passesSameOriginPostGuard(request, url)) {
+      return htmlResponse("Forbidden", "<p>Cross-origin form submission is forbidden.</p>", 403);
+    }
+    const session = await authenticateBrowserSession(request);
+    if (!session) return htmlResponse("Sign in required", "<p>Sign in to continue.</p>", 401);
+    const v1Settlement = options.takoformV1Console?.settlement;
+    if (!v1Settlement?.openAllowance) {
+      return htmlResponse("Not found", "<p>Takoform v1 settlement is not enabled.</p>", 404);
+    }
+    const params = await parseFormBody(
+      request,
+      new Set(["organizationId", "csrf", "maxAmount", "window"]),
+    );
+    if (!params) return htmlResponse("Invalid request", "<p>Malformed form submission.</p>", 400);
+    const organizationId = formField(params, "organizationId") ?? "";
+    const csrf = formField(params, "csrf");
+    const maxAmount = formField(params, "maxAmount")?.trim() ?? "";
+    const rawWindow = formField(params, "window")?.trim() ?? "";
+    if (
+      !organizationId ||
+      !/^[0-9]+(?:\.[0-9]{1,6})?$/u.test(maxAmount) ||
+      Number(maxAmount) <= 0
+    ) {
+      return htmlResponse("Invalid request", "<p>Enter a positive USD amount.</p>", 400);
+    }
+    if (rawWindow !== "utc-month" && rawWindow !== "standing") {
+      return htmlResponse("Invalid request", "<p>Select a valid allowance window.</p>", 400);
+    }
+    const expected = await csrfFor(
+      session.sessionBinding,
+      "takoform-v1.allowances.create",
+      organizationId,
+    );
+    if (!csrf || !timingSafeEqualString(csrf, expected)) {
+      return htmlResponse("Forbidden", "<p>Invalid CSRF token.</p>", 403);
+    }
+    const org = await requireOwnedOrganization(session.actor, organizationId);
+    if (!org) return htmlResponse("Forbidden", "<p>Organization access denied.</p>", 403);
+    const v1Principal: TakoformV1LoginSessionPrincipal = {
+      principal: `org:${org.id}`,
+      actor: session.actor.principalId,
+      label: org.name,
+      sessionId: `account-ssr:${session.sessionBinding}`,
+    };
+    const opened = await v1Settlement.openAllowance(v1Principal, {
+      maxAmount,
+      window: rawWindow,
+    });
+    if (!opened) {
+      return htmlResponse(
+        "Insufficient balance",
+        `<p>Unable to open an allowance for $${escapeHtml(maxAmount)} USD (${escapeHtml(rawWindow)}). Check your available wallet balance and try a smaller amount or current UTC month window for free credit.</p>`,
+        402,
+      );
+    }
+    return redirectResponse(
+      `/account?org=${encodeURIComponent(org.id)}&tab=billing&notice=allowance_created`,
+    );
+  }
+
   async function handleCloseAllowancePost(
     request: Request,
     url: URL,
@@ -3895,10 +4094,14 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     if (!isIdentifierString(allowanceId)) {
       return htmlResponse("Invalid request", "<p>Invalid allowance ID.</p>", 400);
     }
-    const params = await parseFormBody(request, new Set(["organizationId", "csrf"]));
+    const params = await parseFormBody(
+      request,
+      new Set(["organizationId", "csrf", "confirmClose"]),
+    );
     if (!params) return htmlResponse("Invalid request", "<p>Malformed form submission.</p>", 400);
     const organizationId = formField(params, "organizationId") ?? "";
     const csrf = formField(params, "csrf");
+    const confirmClose = formField(params, "confirmClose");
     if (!organizationId) {
       return htmlResponse("Invalid request", "<p>Missing organization ID.</p>", 400);
     }
@@ -3912,6 +4115,13 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
     }
     const org = await requireOwnedOrganization(session.actor, organizationId);
     if (!org) return htmlResponse("Forbidden", "<p>Organization access denied.</p>", 403);
+    if (confirmClose !== "yes") {
+      return htmlResponse(
+        "Confirmation required",
+        "<p>Please confirm closing this allowance before submitting.</p>",
+        400,
+      );
+    }
     const v1Principal: TakoformV1LoginSessionPrincipal = {
       principal: `org:${org.id}`,
       actor: session.actor.principalId,
@@ -3990,6 +4200,9 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       case "/account/billing/portal":
         if (request.method !== "POST") return methodNotAllowed("POST");
         return await handleBillingPortalPost(request, url);
+      case "/account/takoform-v1/allowances":
+        if (request.method !== "POST") return methodNotAllowed("POST");
+        return await handleCreateAllowancePost(request, url);
       case "/auth/takos-id/login":
         if (request.method !== "GET") return methodNotAllowed("GET");
         return await handleTakosIdLoginGet(request, url);
@@ -4026,7 +4239,20 @@ export function createAccountSsr(options: CreateAccountSsrOptions): AccountSsrHa
       const url = new URL(request.url);
       try {
         return await dispatch(request, url);
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof AuthError &&
+          (error.code === "account_suspended" || error.code === "organization_suspended")
+        ) {
+          return htmlResponse(
+            error.code === "organization_suspended"
+              ? "Organization suspended"
+              : "Account suspended",
+            "<p>This account or organization has been suspended. Contact support@takos.jp if you believe this is an error.</p>",
+            403,
+            [clearSessionCookieHeader(secureCookies)],
+          );
+        }
         const response = htmlResponse(
           "Account temporarily unavailable",
           "<p>Try again shortly.</p>",

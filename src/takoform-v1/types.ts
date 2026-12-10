@@ -236,6 +236,7 @@ export interface Problem {
   readonly status: Integer;
   readonly detail?: string;
   readonly operationId?: Identifier;
+  readonly requestId?: string;
 }
 
 export interface PaymentMethodSupport {

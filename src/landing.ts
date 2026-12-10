@@ -73,7 +73,7 @@ const landingMessages = {
     navAccount: "Sign in",
     navFooter: "Links",
     lead: "The open-source Takoform-native PaaS.",
-    lede: "Deploy apps straight from OpenTofu definitions—on managed cloud or your own Linux server.",
+    lede: "Deploy apps straight from OpenTofu definitions: on managed cloud or your own Linux server.",
     heroAccount: "Open Console / Sign in",
     heroStart: "Get started",
     heroSource: "Source code",
@@ -86,7 +86,7 @@ const landingMessages = {
     hereActiveSummary: "",
     featuresTitle: "What runs on Takoserver",
     featuresIntro:
-      "Everything your app needs—compute, data, and background execution—declared in one place and run natively.",
+      "Everything your app needs (compute, data, and background execution) declared in one place and run natively.",
     workersTitle: "Workers and HTTPS",
     workersBody:
       "Deploy web apps and APIs behind HTTPS with immutable versions, weighted rollouts, and scheduled triggers.",
@@ -107,9 +107,10 @@ const landingMessages = {
     runTitle: "On managed cloud, or on your own server",
     cloudTitle: "Takoserver Cloud",
     cloudBody:
-      "Ship apps immediately with no servers to maintain. Start with a $1.50/month free tier for your personal organization—no credit card required. Paid plans and wallet top-ups are coming soon.",
+      "Ship apps immediately with no servers to maintain. Start with a $1.50/month free tier for your personal organization, with no credit card required. Paid plans and wallet top-ups are coming soon.",
     cloudAccount: "Open Console / Sign in",
     cloudTerms: "Terms",
+    cloudPrivacy: "Privacy",
     selfHostTitle: "Open-source self-host",
     selfHostBody:
       "The server itself is open source under AGPL-3.0. Run it on your own Linux machine or in Docker with the exact same definitions.",
@@ -117,6 +118,7 @@ const landingMessages = {
     selfHostDocker: "Docker",
     selfHostSource: "Source code",
     footerTerms: "Terms",
+    footerPrivacy: "Privacy",
   },
   ja: {
     description:
@@ -164,6 +166,7 @@ const landingMessages = {
       "インフラの構築や保守なしで、すぐアプリを動かせます。個人 Organization 向けの無料枠（毎月 $1.50 の無料クレジット）をクレジットカード不要で始められます。有料プランは順次提供予定です。",
     cloudAccount: "コンソールを開く / サインイン",
     cloudTerms: "利用規約",
+    cloudPrivacy: "プライバシーポリシー",
     selfHostTitle: "オープンソースでセルフホスト",
     selfHostBody:
       "サーバー本体は AGPL-3.0 のオープンソースです。自分の Linux マシンや Docker に立てて、同じ定義をそのまま動かせます。",
@@ -171,6 +174,7 @@ const landingMessages = {
     selfHostDocker: "Docker",
     selfHostSource: "ソースコード",
     footerTerms: "利用規約",
+    footerPrivacy: "プライバシーポリシー",
   },
 } as const;
 
@@ -212,7 +216,7 @@ function normalizeFormLabel(value: string): string {
   return value.trim();
 }
 
-/** The product mark — the pixel tako, drawn once so the page can place it
+/** The product mark: the pixel tako, drawn once so the page can place it
  *  at any scale without duplicating rects. */
 const TAKO_RECTS =
   '<rect x="9" y="0" width="17" height="8" fill="var(--accent)"/><rect x="8" y="1" width="1" height="30" fill="var(--accent)"/><rect x="26" y="1" width="1" height="33" fill="var(--accent)"/><rect x="7" y="2" width="1" height="30" fill="var(--accent)"/><rect x="27" y="2" width="1" height="30" fill="var(--accent)"/><rect x="6" y="3" width="1" height="31" fill="var(--accent)"/><rect x="28" y="3" width="1" height="22" fill="var(--accent)"/><rect x="29" y="4" width="1" height="20" fill="var(--accent)"/><rect x="5" y="5" width="1" height="29" fill="var(--accent)"/><rect x="4" y="6" width="1" height="15" fill="var(--accent)"/><rect x="30" y="6" width="1" height="17" fill="var(--accent)"/><rect x="3" y="7" width="1" height="13" fill="var(--accent)"/><rect x="31" y="7" width="1" height="15" fill="var(--accent)"/><rect x="2" y="8" width="1" height="9" fill="var(--accent)"/><rect x="9" y="8" width="4" height="23" fill="var(--accent)"/><rect x="15" y="8" width="5" height="3" fill="var(--accent)"/><rect x="22" y="8" width="4" height="23" fill="var(--accent)"/><rect x="32" y="8" width="1" height="13" fill="var(--accent)"/><rect x="1" y="10" width="1" height="4" fill="var(--accent)"/><rect x="13" y="10" width="2" height="21" fill="var(--accent)"/><rect x="20" y="10" width="2" height="24" fill="var(--accent)"/><rect x="33" y="10" width="1" height="10" fill="var(--accent)"/><rect x="17" y="11" width="3" height="20" fill="var(--accent)"/><rect x="16" y="12" width="1" height="1" fill="var(--accent)"/><rect x="15" y="14" width="1" height="20" fill="var(--accent)"/><rect x="16" y="16" width="1" height="18" fill="var(--accent)"/><rect x="0" y="20" width="3" height="2" fill="var(--accent)"/><rect x="1" y="22" width="2" height="2" fill="var(--accent)"/><rect x="3" y="23" width="2" height="8" fill="var(--accent)"/><rect x="2" y="24" width="1" height="2" fill="var(--accent)"/><rect x="28" y="27" width="1" height="4" fill="var(--accent)"/><rect x="29" y="28" width="1" height="3" fill="var(--accent)"/><rect x="2" y="29" width="1" height="2" fill="var(--accent)"/><rect x="30" y="29" width="1" height="2" fill="var(--accent)"/><rect x="1" y="30" width="1" height="1" fill="var(--accent)"/><rect x="31" y="30" width="1" height="1" fill="var(--accent)"/><rect x="10" y="31" width="3" height="1" fill="var(--accent)"/><rect x="17" y="31" width="1" height="1" fill="var(--accent)"/><rect x="22" y="31" width="1" height="1" fill="var(--accent)"/><rect x="25" y="31" width="1" height="3" fill="var(--accent)"/><rect x="10" y="32" width="2" height="2" fill="var(--accent)"/><rect x="13" y="8" width="2" height="2" fill="var(--mark-face)"/><rect x="20" y="8" width="2" height="2" fill="var(--mark-face)"/><rect x="15" y="11" width="2" height="1" fill="var(--mark-face)"/><rect x="15" y="12" width="1" height="2" fill="var(--mark-face)"/><rect x="16" y="13" width="1" height="3" fill="var(--mark-face)"/>';
@@ -566,6 +570,7 @@ ${text("cloudBody", "p")}
 <p class="more">
 <a href="${accountHref}" data-i18n="cloudAccount">${escapeHtml(copy.cloudAccount)}</a>
 <a href="/terms" data-i18n="cloudTerms">${escapeHtml(copy.cloudTerms)}</a>
+<a href="/privacy" data-i18n="cloudPrivacy">${escapeHtml(copy.cloudPrivacy)}</a>
 </p>
 </div>
 <div>
@@ -586,6 +591,7 @@ ${text("selfHostBody", "p")}
 <nav class="footer-links" aria-label="${escapeHtml(copy.navFooter)}" data-i18n-aria-label="navFooter">
 <a href="${TAKOFORM}">Takoform</a>
 <a href="/terms" data-i18n="footerTerms">${escapeHtml(copy.footerTerms)}</a>
+<a href="/privacy" data-i18n="footerPrivacy">${escapeHtml(copy.footerPrivacy)}</a>
 <a href="${REPOSITORY}">GitHub</a>
 </nav>
 </footer>
@@ -667,6 +673,7 @@ ${input.body}
 <nav class="footer-links" aria-label="Links">
 <a href="/">Home</a>
 <a href="/terms">Terms</a>
+<a href="/privacy">Privacy</a>
 <a href="/payment-methods/org-wallet/1.0.0">Payment method</a>
 <a href="${base}${safeV1BasePath}/offerings">Offerings</a>
 <a href="${accountHref}">Account</a>
@@ -695,8 +702,8 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
 
   const body = `
 <section class="doc-section" id="scope">
-<h2>1. Service Scope &amp; Machine-Readable Discovery</h2>
-<p>Takoserver Hosted operates an independent Takoform v1 (<code>takoform.com/v1</code>) Host on Host-owned supply. Takoserver is not a BYOC control plane and never asks for your cloud-provider credentials.</p>
+<h2>1. Operating Entity, Service Scope &amp; Machine-Readable Discovery</h2>
+<p>Takoserver Hosted is operated by <strong>Takos Inc.</strong> as an independent Takoform v1 (<code>takoform.com/v1</code>) Host on Host-owned supply. Takoserver is not a BYOC control plane and never asks for your cloud-provider credentials.</p>
 <p>Live supported Edge Forms, published Offerings, pricing revisions, tax handling, and settlement limits are advertised machine-readably at <a href="${base}/.well-known/takoform"><code>GET /.well-known/takoform</code></a>, <a href="${base}${safeV1BasePath}/forms"><code>GET ${safeV1BasePath}/forms</code></a>, and <a href="${base}${safeV1BasePath}/offerings"><code>GET ${safeV1BasePath}/offerings</code></a>.</p>
 </section>
 
@@ -737,16 +744,94 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
 <section class="doc-section" id="open-source">
 <h2>7. Open-Source Software &amp; Self-Host Portability</h2>
 <p>Takoserver&apos;s Host software is open source under <a href="${LICENSE_URL}"><code>AGPL-3.0-or-later</code></a>. Infrastructure definitions use the portable Takoform v1 Edge Forms 1.0.0 contract so you can self-host Takoserver on your own infrastructure or move workloads to any other conforming Takoform v1 Host.</p>
-<p class="more"><a href="/payment-methods/org-wallet/1.0.0">Payment method spec</a><a href="${accountHref}">Account</a><a href="${SECURITY_POLICY}">Security policy</a><a href="${LICENSE_URL}">AGPL-3.0-or-later</a></p>
+</section>
+
+<section class="doc-section" id="privacy-contact">
+<h2>8. Privacy, Support, Abuse &amp; DMCA Contact</h2>
+<p>Collection and processing of account and operational data are governed by our <a href="/privacy">Privacy Policy</a>.</p>
+<ul>
+<li><strong>Operating entity:</strong> Takos Inc.</li>
+<li><strong>General support &amp; privacy requests:</strong> <a href="mailto:support@takos.jp"><code>support@takos.jp</code></a></li>
+<li><strong>Abuse, security &amp; DMCA takedown notices:</strong> <a href="mailto:abuse@takos.jp"><code>abuse@takos.jp</code></a></li>
+</ul>
+</section>
+
+<section class="doc-section" id="governing-law">
+<h2>9. Governing Law &amp; Jurisdiction</h2>
+<p>These Terms of Service are governed by and construed in accordance with the laws of Japan, without regard to conflict-of-law principles. Any dispute arising out of or relating to Takoserver Hosted shall be subject to the exclusive jurisdiction of the Tokyo District Court in the first instance, except where mandatory consumer-protection law requires otherwise.</p>
+<p class="more"><a href="/privacy">Privacy Policy</a><a href="/payment-methods/org-wallet/1.0.0">Payment method spec</a><a href="${accountHref}">Account</a><a href="${SECURITY_POLICY}">Security policy</a><a href="${LICENSE_URL}">AGPL-3.0-or-later</a></p>
 </section>`;
 
   return staticDocumentShell({
     title: "Terms of Service | Takoserver",
     description:
-      "Takoserver Hosted Takoform v1 Terms of Service: prepaid USD Organization Wallet billing, credit_only refund policy, taxMode exclusive, 24-hour (86400s) Exit Grace Period, Settlement §7 export window protection, and AGPL-3.0-or-later self-host portability.",
+      "Takoserver Hosted Takoform v1 Terms of Service operated by Takos Inc.: prepaid USD Organization Wallet billing, credit_only refund policy, taxMode exclusive, 24-hour (86400s) Exit Grace Period, Settlement §7 export window protection, governing law (Japan), and AGPL-3.0-or-later self-host portability.",
     canonicalPath: "/terms",
     heading: "Terms of Service",
-    lede: "Commercial and operational terms for Takoserver Hosted Takoform v1 service. Machine-readable settlement limits, active Offerings, and this termsUrl are published at GET /.well-known/takoform.",
+    lede: "Commercial and operational terms for Takoserver Hosted Takoform v1 service operated by Takos Inc. Machine-readable settlement limits, active Offerings, and this termsUrl are published at GET /.well-known/takoform.",
+    body,
+    options,
+  });
+}
+
+/**
+ * Static zero-JS Privacy Policy page served at `/privacy` (and `/privacy/`) by
+ * both the Host Worker and the static apex site (`takoserver.com`).
+ */
+export function privacyHtml(options: StaticDocumentOptions = {}): string {
+  const siteAssets =
+    options.siteAssets ?? (options.apiOrigin !== null && options.hostOrigin === undefined);
+  const safeApiOrigin = options.apiOrigin ? escapeHtml(options.apiOrigin) : null;
+  const accountHref = `${siteAssets ? (safeApiOrigin ?? "https://api.takoserver.com") : ""}/account`;
+
+  const body = `
+<section class="doc-section" id="operator">
+<h2>1. Operating Entity</h2>
+<p>Takoserver Hosted (<code>takoserver.com</code> and <code>api.takoserver.com</code>) is operated by <strong>Takos Inc.</strong> This Privacy Policy explains what personal and operational data we collect when you sign in to or deploy workloads on Takoserver Hosted, how we use it, which subprocessors process it, and how you can request deletion.</p>
+</section>
+
+<section class="doc-section" id="collected-data">
+<h2>2. Data We Collect</h2>
+<ul>
+<li><strong>Authentication &amp; Identity Data:</strong> When you sign in via Google OIDC, GitHub OAuth, or a configured Federated OIDC issuer, we store your verified email address, immutable provider subject identifier, and display name.</li>
+<li><strong>Organization, Session &amp; API Key Metadata:</strong> We store organization names, ownership links, cryptographic SHA-256 hashes (never raw secrets) of browser sessions, Direct Login tokens, and API keys, along with key labels, scopes, and creation/expiry/revocation timestamps.</li>
+<li><strong>Resource &amp; Billing Ledger Metadata:</strong> We store declared Takoform resource configurations, deployment operation history, metered usage records, and prepaid Organization Wallet / Allowance ledger entries.</li>
+<li><strong>Operational &amp; Security Logs:</strong> We process transient edge request metadata (such as IP address for rate limiting and abuse defense, HTTP method, route path, status code, and error identifiers) and runtime logs for reliability and security.</li>
+</ul>
+</section>
+
+<section class="doc-section" id="purpose">
+<h2>3. How We Use Data</h2>
+<ul>
+<li>Authenticate your account, enforce tenant and organization boundaries, and issue revocable sessions and API keys.</li>
+<li>Provision, run, meter, and bill Takoform v1 Edge Forms and manage monthly free or prepaid Organization Wallet Allowances.</li>
+<li>Prevent abuse, Sybil free-credit farming, unauthorized access, and denial-of-service traffic, and respond to legal or takedown obligations.</li>
+<li>Diagnose service errors, maintain uptime, and fulfill account support requests.</li>
+</ul>
+</section>
+
+<section class="doc-section" id="subprocessors">
+<h2>4. Infrastructure Subprocessors</h2>
+<ul>
+<li><strong>Cloudflare, Inc.:</strong> Edge compute, Workers runtime, D1 state database, R2 object storage, DNS, TLS, and DDoS / rate-limiting infrastructure.</li>
+<li><strong>Stripe, Inc. (when paid billing is enabled):</strong> Payment checkout, invoicing, and billing portal processing. Takos Inc. does not store raw payment card numbers.</li>
+</ul>
+</section>
+
+<section class="doc-section" id="retention-deletion">
+<h2>5. Retention &amp; Deletion Requests</h2>
+<p>Expired session tokens, login attempts, replay guards, and completed operational records are pruned automatically on bounded schedules. Account records and active deployment metadata are retained while your account remains active or as required for billing reconciliation, abuse prevention, or applicable legal obligations.</p>
+<p>To request access to, correction of, or deletion of your personal data or account, contact <strong>Takos Inc.</strong> at <a href="mailto:support@takos.jp"><code>support@takos.jp</code></a>. For abuse or security reports, contact <a href="mailto:abuse@takos.jp"><code>abuse@takos.jp</code></a>.</p>
+<p class="more"><a href="/terms">Terms of Service</a><a href="${accountHref}">Account</a><a href="${SECURITY_POLICY}">Security policy</a></p>
+</section>`;
+
+  return staticDocumentShell({
+    title: "Privacy Policy | Takoserver",
+    description:
+      "Privacy Policy for Takoserver Hosted operated by Takos Inc.: Google OIDC, GitHub OAuth, and Federated OIDC identity data, API key metadata, Cloudflare subprocessor, retention, and deletion requests.",
+    canonicalPath: "/privacy",
+    heading: "Privacy Policy",
+    lede: "How Takos Inc. collects, uses, stores, and protects data on Takoserver Hosted.",
     body,
     options,
   });

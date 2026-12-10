@@ -21,6 +21,23 @@ const INVALID_SQL_MESSAGE =
 const PROSE_TRANSIENT_SQL_MESSAGE =
   /database(?:\s+table)?\s+is\s+(?:locked|busy)|\boverloaded\b|too\s+many\s+requests|temporarily\s+unavailable|service\s+unavailable|try\s+again|connection\s+(?:was\s+)?(?:reset|lost|closed)|network\s+connection\s+lost|database\s+connection\s+(?:was\s+)?reset|\btimed?\s*out\b|\btimeout\b|exceeded\s+(?:cpu|time|memory|duration)|cannot\s+start\s+a\s+transaction\s+within\s+a\s+transaction|disk\s+i\/o\s+error|\binternal\s+error\b/iu;
 
+const STRUCTURAL_SCHEMA_SQL_MESSAGE =
+  /\bno\s+such\s+(?:table|column|trigger|index|view|module)\b|\bhas\s+no\s+column\s+named\b|\btable\s+\S+\s+has\s+\d+\s+columns\b/iu;
+
+/**
+ * True when an error is a retryable/transient SQL backend unavailability failure
+ * suitable for HTTP 503 + `Retry-After`, as opposed to a permanent structural
+ * schema defect (e.g. `no such table:` / `no such column:`), which must surface
+ * as HTTP 500 internal error.
+ */
+export function isTransientSqlUnavailable(error: unknown): error is SqlError {
+  return (
+    error instanceof SqlError &&
+    error.code === "unavailable" &&
+    !STRUCTURAL_SCHEMA_SQL_MESSAGE.test(error.message)
+  );
+}
+
 function collectErrorChain(
   error: unknown,
   explicitCode?: string,

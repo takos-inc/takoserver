@@ -175,6 +175,12 @@ Takoform の Form は、リソースの意味と仕様をバージョン付き U
 - 作成・更新・削除は `Idempotency-Key` を付けて受け付けられ（何度実行しても結果が同じになります）、バックグラウンドの Operation として処理されます。完了状態は `GET /takoform/v1/operations/{id}` で確認します。
 - 他のリソースから参照されているリソースは削除できません。削除するときは依存している側から順番に削除します。
 
+### 認証プロバイダー（任意）
+
+- `GOOGLE_CLIENT_ID`: Google OIDC サインインを有効化します。
+- `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`: GitHub OAuth ブラウザサインイン（`/auth/github/start`・`/auth/github/callback`）を有効化します。両方を設定した場合のみ有効になり、HTTPS と認証済みプライマリメールアドレスが必須です。
+- `TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS`: 任意。GitHub アカウント作成からの最小経過日数（既定 `0`）。
+
 ## 開発者向け
 
 - 読み取り専用の完全検証ゲート: `bun run check`

@@ -3661,10 +3661,18 @@ export class TakoformV1Store {
     readonly operations: number;
     readonly cronMatches: number;
     readonly invocations: number;
+    readonly authTokens: number;
+    readonly loginSessions: number;
+    readonly loginPending: number;
   }> {
     if (!Number.isSafeInteger(nowMs)) throw invalidRequest();
     const batchLimit = Math.max(1, Math.min(256, Math.trunc(limit)));
+    const authCleanupLimit = Math.min(200, batchLimit);
+    const nowIso = new Date(nowMs).toISOString();
     const optionalTables = [
+      "auth_tokens",
+      "tf_v1_login_sessions",
+      "tf_v1_login_pending",
       "tf_v1_worker_native_effects",
       "tf_v1_worker_native_deletions",
       "tf_v1_worker_version_configured_inputs",
@@ -3831,12 +3839,61 @@ export class TakoformV1Store {
       invocations = result.changes;
     }
 
+    // 6. Bounded cleanup of expired auth_tokens, tf_v1_login_sessions, and tf_v1_login_pending (<= 200 each).
+    let authTokens = 0;
+    if (present.has("auth_tokens")) {
+      const result = await this.sql.run(
+        `DELETE FROM auth_tokens
+         WHERE secret_digest IN (
+           SELECT secret_digest FROM auth_tokens
+           WHERE expires_at <= ?
+           ORDER BY expires_at, secret_digest
+           LIMIT ?
+         )`,
+        [nowIso, authCleanupLimit],
+      );
+      authTokens = result.changes;
+    }
+
+    let loginSessions = 0;
+    if (present.has("tf_v1_login_sessions")) {
+      const result = await this.sql.run(
+        `DELETE FROM tf_v1_login_sessions
+         WHERE id IN (
+           SELECT id FROM tf_v1_login_sessions
+           WHERE expires_at IS NOT NULL AND expires_at <= ?
+           ORDER BY expires_at, id
+           LIMIT ?
+         )`,
+        [nowIso, authCleanupLimit],
+      );
+      loginSessions = result.changes;
+    }
+
+    let loginPending = 0;
+    if (present.has("tf_v1_login_pending")) {
+      const result = await this.sql.run(
+        `DELETE FROM tf_v1_login_pending
+         WHERE id IN (
+           SELECT id FROM tf_v1_login_pending
+           WHERE expires_at_ms <= ?
+           ORDER BY expires_at_ms, id
+           LIMIT ?
+         )`,
+        [nowMs, authCleanupLimit],
+      );
+      loginPending = result.changes;
+    }
+
     return {
       idempotency: idem.changes,
       approvalJournal: approval.changes,
       operations: ops.changes,
       cronMatches,
       invocations,
+      authTokens,
+      loginSessions,
+      loginPending,
     };
   }
 }

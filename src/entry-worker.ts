@@ -41,6 +41,7 @@ import {
 } from "./money-cutover-sql.ts";
 import { createR2ObjectStore } from "./objects-r2.ts";
 import {
+  createOperatorAbuseControlVerifier,
   createOperatorPaymentsReconcileVerifier,
   createOperatorSettlement,
 } from "./operator-credentials.ts";
@@ -59,6 +60,7 @@ import type {
   PublicFormImplementationIdentity,
   PublicWorkerImplementationIdentity,
 } from "./public-host-identity.ts";
+import type { CloudflareRateLimitBinding, RateLimitBucket } from "./rate-limit.ts";
 import { createResourceDeploymentStore } from "./resource-deployments.ts";
 import { createRuntimeInputAuthority } from "./runtime-input-preparations.ts";
 import {
@@ -182,6 +184,13 @@ export interface WorkerEnv {
   /** GitHub OAuth App client id & secret. Both must be non-empty to enable GitHub sign-in. */
   readonly GITHUB_CLIENT_ID?: string;
   readonly GITHUB_CLIENT_SECRET?: string;
+  /** Optional minimum GitHub account age in days before sign-in is permitted (default 0). */
+  readonly TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS?: string;
+  /** Optional Cloudflare Rate Limiter bindings for auth, login, org/key, and v1 write paths. */
+  readonly RATE_LIMIT_AUTH?: CloudflareRateLimitBinding;
+  readonly RATE_LIMIT_LOGIN?: CloudflareRateLimitBinding;
+  readonly RATE_LIMIT_ORG_WRITE?: CloudflareRateLimitBinding;
+  readonly RATE_LIMIT_V1_WRITE?: CloudflareRateLimitBinding;
   /** Shared company identity issuer and this product's public OIDC client. */
   readonly TAKOS_ID_ISSUER?: string;
   readonly TAKOS_ID_CLIENT_ID?: string;
@@ -269,6 +278,7 @@ export function workerCredentials(
     | "GOOGLE_CLIENT_ID"
     | "GITHUB_CLIENT_ID"
     | "GITHUB_CLIENT_SECRET"
+    | "TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS"
     | "STRIPE_SECRET_KEY"
     | "TAKOSERVER_STRIPE_MODE"
     | "TAKOSERVER_STRIPE_CHECKOUT_ENABLED"
@@ -301,6 +311,10 @@ export function workerCredentials(
           github: {
             clientId: env.GITHUB_CLIENT_ID.trim(),
             clientSecret: env.GITHUB_CLIENT_SECRET.trim(),
+            ...(env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS?.trim() &&
+            /^[0-9]+$/u.test(env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS.trim())
+              ? { minAccountAgeDays: Number(env.TAKOSERVER_GITHUB_MIN_ACCOUNT_AGE_DAYS.trim()) }
+              : {}),
           },
         }
       : {}),
@@ -341,6 +355,14 @@ export function workerCredentials(
     ...((canonicalHostedBilling || payment.events) && operatorKeys.identity
       ? {
           operatorPaymentsReconcile: createOperatorPaymentsReconcileVerifier({
+            publicKeyJwk: operatorKeys.identity,
+            audience: operatorAudience,
+          }),
+        }
+      : {}),
+    ...(operatorKeys.identity
+      ? {
+          operatorAbuseControl: createOperatorAbuseControlVerifier({
             publicKeyJwk: operatorKeys.identity,
             audience: operatorAudience,
           }),
@@ -1408,6 +1430,7 @@ async function composeApp(
     billingPortal,
     paymentEvents,
     operatorPaymentsReconcile,
+    operatorAbuseControl,
   } = credentials;
   if (!cachedV1 && hostedPricing) {
     try {
@@ -1744,6 +1767,15 @@ async function composeApp(
       ...(!hostedBilling && billingPortal ? { billingPortal } : {}),
       ...(!hostedBilling && paymentEvents ? { paymentEvents } : {}),
       ...(operatorPaymentsReconcile ? { operatorPaymentsReconcile } : {}),
+      ...(operatorAbuseControl ? { operatorAbuseControl } : {}),
+      ...(() => {
+        const bindings: Partial<Record<RateLimitBucket, CloudflareRateLimitBinding>> = {};
+        if (env.RATE_LIMIT_AUTH) bindings.auth = env.RATE_LIMIT_AUTH;
+        if (env.RATE_LIMIT_LOGIN) bindings.login = env.RATE_LIMIT_LOGIN;
+        if (env.RATE_LIMIT_ORG_WRITE) bindings.org_write = env.RATE_LIMIT_ORG_WRITE;
+        if (env.RATE_LIMIT_V1_WRITE) bindings.v1_write = env.RATE_LIMIT_V1_WRITE;
+        return Object.keys(bindings).length > 0 ? { rateLimits: { bindings } } : {};
+      })(),
       ...dataServices,
       publicOrigin: origin,
       ...(v2Config === undefined ? {} : { v2: v2Config }),
@@ -2126,6 +2158,34 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
       } catch (error) {
         return workerStartupFailureResponse(error);
       }
+      const requestId = crypto.randomUUID();
+      const requestPath = (() => {
+        try {
+          return new URL(request.url).pathname;
+        } catch {
+          return "<invalid-url>";
+        }
+      })();
+      const logWakeError = (event: string, error: unknown): void => {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        const errorCode =
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          typeof (error as { code?: unknown }).code === "string"
+            ? (error as { code: string }).code
+            : undefined;
+        console.error(
+          JSON.stringify({
+            event,
+            requestId,
+            method: request.method,
+            path: requestPath,
+            errorName,
+            ...(errorCode ? { errorCode } : {}),
+          }),
+        );
+      };
       return await app.fetch(
         request,
         context
@@ -2135,8 +2195,8 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
                 let registered = false;
                 const work = Promise.resolve()
                   .then(() => (registered ? app.drainTakoformV1() : undefined))
-                  .catch(() => {
-                    console.error("v1 Operation wake failed");
+                  .catch((error) => {
+                    logWakeError("takoserver.v1.wake_failed", error);
                   });
                 context.waitUntil(work);
                 registered = true;
@@ -2147,8 +2207,8 @@ export function createWorkerEntry(options: WorkerEntryOptions = {}) {
                   .then(() =>
                     registered ? drainV2Operations(() => app.tickTakoformV2()) : undefined,
                   )
-                  .catch(() => {
-                    console.error("v2 Operation wake failed");
+                  .catch((error) => {
+                    logWakeError("takoserver.v2.wake_failed", error);
                   });
                 // A rejected lifetime registration must not change the
                 // already-committed HTTP acceptance or start a floating pass.

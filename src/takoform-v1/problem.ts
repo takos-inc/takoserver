@@ -28,6 +28,7 @@ export interface ProblemOptions {
   /** Public, client-safe explanation. */
   readonly detail?: string;
   readonly operationId?: string;
+  readonly requestId?: string;
   readonly allow?: string;
   readonly wwwAuthenticate?: string;
   /** HTTP delay-seconds. */
@@ -50,6 +51,7 @@ export class TakoformV1Error extends Error {
   readonly title: string;
   readonly detail?: string;
   readonly operationId?: string;
+  readonly requestId?: string;
   readonly allow?: string;
   readonly wwwAuthenticate?: string;
   readonly retryAfter?: number;
@@ -78,6 +80,7 @@ export class TakoformV1Error extends Error {
     this.title = title;
     if (params.detail !== undefined) this.detail = params.detail;
     if (params.operationId !== undefined) this.operationId = params.operationId;
+    if (params.requestId !== undefined) this.requestId = params.requestId;
     if (status === 405 && params.allow === undefined) throw new TypeError("405 requires Allow");
     if (params.allow !== undefined) this.allow = params.allow;
     if (params.wwwAuthenticate !== undefined || status === 401) {
@@ -103,6 +106,7 @@ export function problemResponse(
   if (error.allow !== undefined) headers.set("Allow", error.allow);
   if (error.wwwAuthenticate !== undefined) headers.set("WWW-Authenticate", error.wwwAuthenticate);
   if (error.retryAfter !== undefined) headers.set("Retry-After", String(error.retryAfter));
+  if (error.requestId !== undefined) headers.set("X-Request-Id", error.requestId);
   const body: Problem = {
     type:
       error.problemName === "about:blank"
@@ -112,6 +116,7 @@ export function problemResponse(
     title: error.title,
     ...(error.detail !== undefined && { detail: error.detail }),
     ...(error.operationId !== undefined && { operationId: error.operationId }),
+    ...(error.requestId !== undefined && { requestId: error.requestId }),
   };
   const payload = new TextEncoder().encode(JSON.stringify(body));
   headers.set("Content-Length", String(payload.byteLength));

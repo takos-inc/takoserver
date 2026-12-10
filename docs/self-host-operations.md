@@ -1,5 +1,12 @@
 # Self-host operations: install, update, and recovery
 
+> **Takoform v1 (`takoform.com/v1`) note:** For modern OpenTofu deployments with
+> `takos-inc/edge` / `takos-inc/takoform` (Direct Login, Allowances, and Edge
+> Forms `1.0.0`), see the Takoform v1 quickstart in [README.md](../README.md)
+> and [Docker self-host](self-host-docker.md). This runbook covers the native
+> Linux Bun + `workerd` host operations (both Takoform v1 native Worker hosts
+> and retained Host API v2 setups).
+
 This guide covers the Bun self-host path from a source checkout to a first
 usable Takoform Host, then the operator's maintenance boundary. It documents
 the current source entrypoints, not a packaged installer or a published
@@ -84,7 +91,7 @@ as `KEY` and `ORG`; keep it open between steps.
   guide. For example, as root:
 
   ```sh
-  git clone https://github.com/tako0614/takoserver /opt/takoserver
+  git clone https://github.com/takos-inc/takoserver /opt/takoserver
   COMMIT=$(git -C /opt/takoserver rev-parse origin/main)   # the commit to review and run
   git -C /opt/takoserver checkout --detach "$COMMIT"
   ```
@@ -107,14 +114,14 @@ as `KEY` and `ORG`; keep it open between steps.
   example in `/usr/local/libexec/takoserver` (`install -d -m 0755
   /usr/local/libexec/takoserver` as root):
   - The pinned closed-graph `workerd` artifact. The GitHub pre-release
-    [Takoserver 2.0.0-rc.1](https://github.com/tako0614/takoserver/releases/tag/v2.0.0-rc.1)
+    [Takoserver 2.0.0-rc.1](https://github.com/takos-inc/takoserver/releases/tag/v2.0.0-rc.1)
     attaches it, with `SHA256SUMS` and the notices bundle; 1.0.0, the release
     marked Latest, does not. Its `workerd` is the build main still pins (the
     digest below), so it is the right one for this guide. As root, in an empty
     directory:
 
     ```sh
-    base=https://github.com/tako0614/takoserver/releases/download/v2.0.0-rc.1
+    base=https://github.com/takos-inc/takoserver/releases/download/v2.0.0-rc.1
     for file in workerd-closed-graph-2026-08-11-linux-x64 \
       workerd-closed-graph-2026-08-11-notices.tar.gz SHA256SUMS; do
       curl -fsSLO "$base/$file"

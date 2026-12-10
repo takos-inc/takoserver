@@ -38,6 +38,7 @@ import {
 import { createFileObjectStore } from "./objects-fs.ts";
 import { createMemoryObjectStore } from "./objects-mem.ts";
 import {
+  createOperatorAbuseControlVerifier,
   createOperatorPaymentsReconcileVerifier,
   createOperatorSettlement,
 } from "./operator-credentials.ts";
@@ -1877,6 +1878,14 @@ try {
     ...((hostedBilling || payment.events) && identityPublicKeyJwk
       ? {
           operatorPaymentsReconcile: createOperatorPaymentsReconcileVerifier({
+            publicKeyJwk: identityPublicKeyJwk,
+            audience: publicOrigin,
+          }),
+        }
+      : {}),
+    ...(identityPublicKeyJwk
+      ? {
+          operatorAbuseControl: createOperatorAbuseControlVerifier({
             publicKeyJwk: identityPublicKeyJwk,
             audience: publicOrigin,
           }),

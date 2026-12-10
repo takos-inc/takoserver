@@ -7,6 +7,7 @@ import {
   PERSONAL_ORG_FREE_CREDIT_PROVIDERS,
   parseBillingConfig,
 } from "./billing-config.ts";
+import { canonicalConvergenceEmail, isSyntheticOrNoreplyEmail } from "./email-canonical.ts";
 import { base64UrlDecode, base64UrlEncode, canonicalDigest, canonicalJson } from "./json.ts";
 import {
   hostedPaidFreeBlockedForRefundSourceSql,
@@ -542,7 +543,7 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
     let rows: readonly Row[];
     try {
       rows = await sql.query(
-        `SELECT p.provider
+        `SELECT p.provider, p.email, po.created_at
          FROM personal_organizations po
          JOIN principals p ON p.id = po.principal_id
          WHERE po.org_id = ?
@@ -554,11 +555,46 @@ export function createOrgBilling(options: OrgBillingOptions): OrgBilling {
       throw error;
     }
     const row = rows[0];
-    if (!row || typeof row.provider !== "string") return false;
-    if (providers !== undefined) {
-      return (providers as readonly string[]).includes(row.provider);
+    if (!row || typeof row.provider !== "string" || typeof row.email !== "string") return false;
+    if (providers !== undefined && !(providers as readonly string[]).includes(row.provider)) {
+      return false;
     }
-    return true;
+    // Synthetic (@invalid.local) and GitHub noreply (@users.noreply.github.com) addresses
+    // are ineligible for automatic free credit so one person cannot split into multiple
+    // $1.50/month free wallets across unlinked identities.
+    if (isSyntheticOrNoreplyEmail(row.email)) return false;
+    const canonical = canonicalConvergenceEmail(row.email);
+    if (canonical === null) return false;
+    const createdAt = typeof row.created_at === "string" ? row.created_at : "";
+    const gmailLocal = canonical.endsWith("@gmail.com")
+      ? canonical.slice(0, -"@gmail.com".length)
+      : null;
+    const matchSql = gmailLocal
+      ? `(lower(p.email) = ? OR (
+           (substr(lower(p.email), -10) = '@gmail.com' OR substr(lower(p.email), -15) = '@googlemail.com')
+           AND replace(
+             CASE
+               WHEN instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') > 0
+                 THEN substr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), 1, instr(substr(lower(p.email), 1, instr(lower(p.email), '@') - 1), '+') - 1)
+               ELSE substr(lower(p.email), 1, instr(lower(p.email), '@') - 1)
+             END,
+             '.',
+             ''
+           ) = ?
+         ))`
+      : `lower(p.email) = ?`;
+    const matchParams = gmailLocal ? [canonical, gmailLocal] : [canonical];
+    const earlier = await sql.query(
+      `SELECT 1
+       FROM personal_organizations po
+       JOIN principals p ON p.id = po.principal_id
+       WHERE po.org_id <> ?
+         AND (po.created_at < ? OR (po.created_at = ? AND po.org_id < ?))
+         AND ${matchSql}
+       LIMIT 1`,
+      [org, createdAt, createdAt, org, ...matchParams],
+    );
+    return earlier.length === 0;
   }
 
   async function sweep(limit: number, cutoff: string, org?: string): Promise<number> {

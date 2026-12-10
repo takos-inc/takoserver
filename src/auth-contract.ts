@@ -54,7 +54,13 @@ export interface SingleUseCredential {
   readonly expiresAtEpochSeconds: number;
 }
 
-export type AuthErrorCode = "unauthenticated" | "permission_denied" | "not_found" | "invalid";
+export type AuthErrorCode =
+  | "unauthenticated"
+  | "permission_denied"
+  | "account_suspended"
+  | "organization_suspended"
+  | "not_found"
+  | "invalid";
 
 export class AuthError extends Error {
   constructor(readonly code: AuthErrorCode) {

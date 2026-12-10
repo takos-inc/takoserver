@@ -36,6 +36,7 @@ export type GithubIdentityErrorCode =
   | "malformed"
   | "token_exchange_failed"
   | "unverified_email"
+  | "account_too_new"
   | "upstream_unavailable";
 
 export class GithubIdentityError extends Error {
@@ -50,6 +51,8 @@ export interface GithubIdentityOptions {
   readonly clientSecret: string;
   /** Optional explicit callback URL; derived from `audience` when omitted. */
   readonly redirectUri?: string;
+  /** Optional minimum GitHub account age in days (`0` disables the check). */
+  readonly minAccountAgeDays?: number;
   readonly clock?: Clock;
   readonly fetch?: (request: Request) => Promise<Response>;
   readonly tokenUrl?: string;
@@ -242,6 +245,11 @@ export function createGithubIdentity(options: GithubIdentityOptions): ExternalId
     throw new TypeError("GitHub OAuth requires both clientId and clientSecret");
   }
   const now = options.clock ?? (() => new Date());
+  const minAccountAgeDays = options.minAccountAgeDays ?? 0;
+  if (!Number.isSafeInteger(minAccountAgeDays) || minAccountAgeDays < 0) {
+    throw new RangeError("GitHub minAccountAgeDays must be a non-negative integer");
+  }
+  const minAccountAgeMs = minAccountAgeDays * 86_400_000;
   const send = options.fetch ?? ((request: Request) => fetch(request));
   const tokenUrl = options.tokenUrl ?? GITHUB_ACCESS_TOKEN_URL;
   const userUrl = options.userUrl ?? GITHUB_USER_API_URL;
@@ -343,6 +351,17 @@ export function createGithubIdentity(options: GithubIdentityOptions): ExternalId
         rawUser.id <= 0
       ) {
         throw new GithubIdentityError("upstream_unavailable");
+      }
+
+      if (minAccountAgeMs > 0) {
+        const createdAtRaw = rawUser.created_at;
+        const createdAtMs =
+          typeof createdAtRaw === "string" && createdAtRaw.length > 0
+            ? Date.parse(createdAtRaw)
+            : Number.NaN;
+        if (!Number.isFinite(createdAtMs) || now().getTime() - createdAtMs < minAccountAgeMs) {
+          throw new GithubIdentityError("account_too_new");
+        }
       }
 
       const email = extractVerifiedPrimaryEmail(rawEmails);
