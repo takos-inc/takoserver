@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { HostKeys, type Operation } from "../src/index.ts";
+import type { RecordState } from "../src/core/records.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import type { Document } from "../src/core/json.ts";
 import { createApplicationCatalog, versionInputVault, type FetchPlan } from "../src/edge/index.ts";
@@ -244,4 +245,45 @@ test("explicit empty inputs trigger reconciliation for a secret-free Version onl
   const uid = await f.settle(op(await f.create({}, spec)));
   expect((await f.update(uid, 1, undefined, spec)).status).toBe(204);
   expect(await f.settle(op(await f.update(uid, 1, {}, spec)))).toBe(uid);
+});
+
+test("missing or unreadable staged inputs fail locally, while lost retained secrets invalidate readiness", async () => {
+  for (const remove of [true, false]) {
+    const f = await fixture();
+    const initial = op(await f.create(vars));
+    const uid = initial.resourceUid;
+    async function corruptStaging() {
+      await f.management.transact(organization, function* () {
+        const state = yield* get<RecordState>("resource", uid);
+        if (!state?.staged || !("values" in state.staged)) throw new Error("Missing staged input");
+        if (remove) state.staged = null;
+        else state.staged.values[0]!.data = "!";
+        yield* put("resource", uid, state);
+      });
+    }
+    await corruptStaging();
+    expect(await f.dispatch(initial)).toMatchObject({
+      status: "failed",
+      effect: "none",
+      error: { code: "private_inputs_expired" },
+    });
+    expect(f.prepared).toHaveLength(0);
+    await expect(f.update(uid, 1)).rejects.toMatchObject(invalid);
+    await f.settle(op(await f.update(uid, 1, vars)));
+    expect(f.prepared).toHaveLength(1);
+    const forced = op(await f.update(uid, 2, undefined, f.spec, true));
+    await corruptStaging();
+    expect(await f.dispatch(forced)).toMatchObject({
+      status: "failed",
+      effect: "none",
+      error: { code: "secret_unavailable" },
+    });
+    expect(f.prepared).toHaveLength(1);
+    const state = await f.host.read(principal, uid);
+    expect(state.observed.ready).toBe(false);
+    expect(state.confirmed?.generation).toBe(2);
+    await expect(f.update(uid, 3, { ...vars, FIRST: "wrong" })).rejects.toMatchObject(invalid);
+    await f.settle(op(await f.update(uid, 3, vars)));
+    expect((await f.host.read(principal, uid)).observed.ready).toBe(true);
+  }
 });

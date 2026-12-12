@@ -16,6 +16,7 @@ import { WORKER_DEPLOYMENT_FORM, WORKER_VERSION_FORM } from "./static-forms.ts";
 import { workerBundleForm } from "./worker-bundle.ts";
 import { validateFetchWorkerVersion, type BindingProfile } from "./version-spec.ts";
 import { validateVersionInputs } from "./version-inputs.ts";
+import { withDeploymentRetirement } from "./deployment-retirement.ts";
 export { validateFetchWorkerVersion } from "./version-spec.ts";
 function closed(value: unknown, fields: readonly string[]): boolean {
   return (
@@ -112,6 +113,7 @@ function catalog(profile: BindingProfile): Form[] {
             listed: false,
             privateInputs: profile.sensitive === true,
             immutablePrivateInputs: true,
+            privateInputFailure: (resource) => ({ ...resource.observed, ready: false }),
             validatePrivateInputs: validateVersionInputs,
             failureCodes: ["secret_unavailable", "retirement_failed", "backend_unavailable"],
             validate: (spec, names, prior) => validateVersion(spec, names, prior, profile),
@@ -154,7 +156,7 @@ const applicationForms: Form[] = [
 // The private-input variant needs both an execution vault and retirement
 // evidence. Callers opt in only when they can supply those ports.
 export function createApplicationCatalog(
-  options: { sensitive?: boolean; container?: boolean } = {},
+  options: { sensitive?: boolean; container?: boolean; retirement?: boolean } = {},
 ): Form[] {
   return [
     ...catalog({
@@ -163,7 +165,11 @@ export function createApplicationCatalog(
       application: true,
       sensitive: options.sensitive,
       container: options.container,
-    }),
+    }).map((form) =>
+      options.retirement && form.form === WORKER_DEPLOYMENT_FORM
+        ? withDeploymentRetirement(form)
+        : form,
+    ),
     ...applicationForms,
     ...(options.container ? [containerForm] : []),
   ];

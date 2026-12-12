@@ -199,7 +199,13 @@ export function* accept(a: Admission): Transaction<Result> {
   yield* saveResource(uid, before, state);
   yield* put("operation", id, op);
   yield* put("ordered", operationOrder(op), { id, clientReference: r.clientReference });
-  yield* put("outbox", id, { claimed: false, key });
+  yield* put("outbox", id, {
+    claimed: false,
+    key,
+    ...(m.action !== "delete" && state.staged?.names.length
+      ? { privateSource: sealed || !r.confirmed ? "temporary" : "retained" }
+      : {}),
+  });
   yield* put("replay", key, {
     digest,
     operationId: id,

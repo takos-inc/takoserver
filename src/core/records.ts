@@ -15,7 +15,11 @@ export type RecordState = {
   staged: Sealed | null;
 };
 export type Receipt = { digest: string; operationId: string | null; deletedUid?: string };
-export type Pending = { claimed: boolean; key: string };
+export type Pending = {
+  claimed: boolean;
+  key: string;
+  privateSource?: "temporary" | "retained";
+};
 export function* resource(uid: string): Transaction<RecordState> {
   return (yield* get<RecordState>("resource", uid)) ?? notFound();
 }

@@ -90,3 +90,19 @@ export {
 export { createEventScheduler, type EventTickResult } from "./event-scheduler.ts";
 export { versionInputVault, type VersionInputVault } from "./version-inputs.ts";
 export type { VersionLifecycle } from "./version-lifecycle.ts";
+export {
+  prepareWorkerEnvironment,
+  type WorkerBindingFactories,
+  type WorkerEnvironment,
+  type BindingSelection,
+} from "./worker-environment.ts";
+export {
+  withDeploymentRetirement,
+  reconcileDeploymentRetirements,
+  WORKER_RETIREMENT_MS,
+  type RetirementOptions,
+  type RetirementOperator,
+  type RetirementWork,
+  type RetirementProof,
+  type RetirementIdentity,
+} from "./deployment-retirement.ts";

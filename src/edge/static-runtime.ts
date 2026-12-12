@@ -38,6 +38,12 @@ import {
   type VersionLifecycle,
 } from "./version-lifecycle.ts";
 import { validateVersionInputs } from "./version-inputs.ts";
+import {
+  beginDeploymentDeletion,
+  reconcileDeploymentRetirements,
+  recordRetirements,
+  type RetirementOptions,
+} from "./deployment-retirement.ts";
 type Ref = { resourceUid: string };
 type Version = {
   worker: Ref;
@@ -79,6 +85,8 @@ export type StaticTargetOptions = StaticPlane & {
   requireServingLease?: boolean;
   // An exact claimed deployment can switch its authorization with its versions.
   prepareServing?: (job: Job) => Promise<ServingCandidate | null>;
+  // Opt in only together with the management Form retirement decorator.
+  retirement?: RetirementOptions;
 };
 const RECEIPT = "static-receipts",
   RECHECK_FAILED = "worker-bundle-recheck-failed",
@@ -107,6 +115,16 @@ function* observation(r: Installed, at: string): Transaction<Observation> {
       observedAt: at,
     };
   }
+  if (r.form === WORKER_DEPLOYMENT_FORM) {
+    const worker = (r.spec.worker as Ref).resourceUid;
+    const active = yield* get<Active>(ACTIVE, worker);
+    if (!active || active.uid !== r.uid || active.organization !== r.organization)
+      return {
+        observed: { active: false, ready: false, selectedVersions: [] },
+        output: {},
+        observedAt: at,
+      };
+  }
   return { ...r.observation, observedAt: at };
 }
 function* install(
@@ -117,6 +135,7 @@ function* install(
   approvals?: ReadonlyMap<string, Approval>,
   requireLease = false,
   candidate?: ServingCandidate,
+  retirement = false,
 ): Transaction<Evidence> {
   const prior = yield* receipt(job);
   if (prior) return prior;
@@ -254,6 +273,25 @@ function* install(
         ))
       )
         return yield* record(job, denied);
+      if (retirement && old) {
+        const previous: Active = active ?? {
+          organization: job.organization,
+          uid,
+          versions: (old.spec as Deployment).versions.map(({ workerVersion, weight }) => ({
+            resourceUid: workerVersion.resourceUid,
+            weight,
+          })),
+        };
+        yield* recordRetirements(
+          job.organization,
+          uid,
+          worker.resourceUid,
+          previous,
+          old.generation,
+          new Set(selectedVersions.map((v) => v.resourceUid)),
+          Date.parse(at),
+        );
+      }
       const paid =
         active?.paid || requireLease || candidate
           ? { organization: job.organization, generation, atomic: !!candidate }
@@ -420,6 +458,23 @@ export function createSelectorTarget(
       return yield* install(job, at());
     });
   }
+  async function retireDeployment(job: Job): Promise<Evidence> {
+    const prior = await run(job.organization, () => receipt(job));
+    if (prior) return prior;
+    const begun = await run(job.organization, () => beginDeploymentDeletion(job, Date.parse(at())));
+    if (!begun) return run(job.organization, () => record(job, denied));
+    if (!options.retirement) return { status: "unknown" };
+    const proven = await reconcileDeploymentRetirements(
+      selector,
+      partition,
+      job.organization,
+      job.resourceUid,
+      options.retirement,
+      (options.now ?? Date.now)(),
+    );
+    if (!proven) return { status: "unknown" };
+    return run(job.organization, () => install(job, at()));
+  }
   const endpoint = (uid: string) =>
     normalizeHostname(
       `app-${digestString(sha256(new TextEncoder().encode(canonical([organization, uid])))).slice(0, 40)}.${suffix}`,
@@ -440,6 +495,8 @@ export function createSelectorTarget(
         );
       });
       if (!preflight) return run(job.organization, () => record(job, denied));
+      if (options.retirement && job.form === WORKER_DEPLOYMENT_FORM && job.action === "delete")
+        return retireDeployment(job);
       if (job.form === WORKER_VERSION_FORM && job.action === "delete") {
         const retired = await retire(job, "execute");
         if (retired) return retired;
@@ -557,16 +614,29 @@ export function createSelectorTarget(
         candidate = structuredClone(grant);
       }
       return run(job.organization, () =>
-        install(job, at(), manifest, hostname, approvals, options.requireServingLease, candidate),
+        install(
+          job,
+          at(),
+          manifest,
+          hostname,
+          approvals,
+          options.requireServingLease,
+          candidate,
+          !!options.retirement,
+        ),
       );
     },
     async reconcile(job) {
+      if (options.retirement && job.form === WORKER_DEPLOYMENT_FORM && job.action === "delete")
+        return retireDeployment(job);
       return (
         (await retire(job, "reconcile")) ??
         (await run(job.organization, () => receipt(job))) ?? { status: "unknown" }
       );
     },
     async fence(job) {
+      if (options.retirement && job.form === WORKER_DEPLOYMENT_FORM && job.action === "delete")
+        return retireDeployment(job);
       const retired = await retire(job, "fence");
       if (retired) return retired;
       // The selector is the only publication point. An in-flight stage cannot publish through a fence.

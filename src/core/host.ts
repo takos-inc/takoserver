@@ -389,13 +389,39 @@ export class Host {
         };
       } else if (timeout !== undefined && this.time() >= intent.accepted + timeout * 1000) {
         evidence = target.fence ? await target.fence(job) : await target.reconcile(job);
+      } else if (reconcile) {
+        evidence = await target.reconcile(job);
       } else {
-        evidence = reconcile
-          ? await target.reconcile(job)
-          : await target.execute(
-              job,
-              secrets ? await keys.open(organization, job.resourceUid, secrets) : {},
-            );
+        // This attempt alone may execute. A failed local open precedes all
+        // target I/O. A thrown execute is still uncertain and must reconcile.
+        let inputs: Record<string, string> | undefined;
+        try {
+          if (intent.privateSource && !secrets) throw new Error("Missing private inputs");
+          const values = secrets ? await keys.open(organization, job.resourceUid, secrets) : {};
+          if (
+            intent.privateCommitment &&
+            (await keys.digest("private-input-equality.v1", [
+              organization,
+              job.resourceUid,
+              values,
+            ])) !== intent.privateCommitment
+          )
+            throw new Error("Private input mismatch");
+          inputs = values;
+        } catch {
+          inputs = undefined;
+        }
+        evidence = inputs
+          ? await target.execute(job, inputs)
+          : {
+              status: "failed",
+              effect: "none",
+              fenced: true,
+              code:
+                intent.privateSource === "retained"
+                  ? "secret_unavailable"
+                  : "private_inputs_expired",
+            };
       }
     } catch {
       // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.

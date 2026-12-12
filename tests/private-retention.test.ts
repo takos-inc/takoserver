@@ -127,6 +127,7 @@ async function fixture(temporaryInputSeconds?: number) {
     validated,
     stored,
     settle,
+    target,
     advance(ms: number) {
       now += ms;
     },
@@ -295,7 +296,7 @@ describe("private input subset retention", () => {
     ).rejects.toThrow();
   });
 
-  test("tampered stored snapshot prevents Host delivery and leaves an uncertain pending operation", async () => {
+  test("tampered temporary snapshot fails before Host delivery and requires fresh input", async () => {
     const f = await fixture();
     const first = operation(
       await f.host.mutate(f.principal, key("tamper"), create({ alpha: valueA })),
@@ -308,6 +309,41 @@ describe("private input subset retention", () => {
     );
     await f.settle(first);
     expect(f.deliveries).toEqual([]);
+    expect(await f.host.operation(f.principal, first.id)).toMatchObject({
+      status: "failed",
+      reconciling: false,
+      effect: "none",
+      error: { code: "private_inputs_expired" },
+    });
+    expect(await f.host.read(f.principal, first.resourceUid)).toMatchObject({
+      phase: "error",
+      lastError: { code: "private_inputs_expired", effect: "none" },
+    });
+    expect((await f.stored(first.resourceUid))?.staged).toBeNull();
+    expect((await f.stored(first.resourceUid))?.secrets).toBeNull();
+    expect(await f.host.pending(f.principal.organization)).toEqual([]);
+  });
+
+  test("a lost target reply remains uncertain even if temporary inputs subsequently disappear", async () => {
+    const f = await fixture();
+    const first = operation(
+      await f.host.mutate(f.principal, key("uncertain"), create({ alpha: valueA })),
+    );
+    await f.host.dispatch(f.principal.organization, first.id, {
+      ...f.target,
+      async execute(job, inputs) {
+        await f.target.execute(job, inputs);
+        throw new Error("lost receipt");
+      },
+    });
+    const state = await f.stored(first.resourceUid);
+    if (!state) throw new Error("No stored operation");
+    await f.store.transact(f.principal.organization, () =>
+      put("resource", first.resourceUid, { ...state, staged: null }),
+    );
+    await f.settle(first);
+    expect(f.deliveries).toEqual([{ alpha: valueA }]);
+    expect(await f.host.pending(f.principal.organization)).toEqual([first.id]);
     expect(await f.host.operation(f.principal, first.id)).toMatchObject({
       status: "pending",
       reconciling: true,

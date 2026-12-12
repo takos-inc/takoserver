@@ -89,3 +89,23 @@ that suspended dispatch leaves a queued message unattempted. The compiler,
 handlers and physical retirement proofs in these tests are synthetic.
 See [the fetch and storage tests](fetch-forms.md) for actual local workerd
 and native SQLite integration.
+
+## Invocation environment
+
+[prepareWorkerEnvironment](../src/edge/worker-environment.ts) validates the
+normalized Version fingerprint before creating its factory. For each
+invocation pass the selected identity, a current route and spend check,
+the execution abort signal, and the trusted resolvers for the declared
+binding families. The resulting environment has a null prototype. Own keys
+are the declared variables, the Version's private variables and exactly
+the declared bindings. JSON values are copied per invocation. Actor helper
+methods remain synchronous. Actor stubs and Workflow instance handles
+expose only their data-plane operations. Queue consumers cannot be
+acknowledged by a producer.
+
+A missing binding, a changed identity, an unavailable snapshot or revoked
+invocation prevents opening the environment. Async operations recheck the
+grant on every use. An owner must still check its fence at the point of
+effect, settle uploads already in progress, and end outstanding streams
+and execution. The projected object is a trusted in-process adapter for
+the isolation boundary. Never import application modules into the Host.

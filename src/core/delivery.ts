@@ -7,7 +7,14 @@ import type { Evidence, Job, Observation, Operation, Resource, Form } from "./mo
 import { object } from "./json.ts";
 import type { Sealed } from "./keys.ts";
 
-type Claim = { job: Job; secrets: Sealed | null; reconcile: boolean; accepted: number };
+type Claim = {
+  job: Job;
+  secrets: Sealed | null;
+  privateSource?: Pending["privateSource"];
+  privateCommitment?: string;
+  reconcile: boolean;
+  accepted: number;
+};
 export function* claim(organization: string, id: string, now: string): Transaction<Claim | null> {
   const pending = yield* get<Pending>("outbox", id);
   if (!pending) return null;
@@ -34,6 +41,8 @@ export function* claim(organization: string, id: string, now: string): Transacti
   return {
     job,
     secrets: op.action === "delete" ? null : state.staged,
+    privateSource: pending.privateSource,
+    privateCommitment: op.action === "delete" ? undefined : state.privateCommitment,
     reconcile: pending.claimed,
     accepted: Date.parse(op.createdAt),
   };
@@ -124,10 +133,17 @@ export function* settle(
           };
     r.lastError = { ...op.error, action: op.action, effect: result.effect, at: now };
     r.phase = "error";
+    if (result.code === "secret_unavailable" && r.confirmed && form?.privateInputFailure) {
+      r.observed = form.privateInputFailure(r);
+      r.observedAt = now;
+    }
     if (result.effect !== "none" || form?.retainFailedReferences)
       state.unresolved = [...new Set([...state.unresolved, ...state.stagedRefs])];
     if (!r.confirmed && op.action !== "delete")
-      state.secrets = result.code === "private_inputs_expired" ? null : state.staged;
+      state.secrets =
+        result.code === "private_inputs_expired" || result.code === "secret_unavailable"
+          ? null
+          : state.staged;
     state.staged = null;
     state.stagedRefs = [];
     yield* saveResource(r.uid, before, state);

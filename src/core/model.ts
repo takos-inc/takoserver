@@ -81,6 +81,8 @@ export interface Form {
   // Immutable snapshots can be resupplied after lost temporary data, but a
   // subsequent request must prove it carries exactly the original values.
   immutablePrivateInputs?: boolean;
+  // A previously usable snapshot can lose its private execution copy.
+  privateInputFailure?: (resource: Resource) => Document;
   interfaces: readonly string[];
   listed: boolean;
   failureCodes?: readonly TargetFailureCode[];
