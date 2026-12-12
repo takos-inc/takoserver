@@ -305,6 +305,9 @@ export class NativeSqliteDatabase {
         if (arg1 !== "main" || !arg2 || system.has(arg2.toLowerCase()))
           return constants.SQLITE_DENY;
         this.alterTable = arg2;
+        // SQLITE_ALTER_TABLE supplies the schema in arg1. On DROP COLUMN
+        // the usual database slot instead contains the affected column.
+        return constants.SQLITE_OK;
       }
       if (
         this.alterTable !== null &&

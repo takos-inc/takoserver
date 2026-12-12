@@ -257,6 +257,8 @@ test("authorized ALTER checks constraints and rewrites schema only within that s
         "CREATE TABLE draft(id INTEGER PRIMARY KEY);",
         "INSERT INTO draft VALUES (1);",
         "ALTER TABLE draft ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard' CHECK(mode IN ('standard', 'strict'));",
+        "ALTER TABLE draft ADD COLUMN temporary TEXT;",
+        "ALTER TABLE draft DROP COLUMN temporary;",
         "ALTER TABLE draft RENAME TO live;",
         "CREATE TRIGGER stamp AFTER INSERT ON live BEGIN UPDATE live SET mode='strict' WHERE id=NEW.id; SELECT ';'; END;",
         "INSERT INTO live(id) VALUES(2);",
