@@ -85,7 +85,7 @@ function validHttpsArtifactUrl(value: unknown): value is string {
   );
 }
 
-function validateArtifact(value: unknown): Document {
+export function validateArtifact(value: unknown): Document {
   if (
     !closedObject(value, ["url", "sha256"], ["url", "sha256"]) ||
     !validHttpsArtifactUrl(value.url) ||
@@ -107,7 +107,7 @@ function validateStaticBundleSpec(
   return { spec: normalized, references: [] };
 }
 
-function validPath(path: string): boolean {
+export function validPath(path: string): boolean {
   if (
     path.length === 0 ||
     new TextEncoder().encode(path).length > 1024 ||
@@ -209,6 +209,26 @@ function scanJsonValue(source: string, start: number): number {
   while (index < source.length && !isJsonDelimiter(source[index])) index += 1;
   if (index === start) return invalidSpec();
   return index;
+}
+
+/** Decode a bounded manifest without a BOM, invalid UTF-8, or duplicate JSON keys. */
+export function parseStrictManifestJson(input: Uint8Array): unknown {
+  if (input.byteLength > 1_048_576) return invalidSpec();
+  let source: string;
+  try {
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(input);
+  } catch {
+    return invalidSpec();
+  }
+  if (source.startsWith("\uFEFF")) return invalidSpec();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source) as unknown;
+  } catch {
+    return invalidSpec();
+  }
+  if (skipWhitespace(source, scanJsonValue(source, 0)) !== source.length) return invalidSpec();
+  return parsed;
 }
 
 /** Parse a manifest as a clean-room document; this performs no network or file access. */

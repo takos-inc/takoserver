@@ -12,6 +12,7 @@ import type {
   VerifiedAssetFile,
   VerifiedAssetManifest,
 } from "./assets.ts";
+import { matchesWorkerManifestBytes, validStoredWorkerManifest } from "./worker-bundle.ts";
 
 const DIGEST_RE = /^[a-f0-9]{64}$/;
 const STORAGE_ERROR = "Asset bundle storage is unavailable or corrupt";
@@ -36,6 +37,8 @@ function validateManifest(value: unknown, expectedDigest?: string): VerifiedAsse
   if (value === null || typeof value !== "object" || Array.isArray(value))
     throw new Error(STORAGE_ERROR);
   const manifest = value as Partial<VerifiedAssetManifest>;
+  if (manifest.entrypoint !== undefined && !validStoredWorkerManifest(value))
+    throw new Error(STORAGE_ERROR);
   if (
     !isDigest(manifest.manifestSha256) ||
     (expectedDigest !== undefined && manifest.manifestSha256 !== expectedDigest) ||
@@ -84,6 +87,7 @@ function validateManifest(value: unknown, expectedDigest?: string): VerifiedAsse
     manifestSha256: manifest.manifestSha256,
     fileCount: manifest.fileCount,
     totalBytes: manifest.totalBytes,
+    ...(manifest.entrypoint === undefined ? {} : { entrypoint: manifest.entrypoint }),
     files: Object.freeze(
       (manifest.files as VerifiedAssetFile[]).map((file) => Object.freeze({ ...file })),
     ),
@@ -137,6 +141,13 @@ async function verifyManifestMapping(
   }
   if (bytes.byteLength > MANIFEST_LIMIT || digestHex(bytes) !== manifest.manifestSha256) {
     throw new Error(STORAGE_ERROR);
+  }
+  if (manifest.entrypoint !== undefined) {
+    if (
+      !matchesWorkerManifestBytes(bytes, manifest as VerifiedAssetManifest & { entrypoint: string })
+    )
+      throw new Error(STORAGE_ERROR);
+    return;
   }
   let declaration: unknown;
   try {

@@ -23,13 +23,21 @@ import {
   WORKER_ENDPOINT_FORM,
   WORKER_VERSION_FORM,
 } from "./static-forms.ts";
+import {
+  WORKER_BUNDLE_FORM,
+  stageWorkerBundle,
+  verifyWorkerBundle,
+  type VerifiedWorkerBundleManifest,
+} from "./worker-bundle.ts";
 
+import { fetchIdentity, type FetchIdentity, type FetchPlan } from "./fetch-plan.ts";
 type Ref = { resourceUid: string };
 type Version = { worker: Ref; assets: { bundle: Ref; notFoundHandling: NotFoundHandling } };
 type Deployment = { worker: Ref; versions: { workerVersion: Ref; weight: number }[] };
 type Selection = Ref & { weight: number };
 type Receipt = { request: string; result: Evidence };
 type Installed = {
+  executable?: FetchIdentity;
   uid: string;
   generation: number;
   form: string;
@@ -63,6 +71,7 @@ const INSTALLED = "static-installed",
   ACTIVE = "static-active",
   ROUTES = "static-routes",
   RECEIPT = "static-receipts",
+  RECHECK_FAILED = "worker-bundle-recheck-failed",
   GENERATION = "static-generation";
 const denied: Evidence = { status: "failed", fenced: true, effect: "none" };
 
@@ -99,11 +108,14 @@ function* install(
   at: string,
   manifest?: VerifiedAssetManifest,
   hostname?: string,
+  approvals?: ReadonlyMap<string, FetchIdentity>,
 ): Transaction<Evidence> {
   const prior = yield* receipt(job);
   if (prior) return prior;
   const { resourceUid: uid, form, generation, spec } = job;
   if (((yield* get<number>(GENERATION, uid)) ?? 0) >= generation) return yield* record(job, denied);
+  const installed = yield* get<Installed>(INSTALLED, uid);
+  if (installed && installed.form !== form) return yield* record(job, denied);
   const old = yield* existing(uid, form);
   if (job.action === "delete") {
     if (old?.form === WORKER_ENDPOINT_FORM) {
@@ -114,6 +126,7 @@ function* install(
       const worker = (old.spec.worker as Ref).resourceUid;
       if ((yield* get<Active>(ACTIVE, worker))?.uid === uid) yield* remove(ACTIVE, worker);
     }
+    if (form === WORKER_BUNDLE_FORM) yield* remove(RECHECK_FAILED, uid);
     yield* remove(INSTALLED, uid);
     return yield* record(job, {
       status: "succeeded",
@@ -132,17 +145,34 @@ function* install(
       r.observation = yield* observation(r, at);
       break;
     case STATIC_ASSET_BUNDLE_FORM:
+    case WORKER_BUNDLE_FORM:
       if (!manifest) return yield* record(job, denied);
       r.observation.observed = manifest;
+      if (form === WORKER_BUNDLE_FORM) yield* remove(RECHECK_FAILED, uid);
       break;
     case WORKER_VERSION_FORM: {
       const version = spec as Version;
       if (
         !(yield* existing(version.worker.resourceUid, MODULE_WORKER_FORM)) ||
-        !(yield* existing(version.assets.bundle.resourceUid, STATIC_ASSET_BUNDLE_FORM))
+        (old && canonical(old.spec) !== canonical(spec))
       )
         return yield* record(job, denied);
-      r.observation.observed = { ready: true, resolvedBindings: true };
+      if (Object.hasOwn(spec, "bundle")) {
+        const approved = approvals?.get(uid);
+        if (!approved) return yield* record(job, denied);
+        const bundle = yield* existing(approved.bundleUid, WORKER_BUNDLE_FORM);
+        if (!bundle || bundle.observation.observed.manifestSha256 !== approved.manifestSha256)
+          return yield* record(job, denied);
+        r.executable = approved;
+        r.observation.observed = { ready: true, resolvedBindings: true, bundleVerified: true };
+      } else {
+        if (
+          !version.assets ||
+          !(yield* existing(version.assets.bundle.resourceUid, STATIC_ASSET_BUNDLE_FORM))
+        )
+          return yield* record(job, denied);
+        r.observation.observed = { ready: true, resolvedBindings: true };
+      }
       break;
     }
     case WORKER_DEPLOYMENT_FORM: {
@@ -153,6 +183,11 @@ function* install(
       for (const { workerVersion, weight } of versions) {
         const version = yield* existing(workerVersion.resourceUid, WORKER_VERSION_FORM);
         if (!version || (version.spec as Version).worker.resourceUid !== worker.resourceUid)
+          return yield* record(job, denied);
+        if (
+          version.executable &&
+          approvals?.get(version.uid)?.fingerprint !== version.executable.fingerprint
+        )
           return yield* record(job, denied);
         selectedVersions.push({ resourceUid: version.uid, weight });
       }
@@ -203,6 +238,12 @@ async function intact(manifest: VerifiedAssetManifest, storage: AssetBundleStora
 }
 
 export function createStaticTarget(options: StaticTargetOptions): Target {
+  return createSelectorTarget(options);
+}
+export function createSelectorTarget(
+  options: StaticTargetOptions,
+  prepared?: (plan: FetchPlan) => Promise<boolean>,
+): Target {
   const { selector, partition, organization, storage } = options;
   const suffix = normalizeHostname(options.suffix);
   const at = () => new Date((options.now ?? Date.now)()).toISOString();
@@ -210,22 +251,90 @@ export function createStaticTarget(options: StaticTargetOptions): Target {
     if (owner !== organization) throw new Error("Invalid execution partition");
     return selector.transact(partition, tx);
   }
+  async function approve(uid: string, spec: Document) {
+    if (!prepared) return null;
+    const bundleUid = (spec.bundle as Ref).resourceUid;
+    const bundle = await run(organization, () => existing(bundleUid, WORKER_BUNDLE_FORM));
+    if (!bundle) return null;
+    const manifest = await verifyWorkerBundle(
+      bundle.observation.observed as VerifiedWorkerBundleManifest,
+      storage,
+    );
+    if (!manifest) return null;
+    const identity = fetchIdentity(organization, uid, spec, manifest.manifestSha256);
+    if ((await prepared({ ...identity, spec: structuredClone(spec) })) !== true) return null;
+    return identity;
+  }
   const endpoint = (uid: string) =>
     normalizeHostname(
       `app-${digestString(sha256(new TextEncoder().encode(canonical([organization, uid])))).slice(0, 40)}.${suffix}`,
     );
   return {
-    async execute(job) {
+    async execute(job, inputs) {
+      if (Object.keys(inputs).length) throw new Error("Unexpected private inputs");
       const prior = await run(job.organization, () => receipt(job));
       if (prior) return prior;
+      const preflight = await run(job.organization, function* () {
+        const latest = (yield* get<number>(GENERATION, job.resourceUid)) ?? 0;
+        const current = yield* get<Installed>(INSTALLED, job.resourceUid);
+        return latest < job.generation && (!current || current.form === job.form);
+      });
+      if (!preflight) return run(job.organization, () => record(job, denied));
       let manifest: VerifiedAssetManifest | undefined;
       let hostname: string | undefined;
-      if (job.action !== "delete" && job.form === STATIC_ASSET_BUNDLE_FORM) {
+      if (
+        job.action !== "delete" &&
+        (job.form === STATIC_ASSET_BUNDLE_FORM || job.form === WORKER_BUNDLE_FORM)
+      ) {
         const old = await run(job.organization, () => existing(job.resourceUid, job.form));
-        if (old) {
+        if (old && job.form === WORKER_BUNDLE_FORM) {
+          if (canonical(old.spec) !== canonical(job.spec))
+            return run(job.organization, () => record(job, denied));
+          const failedRecheck = await run(job.organization, () =>
+            get<{
+              generation: number;
+              spec: string;
+            }>(RECHECK_FAILED, job.resourceUid),
+          );
+          if (
+            job.action === "update" &&
+            failedRecheck?.generation === job.generation - 1 &&
+            failedRecheck.spec === canonical(job.spec)
+          ) {
+            try {
+              manifest = await stageWorkerBundle(job.spec, options);
+            } catch (error) {
+              if (!(error instanceof AssetBundleError) || error.code === "backend_unavailable")
+                throw error;
+              return run(job.organization, () => record(job, denied));
+            }
+          } else {
+            const observed = old.observation.observed as VerifiedWorkerBundleManifest;
+            const verified = await verifyWorkerBundle(observed, storage);
+            if (!verified)
+              return run(job.organization, function* () {
+                const prior = yield* receipt(job);
+                if (prior) return prior;
+                yield* put(RECHECK_FAILED, job.resourceUid, {
+                  generation: job.generation,
+                  spec: canonical(job.spec),
+                });
+                return yield* record(job, denied);
+              });
+            manifest = verified;
+          }
+        } else if (old) {
           manifest = old.observation.observed as VerifiedAssetManifest;
           if (!(await intact(manifest, storage)))
             return run(job.organization, () => record(job, denied));
+        } else if (job.form === WORKER_BUNDLE_FORM) {
+          try {
+            manifest = await stageWorkerBundle(job.spec, options);
+          } catch (error) {
+            if (!(error instanceof AssetBundleError) || error.code === "backend_unavailable")
+              throw error;
+            return run(job.organization, () => record(job, denied));
+          }
         } else if (options.resolveBundle) {
           const digest = (job.spec.artifact as Document | undefined)?.sha256;
           if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))
@@ -249,7 +358,29 @@ export function createStaticTarget(options: StaticTargetOptions): Target {
         if (!(await options.ready(hostname)))
           return run(job.organization, () => record(job, denied));
       }
-      return run(job.organization, () => install(job, at(), manifest, hostname));
+      const approvals = new Map<string, FetchIdentity>();
+      if (
+        job.action !== "delete" &&
+        job.form === WORKER_VERSION_FORM &&
+        Object.hasOwn(job.spec, "bundle")
+      ) {
+        const identity = await approve(job.resourceUid, job.spec);
+        if (!identity) return run(job.organization, () => record(job, denied));
+        approvals.set(job.resourceUid, identity);
+      }
+      if (job.action !== "delete" && job.form === WORKER_DEPLOYMENT_FORM && prepared) {
+        for (const { workerVersion } of (job.spec as Deployment).versions) {
+          const version = await run(job.organization, () =>
+            existing(workerVersion.resourceUid, WORKER_VERSION_FORM),
+          );
+          if (!version?.executable) continue;
+          const identity = await approve(version.uid, version.spec);
+          if (!identity || identity.fingerprint !== version.executable.fingerprint)
+            return run(job.organization, () => record(job, denied));
+          approvals.set(version.uid, identity);
+        }
+      }
+      return run(job.organization, () => install(job, at(), manifest, hostname, approvals));
     },
     async reconcile(job) {
       return (await run(job.organization, () => receipt(job))) ?? { status: "unknown" };
@@ -272,6 +403,21 @@ export function createStaticTarget(options: StaticTargetOptions): Target {
         !(await intact(value.observed as VerifiedAssetManifest, storage))
       )
         value.observed = {};
+      if (r.form === WORKER_BUNDLE_FORM && value.observed.files) {
+        const verified = await verifyWorkerBundle(
+          value.observed as VerifiedWorkerBundleManifest,
+          storage,
+        );
+        value.observed = verified ?? {};
+      }
+      if (
+        r.form === WORKER_VERSION_FORM &&
+        Object.hasOwn(r.spec, "bundle") &&
+        value.observed.bundleVerified === true
+      ) {
+        if (!(await approve(r.uid, r.spec)))
+          value.observed = { ready: false, resolvedBindings: false, bundleVerified: false };
+      }
       if (r.form === WORKER_ENDPOINT_FORM && typeof value.output.hostname === "string") {
         const enabled = value.observed.activeDeploymentRouteReady === true;
         value.observed = {
@@ -291,10 +437,14 @@ function randomSlot(): number {
     if (value !== undefined && value < 60000) return value % 10000;
   }
 }
-function* select(
-  hostname: string,
-  slot: number,
-): Transaction<{ manifest: VerifiedAssetManifest; notFoundHandling: NotFoundHandling } | null> {
+type WorkerRoute = {
+  executable: FetchIdentity;
+  endpointUid: string;
+  deploymentUid: string;
+  generation: number;
+};
+type AssetRoute = { manifest: VerifiedAssetManifest; notFoundHandling: NotFoundHandling };
+function* select(hostname: string, slot: number): Transaction<AssetRoute | WorkerRoute | null> {
   const route = yield* get<Route>(ROUTES, hostname);
   if (!route) return null;
   const active = yield* get<Active>(ACTIVE, route.worker);
@@ -304,6 +454,16 @@ function* select(
     if (slot >= 0) continue;
     const version = yield* existing(part.resourceUid, WORKER_VERSION_FORM);
     if (!version) break;
+    if (version.executable) {
+      const deployment = yield* existing(active.uid, WORKER_DEPLOYMENT_FORM);
+      if (!deployment || version.executable.workerUid !== route.worker) break;
+      return {
+        executable: version.executable,
+        endpointUid: route.uid,
+        deploymentUid: active.uid,
+        generation: deployment.generation,
+      };
+    }
     const { assets } = version.spec as Version;
     const bundle = yield* existing(assets.bundle.resourceUid, STATIC_ASSET_BUNDLE_FORM);
     if (!bundle) break;
@@ -329,7 +489,10 @@ export async function selectStaticAsset(
     return null;
   const slot = randomSlot();
   const selected = await selector.transact(partition, () => select(hostname, slot));
-  if (!selected) return null;
+  if (!selected || "executable" in selected) return null;
+  return selectFile(selected, pathname);
+}
+function selectFile(selected: AssetRoute, pathname: string): StaticSelection | null {
   const { manifest, notFoundHandling } = selected;
   const match = lookupAsset(pathname, manifest);
   if (!match.valid) return null;
@@ -355,6 +518,48 @@ export function staticIngress(plane: StaticPlane) {
       const selected = await selectStaticAsset(plane, url.hostname, rawPathname(request.url));
       if (!selected) return new Response(null, { status: 404 });
       return await serveStaticAsset(selected, plane.storage, request.method === "HEAD");
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+}
+
+// Both static and executable candidates share a single weighted draw. The
+// selector returns a pinned identity, never a script name from the request.
+export function applicationIngress(
+  plane: StaticPlane,
+  dispatch: (
+    selection: FetchIdentity,
+    request: Request,
+    isCurrent: () => Promise<boolean>,
+  ) => Promise<Response>,
+) {
+  const { selector, partition, storage } = plane;
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const missing = () => new Response(null, { status: 404 });
+    if (
+      url.protocol !== "https:" ||
+      url.port ||
+      url.username ||
+      url.password ||
+      (request.headers.has("Host") && request.headers.get("Host") !== url.host)
+    )
+      return missing();
+    try {
+      if (normalizeHostname(url.hostname) !== url.hostname) return missing();
+      const slot = randomSlot();
+      const current = () => selector.transact(partition, () => select(url.hostname, slot));
+      const result = await current();
+      if (!result) return missing();
+      if ("executable" in result) {
+        const pinned = canonical(result);
+        const isCurrent = async () => canonical(await current()) === pinned;
+        return await dispatch(Object.freeze({ ...result.executable }), request, isCurrent);
+      }
+      if (!["GET", "HEAD"].includes(request.method)) return missing();
+      const file = selectFile(result, rawPathname(request.url));
+      return file ? await serveStaticAsset(file, storage, request.method === "HEAD") : missing();
     } catch {
       return new Response(null, { status: 503 });
     }

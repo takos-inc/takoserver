@@ -245,7 +245,21 @@ export class ValidatedMigrationSet {
     return text;
   }
 
-  private static storagePath(root: string, setUid: string): string {
+  metadata() {
+    const files = this.entries.map((entry, i) => {
+      const bytes = this.#files[i];
+      if (!bytes) throw invalid("missing migration file");
+      return { ...entry, mediaType: "application/sql" as const, byteSize: bytes.byteLength };
+    });
+    return {
+      manifestSha256: this.manifestSha256,
+      fileCount: files.length,
+      totalBytes: files.reduce((sum, file) => sum + file.byteSize, 0),
+      files,
+    };
+  }
+
+  static storagePath(root: string, setUid: string): string {
     if (typeof setUid !== "string" || !setUid) throw new TypeError("invalid migration set UID");
     return join(root, `${createHash("sha256").update(setUid).digest("hex")}.sqlite-set`);
   }

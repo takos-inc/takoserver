@@ -1,0 +1,420 @@
+import { createHash } from "node:crypto";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { canonical, identifier, type Document } from "../core/json.ts";
+import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
+import {
+  SQLITE_DATABASE_FORM as DATABASE,
+  SQLITE_MIGRATION_SET_FORM as SET,
+  SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
+  sqliteForms,
+} from "./forms.ts";
+import { NativeSqliteDatabase } from "./native.ts";
+import { ValidatedMigrationSet } from "./migration-set.ts";
+
+export type LocalSqliteOptions = {
+  root: string;
+  organization: string;
+  // The operator must authorize the exact immutable artifact for this owner.
+  resolveSet: (organization: string, uid: string, sha256: string) => ValidatedMigrationSet | null;
+  now?: () => number;
+};
+export type SqliteBinding = Pick<NativeSqliteDatabase, "execute" | "query" | "transaction">;
+type Attempt = { request: string; result: string | null; baseline: number | null };
+type Origin = {
+  form: string;
+  spec: string;
+  generation: number;
+  state: "reserved" | "live" | "retired";
+};
+type Failure = Extract<Evidence, { status: "failed" }>;
+const failed = (code: Failure["code"], effect: Failure["effect"] = "none"): Failure => ({
+  status: "failed",
+  fenced: true,
+  effect,
+  code,
+});
+function refs(spec: Document) {
+  return {
+    databaseUid: (spec.database as Document).resourceUid as string,
+    migrationSetUid: (spec.migrationSet as Document).resourceUid as string,
+  };
+}
+function digest(spec: Document) {
+  return (spec.artifact as Document).sha256 as string;
+}
+function present(path: string) {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (!stat.isFile()) throw new Error("Expected an ordinary file");
+  return true;
+}
+function unlink(path: string) {
+  try {
+    unlinkSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+}
+function sync(path: string) {
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// One process owns this private directory until close(). No background I/O
+// or awaits between checking an intent, changing SQLite and recording evidence.
+// The OS releases the separate exclusive lease on process death.
+export class LocalSqliteTarget implements Target {
+  readonly #options: LocalSqliteOptions;
+  readonly #root: string;
+  readonly #lease: DatabaseSync;
+  readonly #journal: DatabaseSync;
+  #closed = false;
+
+  constructor(options: LocalSqliteOptions) {
+    if (!identifier(options.organization) || !options.root)
+      throw new TypeError("Invalid SQLite placement");
+    this.#options = { ...options };
+    this.#root = join(
+      options.root,
+      createHash("sha256").update(options.organization).digest("hex"),
+    );
+    mkdirSync(this.#root, { recursive: true, mode: 0o700 });
+    this.#lease = new DatabaseSync(join(this.#root, "lease.sqlite"));
+    try {
+      this.#lease.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+      this.#journal = new DatabaseSync(join(this.#root, "journal.sqlite"));
+      try {
+        this.#journal.exec(
+          "PRAGMA synchronous=FULL; PRAGMA busy_timeout=0; " +
+            "CREATE TABLE IF NOT EXISTS origin(uid TEXT PRIMARY KEY,form TEXT NOT NULL,spec TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL);" +
+            "CREATE TABLE IF NOT EXISTS attempt(op TEXT PRIMARY KEY, uid TEXT NOT NULL,request TEXT NOT NULL, result TEXT,baseline INTEGER);" +
+            "CREATE UNIQUE INDEX IF NOT EXISTS pending ON attempt(uid) WHERE result IS NULL",
+        );
+      } catch (error) {
+        this.#journal.close();
+        throw error;
+      }
+    } catch (error) {
+      this.#lease.close();
+      throw error;
+    }
+  }
+  close() {
+    if (!this.#closed) {
+      this.#closed = true;
+      try {
+        this.#journal.close();
+      } finally {
+        this.#lease.close();
+      }
+    }
+  }
+  #check(org: string) {
+    if (this.#closed || org !== this.#options.organization)
+      throw new Error("Invalid SQLite placement");
+  }
+  #tx<T>(fn: () => T): T {
+    this.#journal.exec("BEGIN IMMEDIATE");
+    try {
+      const value = fn();
+      this.#journal.exec("COMMIT");
+      return value;
+    } catch (error) {
+      if (this.#journal.isTransaction) this.#journal.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  #origin(uid: string) {
+    return this.#journal.prepare("SELECT * FROM origin WHERE uid=?").get(uid) as Origin | undefined;
+  }
+  #live(uid: string, form: string) {
+    const value = this.#origin(uid);
+    if (!value || value.form !== form || value.state !== "live")
+      throw new Error("Unconfirmed SQLite resource");
+    return value;
+  }
+  #at(observed: Document): Observation {
+    return {
+      observed,
+      output: {},
+      observedAt: new Date((this.#options.now ?? Date.now)()).toISOString(),
+    };
+  }
+  #db(uid: string) {
+    this.#live(uid, DATABASE);
+    return NativeSqliteDatabase.open(this.#root, uid);
+  }
+  #set(uid: string) {
+    const origin = this.#live(uid, SET);
+    return ValidatedMigrationSet.load(this.#root, uid, digest(JSON.parse(origin.spec)));
+  }
+  #observe(form: string, uid: string, spec: Document): Document {
+    if (form === DATABASE) {
+      if (!present(NativeSqliteDatabase.path(this.#root, uid))) return { databaseExists: false };
+      const db = NativeSqliteDatabase.open(this.#root, uid);
+      try {
+        db.migrationEntries();
+        return { databaseExists: true };
+      } finally {
+        db.close();
+      }
+    }
+    if (form === SET) {
+      if (!present(ValidatedMigrationSet.storagePath(this.#root, uid))) return {};
+      return ValidatedMigrationSet.load(this.#root, uid, digest(spec)).metadata();
+    }
+    const ids = refs(spec);
+    const targetEntries = this.#set(ids.migrationSetUid).entries;
+    const db = this.#db(ids.databaseUid);
+    try {
+      const appliedEntries = db
+        .migrationEntries()
+        .map(({ path, hash }) => ({ path, sha256: hash }));
+      return {
+        ...ids,
+        appliedEntries,
+        targetEntries,
+        ready: canonical(appliedEntries) === canonical(targetEntries),
+      };
+    } finally {
+      db.close();
+    }
+  }
+  async observe(org: string, resource: Resource): Promise<Observation> {
+    this.#check(org);
+    const origin = this.#origin(resource.uid);
+    if (
+      !origin ||
+      origin.state === "retired" ||
+      origin.form !== resource.form ||
+      origin.spec !== canonical(resource.spec)
+    )
+      throw new Error("Unknown SQLite resource");
+    return this.#at(this.#observe(origin.form, resource.uid, resource.spec));
+  }
+  #begin(job: Job, start: boolean): Attempt {
+    const { operationId: op, resourceUid: uid, form, spec, generation, action } = job;
+    const request = canonical(job);
+    const row = this.#journal.prepare("SELECT * FROM attempt WHERE op=?").get(op) as
+      | Attempt
+      | undefined;
+    if (row) {
+      if (row.request !== request) throw new Error("Conflicting SQLite receipt");
+      return row;
+    }
+    const previous = this.#origin(uid);
+    if (
+      previous &&
+      (previous.form !== form ||
+        previous.spec !== canonical(spec) ||
+        previous.state === "retired" ||
+        generation <= previous.generation ||
+        action === "create")
+    )
+      throw new Error("Invalid SQLite generation");
+    const validator = sqliteForms.find((f) => f.form === form);
+    if (
+      !validator ||
+      !identifier(uid) ||
+      !identifier(op) ||
+      !Number.isSafeInteger(generation) ||
+      generation < 1 ||
+      (action === "create" && generation !== 1) ||
+      !["create", "update", "delete"].includes(action)
+    )
+      throw new Error("Invalid SQLite job");
+    validator.validate(spec, [], null);
+    if (this.#journal.prepare("SELECT op FROM attempt WHERE uid=? AND result IS NULL").get(uid))
+      throw new Error("Unresolved SQLite intent");
+    // Never adopt a file without a matching durable reservation, even on delete.
+    const foreign =
+      !previous &&
+      ((form === DATABASE && present(NativeSqliteDatabase.path(this.#root, uid))) ||
+        (form === SET && present(ValidatedMigrationSet.storagePath(this.#root, uid))));
+    const result =
+      !start || foreign || (!previous && action === "update" && form === DATABASE)
+        ? JSON.stringify(failed("backend_unavailable"))
+        : null;
+    this.#tx(() => {
+      this.#journal
+        .prepare("INSERT INTO attempt(op,uid,request,result) VALUES(?,?,?,?)")
+        .run(op, uid, request, result);
+      if (!foreign)
+        this.#journal
+          .prepare(
+            "INSERT INTO origin(uid,form,spec,generation,state) VALUES(?,?,?,?,'reserved') ON CONFLICT(uid) DO UPDATE SET generation=excluded.generation",
+          )
+          .run(uid, form, canonical(spec), generation);
+    });
+    return { request, result, baseline: null };
+  }
+  #finish(job: Job, evidence: Evidence) {
+    return this.#tx(() => {
+      if (evidence.status === "succeeded")
+        this.#journal
+          .prepare("UPDATE origin SET state=? WHERE uid=?")
+          .run(job.action === "delete" ? "retired" : "live", job.resourceUid);
+      const result = this.#journal
+        .prepare("UPDATE attempt SET result=? WHERE op=? AND result IS NULL")
+        .run(JSON.stringify(evidence), job.operationId);
+      if (result.changes !== 1) throw new Error("Stale SQLite receipt");
+      return evidence;
+    });
+  }
+  #createDatabase(uid: string) {
+    // Publish only a fully initialized, synced image. A crash before the
+    // no-replace link leaves only the private construction file.
+    const path = NativeSqliteDatabase.path(this.#root, uid);
+    const staging = join(this.#root, "construct");
+    const tmp = NativeSqliteDatabase.path(staging, uid);
+    unlink(`${tmp}-journal`);
+    unlink(tmp);
+    if (!present(path)) {
+      NativeSqliteDatabase.create(staging, uid).close();
+      sync(tmp);
+      linkSync(tmp, path);
+      unlink(tmp);
+    }
+    sync(this.#root);
+  }
+  #migrate(job: Job, row: Attempt, stop = false): Evidence {
+    const ids = refs(job.spec);
+    let db: NativeSqliteDatabase;
+    try {
+      db = this.#db(ids.databaseUid);
+    } catch {
+      // Before the baseline was saved no file could have been executed.
+      return row.baseline === null ? failed("backend_unavailable") : { status: "unknown" };
+    }
+    try {
+      const entries = db.migrationEntries().map(({ path, hash }) => ({ path, sha256: hash }));
+      const baseline = row.baseline ?? entries.length;
+      if (entries.length < baseline) return { status: "unknown" };
+      const effect = entries.length > baseline ? "partial" : "none";
+      let set: ValidatedMigrationSet;
+      try {
+        set = this.#set(ids.migrationSetUid);
+      } catch (error) {
+        return failed(
+          error instanceof Error && error.name === "artifact_invalid"
+            ? "artifact_invalid"
+            : "backend_unavailable",
+          effect,
+        );
+      }
+      if (stop) {
+        // A timeout can reconcile a completed commit but must never start
+        // another migration file. Never unlock on an unreadable ledger.
+        if (canonical(entries) === canonical(set.entries))
+          return {
+            status: "succeeded",
+            observation: this.#at({
+              ...ids,
+              appliedEntries: entries,
+              targetEntries: set.entries,
+              ready: true,
+            }),
+          };
+        return failed("backend_unavailable", effect);
+      }
+      if (row.baseline === null)
+        this.#journal
+          .prepare("UPDATE attempt SET baseline=? WHERE op=?")
+          .run(baseline, job.operationId);
+      try {
+        const value = db.applyMigrationSet(set);
+        return { status: "succeeded", observation: this.#at({ ...ids, ...value }) };
+      } catch (error) {
+        const code = error instanceof Error ? error.name : "";
+        if (
+          code !== "migration_history_conflict" &&
+          code !== "migration_sql_error" &&
+          code !== "database_busy"
+        )
+          throw error;
+        return failed(code, db.migrationEntries().length > baseline ? "partial" : "none");
+      }
+    } finally {
+      db.close();
+    }
+  }
+  #apply(job: Job, row: Attempt): Evidence {
+    const { resourceUid: uid, form, action, spec } = job;
+    if (action === "delete") {
+      if (form === DATABASE) {
+        const path = NativeSqliteDatabase.path(this.#root, uid);
+        for (const suffix of ["-journal", "-shm", "-wal", ""]) unlink(path + suffix);
+      }
+      if (form === SET) unlink(ValidatedMigrationSet.storagePath(this.#root, uid));
+      sync(this.#root);
+      return { status: "succeeded", observation: this.#at({}) };
+    }
+    if (form === APPLICATION) return this.#migrate(job, row);
+    if (form === DATABASE) {
+      if (this.#origin(uid)?.state === "reserved") this.#createDatabase(uid);
+      if (!present(NativeSqliteDatabase.path(this.#root, uid)))
+        return failed("backend_unavailable");
+    }
+    if (form === SET && !present(ValidatedMigrationSet.storagePath(this.#root, uid))) {
+      if (this.#origin(uid)?.state === "live") return failed("backend_unavailable");
+      const set = this.#options.resolveSet(job.organization, uid, digest(spec));
+      if (!(set instanceof ValidatedMigrationSet) || set.manifestSha256 !== digest(spec))
+        return failed("artifact_invalid");
+      set.store(this.#root, uid);
+    }
+    return { status: "succeeded", observation: this.#at(this.#observe(form, uid, spec)) };
+  }
+  #run(job: Job, mode: "start" | "reconcile" | "fence"): Evidence {
+    this.#check(job.organization);
+    const row = this.#begin(job, mode === "start");
+    if (row.result !== null) return JSON.parse(row.result) as Evidence;
+    const result =
+      mode !== "fence"
+        ? this.#apply(job, row)
+        : job.form === APPLICATION && job.action !== "delete"
+          ? this.#migrate(job, row, true)
+          : failed("backend_unavailable", "unknown");
+    return result.status === "unknown" ? result : this.#finish(job, result);
+  }
+  async execute(job: Job, inputs: Record<string, string>) {
+    if (Object.keys(inputs).length) throw new Error("Unexpected private inputs");
+    return this.#run(job, "start");
+  }
+  async reconcile(job: Job) {
+    return this.#run(job, "reconcile");
+  }
+  async fence(job: Job) {
+    return this.#run(job, "fence");
+  }
+
+  // The operator supplies the current dispatch grant. Never transfer a
+  // DatabaseSync, file path, migration authority or selector to the caller.
+  binding(organization: string, uid: string, authorized: () => boolean): SqliteBinding {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    const call = async <T>(fn: (db: NativeSqliteDatabase) => Promise<T>) => {
+      this.#check(organization);
+      if (authorized() !== true) throw new Error("Inactive SQLite binding");
+      if (this.#journal.prepare("SELECT op FROM attempt WHERE uid=? AND result IS NULL").get(uid))
+        throw new Error("SQLite operation in progress");
+      const db = this.#db(uid);
+      try {
+        return fn(db);
+      } finally {
+        db.close();
+      }
+    };
+    const binding: SqliteBinding = {
+      execute: (...args) => call((db) => db.execute(...args)),
+      query: (...args) => call((db) => db.query(...args)),
+      transaction: (...args) => call((db) => db.transaction(...args)),
+    };
+    return Object.freeze(binding);
+  }
+}

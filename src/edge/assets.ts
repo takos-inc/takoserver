@@ -56,6 +56,7 @@ export interface AssetBundleTransaction {
 export interface AssetBundleStorage {
   beginBundle(): Promise<AssetBundleTransaction>;
   openBlob(sha256: string, manifestSha256?: string): Promise<ReadableStream<Uint8Array> | null>;
+  openManifest?(sha256: string): Promise<VerifiedAssetManifest | null>;
 }
 
 export type VerifiedAssetFile = Readonly<{
@@ -69,9 +70,10 @@ export type VerifiedAssetManifest = Readonly<{
   manifestSha256: string;
   fileCount: number;
   totalBytes: number;
+  entrypoint?: string;
   files: readonly VerifiedAssetFile[];
 }>;
-type DeclaredFile = StaticAssetManifest["files"][number];
+export type DeclaredFile = StaticAssetManifest["files"][number];
 function invalid(): never {
   throw new AssetBundleError("artifact_invalid");
 }
@@ -138,7 +140,7 @@ function validateRedirectUrl(value: string, base: URL): URL {
   return url;
 }
 
-function validateSpec(spec: Document): { url: URL; expectedSha256: string } {
+export function validateSpec(spec: Document): { url: URL; expectedSha256: string } {
   if (
     !hasExactKeys(spec, ["artifact"]) ||
     !isObject(spec.artifact) ||
@@ -257,9 +259,12 @@ async function streamIntoBlob(
   response: Response,
   maximum: number,
   sink: AssetBlobSink,
+  textFile = false,
 ): Promise<{ digest: string; byteSize: number }> {
   const hash = sha256.create();
   let byteSize = 0;
+  const decoder = textFile ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }) : null;
+  const firstBytes: number[] = [];
   const reader = response.body?.getReader();
   try {
     if (reader) {
@@ -274,12 +279,31 @@ async function streamIntoBlob(
         const value = next.value;
         byteSize += value.byteLength;
         if (byteSize > maximum) tooLarge();
+        if (decoder) {
+          for (const byte of value) {
+            if (firstBytes.length < 3) firstBytes.push(byte);
+            else break;
+          }
+          try {
+            decoder.decode(value, { stream: true });
+          } catch {
+            invalid();
+          }
+        }
         hash.update(value);
         try {
           await sink.write(value);
         } catch {
           return backendUnavailable();
         }
+      }
+    }
+    if (decoder) {
+      if (firstBytes[0] === 0xef && firstBytes[1] === 0xbb && firstBytes[2] === 0xbf) invalid();
+      try {
+        decoder.decode();
+      } catch {
+        invalid();
       }
     }
     return {
@@ -326,14 +350,23 @@ export async function stageAssetBundle(
   spec: Document,
   deps: { source: AssetSource; storage: AssetBundleStorage },
 ): Promise<VerifiedAssetManifest> {
+  return stageBundle(spec, deps, parseStaticAssetManifest);
+}
+
+/** Shared byte transport for distinct frozen bundle manifest schemas. */
+export async function stageBundle<T extends { files: DeclaredFile[]; entrypoint?: string }>(
+  spec: Document,
+  deps: { source: AssetSource; storage: AssetBundleStorage },
+  parseManifest: (input: Uint8Array) => T,
+): Promise<VerifiedAssetManifest> {
   const { url: manifestUrl, expectedSha256 } = validateSpec(spec);
   const manifestResponse = await requestFollowingRedirects(deps.source, manifestUrl);
   const manifestBytes = await bytesFromResponse(manifestResponse, MANIFEST_LIMIT);
   const manifestSha256 = digestHex(manifestBytes);
   if (manifestSha256 !== expectedSha256) invalid();
-  let parsedManifest: StaticAssetManifest;
+  let parsedManifest: T;
   try {
-    parsedManifest = parseStaticAssetManifest(manifestBytes);
+    parsedManifest = parseManifest(manifestBytes);
   } catch {
     return invalid();
   }
@@ -358,7 +391,14 @@ export async function stageAssetBundle(
     for (const declared of declaredFiles) {
       const response = await requestFollowingRedirects(deps.source, validateHttpsUrl(declared.url));
       const sink = await transaction.beginBlob().catch(() => backendUnavailable());
-      const result = await streamIntoBlob(response, FILE_LIMIT, sink);
+      const result = await streamIntoBlob(
+        response,
+        FILE_LIMIT,
+        sink,
+        parsedManifest.entrypoint !== undefined &&
+          (declared.mediaType === "application/javascript+module" ||
+            declared.mediaType === "text/plain"),
+      );
       if (result.digest !== declared.sha256) {
         await sink.abort().catch(() => undefined);
         invalid();
@@ -380,6 +420,7 @@ export async function stageAssetBundle(
       manifestSha256,
       fileCount: files.length,
       totalBytes,
+      ...(parsedManifest.entrypoint === undefined ? {} : { entrypoint: parsedManifest.entrypoint }),
       files,
     });
     await transaction.commit(manifest).catch(() => backendUnavailable());

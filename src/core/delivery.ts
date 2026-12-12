@@ -109,10 +109,16 @@ export function* settle(
     op.error =
       result.code === "private_inputs_expired"
         ? { code: "private_inputs_expired", message: "Private inputs expired" }
-        : { code: "execution_failed", message: "Execution failed" };
+        : {
+            code:
+              result.code && form?.failureCodes?.includes(result.code)
+                ? result.code
+                : "execution_failed",
+            message: "Execution failed",
+          };
     r.lastError = { ...op.error, action: op.action, effect: result.effect, at: now };
     r.phase = "error";
-    if (result.effect !== "none")
+    if (result.effect !== "none" || form?.retainFailedReferences)
       state.unresolved = [...new Set([...state.unresolved, ...state.stagedRefs])];
     if (!r.confirmed && op.action !== "delete")
       state.secrets = result.code === "private_inputs_expired" ? null : state.staged;

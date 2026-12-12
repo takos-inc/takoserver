@@ -50,13 +50,22 @@ export interface Reference {
   forms?: readonly string[];
   interface?: string;
   ready?: (resource: Resource) => boolean;
+  busyWhenPending?: boolean;
 }
+export type TargetFailureCode =
+  | "database_busy"
+  | "migration_history_conflict"
+  | "migration_sql_error"
+  | "backend_unavailable"
+  | "artifact_invalid";
 export interface Form {
   form: string;
   update: boolean;
   privateInputs: boolean;
   interfaces: readonly string[];
   listed: boolean;
+  failureCodes?: readonly TargetFailureCode[];
+  retainFailedReferences?: boolean;
   // Optional Form invariants are evaluated under the same lock as reference changes.
   admit?: (resource: Resource, action: Action) => Transaction<void>;
   finish?: (resource: Resource, operation: Operation) => Transaction<void>;
@@ -98,7 +107,12 @@ export interface Job {
 }
 export type Evidence =
   | { status: "succeeded"; observation: Observation }
-  | { status: "failed"; effect: Uncertain; fenced: true; code?: "private_inputs_expired" }
+  | {
+      status: "failed";
+      effect: Uncertain;
+      fenced: true;
+      code?: "private_inputs_expired" | TargetFailureCode;
+    }
   | { status: "unknown" };
 // A target must deduplicate by operation ID, fence by generation, and retain its receipt.
 export interface Target {

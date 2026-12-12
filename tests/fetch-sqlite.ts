@@ -1,0 +1,316 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { canonical, type Document } from "../src/core/json.ts";
+import { Host, HostKeys, type Operation } from "../src/index.ts";
+import {
+  applicationIngress,
+  createFetchTarget,
+  fetchCatalog,
+  type FetchPlan,
+} from "../src/edge/index.ts";
+import { FileAssets } from "../src/edge/files.ts";
+import {
+  MODULE_WORKER_FORM,
+  WORKER_DEPLOYMENT_FORM,
+  WORKER_ENDPOINT_FORM,
+  WORKER_VERSION_FORM,
+} from "../src/edge/static-forms.ts";
+import { WORKER_BUNDLE_FORM } from "../src/edge/worker-bundle.ts";
+import {
+  SQLITE_DATABASE_FORM,
+  SQLITE_MIGRATION_APPLICATION_FORM,
+  SQLITE_MIGRATION_SET_FORM,
+} from "../src/sqlite/forms.ts";
+import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
+import { LocalSqliteTarget } from "../src/sqlite/target.ts";
+import { get } from "../src/storage/transaction.ts";
+import { memoryStore } from "./memory.ts";
+
+const { Miniflare, convertV4MiniflareOptions } = createRequire(join(process.cwd(), "package.json"))(
+  "miniflare",
+) as typeof import("miniflare");
+const org = "fetch-sqlite-fixture";
+const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+const ref = (resourceUid: string) => ({ resourceUid });
+const code =
+  "export default { async fetch(_request, env) { const response = await env.DB.fetch('https://fixture.invalid/transaction', { method: 'POST' }); return new Response(response.body, { status: response.status, headers: { 'content-type': 'application/json' } }); } };";
+const manifestUrl = "https://fixture.example.invalid/worker/manifest.json";
+const fileUrl = "https://fixture.example.invalid/worker/index.mjs";
+const fileDigest = digest(code);
+const manifest = JSON.stringify({
+  entrypoint: "index.mjs",
+  files: [
+    {
+      path: "index.mjs",
+      url: fileUrl,
+      sha256: fileDigest,
+      mediaType: "application/javascript+module",
+    },
+  ],
+});
+const manifestDigest = digest(manifest);
+
+test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "takoserver-fetch-sqlite-"));
+  const storage = await FileAssets.open(join(root, "assets"));
+  const sets = new Map<string, ValidatedMigrationSet>();
+  const sqlite = new LocalSqliteTarget({
+    root: join(root, "sqlite"),
+    organization: org,
+    resolveSet: (owner, _uid, hash) => {
+      assert.equal(owner, org);
+      return sets.get(hash) ?? null;
+    },
+  });
+  t.after(async () => {
+    sqlite.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const source = {
+    async admit(url: URL) {
+      if (url.href !== manifestUrl && url.href !== fileUrl)
+        throw new Error("closed synthetic artifact source");
+      return "public" as const;
+    },
+    async request(url: URL) {
+      const body = url.href === manifestUrl ? manifest : code;
+      return new Response(new TextEncoder().encode(body).buffer as ArrayBuffer);
+    },
+  };
+  const selector = memoryStore();
+  const plane = { selector, partition: "fetch-fixture", storage };
+  const approved = new Map<string, string>();
+  let workerUid = "";
+  let bundleUid = "";
+  let dbUid = "";
+  const prepared = async (plan: FetchPlan) => {
+    if (
+      plan.organization !== org ||
+      plan.workerUid !== workerUid ||
+      plan.bundleUid !== bundleUid ||
+      plan.manifestSha256 !== manifestDigest ||
+      approved.get(plan.versionUid) !== canonical(plan.spec) ||
+      (plan.spec.sqliteBindings as { name: string; resource: { resourceUid: string } }[])?.[0]
+        ?.resource.resourceUid !== dbUid
+    )
+      return false;
+    const descriptor = {
+      organization: org,
+      workerUid,
+      versionUid: plan.versionUid,
+      bundleUid,
+      manifestSha256: manifestDigest,
+    };
+    if (plan.fingerprint !== digest(canonical(["takoserver.fetch.v1", descriptor, plan.spec])))
+      return false;
+    const observed = await storage.openManifest(manifestDigest);
+    const stream = await storage.openBlob(fileDigest, manifestDigest);
+    return (
+      observed?.entrypoint === "index.mjs" &&
+      observed.files.length === 1 &&
+      observed.files[0]?.sha256 === fileDigest &&
+      !!stream &&
+      (await new Response(stream).text()) === code
+    );
+  };
+  const target = createFetchTarget({
+    ...plane,
+    organization: org,
+    source,
+    sqlite,
+    prepared,
+    suffix: "apps.example",
+    ready: async () => true,
+  });
+  const principal = { organization: org, actor: "owner", sessionId: null };
+  const host = new Host({
+    store: memoryStore(),
+    keys: await HostKeys.fromBytes(new Uint8Array(32).fill(17), new Uint8Array(32).fill(19)),
+    forms: fetchCatalog.map((form) => ({ ...form, listed: true })),
+    capacity: 30,
+    authorize: function* () {
+      yield* get("fixture", "rights");
+      return { write: true, billing: true };
+    },
+  });
+  const accept = async (form: string, spec: Document) => {
+    const result = await host.mutate(principal, crypto.randomUUID(), {
+      action: "create",
+      body: { form, spec, name: `fixture-${crypto.randomUUID()}` },
+    });
+    if (result.status === 204) throw new Error("unexpected no-op create");
+    return result.body;
+  };
+  const settle = async (op: Operation, status: "succeeded" | "failed" = "succeeded") => {
+    const result = await host.dispatch(org, op.id, target);
+    assert.equal(result?.status, status, JSON.stringify(result));
+    return op.resourceUid;
+  };
+  const install = async (form: string, spec: Document) => settle(await accept(form, spec));
+  const change = async (uid: string, generation: number, spec: Document) => {
+    const result = await host.mutate(principal, crypto.randomUUID(), {
+      action: "update",
+      uid,
+      generation,
+      body: { spec },
+    });
+    if (result.status === 204) throw new Error("unexpected no-op update");
+    return settle(result.body);
+  };
+
+  dbUid = await install(SQLITE_DATABASE_FORM, {});
+  const sql = "CREATE TABLE counter(n INTEGER NOT NULL); INSERT INTO counter VALUES(0)";
+  const sqlBytes = new TextEncoder().encode(sql);
+  const sqlManifest = new TextEncoder().encode(
+    JSON.stringify({
+      files: [
+        {
+          path: "0.sql",
+          url: "https://fixture.example.invalid/sql/0.sql",
+          sha256: digest(sqlBytes),
+          mediaType: "application/sql",
+        },
+      ],
+    }),
+  );
+  const set = ValidatedMigrationSet.verify(
+    sqlManifest,
+    digest(sqlManifest),
+    new Map([["0.sql", sqlBytes]]),
+  );
+  sets.set(set.manifestSha256, set);
+  const setUid = await install(SQLITE_MIGRATION_SET_FORM, {
+    artifact: { url: "https://fixture.example.invalid/sql/set.json", sha256: set.manifestSha256 },
+  });
+  await install(SQLITE_MIGRATION_APPLICATION_FORM, {
+    database: ref(dbUid),
+    migrationSet: ref(setUid),
+  });
+  workerUid = await install(MODULE_WORKER_FORM, {});
+  bundleUid = await install(WORKER_BUNDLE_FORM, {
+    artifact: { url: manifestUrl, sha256: manifestDigest },
+  });
+  const versionSpec = (revision: string) => ({
+    worker: ref(workerUid),
+    bundle: ref(bundleUid),
+    handlers: ["fetch"],
+    vars: { revision },
+    sqliteBindings: [{ name: "DB", resource: ref(dbUid) }],
+  });
+  const versionForm = fetchCatalog.find((form) => form.form === WORKER_VERSION_FORM);
+  assert.ok(versionForm);
+  const createVersion = async (revision: string, allow: boolean) => {
+    const spec = versionSpec(revision);
+    const op = await accept(WORKER_VERSION_FORM, spec);
+    if (allow) approved.set(op.resourceUid, canonical(versionForm.validate(spec, [], null).spec));
+    await settle(op, allow ? "succeeded" : "failed");
+    return op.resourceUid;
+  };
+  const versionOne = await createVersion("one", true);
+  const deploymentSpec = (version: string) => ({
+    worker: ref(workerUid),
+    versions: [{ workerVersion: ref(version), weight: 10000 }],
+  });
+  const deploymentUid = await install(WORKER_DEPLOYMENT_FORM, deploymentSpec(versionOne));
+  const endpointUid = await install(WORKER_ENDPOINT_FORM, { worker: ref(workerUid) });
+  const endpoint = await host.read(principal, endpointUid);
+  const url = (endpoint.output.url as string) ?? "";
+  assert.match(url, /^https:\/\/app-[a-f0-9]+\.apps\.example\/$/);
+  let lastGate: (() => Promise<boolean>) | null = null;
+  let lastBridge: ((request: Request) => Promise<Response>) | null = null;
+  const ingress = applicationIngress(plane, async (selection, request, isCurrent) => {
+    assert.equal(selection.organization, org);
+    assert.equal(selection.workerUid, workerUid);
+    assert.equal(selection.bundleUid, bundleUid);
+    assert.equal(selection.manifestSha256, manifestDigest);
+    assert.ok(approved.has(selection.versionUid));
+    lastGate = isCurrent;
+    const stream = await storage.openBlob(fileDigest, manifestDigest);
+    assert.ok(stream);
+    const stored = await new Response(stream).text();
+    assert.equal(stored, code, "only the fixed synthetic source may run");
+    assert.equal(digest(stored), fileDigest);
+    let active = false;
+    const binding = sqlite.binding(org, dbUid, () => active);
+    const bridge = async (bridgeRequest: Request) => {
+      active = await isCurrent();
+      if (!active || new URL(bridgeRequest.url).pathname !== "/transaction")
+        return new Response(null, { status: 503 });
+      const result = await binding.transaction([
+        { sql: "UPDATE counter SET n=n+1" },
+        { sql: "SELECT n FROM counter" },
+      ]);
+      return Response.json({ n: result.results[1]?.rows[0]?.n });
+    };
+    lastBridge = bridge;
+    const mf = new Miniflare(
+      convertV4MiniflareOptions({
+        rootPath: root,
+        script: stored,
+        modules: true,
+        name: "trusted-fetch-sqlite-fixture",
+        compatibilityDate: "2026-12-08",
+        serviceBindings: { DB: bridge },
+        logRequests: false,
+      }),
+    );
+    try {
+      const response = await mf.dispatchFetch(request.url);
+      return new Response(await response.text(), {
+        status: response.status,
+        headers: { "content-type": response.headers.get("content-type") ?? "application/json" },
+      });
+    } finally {
+      await mf.dispose();
+    }
+  });
+  const fetchCounter = async (n: number) => {
+    const response = await ingress(new Request(url));
+    const body = await response.text();
+    assert.equal(response.status, 200, body);
+    assert.deepEqual(JSON.parse(body), { n });
+  };
+  await fetchCounter(1);
+  const firstGate = lastGate as (() => Promise<boolean>) | null;
+  const firstBridge = lastBridge as ((request: Request) => Promise<Response>) | null;
+  if (!firstGate || !firstBridge) throw new Error("missing first dispatch bridge");
+  const rejected = await createVersion("denied", false);
+  await assert.rejects(
+    host.mutate(principal, crypto.randomUUID(), {
+      action: "update",
+      uid: deploymentUid,
+      generation: 1,
+      body: { spec: deploymentSpec(rejected) },
+    }),
+  );
+  await fetchCounter(2);
+  const versionTwo = await createVersion("two", true);
+  await change(deploymentUid, 1, deploymentSpec(versionTwo));
+  assert.equal(await firstGate(), false, "old version grant retires at rollout");
+  assert.equal((await firstBridge(new Request("https://fixture.invalid/transaction"))).status, 503);
+  await fetchCounter(3);
+  assert.equal((await host.read(principal, deploymentUid)).generation, 2);
+  const oldGate = lastGate as (() => Promise<boolean>) | null;
+  const oldBridge = lastBridge as ((request: Request) => Promise<Response>) | null;
+  if (!oldGate || !oldBridge) throw new Error("missing dispatch bridge");
+  const removed = await host.mutate(principal, crypto.randomUUID(), {
+    action: "delete",
+    uid: endpointUid,
+    generation: 1,
+  });
+  if (removed.status === 204) throw new Error("unexpected no-op delete");
+  await settle(removed.body);
+  assert.equal((await ingress(new Request(url))).status, 404);
+  assert.equal(await oldGate(), false);
+  assert.equal((await oldBridge(new Request("https://fixture.invalid/transaction"))).status, 503);
+  assert.equal(
+    (await sqlite.binding(org, dbUid, () => true).query("SELECT n FROM counter")).rows[0]?.n,
+    3,
+  );
+  assert.equal((await host.read(principal, bundleUid)).form, WORKER_BUNDLE_FORM);
+});

@@ -2,7 +2,7 @@ import { get, put, remove, scan, type Transaction } from "../storage/transaction
 import { identifier } from "./json.ts";
 import type { Resource, Reference, Form, Operation } from "./model.ts";
 import type { Sealed } from "./keys.ts";
-import { dependencyConflict, invalidSpec, Problem, notFound } from "./problem.ts";
+import { busy, dependencyConflict, invalidSpec, Problem, notFound } from "./problem.ts";
 
 export type RecordState = {
   resource: Resource;
@@ -70,6 +70,7 @@ export function* verifyReferences(
   }
   for (const ref of declared) {
     const target = targets.get(ref.uid)?.resource;
+    if (ref.busyWhenPending && target?.phase === "pending") busy(target.lastOperation);
     if (!target?.confirmed || target.phase === "deleting" || (ref.ready && !ref.ready(target)))
       dependencyConflict();
   }

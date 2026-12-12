@@ -13,9 +13,17 @@ The Node 26 engine in `src/sqlite/` is an implementation slice for `SQLiteDataba
 Run the focused tests:
 
 ```sh
-env -u NODE_ENV TMPDIR=/root/dev/tmp node --experimental-strip-types --test tests/sqlite*.ts
+env -u NODE_ENV TMPDIR=/root/dev/tmp bun run test:sqlite
 ```
+
+## Local Host target
+
+[LocalSqliteTarget](../src/sqlite/target.ts) runs inside the Node service, with a private local filesystem per operator. The constructor takes an organization, a root directory and a synchronous lookup for an authorized, fully verified migration artifact. The supplied lookup must bind the organization, Resource UID and digest. No origin fetch is performed by the target. [The Forms](sqlite-forms.md) are deliberately hidden from discovery.
+
+An exclusive SQLite lease lives for the process lifetime in each organization directory. The separate journal persists the exact canonical Job and reserves its UID before file effects. Initial creation publishes a fully initialized image with a no-replace link. An unconfirmed reservation permits recovery. A confirmed database that later disappears cannot be recreated by force. Deleting an Application removes its management association while preserving applied history. There is no scheduled deletion of stored receipts here.
+
+Application records the initial ledger length before native writes. After a crash, the target checks the pinned files and ledger before applying the remaining prefix. A deadline stops new file execution. The target inspects existing commits, retains pending work if the outcome cannot be established, and returns the original receipt on redelivery. SQL text and file contents stay out of operation errors. The disposable [HTTP and process interruption suite](../tests/sqlite-target.ts) covers lease collision, failure and recovery, reference protection, late delivery and retirement. The Worker-facing adapter exposes only three SQL calls, each guarded by the operator's current authorization callback.
 
 ## Remaining qualification work
 
-Migration SQL accepts the exact `defer_foreign_keys` assignment and four `main` schema-introspection PRAGMAs with parser and authorizer checks; these still need complete frozen-form conformance fixtures, especially dynamic schema arguments and trigger effects. The low-level engine does not implement Takoform Resource/Operation HTTP lifecycle, reference authorization, replay-window IDs, or durable Operation status. Reapplying the same pinned set recovers database effects, while the Host must separately reconcile the original Operation after a lost response. The writer guard is SQLite's per-file transaction lock; a whole multi-file migration has no long-lived cross-process lease. Serving also needs placement fencing, authenticated transport, capacity controls, full-size streaming export, restore drills, and backup retention. Do not advertise FormSupport or route unverified applications to this engine until these are complete.
+Migration SQL accepts the exact `defer_foreign_keys` assignment and four `main` schema-introspection PRAGMAs with parser and authorizer checks; these still need complete frozen-form conformance fixtures, especially dynamic schema arguments and trigger effects. The local target depends on a trusted, single-host directory and the organization-wide Host write grant. It has no distributed placement lease or automatic failover. The artifact resolver, permission checks and binding authorization require an operator integration. Serving also needs authenticated transport, capacity controls, full-size streaming export, restore drills and backup retention. Do not advertise FormSupport or route unverified applications to this engine until these are complete.

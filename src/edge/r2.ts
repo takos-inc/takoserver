@@ -11,6 +11,7 @@ import {
   type VerifiedAssetFile,
   type VerifiedAssetManifest,
 } from "./assets.ts";
+import { matchesWorkerManifestBytes, validStoredWorkerManifest } from "./worker-bundle.ts";
 
 const DIGEST_RE = /^[a-f0-9]{64}$/;
 const CHUNK_SIZE = 1024 * 1024;
@@ -85,6 +86,7 @@ function validPrefix(value: string): boolean {
 function validateManifest(value: unknown, expected?: string): VerifiedAssetManifest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return failClosed();
   const manifest = value as Partial<VerifiedAssetManifest>;
+  if (manifest.entrypoint !== undefined && !validStoredWorkerManifest(value)) return failClosed();
   if (
     !validDigest(manifest.manifestSha256) ||
     (expected !== undefined && manifest.manifestSha256 !== expected) ||
@@ -138,6 +140,7 @@ function validateManifest(value: unknown, expected?: string): VerifiedAssetManif
     manifestSha256: manifest.manifestSha256,
     fileCount: manifest.fileCount,
     totalBytes: manifest.totalBytes,
+    ...(manifest.entrypoint === undefined ? {} : { entrypoint: manifest.entrypoint }),
     files: Object.freeze(
       (manifest.files as VerifiedAssetFile[]).map((file) => Object.freeze({ ...file })),
     ),
@@ -467,6 +470,16 @@ export class R2AssetStorage implements AssetBundleStorage {
   private verifyManifestMapping(bytes: Uint8Array, manifest: VerifiedAssetManifest): void {
     if (bytes.byteLength > MANIFEST_LIMIT || digestHex(bytes) !== manifest.manifestSha256)
       failClosed();
+    if (manifest.entrypoint !== undefined) {
+      if (
+        !matchesWorkerManifestBytes(
+          bytes,
+          manifest as VerifiedAssetManifest & { entrypoint: string },
+        )
+      )
+        failClosed();
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
