@@ -1,9 +1,9 @@
 import { identifier } from "../core/json.ts";
 import { invalidSpec, Problem } from "../core/problem.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
-import { amount, decimal, MAX_CAP } from "./money.ts";
 import type { Settlement } from "./domain.ts";
 import type { Allowance, NextAction, PaymentMethod } from "./model.ts";
+import { amount, decimal, MAX_CAP } from "./money.ts";
 
 /** The adapter may locate a checkout, but must not move money. The intent is durable before it runs. */
 export type FundingRequest = {
@@ -65,7 +65,8 @@ function validDetail(value: string): string {
     typeof value !== "string" ||
     value.length === 0 ||
     value.length > 512 ||
-    !value.isWellFormed()
+    !value.isWellFormed() ||
+    Array.from(value).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)
   )
     invalidSpec();
   return value;
@@ -141,19 +142,33 @@ export function* replayFunding(
   digest: string,
   kind: "open" | "fund",
   id?: string,
-): Transaction<ReturnType<typeof response> | null> {
+): Transaction<ReturnType<typeof response> | { resume: FundingRequest } | null> {
   const replay = yield* get<Replay | { digest: string }>("replay", key);
   if (!replay) return null;
   if (
     replay.digest !== digest ||
     !("attemptId" in replay) ||
+    replay.profile !== "settlement" ||
     replay.kind !== kind ||
     (id !== undefined && replay.id !== id)
   )
     problem(409, "idempotency-conflict");
   const attempt = yield* get<FundingAttempt>("settlement_funding", replay.attemptId);
   const allowance = yield* get<Allowance>("allowance", replay.id);
-  if (!attempt || !allowance) throw new Error("Incomplete funding replay");
+  if (
+    !attempt ||
+    !allowance ||
+    attempt.key !== key ||
+    attempt.digest !== digest ||
+    attempt.allowanceId !== replay.id
+  )
+    throw new Error("Incomplete funding replay");
+  // A process can stop after writing the attempt, before looking up its checkout.
+  // Resume by the durable ID. Never manufacture a second payment attempt.
+  if (attempt.status === "pending" && allowance.nextAction === null) {
+    const { organization, allowanceId, attemptId, method, asset, amount, kind } = attempt;
+    return { resume: { organization, allowanceId, attemptId, method, asset, amount, kind } };
+  }
   return response(attempt, allowance);
 }
 
@@ -169,6 +184,7 @@ export function* beginOpen(
 ): Transaction<FundingAttempt> {
   validTime(now);
   if (!identifier(request.allowanceId) || !identifier(request.attemptId)) invalidSpec();
+  if (request.amount !== maxAmount || request.kind !== "open") invalidSpec();
   if (yield* get("replay", key)) problem(409, "idempotency-conflict");
   const method = methodFor(methods, request.method, request.asset);
   const cap = validAmount(maxAmount);
@@ -239,6 +255,7 @@ export function* beginFund(
 ): Transaction<FundingAttempt> {
   validTime(now);
   if (yield* get("replay", key)) problem(409, "idempotency-conflict");
+  if (request.amount !== (addAmount ?? "0") || request.kind !== "fund") invalidSpec();
   const allowance = yield* get<Allowance>("allowance", request.allowanceId);
   if (!allowance) problem(404, "not-found");
   if (
@@ -272,7 +289,7 @@ export function* beginFund(
   }
   const attempt: FundingAttempt = {
     ...request,
-    amount: decimal(add),
+    amount: addAmount ?? "0",
     key,
     digest,
     status: "pending",
@@ -302,7 +319,14 @@ export function* applyFundingDecision(
   if (!attempt) problem(404, "not-found");
   const allowance = yield* get<Allowance>("allowance", attempt.allowanceId);
   if (!allowance) throw new Error("Missing funding allowance");
-  if (attempt.status !== "pending") return response(attempt, allowance);
+  if (attempt.status !== "pending" || allowance.nextAction !== null)
+    return response(attempt, allowance);
+  if (
+    decision.status !== "pending" &&
+    decision.status !== "confirmed" &&
+    decision.status !== "declined"
+  )
+    invalidSpec();
   if (decision.status === "pending") {
     allowance.nextAction = validAction(decision.nextAction);
     yield* put("allowance", allowance.id, allowance);
@@ -311,8 +335,10 @@ export function* applyFundingDecision(
     const detail = validDetail(decision.detail);
     yield* remove("replay", attempt.key);
     yield* remove("settlement_funding", attemptId);
-    if (attempt.kind === "open") yield* remove("allowance", allowance.id);
-    else yield* remove("settlement_funding_active", allowance.id);
+    if (attempt.kind === "open") {
+      yield* remove("settlement_funding_initial", allowance.id);
+      yield* remove("allowance", allowance.id);
+    } else yield* remove("settlement_funding_active", allowance.id);
     return { status: 402, detail };
   } else {
     yield* confirmAttempt(attempt, allowance, now, settlement);
@@ -371,6 +397,8 @@ export async function confirmFunding(
   organization: string,
   event: FundingEvent,
 ): Promise<Allowance | null> {
+  validTime(event.at);
+  if (event.outcome !== "confirmed" && event.outcome !== "failed") invalidSpec();
   if (
     event.principal !== organization ||
     !identifier(event.allowanceId) ||

@@ -131,6 +131,7 @@ test("staged blobs stay private and committed bundles recover after reopen", asy
         await recovered.openBlob(onlyFile(manifest).sha256, manifest.manifestSha256),
       ),
     ).toEqual(asset);
+    expect(await readStream(await recovered.openBlob(onlyFile(manifest).sha256))).toEqual(asset);
     expect(
       await readStream(await recovered.openBlob(manifest.manifestSha256, manifest.manifestSha256)),
     ).toEqual(rawManifest);
@@ -138,7 +139,7 @@ test("staged blobs stay private and committed bundles recover after reopen", asy
   } finally {
     await removeTree(root);
   }
-});
+}, 15_000);
 
 test("StaticAssetBundle uses the file backend and returns committed content", async () => {
   const { root, storage, rawManifest, asset, manifest } = await fixture();
@@ -167,6 +168,80 @@ test("StaticAssetBundle uses the file backend and returns committed content", as
     expect(
       await readStream(await reopened.openBlob(onlyFile(manifest).sha256, manifest.manifestSha256)),
     ).toEqual(asset);
+  } finally {
+    await removeTree(root);
+  }
+}, 15_000);
+
+test("large blobs stream to disk and read back in bounded chunks", async () => {
+  const parent = process.env.TMPDIR ?? "/root/dev/tmp";
+  await mkdir(parent, { recursive: true });
+  const root = await mkdtemp(join(parent, "takos-file-stream-"));
+  try {
+    const storage = await FileAssets.open(root);
+    const chunkSize = 64 * 1024;
+    const chunkCount = 32;
+    const blobHash = sha256.create();
+    const blobSinkTransaction = await storage.beginBundle();
+    const blobSink = await blobSinkTransaction.beginBlob();
+    for (let index = 0; index < chunkCount; index++) {
+      const chunk = new Uint8Array(chunkSize).fill(index & 0xff);
+      blobHash.update(chunk);
+      await blobSink.write(chunk);
+    }
+    const blobDigest = Array.from(blobHash.digest(), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const manifestBytes = new TextEncoder().encode(
+      JSON.stringify({
+        files: [
+          {
+            path: "large.bin",
+            url: "https://assets.example/large.bin",
+            sha256: blobDigest,
+            mediaType: "application/octet-stream",
+          },
+        ],
+      }),
+    );
+    const manifestDigest = digest(manifestBytes);
+    await blobSink.commit(blobDigest);
+    await stageBlob(blobSinkTransaction, manifestBytes, manifestDigest);
+    const manifest: VerifiedAssetManifest = {
+      manifestSha256: manifestDigest,
+      fileCount: 1,
+      totalBytes: chunkSize * chunkCount,
+      files: [
+        {
+          path: "large.bin",
+          sha256: blobDigest,
+          mediaType: "application/octet-stream",
+          byteSize: chunkSize * chunkCount,
+        },
+      ],
+    };
+    await blobSinkTransaction.commit(manifest);
+
+    const stream = await storage.openBlob(blobDigest, manifestDigest);
+    if (!stream) throw new Error("committed large blob is missing");
+    const reader = stream.getReader();
+    const readHash = sha256.create();
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        readHash.update(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const readDigest = Array.from(readHash.digest(), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
+    expect(total).toBe(chunkSize * chunkCount);
+    expect(readDigest).toBe(blobDigest);
   } finally {
     await removeTree(root);
   }

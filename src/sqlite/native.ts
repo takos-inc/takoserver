@@ -1,7 +1,17 @@
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, constants } from "node:sqlite";
+import { ValidatedMigrationSet } from "./migration-set.ts";
 
 export type EdgeSqlBlobValue = { encoding: "base64"; data: string };
 export type EdgeSqlValue = null | number | string | EdgeSqlBlobValue;
@@ -165,6 +175,56 @@ function initialKeyword(sql: string): string {
   return /^[A-Za-z]+/.exec(sql.slice(i))?.[0]?.toUpperCase() ?? "";
 }
 
+function deferPragmaSyntax(sql: string): boolean[] {
+  const chunks: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i];
+    if (c === "'" || c === '"' || c === "`" || c === "[") {
+      const close = c === "[" ? "]" : c;
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === close) {
+          if (c !== "[" && sql[i + 1] === close) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (c === "-" && sql[i + 1] === "-") {
+      i += 2;
+      while (i < sql.length && sql[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+      continue;
+    }
+    if (c === ";") {
+      chunks.push(sql.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  chunks.push(sql.slice(start));
+  return chunks
+    .filter((chunk) => /^[\t\n\v\f\r ]*PRAGMA[\t\n\v\f\r ]+defer_foreign_keys\b/i.test(chunk))
+    .map(
+      (chunk) =>
+        [...chunk].every((character) => character.charCodeAt(0) <= 127) &&
+        /^[\t\n\v\f\r ]*PRAGMA[\t\n\v\f\r ]+defer_foreign_keys[\t\n\v\f\r ]*=[\t\n\v\f\r ]*(?:ON|OFF|TRUE|FALSE|1|0)[\t\n\v\f\r ]*$/i.test(
+          chunk,
+        ),
+    );
+}
+
 function value(v: unknown): EdgeSqlValue {
   if (v === null) return null;
   if (typeof v === "bigint") {
@@ -237,22 +297,45 @@ const system = new Set([
   "sqlite_temp_schema",
   "_takos_migrations",
 ]);
+const migrationReadPragmas = new Set([
+  "table_info",
+  "foreign_key_list",
+  "index_list",
+  "index_info",
+]);
 
 export class NativeSqliteDatabase {
   private readonly db: DatabaseSync;
   private internalTransaction = false;
   private internalLedger = false;
+  private maintenance = false;
   private migration = false;
+  private migrationDeferSyntax: boolean[] = [];
   private topLevelWrite = false;
   private constructor(db: DatabaseSync) {
     this.db = db;
     db.enableDefensive(true);
+    db.exec("PRAGMA foreign_keys=ON");
     db.setAuthorizer((action, arg1, arg2, database, source) => {
+      if (this.maintenance) return constants.SQLITE_OK;
       if (action === constants.SQLITE_TRANSACTION && this.internalTransaction)
         return constants.SQLITE_OK;
+      if (action === constants.SQLITE_PRAGMA && this.migration) {
+        const name = arg1?.toLowerCase();
+        if (database && database.toLowerCase() !== "main") return constants.SQLITE_DENY;
+        if (name && migrationReadPragmas.has(name) && arg2?.toLowerCase() !== "_takos_migrations")
+          return constants.SQLITE_OK;
+        if (name === "defer_foreign_keys" && this.migrationDeferSyntax.shift())
+          return constants.SQLITE_OK;
+        return constants.SQLITE_DENY;
+      }
       // FTS5 itself reads data_version. A top-level PRAGMA is rejected below
       // before prepare; this authorizer exception serves only virtual-table internals.
-      if (action === constants.SQLITE_PRAGMA && arg1?.toLowerCase() === "data_version")
+      if (
+        !this.migration &&
+        action === constants.SQLITE_PRAGMA &&
+        arg1?.toLowerCase() === "data_version"
+      )
         return constants.SQLITE_OK;
       if (this.internalLedger && arg1 === "_takos_migrations") return constants.SQLITE_OK;
       if (
@@ -271,7 +354,9 @@ export class NativeSqliteDatabase {
       if (
         arg1 &&
         (this.migration
-          ? arg1.toLowerCase() === "_takos_migrations"
+          ? ["_takos_migrations", "sqlite_temp_master", "sqlite_temp_schema"].includes(
+              arg1.toLowerCase(),
+            )
           : system.has(arg1.toLowerCase()) || arg1.toLowerCase().startsWith("pragma_"))
       )
         return constants.SQLITE_DENY;
@@ -317,12 +402,117 @@ export class NativeSqliteDatabase {
     this.db.close();
   }
 
+  // A bounded, point-in-time SQLite image for operator-controlled exit/backup.
+  // This is intentionally not exposed to the Worker binding.
+  exportSnapshot(): { bytes: Uint8Array; sha256: string } {
+    this.maintenance = true;
+    let bytes: Uint8Array;
+    try {
+      bytes = this.db.serialize();
+    } finally {
+      this.maintenance = false;
+    }
+    if (bytes.length > 64 * 1024 * 1024)
+      throw error("backend_unavailable", "snapshot exceeds initial in-memory export bound");
+    const copy = Uint8Array.from(bytes);
+    return { bytes: copy, sha256: createHash("sha256").update(copy).digest("hex") };
+  }
+
+  static restore(
+    root: string,
+    uid: string,
+    snapshot: Uint8Array,
+    expectedSha256: string,
+  ): NativeSqliteDatabase {
+    if (
+      !(snapshot instanceof Uint8Array) ||
+      !snapshot.length ||
+      snapshot.length > 64 * 1024 * 1024 ||
+      typeof expectedSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(expectedSha256) ||
+      createHash("sha256").update(snapshot).digest("hex") !== expectedSha256
+    )
+      throw new TypeError("invalid SQLite snapshot or digest");
+    const copy = Buffer.from(snapshot);
+    if (copy.subarray(0, 16).toString("binary") !== "SQLite format 3\0")
+      throw error("backend_unavailable", "invalid SQLite image");
+    const probe = new DatabaseSync(":memory:");
+    try {
+      probe.deserialize(copy);
+      const check = probe.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
+      if (check.integrity_check !== "ok")
+        throw error("backend_unavailable", "SQLite integrity check failed");
+      const ledger = probe
+        .prepare("SELECT type FROM sqlite_master WHERE name = '_takos_migrations'")
+        .get() as { type: string } | undefined;
+      if (ledger?.type !== "table") throw error("backend_unavailable", "migration ledger absent");
+      const rows = probe.prepare("SELECT path, hash FROM _takos_migrations").all() as {
+        path: string;
+        hash: string;
+      }[];
+      if (
+        rows.length > 512 ||
+        rows.some(
+          (row) =>
+            typeof row.path !== "string" ||
+            !row.path ||
+            typeof row.hash !== "string" ||
+            !/^[a-f0-9]{64}$/.test(row.hash),
+        )
+      )
+        throw error("backend_unavailable", "invalid migration ledger");
+    } catch (e) {
+      throw e instanceof Error && e.name === "backend_unavailable"
+        ? e
+        : error("backend_unavailable", e instanceof Error ? e.message : String(e));
+    } finally {
+      probe.close();
+    }
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const destination = NativeSqliteDatabase.path(root, uid);
+    const temporary = join(root, `.${randomUUID()}.sqlite-restore`);
+    let created = false;
+    try {
+      writeFileSync(temporary, copy, { flag: "wx", mode: 0o600 });
+      const descriptor = openSync(temporary, "r");
+      try {
+        fsyncSync(descriptor);
+      } finally {
+        closeSync(descriptor);
+      }
+      linkSync(temporary, destination);
+      created = true;
+      const directory = openSync(root, "r");
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
+      }
+    } catch (e) {
+      throw error("backend_unavailable", e instanceof Error ? e.message : String(e));
+    } finally {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    }
+    if (!created) throw error("backend_unavailable", "restore did not create database");
+    return NativeSqliteDatabase.open(root, uid);
+  }
+
   private tx(sql: "BEGIN IMMEDIATE" | "COMMIT" | "ROLLBACK"): void {
     this.internalTransaction = true;
     try {
       this.db.exec(sql);
     } finally {
       this.internalTransaction = false;
+    }
+  }
+  private migrationSql(sql: string): void {
+    this.migrationDeferSyntax = deferPragmaSyntax(sql);
+    this.migration = true;
+    try {
+      this.db.exec(sql);
+    } finally {
+      this.migration = false;
+      this.migrationDeferSyntax = [];
     }
   }
   private run(statement: { sql: string; params: Bound[] }): SqlResult {
@@ -460,9 +650,7 @@ export class NativeSqliteDatabase {
     }
     try {
       this.tx("BEGIN IMMEDIATE");
-      this.migration = true;
-      this.db.exec(sql);
-      this.migration = false;
+      this.migrationSql(sql);
       this.internalLedger = true;
       this.db.prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)").run(path, hash);
       this.internalLedger = false;
@@ -485,5 +673,60 @@ export class NativeSqliteDatabase {
     } finally {
       this.internalLedger = false;
     }
+  }
+
+  // Every file rechecks the full pinned prefix while holding SQLite's write
+  // lock. A caller can repeat this after an interrupted response or restart.
+  applyMigrationSet(set: ValidatedMigrationSet): {
+    appliedEntries: { path: string; sha256: string }[];
+    targetEntries: readonly { path: string; sha256: string }[];
+    ready: true;
+  } {
+    if (!(set instanceof ValidatedMigrationSet)) throw new TypeError("validated set required");
+    for (let index = 0; index < set.entries.length; index++) {
+      const target = set.entries[index];
+      if (!target) throw new TypeError("validated set changed");
+      try {
+        this.tx("BEGIN IMMEDIATE");
+        const applied = this.migrationEntries();
+        if (
+          applied.length > set.entries.length ||
+          applied.some(
+            (entry, i) =>
+              entry.path !== set.entries[i]?.path || entry.hash !== set.entries[i]?.sha256,
+          )
+        )
+          throw error("migration_history_conflict", "ledger is not a prefix of the pinned set");
+        if (applied.length === index) {
+          this.migrationSql(set.sqlAt(index));
+          this.internalLedger = true;
+          this.db
+            .prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)")
+            .run(target.path, target.sha256);
+          this.internalLedger = false;
+        }
+        this.tx("COMMIT");
+      } catch (e) {
+        this.migration = false;
+        this.internalLedger = false;
+        if (this.db.isTransaction) this.tx("ROLLBACK");
+        if (e instanceof Error && e.name === "migration_history_conflict") throw e;
+        if (mapped(e).name === "busy") throw error("database_busy", "migration writer lock");
+        throw error("migration_sql_error", e instanceof Error ? e.message : String(e));
+      }
+    }
+    const applied = this.migrationEntries();
+    if (
+      applied.length !== set.entries.length ||
+      applied.some(
+        (entry, i) => entry.path !== set.entries[i]?.path || entry.hash !== set.entries[i]?.sha256,
+      )
+    )
+      throw error("migration_history_conflict", "ledger changed during application");
+    return {
+      appliedEntries: applied.map((entry) => ({ path: entry.path, sha256: entry.hash })),
+      targetEntries: set.entries,
+      ready: true,
+    };
   }
 }

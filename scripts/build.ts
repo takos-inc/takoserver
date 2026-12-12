@@ -5,7 +5,7 @@ for (const [entry, target] of [
   ["src/index.ts", "browser"],
   ["src/selfhost.ts", "bun"],
   ["src/sqlite/native.ts", "node"],
-  ["src/edge/static-runtime.ts", "browser"],
+  ["src/edge/index.ts", "browser"],
   ["src/edge/files.ts", "bun"],
   ["tests/durable-worker.ts", "browser"],
   ["tests/probe-worker.ts", "browser"],

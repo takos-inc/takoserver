@@ -1,3 +1,4 @@
+import { supplementalContract } from "./supplemental-contract.ts";
 import { staticJourney } from "./static-journey.ts";
 import { billingContract } from "./billing-contract.ts";
 import { faultContract } from "./fault-contract.ts";
@@ -113,6 +114,7 @@ await withPostgres(async (store, restart) => {
   await hostContract(currentStore, "org-main");
   await faultContract(currentStore, "faults");
   await billingContract(currentStore, "billing");
+  await supplementalContract(currentStore, "supplemental");
   const recoveryOrganization = "org-restart";
   const operationId = await seedRecovery(currentStore, recoveryOrganization);
   currentStore = await restart();

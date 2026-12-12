@@ -1,5 +1,6 @@
-import { Settlement, type Offering, type PaymentMethod } from "../src/index.ts";
+import { type Offering, type PaymentMethod, Settlement } from "../src/index.ts";
 import { probeForms } from "./probe-fixtures.ts";
+
 const termsUrl = "https://example.test/terms";
 export const method = "https://example.test/payment/postpaid/1.0.0";
 export const checkoutMethod = "https://example.test/payment/checkout-postpaid/1.0.0";
@@ -22,7 +23,7 @@ export function probeProfile() {
     autonomous: false,
   };
   const offerings: Offering[] = probeForms.map((f, i) => ({
-    id: "paid-" + i,
+    id: `paid-${i}`,
     revision: "r1",
     form: f.form,
     pricing: "metered",

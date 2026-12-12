@@ -23,3 +23,12 @@ The [qualification notes](docs/qualification.md) describe the pinned upstream in
 - `src/settlement/` handles resource prices, authorizations and usage. `src/billing/` handles independent management and runtime contracts and combines them on an organization invoice. Runtime action holds and the monthly budget are reserved in one transaction when accounting is enabled. The test prices are illustrative.
 
 A deployment must supply a trusted identity source, verified access to execution targets and contract-specific billing. Test credentials, probe URLs, fake receipts and the in-memory Store must stay out of deployments. Recovery against real supply, verified export paths, full metering, and actual end-user application journeys remain qualification work.
+
+## Local integration paths
+
+- The [account API](docs/account-api.md) and [server-rendered account page](docs/account-page.md) show both contracts, the shared minimum and the organization limit. Verified mobile sessions can read usage. A server-side grant can be requested only after a backed purchase. The [billing test](tests/billing-contract.ts) covers loss of approval acknowledgement and service-specific cancellation.
+- A [static site journey](tests/static-journey.ts) runs against the file store and a separate selector. The [R2 adapter](docs/r2.md) runs a separate persistent workerd test. It covers corrupted updates, recovery from a lost receipt and ingress during management loss. The TLS and remote source are fixtures. These Forms remain unlisted.
+- The [native database adapter](docs/sqlite.md) uses a separate Node.js runtime. The organization ledger and application data have different owners and storage.
+- `confirmFunding` accepts a correlated outcome after operator verification. No payment callback route is installed. The operator must verify the processor and retain reconciliation evidence.
+- [Management metering](docs/management.md) binds the reservation to a machine, application and work ID. A separate collector verifies units at finalization.
+- [Additional fault cases](docs/supplemental.md) run against both storage adapters. They include two successive statements against the same standing allowance.

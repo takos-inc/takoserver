@@ -4,19 +4,19 @@ import type { HostKeys } from "../core/keys.ts";
 import { invalid, Problem } from "../core/problem.ts";
 import type { Context, Route } from "../http/transport.ts";
 import { validExactUrl } from "../http/urls.ts";
-import { get, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import { get, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import type { Settlement } from "./domain.ts";
 import {
   applyFundingDecision,
   beginFund,
   beginOpen,
   cancelFunding,
-  replayFunding,
   type FundingDecision,
   type FundingRequest,
+  replayFunding,
 } from "./funding.ts";
-import { amount as moneyAmount, decimal } from "./money.ts";
 import type { Allowance, OfferingRef, UsageRecord } from "./model.ts";
+import { decimal, amount as moneyAmount } from "./money.ts";
 
 export type SettlementRoutesOptions = {
   settlement: Settlement;
@@ -98,6 +98,24 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
       const grants = yield* authorize(p);
       return grants.billing && grants.write;
     });
+  // Only look up the checkout for a persisted attempt. A lost response is retried
+  // with that same ID, even after a restart. The lookup cannot move funds.
+  const resolveAttempt = async (p: Principal, request: FundingRequest) => {
+    if (request.organization !== p.organization) throw new Problem(403, "forbidden");
+    if (!options.funding) throw new Problem(503, "temporarily-unavailable");
+    const decision = await options.funding({ ...request });
+    const result = await run(p, (billing, write) => {
+      if (!billing || !write) throw new Problem(403, "forbidden");
+      return applyFundingDecision(
+        settlement,
+        request.attemptId,
+        decision,
+        new Date(clock()).toISOString(),
+      );
+    });
+    if (result.status === 402) throw new Problem(402, "payment-failed", undefined, result.detail);
+    return result;
+  };
   const page = async <T>(
     ctx: Context,
     path: string,
@@ -220,15 +238,16 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
         const replay = prior?.attemptId
           ? await store.transact(p.organization, () => replayFunding(c.key, digest, "open"))
           : null;
-        if (replay) return replay;
+        if (replay) return "resume" in replay ? resolveAttempt(p, replay.resume) : replay;
         const policy = settlement.methods.find((m) => m.method === method && m.asset === asset);
         if (policy && !policy.autonomous) {
-          if (!options.funding) throw new Problem(503, "temporarily-unavailable");
+          const funding = options.funding;
+          if (!funding) throw new Problem(503, "temporarily-unavailable");
           const now = new Date(clock()).toISOString();
           const request: FundingRequest = {
             organization: p.organization,
-            allowanceId: "alw_" + crypto.randomUUID(),
-            attemptId: "fat_" + crypto.randomUUID(),
+            allowanceId: `alw_${crypto.randomUUID()}`,
+            attemptId: `fat_${crypto.randomUUID()}`,
             method,
             asset,
             amount: maxAmount,
@@ -247,18 +266,7 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
               now,
             );
           });
-          const decision = await options.funding(request);
-          const result = await store.transact(p.organization, () =>
-            applyFundingDecision(
-              settlement,
-              request.attemptId,
-              decision,
-              new Date(clock()).toISOString(),
-            ),
-          );
-          if (result.status === 402)
-            throw new Problem(402, "payment-failed", undefined, result.detail);
-          return result;
+          return resolveAttempt(p, request);
         }
         const backed = prior ? false : await options.verifyPostpaid(p, method, asset, maxAmount);
         const result = await run(p, (billing, write) =>
@@ -266,7 +274,7 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
             billing,
             c.key,
             digest,
-            "alw_" + crypto.randomUUID(),
+            `alw_${crypto.randomUUID()}`,
             body,
             new Date(clock()).toISOString(),
             backed,
@@ -338,17 +346,18 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
               replayFunding(c.key, digest, "fund", allowanceId),
             )
           : null;
-        if (replay) return replay;
+        if (replay) return "resume" in replay ? resolveAttempt(p, replay.resume) : replay;
         const current = await run(p, (billing) => settlement.allowance(billing, allowanceId));
         const policy = settlement.methods.find(
           (m) => m.method === current.method && m.asset === current.asset,
         );
         if (policy && !policy.autonomous) {
-          if (!options.funding) throw new Problem(503, "temporarily-unavailable");
+          const funding = options.funding;
+          if (!funding) throw new Problem(503, "temporarily-unavailable");
           const request: FundingRequest = {
             organization: p.organization,
             allowanceId,
-            attemptId: "fat_" + crypto.randomUUID(),
+            attemptId: `fat_${crypto.randomUUID()}`,
             method: current.method,
             asset: current.asset,
             amount: addAmount ?? "0",
@@ -366,18 +375,7 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
               new Date(clock()).toISOString(),
             );
           });
-          const decision = await options.funding(request);
-          const result = await store.transact(p.organization, () =>
-            applyFundingDecision(
-              settlement,
-              request.attemptId,
-              decision,
-              new Date(clock()).toISOString(),
-            ),
-          );
-          if (result.status === 402)
-            throw new Problem(402, "payment-failed", undefined, result.detail);
-          return result;
+          return resolveAttempt(p, request);
         }
         const newCap =
           addAmount === undefined

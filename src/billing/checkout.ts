@@ -1,21 +1,35 @@
 import type { Authorize, Principal } from "../core/access.ts";
 import { canonical, identifier } from "../core/json.ts";
 import { Problem, invalid, notFound } from "../core/problem.ts";
-import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
+import type { Settlement } from "../settlement/domain.ts";
+import { amount, decimal } from "../settlement/money.ts";
+import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
 import {
   activateCheckout,
+  runtimeAvailable,
   cancelCheckout,
   checkoutState,
   type Consent,
   type Service,
 } from "./ledger.ts";
 
+const BINDING = "billing-runtime-grant";
+const ORIGIN = "billing-runtime-origin";
 const ORDER = "billing-checkout-order";
 const REQUEST = "billing-checkout-request";
 const CANCELLATION = "billing-checkout-cancellation";
 const SERVICES: Service[] = ["management", "runtime"];
 
+type RuntimeTerms = { method: string; asset: "USD"; maximumAmount: string };
+export type RuntimeAuthorization = RuntimeTerms & {
+  id: string;
+  hostOrigin: string;
+  principal: string;
+  chargeAllowed: true;
+};
+type Grant = { orderId: string; allowanceId: string };
 export type CheckoutTerms = {
+  runtimeAllowance?: RuntimeTerms;
   currency: "USD";
   taxMode: "inclusive";
   minimumMicros: number;
@@ -66,6 +80,16 @@ export type CheckoutOptions = {
     organization: string,
     paymentMethodId: string,
   ) => Transaction<boolean>;
+  runtime?: {
+    domain: Settlement;
+    method: string;
+    hostOrigin: string;
+    // Check a trusted, persisted postpaid approval covering this exact purchase.
+    backingConfirmed: (
+      organization: string,
+      order: Readonly<CheckoutOrder>,
+    ) => Transaction<boolean>;
+  };
   now?: () => string;
   ttlSeconds?: number;
   newOrderId?: () => string;
@@ -110,6 +134,48 @@ function validateTerms(terms: CheckoutTerms): CheckoutTerms {
   }
   return terms;
 }
+function purchaseTerms(
+  options: CheckoutOptions,
+  organization: string,
+  services: Service[],
+  maximumMicros: number,
+): CheckoutTerms {
+  const base = validateTerms(options.terms(organization));
+  if (base.runtimeAllowance !== undefined) invalid();
+  const runtime = options.runtime;
+  if (!runtime || !services.includes("runtime")) return base;
+  const origin = new URL(runtime.hostOrigin);
+  const method = new URL(runtime.method);
+  if (
+    origin.protocol !== "https:" ||
+    origin.origin !== runtime.hostOrigin ||
+    method.protocol !== "https:" ||
+    method.username ||
+    method.password ||
+    method.hash ||
+    method.href !== runtime.method ||
+    runtime.method.length > 2048
+  )
+    invalid();
+  const entry = runtime.domain.methods.find(
+    (m) => m.method === runtime.method && m.asset === "USD",
+  );
+  const cap = BigInt(maximumMicros) * 100n;
+  if (
+    !entry?.autonomous ||
+    !entry.supportsStanding ||
+    entry.billingModel !== "postpaid" ||
+    runtime.domain.config.taxMode !== base.taxMode ||
+    cap < amount(entry.minAmount) ||
+    cap > amount(entry.maxAmount)
+  )
+    invalid();
+  return {
+    ...base,
+    runtimeAllowance: { method: runtime.method, asset: "USD", maximumAmount: decimal(cap) },
+  };
+}
+
 function* authorize(
   grant: Authorize,
   principal: Principal,
@@ -175,7 +241,7 @@ export class SubscriptionCheckout {
           return existing;
         }
       }
-      const terms = validateTerms(options.terms(organization));
+      const terms = purchaseTerms(options, organization, services, request.maximumMicros);
       if (request.maximumMicros < terms.minimumMicros) invalid();
       const consent: Consent = {
         currency: terms.currency,
@@ -204,6 +270,7 @@ export class SubscriptionCheckout {
         approvedAt: null,
         approval: null,
       };
+      if (terms.runtimeAllowance) yield* put(ORIGIN, id, options.runtime?.hostOrigin);
       yield* put(ORDER, id, order);
       if (requestId !== undefined)
         yield* put(REQUEST, requestId, { request: encodedRequest, orderId: id });
@@ -217,6 +284,8 @@ export class SubscriptionCheckout {
     approval: CheckoutApproval,
   ): Promise<CheckoutStatus> {
     validId(approval.orderId);
+    const allowanceId = crypto.randomUUID(),
+      openKey = crypto.randomUUID();
     if (approval.accepted !== true) invalid();
     const now = this.now();
     if (!isInstant(now)) invalid();
@@ -243,7 +312,11 @@ export class SubscriptionCheckout {
         return { order, state: "approved", active: (yield* checkoutState(now)).active };
       }
       if (now < order.createdAt || now >= order.expiresAt) conflict();
-      if (canonical(validateTerms(options.terms(organization))) !== canonical(order.terms))
+      if (
+        canonical(
+          purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
+        ) !== canonical(order.terms)
+      )
         conflict();
       if (
         !(yield* options.paymentMethodUsable(
@@ -254,11 +327,87 @@ export class SubscriptionCheckout {
       )
         throw new Problem(403, "payment-method-forbidden");
       yield* activateCheckout(order.consent, order.services, now, order.accountRevision);
+      const terms = order.terms.runtimeAllowance;
+      if (terms) {
+        const config = options.runtime;
+        if (
+          !config ||
+          (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
+          (yield* get(BINDING, "current"))
+        )
+          conflict();
+        if (!(yield* config.backingConfirmed(organization, structuredClone(order))))
+          throw new Problem(402, "payment-failed");
+        const opened = yield* config.domain.open(
+          true,
+          openKey,
+          encoded,
+          allowanceId,
+          { method: terms.method, asset: terms.asset, maxAmount: terms.maximumAmount },
+          now,
+          true,
+        );
+        if (opened.id !== allowanceId || opened.status !== "active") conflict();
+        yield* put(BINDING, "current", { orderId: order.id, allowanceId } satisfies Grant);
+        yield* put(BINDING, "order." + order.id, { allowanceId });
+      }
       order.status = "approved";
       order.approvedAt = now;
       order.approval = encoded;
       yield* put(ORDER, order.id, order);
       return { order, state: "approved", active: (yield* checkoutState(now)).active };
+    });
+  }
+
+  async runtimeAuthorization(
+    principal: Principal,
+    organization: string,
+  ): Promise<RuntimeAuthorization> {
+    const now = this.now(),
+      grant = this.grant,
+      options = this.options;
+    if (!isInstant(now)) invalid();
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, true);
+      const binding = yield* get<Grant>(BINDING, "current");
+      const config = options.runtime;
+      if (!binding || !config) notFound();
+      const order = yield* get<CheckoutOrder>(ORDER, binding.orderId);
+      const terms = order?.terms.runtimeAllowance;
+      if (
+        !order ||
+        order.organization !== organization ||
+        order.status !== "approved" ||
+        !terms ||
+        terms.method !== config.method ||
+        (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
+        !(yield* runtimeAvailable(now, order.consent.priceVersion)) ||
+        !(yield* options.paymentMethodUsable(
+          principal,
+          organization,
+          order.consent.paymentMethodId,
+        )) ||
+        !(yield* config.backingConfirmed(organization, structuredClone(order)))
+      )
+        notFound();
+      const a = yield* config.domain.allowance(true, binding.allowanceId);
+      if (
+        a.status !== "active" ||
+        a.stoppedAt ||
+        a.windowExpiresAt !== null ||
+        a.method !== terms.method ||
+        a.asset !== terms.asset ||
+        a.maxAmount !== terms.maximumAmount ||
+        amount(a.availableAmount) === 0n
+      )
+        notFound();
+      return {
+        ...terms,
+        id: a.id,
+        hostOrigin: config.hostOrigin,
+        principal: organization,
+        chargeAllowed: true as const,
+      };
     });
   }
 
@@ -296,6 +445,8 @@ export class SubscriptionCheckout {
     request: { operationId: string; service: Service },
   ): Promise<{ service: Service; stoppedAt: string }> {
     validId(request.operationId);
+    const closeKey = crypto.randomUUID(),
+      config = this.options.runtime;
     selected([request.service]);
     const now = this.now(),
       grant = this.grant;
@@ -311,6 +462,17 @@ export class SubscriptionCheckout {
         return prior;
       }
       yield* cancelCheckout(request.service, now);
+      if (request.service === "runtime") {
+        const binding = yield* get<Grant>(BINDING, "current");
+        if (binding) {
+          if (!config) conflict();
+          const existing = yield* config.domain.allowance(true, binding.allowanceId);
+          if (existing.status !== "closed" && existing.status !== "closing") {
+            yield* config.domain.close(true, closeKey, canonical(request), existing.id, now);
+          }
+          yield* remove(BINDING, "current");
+        }
+      }
       const result = { service: request.service, stoppedAt: now };
       yield* put(CANCELLATION, request.operationId, result);
       return result;

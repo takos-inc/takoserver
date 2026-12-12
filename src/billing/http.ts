@@ -59,6 +59,7 @@ function terms(value: unknown): value is CheckoutTerms {
       "priceVersion",
       "billingPeriod",
       "prices",
+      ...(Object.hasOwn(value, "runtimeAllowance") ? ["runtimeAllowance"] : []),
     ])
   )
     return false;
@@ -72,6 +73,19 @@ function terms(value: unknown): value is CheckoutTerms {
     !exact(value.prices, [...services])
   )
     return false;
+  if (Object.hasOwn(value, "runtimeAllowance")) {
+    const entry = value.runtimeAllowance;
+    if (
+      !object(entry) ||
+      !exact(entry, ["method", "asset", "maximumAmount"]) ||
+      typeof entry.method !== "string" ||
+      entry.method.length > 2048 ||
+      entry.asset !== "USD" ||
+      typeof entry.maximumAmount !== "string" ||
+      !/^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$/.test(entry.maximumAmount)
+    )
+      return false;
+  }
   const prices = value.prices;
   return services.every((name) => {
     const price = prices[name];
@@ -315,21 +329,25 @@ export function createAccountApi(
           )
         : null;
       const route =
-        url.pathname === `${root}/status`
-          ? "status"
-          : url.pathname === `${root}/usage`
-            ? "usage"
-            : url.pathname === `${root}/quotes`
-              ? "quote"
-              : url.pathname === `${root}/cancellations`
-                ? "cancel"
-                : match?.[2] === "approve"
-                  ? "approve"
-                  : match
-                    ? "order"
-                    : null;
+        url.pathname === `${root}/runtime-authorization`
+          ? "runtime-authorization"
+          : url.pathname === `${root}/status`
+            ? "status"
+            : url.pathname === `${root}/usage`
+              ? "usage"
+              : url.pathname === `${root}/quotes`
+                ? "quote"
+                : url.pathname === `${root}/cancellations`
+                  ? "cancel"
+                  : match?.[2] === "approve"
+                    ? "approve"
+                    : match
+                      ? "order"
+                      : null;
       if (url.search || url.hash || !route) return fail(404, "not-found");
-      const expected = ["status", "usage", "order"].includes(route) ? "GET" : "POST";
+      const expected = ["status", "usage", "order", "runtime-authorization"].includes(route)
+        ? "GET"
+        : "POST";
       if (request.method !== expected)
         return respond(405, { code: "method-not-allowed" }, origin, allowed, { Allow: expected });
       const auth = await options.authenticate(request);
@@ -370,6 +388,15 @@ export function createAccountApi(
       }
       const principal = auth.principal,
         organization = principal.organization;
+      if (route === "runtime-authorization") {
+        if (auth.audience !== "service" || origin !== null) return fail(403, "forbidden");
+        return respond(
+          200,
+          await options.checkout.runtimeAuthorization(principal, organization),
+          origin,
+          allowed,
+        );
+      }
       if (route === "status") {
         const current = await options.checkout.current(principal, organization);
         return respond(

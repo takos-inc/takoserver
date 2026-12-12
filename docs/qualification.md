@@ -19,7 +19,7 @@ bun run test:edge-probe <takoform-path> core
 bun run test:edge-probe <takoform-path> settlement
 ```
 
-Both probe runners propagate incomplete coverage. Inspect the reported failed, partial and untested IDs separately. The local HTTP probe covers 28 Core IDs, with three additional fault requirements outside its reach. The autonomous postpaid fixture exercises 13 Settlement IDs, with partial coverage for the conditional next-action case. The other three IDs need additional tests. The [register](../tests/requirements.json) maps each ID to a local check. A result stays pending for release until the relevant configurations and faults are covered.
+Both probe runners propagate incomplete coverage. Inspect the reported failed, partial and untested IDs separately. On both local adapters the pinned Core suite passed 14 checks covering 28 IDs. The Settlement suite passed seven checks covering 13 IDs, including the conditional next action using a disposable, non-autonomous fixture. The runners still return incomplete. Core omits CORE-OP-03, CORE-PRIV-02 and CORE-RES-07. Settlement omits SETT-ALW-05, SETT-EXIT-01 and SETT-LEDGER-02. The [register](../tests/requirements.json) maps each ID to a local check. A result stays pending for release until the relevant configurations and faults are covered.
 
 ## Prototype delta
 

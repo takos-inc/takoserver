@@ -412,3 +412,22 @@ describe("public account checkout HTTP", () => {
     ).toEqual({ management: true, runtime: false });
   });
 });
+
+test("runtime delegation requires a trusted service bearer and an approved binding", async () => {
+  const f = await prepared();
+  const path = "/runtime-authorization";
+  expect((await f.request(path)).status).toBe(403);
+  const read = (origin?: string) =>
+    f.fetch(
+      new Request(baseUrl + "/account" + path, {
+        headers: { Authorization: bearer, ...(origin ? { Origin: origin } : {}) },
+      }),
+    );
+  f.set({ principal: owner, credential: "bearer", audience: "mobile-read" });
+  expect((await read()).status).toBe(403);
+  f.set({ principal: owner, credential: "bearer", audience: "service" });
+  expect((await read(webOrigin)).status).toBe(403);
+  expect((await read()).status).toBe(404);
+  await f.setGrant("acme", "owner", { billing: true, write: false });
+  expect((await read()).status).toBe(403);
+});

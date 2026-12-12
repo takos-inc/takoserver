@@ -154,6 +154,9 @@ try {
   );
   assert.equal(Math.max(...increments), 24);
 
+  const supplemental = await request(mf, { organization: "supplemental", method: "supplemental" });
+  assert.equal(supplemental.response.status, 200, JSON.stringify(supplemental.payload));
+  assert.equal(supplemental.payload.result, null);
   const recovery = await request(mf, { organization: org, method: "seedRecovery" });
   assert.equal(recovery.response.status, 200);
   const operationId = recovery.payload.result;

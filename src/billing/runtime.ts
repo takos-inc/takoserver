@@ -4,7 +4,7 @@ import { Problem } from "../core/problem.ts";
 import { amount } from "../settlement/money.ts";
 
 import { get, put, type Transaction } from "../storage/transaction.ts";
-import { type BillingLedger, finishMeasurement } from "./ledger.ts";
+import { type BillingLedger, finishMeasurement, runtimeAvailable } from "./ledger.ts";
 
 export type RuntimeAccounting = {
   ledger: BillingLedger;
@@ -26,7 +26,16 @@ export function* reserveAction(
   r: Resource,
   op: Operation,
 ): Transaction<void> {
-  if (!op.settlement) return;
+  if (!op.settlement) {
+    if (
+      op.action !== "delete" &&
+      r.settlement?.allowanceId &&
+      !(yield* runtimeAvailable(op.createdAt, accounting.priceVersion))
+    ) {
+      throw new Problem(409, "billing-limit");
+    }
+    return;
+  }
   const charge = op.settlement;
   yield* accounting.ledger.reserveTransaction(p, p.organization, {
     id: op.id,

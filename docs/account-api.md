@@ -23,6 +23,7 @@ Every response is JSON. JSON writes require `Content-Type: application/json`, a 
 | Method and path | Request | Result |
 | --- | --- | --- |
 | `GET /account/status` | No body | Current active management/runtime services, consent limit, and billing anchor. The payment-method ID is omitted. A new account shows `consent: null` and both services inactive. |
+| `GET /account/runtime-authorization` | Trusted service bearer, no browser origin | A current grant with `hostOrigin`, `principal`, `id`, `asset`, `method`, `maximumAmount` and `chargeAllowed: true`. Missing or inactive grants return 404. Browser and mobile callers get 403. |
 | `GET /account/usage` | No body | Current period, as-of time, settled and reserved totals, projected total, minimum adjustment, management/runtime breakdown, and runtime app breakdown. This is a local organization snapshot; it does not trigger measurement or processor action. |
 | `POST /account/quotes` | `Idempotency-Key`; `{ "services": ["management", "runtime"], "maximumMicros": 10000000, "paymentMethodId": "..." }` | `201` with a pending order, explicit terms, and consent. The request creates no paid service. Exact replay returns the same order; changed payload under the same key fails. Only selected services can later activate. |
 | `GET /account/orders/{id}` | No body | Pending, expired, or approved order and current active services. This is the resume/readback path after a closed page or lost response, provided the order ID was retained. |
@@ -34,3 +35,11 @@ The account UI should show both services, the shared minimum and maximum, and th
 ## Boundaries
 
 The handler only calls `SubscriptionCheckout` and the ledger's read-only `usageBreakdown`; it has no payment rail, measurement, reservation, invoice close, or operator mutation route. Authorization is checked again by those domain methods in the organization's Store transaction. An authenticated member in another organization cannot see or approve this organization's order. The checkout order and cancellation IDs are durable replay keys. HTTP, local test, and static bundle checks do not establish payment-provider custody, real pricing, mobile store approval, or production readiness.
+
+## Delegating the approved spending limit
+
+For a runtime purchase, configure `runtime` with a canonical HTTPS Host origin, a published standing, autonomous postpaid method and the same Settlement instance used by the Host. The quote includes `terms.runtimeAllowance`. Its `maximumAmount` is a USD decimal string, inside the shared monthly maximum. Display the method, currency and cap with the proposed services and echo the exact terms. The origin is pinned to the order on the server. A management-only order carries no delegation.
+
+The operator's synchronous `backingConfirmed` reads trusted approval evidence for this organization, payment method, order and amount. Recheck it for approval and delegation. Network calls belong outside these transactions. Activation, opening the allowance and recording the receipt commit together. Failure rolls all three back. An exact retry returns the original order and the current services. The authorized service reads the active binding after approval and the consuming Host checks each use. Never copy an ID from a browser field. A plan without this adapter grants no allowance.
+
+Cancelling management preserves the runtime grant. Cancelling runtime removes the current binding and starts closing the associated allowance. The operator must finish metering and settle outstanding amounts separately. Replaying a prior approval cannot restore the binding. Period close preserves cumulative charges and the lifetime ceiling. Any increase requires separate explicit approval. The read route refuses a changed ceiling until it has been authorized and bound again.

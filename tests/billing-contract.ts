@@ -12,7 +12,7 @@ import {
   type Store,
   type Authorize,
 } from "../src/index.ts";
-import { get } from "../src/storage/transaction.ts";
+import { get, put, remove } from "../src/storage/transaction.ts";
 import { form, key, operation, rejectCode, target } from "./host-contract.ts";
 
 function check(value: unknown, message: string): asserts value {
@@ -42,7 +42,57 @@ export async function billingContract(store: Store, organization: string) {
     ledger.consent({ ...p, actor: "viewer" }, organization, "consent", consent),
     "forbidden",
   );
+  const method: PaymentMethod = {
+    method: "https://example.test/method/1.0.0",
+    asset: "USD",
+    billingModel: "postpaid",
+    minAmount: "0.01",
+    maxAmount: "100",
+    supportsStanding: true,
+    maxWindowSeconds: 86400,
+    supportsTopUp: true,
+    refundPolicy: "none",
+    autonomous: true,
+  };
+  const offer: Offering = {
+    id: "paid",
+    revision: "r1",
+    form: form.form,
+    pricing: "metered",
+    asset: "USD",
+    taxMode: "inclusive",
+    billingPrecision: 6,
+    components: [
+      { id: "create", kind: "action", action: "create", price: "0.75" },
+      { id: "update", kind: "action", action: "update", price: "1" },
+    ],
+    exitGraceSeconds: 86400,
+    acceptedMethods: [method.method],
+    termsUrl: "https://example.test/terms",
+  };
+  const offering = { id: offer.id, revision: offer.revision };
+  const profile = new Settlement({
+    offerings: [offer],
+    active: [offering],
+    methods: [method],
+    taxMode: "inclusive",
+    reconcileLimitSeconds: 60,
+    usageDelayLimitSeconds: 60,
+  });
   const checkout = new SubscriptionCheckout(store, authorize, {
+    runtime: {
+      domain: profile,
+      hostOrigin: "https://host.example",
+      method: method.method,
+      backingConfirmed: function* (org, order) {
+        return (
+          org === organization &&
+          order.organization === org &&
+          order.consent.maximumMicros === 3000000 &&
+          !!(yield* get("test", "approved." + order.id))
+        );
+      },
+    },
     now: () => now,
     terms: () => ({
       currency: "USD",
@@ -103,57 +153,58 @@ export async function billingContract(store: Store, organization: string) {
   };
   const approve = () => request(`orders/${order.id}/approve`, approval);
   check(
+    order.terms.runtimeAllowance?.maximumAmount === "3" &&
+      order.terms.runtimeAllowance.method === method.method,
+    "review includes exact standing terms",
+  );
+  check((await request("runtime-authorization")).status === 404, "quotes grant no spending power");
+  check((await approve()).status === 402, "backing is required");
+  check(
+    (await checkout.current(p, organization)).consent === null &&
+      (await store.transact(organization, () => profile.allowances(true))).length === 0,
+    "no activation or allowance on settlement refusal",
+  );
+  await store.transact(organization, () => put("test", "approved." + order.id, true));
+  check(
+    (
+      await request(`orders/${order.id}/approve`, {
+        ...approval,
+        terms: {
+          ...order.terms,
+          runtimeAllowance: { ...order.terms.runtimeAllowance, maximumAmount: "4" },
+        },
+      })
+    ).status === 409,
+    "cannot raise spending by echo",
+  );
+
+  check(
     (await Promise.all([approve(), approve()])).every((r) => r.status === 200),
     "one atomic two-service activation",
   );
-  const method: PaymentMethod = {
-    method: "https://example.test/method/1.0.0",
-    asset: "USD",
-    billingModel: "postpaid",
-    minAmount: "0.01",
-    maxAmount: "100",
-    supportsStanding: true,
-    maxWindowSeconds: 86400,
-    supportsTopUp: true,
-    refundPolicy: "none",
-    autonomous: true,
-  };
-  const offer: Offering = {
-    id: "paid",
-    revision: "r1",
-    form: form.form,
-    pricing: "metered",
-    asset: "USD",
-    taxMode: "inclusive",
-    billingPrecision: 6,
-    components: [
-      { id: "create", kind: "action", action: "create", price: "0.75" },
-      { id: "update", kind: "action", action: "update", price: "1" },
-    ],
-    exitGraceSeconds: 86400,
-    acceptedMethods: [method.method],
-    termsUrl: "https://example.test/terms",
-  };
-  const offering = { id: offer.id, revision: offer.revision };
-  const profile = new Settlement({
-    offerings: [offer],
-    active: [offering],
-    methods: [method],
-    taxMode: "inclusive",
-    reconcileLimitSeconds: 60,
-    usageDelayLimitSeconds: 60,
-  });
-  const a = await store.transact(organization, () =>
-    profile.open(
-      true,
-      key("open"),
-      "open-digest",
-      "standing",
-      { method: method.method, asset: "USD", maxAmount: "10" },
-      now,
-      true,
-    ),
+  const authorization = await request("runtime-authorization");
+  check(authorization.status === 200, "service reads grant only after approval");
+  const a = (await authorization.json()) as Awaited<
+    ReturnType<typeof checkout.runtimeAuthorization>
+  >;
+  check(
+    a.hostOrigin === "https://host.example" &&
+      a.principal === organization &&
+      a.method === method.method &&
+      a.maximumAmount === "3" &&
+      a.chargeAllowed,
+    "exact standing approval",
   );
+  check(
+    (await store.transact(organization, () => profile.allowances(true))).length === 1,
+    "approval replay cannot duplicate allowance",
+  );
+  await store.transact(organization, () => put("test", "disabled", true));
+  check(
+    (await request("runtime-authorization")).status === 404,
+    "disabled payment stops delegation",
+  );
+  await store.transact(organization, () => remove("test", "disabled"));
   const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2));
   const host = new Host({
     store,
@@ -194,6 +245,10 @@ export async function billingContract(store: Store, organization: string) {
   check(
     (await request("cancellations", { service: "management" }, "stop")).status === 200,
     "management contract cancelled",
+  );
+  check(
+    (await checkout.runtimeAuthorization(p, organization)).id === a.id,
+    "management cancellation preserves grant",
   );
   const change = operation(
     await host.mutate(p, key("new"), {
@@ -244,7 +299,7 @@ export async function billingContract(store: Store, organization: string) {
   check(
     closed.status === "active" &&
       closed.billedAmount === "1.75" &&
-      closed.availableAmount === "8.25" &&
+      closed.availableAmount === "1.25" &&
       closed.receiptUrl !== null,
     "standing authorization preserves cumulative values",
   );
@@ -282,6 +337,11 @@ export async function billingContract(store: Store, organization: string) {
       return { status: "unknown" };
     },
   });
+  await host.maintain(organization);
+  check(
+    (await host.nextMaintenance(organization)) === Date.parse("2026-02-28T12:31:00.001Z"),
+    "release alarm follows the inclusive hold deadline",
+  );
   now = "2026-02-28T12:31:00.000Z";
   check((await host.maintain(organization)).released === 0, "hold remains through exact deadline");
   now = "2026-02-28T12:31:00.001Z";
@@ -304,4 +364,22 @@ export async function billingContract(store: Store, organization: string) {
       (await balance()).chargedAmount === "1.75",
     "late confirmation cannot recapture",
   );
+  check(
+    (await request("cancellations", { service: "runtime" }, "stop-runtime")).status === 200,
+    "runtime cancellation stops standing grant",
+  );
+  check(
+    (await request("runtime-authorization")).status === 404 &&
+      (await balance()).status === "closing",
+    "no stale grant after cancellation",
+  );
+  check(
+    (await approve()).status === 200 && (await request("runtime-authorization")).status === 404,
+    "old approval replay never reactivates",
+  );
+  const exit = operation(
+    await host.mutate(p, key("exit"), { action: "delete", uid, generation: 3 }),
+  );
+  await host.dispatch(organization, exit.id, target);
+  check((await host.operation(p, exit.id)).status === "succeeded", "exit stays available");
 }

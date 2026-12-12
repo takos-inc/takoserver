@@ -1,0 +1,652 @@
+import { identifier, object } from "../core/json.ts";
+import type { CheckoutOrder, CheckoutStatus } from "./checkout.ts";
+import type { Service, UsageBreakdown } from "./ledger.ts";
+
+export type AccountPageSession =
+  | {
+      audience: "web";
+      organizationLabel: string;
+      csrfToken: string;
+      paymentMethod: { id: string; label: string } | null;
+    }
+  | { audience: "mobile-read"; organizationLabel: string };
+export type AccountPageOptions = {
+  pageUrl: string;
+  apiBaseUrl: string;
+  // The host authenticates the incoming browser request and decides audience.
+  authenticate: (request: Request) => Promise<AccountPageSession | null>;
+  // Local composition with createAccountApi. The host forwards verified auth
+  // from browserRequest; this page never reads, stores, or renders credentials.
+  apiFetch: (apiRequest: Request, browserRequest: Request) => Promise<Response>;
+  onUnauthenticated?: (request: Request) => Promise<Response> | Response;
+};
+
+type Status = {
+  consent: { currency: "USD"; minimumMicros: number; maximumMicros: number } | null;
+  active: Record<Service, boolean>;
+  anchor: string | null;
+};
+type View = { status: Status; usage: UsageBreakdown; order: CheckoutStatus | null };
+const serviceNames: Record<Service, string> = {
+  management: "Takosumi の管理",
+  runtime: "Takoserver の稼働",
+};
+const keyPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$/;
+function esc(value: string): string {
+  return value.replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
+  );
+}
+function dollars(micros: number): string {
+  if (!Number.isSafeInteger(micros) || micros < 0) throw new TypeError("Invalid money");
+  const whole = Math.floor(micros / 1_000_000);
+  const fraction = String(micros % 1_000_000)
+    .padStart(6, "0")
+    .replace(/0+$/, "")
+    .padEnd(2, "0");
+  return `$${whole.toLocaleString("en-US")}.${fraction}`;
+}
+function micros(text: string): number | null {
+  if (!/^(?:0|[1-9][0-9]{0,9})(?:\.[0-9]{1,6})?$/.test(text)) return null;
+  const [whole, fraction = ""] = text.split(".");
+  const amount = BigInt(whole ?? "0") * 1_000_000n + BigInt(fraction.padEnd(6, "0"));
+  return amount <= BigInt(Number.MAX_SAFE_INTEGER) && amount > 0n ? Number(amount) : null;
+}
+function randomKey(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+function safeId(value: unknown): value is string {
+  return identifier(value);
+}
+function validSession(value: AccountPageSession): boolean {
+  if (
+    typeof value.organizationLabel !== "string" ||
+    !value.organizationLabel.isWellFormed() ||
+    [...value.organizationLabel].length > 128
+  )
+    return false;
+  if (value.audience === "mobile-read") return true;
+  return (
+    value.audience === "web" &&
+    /^[A-Za-z0-9._~-]{32,256}$/.test(value.csrfToken) &&
+    (value.paymentMethod === null ||
+      (safeId(value.paymentMethod.id) &&
+        typeof value.paymentMethod.label === "string" &&
+        value.paymentMethod.label.isWellFormed() &&
+        [...value.paymentMethod.label].length <= 128))
+  );
+}
+function validStatus(value: unknown): value is Status {
+  if (
+    !object(value) ||
+    !object(value.active) ||
+    typeof value.active.management !== "boolean" ||
+    typeof value.active.runtime !== "boolean"
+  )
+    return false;
+  if (
+    value.consent !== null &&
+    (!object(value.consent) ||
+      value.consent.currency !== "USD" ||
+      !Number.isSafeInteger(value.consent.minimumMicros) ||
+      !Number.isSafeInteger(value.consent.maximumMicros))
+  )
+    return false;
+  if ((value.active.management || value.active.runtime) && value.consent === null) return false;
+  return value.anchor === null || typeof value.anchor === "string";
+}
+function validUsage(value: unknown): value is UsageBreakdown {
+  if (
+    !object(value) ||
+    typeof value.asOf !== "string" ||
+    !Number.isSafeInteger(value.usageMicros) ||
+    !Number.isSafeInteger(value.reservedMicros) ||
+    !Number.isSafeInteger(value.projectedMicros) ||
+    !Number.isSafeInteger(value.minimumAdjustmentMicros) ||
+    !object(value.byService) ||
+    !object(value.byApp) ||
+    typeof value.blocked !== "boolean"
+  )
+    return false;
+  const byService = value.byService,
+    byApp = value.byApp;
+  return (
+    ["management", "runtime"].every((name) => {
+      const row = byService[name];
+      return (
+        object(row) &&
+        Number.isSafeInteger(row.usageMicros) &&
+        Number.isSafeInteger(row.reservedMicros)
+      );
+    }) &&
+    Object.values(byApp).every(
+      (row) =>
+        object(row) &&
+        Number.isSafeInteger(row.usageMicros) &&
+        Number.isSafeInteger(row.reservedMicros),
+    )
+  );
+}
+function validOrder(value: unknown): value is CheckoutStatus {
+  if (
+    !object(value) ||
+    !object(value.order) ||
+    !["pending", "expired", "approved"].includes(String(value.state)) ||
+    !safeId(value.order.id) ||
+    !Array.isArray(value.order.services) ||
+    !value.order.services.every((s) => s === "management" || s === "runtime") ||
+    !object(value.order.terms) ||
+    !object(value.order.consent)
+  )
+    return false;
+  const terms = value.order.terms,
+    consent = value.order.consent;
+  if (!object(terms.prices)) return false;
+  const prices = terms.prices;
+  const allowance = terms.runtimeAllowance;
+  if (
+    allowance !== undefined &&
+    (!object(allowance) ||
+      typeof allowance.method !== "string" ||
+      allowance.asset !== "USD" ||
+      typeof allowance.maximumAmount !== "string" ||
+      !/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,8})?$/.test(allowance.maximumAmount))
+  )
+    return false;
+  return (
+    terms.currency === "USD" &&
+    terms.taxMode === "inclusive" &&
+    Number.isSafeInteger(terms.minimumMicros) &&
+    ["management", "runtime"].every((s) => {
+      const p = prices[s];
+      return object(p) && typeof p.unit === "string" && Number.isSafeInteger(p.unitMicros);
+    }) &&
+    consent.currency === "USD" &&
+    Number.isSafeInteger(consent.maximumMicros) &&
+    safeId(consent.paymentMethodId) &&
+    typeof value.order.expiresAt === "string"
+  );
+}
+function headers(): Headers {
+  return new Headers({
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store, private",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Content-Security-Policy":
+      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  });
+}
+function html(title: string, main: string, status = 200, extra?: HeadersInit): Response {
+  const h = headers();
+  if (extra) for (const [key, value] of new Headers(extra)) h.set(key, value);
+  return new Response(
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light;--ink:#172d3d;--sub:#526777;--line:#d9e2e7;--sky:#eef5f8;--blue:#0956a4;--navy:#123d5d;--red:#9b3434}*{box-sizing:border-box}body{margin:0;background:#f7fafb;color:var(--ink);font:16px/1.6 system-ui,sans-serif}header{background:var(--navy);color:white;padding:1rem max(1.25rem,calc((100vw - 70rem)/2))}header strong{font-size:1.1rem;letter-spacing:.02em}main{max-width:70rem;margin:auto;padding:clamp(1rem,3vw,2rem)}h1,h2,h3{line-height:1.3}h1{font-size:clamp(1.8rem,4vw,2.5rem);margin:.3rem 0 1.5rem}h2{font-size:1.25rem;margin:0 0 .7rem}.eyebrow{font-size:.8rem;letter-spacing:.08em;font-weight:700;color:var(--sub);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:white;border:1px solid var(--line);border-radius:1rem;padding:1.3rem;box-shadow:0 3px 14px #1731450a;margin-bottom:1rem;overflow-wrap:anywhere}.hero{background:linear-gradient(130deg,#e8f3f8,#fff)}.amount{font-size:clamp(2rem,5vw,3rem);font-weight:750;line-height:1.1;letter-spacing:-.03em}.muted{color:var(--sub)}.pill{display:inline-block;border-radius:99px;background:#e4f2ec;color:#17634a;padding:.15rem .65rem;font-size:.8rem;font-weight:700}.off{background:#edf1f3;color:#526777}.notice{border-left:4px solid var(--blue);padding:.8rem 1rem;background:#eaf3fc;border-radius:.35rem;margin-bottom:1rem}.error{border-left-color:var(--red);background:#fff0ee}label{display:block;font-weight:650;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.8rem;border:1px solid #778c98;border-radius:.5rem;padding:.5rem;background:white}input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle;margin-right:.5rem}button{font:inherit;font-weight:700;border:0;border-radius:.55rem;background:var(--blue);color:white;min-height:2.8rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%}button.secondary{background:white;color:var(--navy);border:1px solid var(--navy)}button.danger{background:#8a3333}button:focus-visible,input:focus-visible{outline:3px solid #ffbb48;outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.5rem 0}.row:last-child{border:0}.row span:last-child{text-align:right;font-weight:650}.small{font-size:.9rem}meter{width:100%;height:1rem}ul{padding-left:1.3rem}.warning{background:#fff7e9;border:1px solid #eed7a2;border-radius:.7rem;padding:1rem}form{margin-top:.8rem}footer{color:var(--sub);font-size:.85rem;margin:2rem 0}@media(max-width:39rem){header{padding:1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong> <span aria-hidden="true">/</span> アカウント</header><main>${main}<footer>表示額は USD。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
+    { status, headers: h },
+  );
+}
+function redirect(url: URL): Response {
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: url.toString(),
+      "Cache-Control": "no-store, private",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+function error(message: string, status: number): Response {
+  return html(
+    "確認できません",
+    `<div class="card"><h1>確認できません</h1><p>${esc(message)}</p></div>`,
+    status,
+  );
+}
+async function form(request: Request): Promise<URLSearchParams | null> {
+  if (
+    !/^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/i.test(
+      request.headers.get("content-type") ?? "",
+    )
+  )
+    return null;
+  const declared = request.headers.get("content-length");
+  if (declared && (!/^\d+$/.test(declared) || Number(declared) > 4096)) return null;
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  while (true) {
+    const part = await reader.read();
+    if (part.done) break;
+    length += part.value.byteLength;
+    if (length > 4096) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(part.value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    for (const pair of text.split("&"))
+      for (const field of pair.split("=")) decodeURIComponent(field.replace(/\+/g, " "));
+  } catch {
+    return null;
+  }
+  return new URLSearchParams(text);
+}
+function one(fields: URLSearchParams, name: string): string | null {
+  const all = fields.getAll(name);
+  return all.length === 1 ? (all[0] ?? null) : null;
+}
+async function json(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new TypeError("Empty API response");
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      length += part.value.byteLength;
+      if (length > 262_144) {
+        await reader.cancel();
+        throw new TypeError("Large API response");
+      }
+      chunks.push(part.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+}
+function apiUrl(base: URL, path: string): string {
+  return `${base.toString().replace(/\/$/, "")}/account${path}`;
+}
+function formFields(action: string, csrf: string, extra: string): string {
+  return `<input type="hidden" name="action" value="${esc(action)}"><input type="hidden" name="csrf" value="${esc(csrf)}">${extra}`;
+}
+function usageCard(view: View): string {
+  const { status, usage } = view;
+  const maximum = status.consent?.maximumMicros ?? 0;
+  const limit =
+    maximum > 0
+      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="月間上限に対する請求見込み"></meter><p class="small muted">合意した月間上限 ${dollars(maximum)}。超過する新しい有料処理は停止します。</p>`
+      : '<p class="muted">有料契約はありません。</p>';
+  const products = (["management", "runtime"] as const)
+    .map(
+      (name) =>
+        `<div class="row"><span>${serviceNames[name]} <span class="pill ${status.active[name] ? "" : "off"}">${status.active[name] ? "利用中" : "停止"}</span></span><span>${dollars(usage.byService[name].usageMicros)}<br><small class="muted">予約 ${dollars(usage.byService[name].reservedMicros)}</small></span></div>`,
+    )
+    .join("");
+  const apps =
+    Object.entries(usage.byApp)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(
+        ([name, amounts]) =>
+          `<div class="row"><span>${esc(name)}</span><span>${dollars(amounts.usageMicros)}<br><small class="muted">予約 ${dollars(amounts.reservedMicros)}</small></span></div>`,
+      )
+      .join("") || '<p class="muted">この期間のアプリ別利用はありません。</p>';
+  return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${dollars(usage.projectedMicros)}</div><p class="muted">確定済み ${dollars(usage.usageMicros)} ・予約中 ${dollars(usage.reservedMicros)} ・最低月額との差額 ${dollars(usage.minimumAdjustmentMicros)}</p>${limit}<p class="small muted">集計時点 ${esc(usage.asOf)} UTC</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">アプリ別の内訳</h2>${apps}</section></div>`;
+}
+function quoteForm(view: View, session: Extract<AccountPageSession, { audience: "web" }>): string {
+  const available = (["management", "runtime"] as const).filter(
+    (name) => !view.status.active[name],
+  );
+  if (!available.length) return "";
+  if (!session.paymentMethod)
+    return `<section class="card"><h2>サービスの追加</h2><p>登録済みの支払い方法が必要です。アカウント管理者に確認してください。</p></section>`;
+  const choices = available
+    .map(
+      (name) =>
+        `<label><input type="checkbox" name="service" value="${name}">${serviceNames[name]}</label>`,
+    )
+    .join("");
+  const existing = view.status.consent ? dollars(view.status.consent.maximumMicros).slice(1) : "";
+  return `<section class="card" aria-labelledby="quote-title"><p class="eyebrow">サービスを追加</p><h2 id="quote-title">選んだサービスだけを見積もる</h2><p class="muted">見積もりだけでは料金は発生しません。次の画面で単価、最低額、上限を確認します。</p><form method="post">${formFields("quote", session.csrfToken, `<input type="hidden" name="requestId" value="${randomKey()}">${choices}<label for="maximum">月間の総額上限 (USD)</label><input id="maximum" name="maximum" type="text" inputmode="decimal" autocomplete="off" placeholder="例: 10.00" value="${esc(existing)}" required><p class="small muted">追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。</p><p class="small">支払い方法: <strong>${esc(session.paymentMethod.label)}</strong></p><button type="submit">選択したサービスの見積もりへ</button>`)}</form></section>`;
+}
+function orderCard(
+  orderStatus: CheckoutStatus,
+  session: Extract<AccountPageSession, { audience: "web" }>,
+): string {
+  const { order, state } = orderStatus;
+  const labels = order.services.map((name) => serviceNames[name]).join("、");
+  const prices = (["management", "runtime"] as const)
+    .map(
+      (name) =>
+        `<div class="row"><span>${serviceNames[name]} / ${esc(order.terms.prices[name].unit)}</span><span>${dollars(order.terms.prices[name].unitMicros)}</span></div>`,
+    )
+    .join("");
+  const allowance = (
+    order.terms as CheckoutOrder["terms"] & {
+      runtimeAllowance?: { method: string; asset: "USD"; maximumAmount: string };
+    }
+  ).runtimeAllowance;
+  const runtimeCap =
+    order.services.includes("runtime") && allowance
+      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>USD ${esc(allowance.maximumAmount)}</span></div><p class="small muted">この枠は上の月間総額上限の内側で使います。別の料金は加算されません。</p>`
+      : "";
+  const confirmation =
+    state === "pending" && session.paymentMethod?.id === order.consent.paymentMethodId
+      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、最低額と月間上限を確認して申し込みます。</label><button type="submit">選んだサービスを有効にする</button>`)}</form>`
+      : state === "pending"
+        ? '<p class="notice error">支払い方法が変わりました。現在の方法で見積もりを作り直してください。</p>'
+        : `<p class="notice">${state === "approved" ? "この注文は承認済みです。" : "この見積もりの期限が切れました。"}</p>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2><p class="small muted">有効期限 ${esc(order.expiresAt)} UTC</p><div class="row"><span>請求通貨・税</span><span>USD / 税込み</span></div><div class="row"><span>最低月額</span><span>${dollars(order.terms.minimumMicros)}</span></div><div class="row"><span>同意する月間総額上限</span><span>${dollars(order.consent.maximumMicros)}</span></div>${prices}${runtimeCap}<p class="small">支払い方法: ${esc(session.paymentMethod?.label ?? "現在の方法を確認できません")}</p><p class="small muted">管理と稼働を選んでも最低月額は組織に一度だけ。上限を超える追加利用は承認しません。</p>${confirmation}</section>`;
+}
+function cancelCards(
+  view: View,
+  session: Extract<AccountPageSession, { audience: "web" }>,
+): string {
+  return (["management", "runtime"] as const)
+    .filter((name) => view.status.active[name])
+    .map((name) => {
+      const other = name === "management" ? "runtime" : "management";
+      const impact =
+        name === "management"
+          ? "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残り、稼働契約は続きます。"
+          : "アプリの稼働契約を終了します。管理契約は残り、データの取り出しや削除は別の操作です。";
+      const remaining = view.status.active[other]
+        ? `終了後も ${serviceNames[other]} は利用中です。`
+        : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
+      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${serviceNames[name]}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${serviceNames[name]}を終了する</button>`)}</form></section>`;
+    })
+    .join("");
+}
+function render(
+  view: View,
+  session: AccountPageSession,
+  notice?: string,
+  problem?: string,
+): Response {
+  const banner = problem
+    ? `<div class="notice error" role="alert">${esc(problem)}</div>`
+    : notice
+      ? `<div class="notice" role="status">${esc(notice)}</div>`
+      : "";
+  const web = session.audience === "web";
+  const purchase = web
+    ? `${view.order ? orderCard(view.order, session) : ""}<div class="grid">${quoteForm(view, session)}${cancelCards(view, session)}</div>`
+    : "";
+  const heading = `<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
+  const blocked = view.usage.blocked
+    ? '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
+    : "";
+  return html("アカウント", `${heading}${banner}${blocked}${usageCard(view)}${purchase}`);
+}
+
+/** Server-rendered, JavaScript-free account page backed only by public account API calls. */
+export function createAccountPage(
+  options: AccountPageOptions,
+): (request: Request) => Promise<Response> {
+  const page = new URL(options.pageUrl),
+    apiBase = new URL(options.apiBaseUrl);
+  if (
+    (page.protocol !== "https:" &&
+      !(
+        page.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(page.hostname)
+      )) ||
+    page.username ||
+    page.password ||
+    page.search ||
+    page.hash
+  )
+    throw new TypeError("Invalid account page URL");
+  if (
+    (apiBase.protocol !== "https:" &&
+      !(
+        apiBase.protocol === "http:" &&
+        ["localhost", "127.0.0.1", "[::1]"].includes(apiBase.hostname)
+      )) ||
+    apiBase.username ||
+    apiBase.password ||
+    apiBase.search ||
+    apiBase.hash
+  )
+    throw new TypeError("Invalid account API URL");
+  async function call(
+    browser: Request,
+    path: string,
+    method = "GET",
+    value?: unknown,
+    key?: string,
+    token?: string,
+  ): Promise<Response> {
+    const headers = new Headers({
+      Origin: page.origin,
+      ...(value === undefined
+        ? {}
+        : { "Content-Type": "application/json", "X-CSRF-Token": token ?? "" }),
+      ...(key ? { "Idempotency-Key": key } : {}),
+    });
+    return options.apiFetch(
+      new Request(apiUrl(apiBase, path), {
+        method,
+        headers,
+        ...(value === undefined ? {} : { body: JSON.stringify(value) }),
+      }),
+      browser,
+    );
+  }
+  async function load(
+    browser: Request,
+    session: AccountPageSession,
+    orderId: string | null,
+  ): Promise<View> {
+    const [statusResponse, usageResponse] = await Promise.all([
+      call(browser, "/status"),
+      call(browser, "/usage"),
+    ]);
+    if (!statusResponse.ok || !usageResponse.ok) throw new TypeError("Account API unavailable");
+    const [status, usage] = await Promise.all([json(statusResponse), json(usageResponse)]);
+    if (!validStatus(status) || !validUsage(usage)) throw new TypeError("Invalid account data");
+    let order: CheckoutStatus | null = null;
+    if (session.audience === "web" && orderId) {
+      const response = await call(browser, `/orders/${orderId}`);
+      if (response.status === 404) throw new RangeError("Order not found");
+      if (!response.ok) throw new TypeError("Order unavailable");
+      const decoded = await json(response);
+      if (!validOrder(decoded)) throw new TypeError("Invalid order data");
+      order = decoded;
+    }
+    return { status, usage, order };
+  }
+  return async (request) => {
+    const url = new URL(request.url);
+    if (
+      url.origin !== page.origin ||
+      url.pathname !== page.pathname ||
+      (request.headers.has("Host") && request.headers.get("Host") !== page.host)
+    )
+      return error("ページを開けません。", 404);
+    if (request.method !== "GET" && request.method !== "POST")
+      return error("この操作は使用できません。", 405);
+    let session: AccountPageSession | null;
+    try {
+      session = await options.authenticate(request);
+    } catch {
+      return error("認証を確認できません。", 503);
+    }
+    if (!session) {
+      if (!options.onUnauthenticated) return error("ログインが必要です。", 401);
+      try {
+        const response = await options.onUnauthenticated(request);
+        const h = new Headers(response.headers);
+        h.set("Cache-Control", "no-store, private");
+        h.set("Referrer-Policy", "no-referrer");
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: h,
+        });
+      } catch {
+        return error("ログインを開始できません。", 503);
+      }
+    }
+    if (session.audience !== "web" && session.audience !== "mobile-read")
+      return error("この画面はブラウザー専用です。", 403);
+    if (!validSession(session)) return error("認証を確認できません。", 503);
+    if (request.method === "GET") {
+      if (
+        [...url.searchParams.keys()].some((key) => key !== "order") ||
+        url.searchParams.getAll("order").length > 1
+      )
+        return error("表示内容を確認できません。", 400);
+      const order = url.searchParams.get("order");
+      if (order !== null && !safeId(order)) return error("注文を確認できません。", 400);
+      try {
+        return render(await load(request, session, order), session);
+      } catch (reason) {
+        return reason instanceof RangeError
+          ? error("この注文は見つかりません。", 404)
+          : error("現在の利用状況を確認できません。", 503);
+      }
+    }
+    if (session.audience !== "web") return error("この画面から購入や変更はできません。", 403);
+    if (
+      request.headers.get("Origin") !== page.origin ||
+      (request.headers.get("Sec-Fetch-Site") &&
+        request.headers.get("Sec-Fetch-Site") !== "same-origin") ||
+      url.search
+    )
+      return error("確認画面を開き直してください。", 403);
+    const fields = await form(request);
+    if (!fields) return error("フォームを読み取れません。", 400);
+    const action = one(fields, "action"),
+      csrf = one(fields, "csrf"),
+      confirm = one(fields, "confirm");
+    if (csrf !== session.csrfToken || !action) return error("確認画面を開き直してください。", 403);
+    let body: unknown,
+      path = "",
+      key: string | undefined,
+      approvedOrderId: string | null = null;
+    if (action === "quote") {
+      if (
+        [...fields.keys()].some(
+          (field) => !["action", "csrf", "requestId", "service", "maximum"].includes(field),
+        ) ||
+        confirm !== null
+      )
+        return error("フォームを確認してください。", 400);
+      const selected = fields.getAll("service");
+      const maximum = one(fields, "maximum"),
+        requestId = one(fields, "requestId");
+      const amount = maximum === null ? null : micros(maximum);
+      if (
+        !session.paymentMethod ||
+        !requestId ||
+        !keyPattern.test(requestId) ||
+        !selected.length ||
+        selected.length > 2 ||
+        new Set(selected).size !== selected.length ||
+        selected.some((name) => name !== "management" && name !== "runtime") ||
+        amount === null
+      )
+        return error("サービスと月間上限を確認してください。", 400);
+      body = {
+        services: selected,
+        maximumMicros: amount,
+        paymentMethodId: session.paymentMethod.id,
+      };
+      path = "/quotes";
+      key = requestId;
+    } else if (action === "approve") {
+      if (
+        [...fields.keys()].some(
+          (field) => !["action", "csrf", "orderId", "confirm"].includes(field),
+        ) ||
+        confirm !== "yes"
+      )
+        return error("見積もり内容の確認が必要です。", 400);
+      const id = one(fields, "orderId");
+      if (!safeId(id)) return error("注文を確認できません。", 400);
+      let status: CheckoutStatus;
+      try {
+        const response = await call(request, `/orders/${id}`);
+        const data = await json(response);
+        if (!response.ok || !validOrder(data)) throw new TypeError("Invalid order");
+        status = data;
+      } catch {
+        return error("注文を確認できません。", 409);
+      }
+      if (status.state === "approved") {
+        const target = new URL(page.toString());
+        target.searchParams.set("order", id);
+        return redirect(target);
+      }
+      if (
+        status.state !== "pending" ||
+        session.paymentMethod?.id !== status.order.consent.paymentMethodId
+      )
+        return error("見積もりを作り直してください。", 409);
+      const order: CheckoutOrder = status.order;
+      body = {
+        orderId: order.id,
+        accepted: true,
+        services: order.services,
+        terms: order.terms,
+        consent: order.consent,
+      };
+      path = `/orders/${id}/approve`;
+      approvedOrderId = id;
+    } else if (action === "cancel") {
+      if (
+        [...fields.keys()].some(
+          (field) => !["action", "csrf", "service", "requestId", "confirm"].includes(field),
+        ) ||
+        confirm !== "yes"
+      )
+        return error("終了するサービスの確認が必要です。", 400);
+      const selected = one(fields, "service"),
+        requestId = one(fields, "requestId");
+      if (
+        (selected !== "management" && selected !== "runtime") ||
+        !requestId ||
+        !keyPattern.test(requestId)
+      )
+        return error("終了するサービスを確認してください。", 400);
+      body = { service: selected };
+      path = "/cancellations";
+      key = requestId;
+    } else return error("この操作は使用できません。", 400);
+    try {
+      const response = await call(request, path, "POST", body, key, session.csrfToken);
+      if (!response.ok) {
+        const message =
+          response.status === 409
+            ? "状態が変わりました。利用状況と見積もりを確認してください。"
+            : response.status === 403
+              ? "この操作の権限を確認できません。"
+              : "操作を完了できませんでした。";
+        return render(await load(request, session, null), session, undefined, message);
+      }
+      const data = await json(response);
+      const target = new URL(page.toString());
+      if (action === "quote") {
+        if (!object(data) || !safeId(data.id)) throw new TypeError("Invalid quote");
+        target.searchParams.set("order", data.id);
+      } else if (action === "approve" && approvedOrderId)
+        target.searchParams.set("order", approvedOrderId);
+      return redirect(target);
+    } catch {
+      return error("操作結果を確認できません。再送する前に現在の状態を確認してください。", 503);
+    }
+  };
+}

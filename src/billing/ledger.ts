@@ -244,7 +244,7 @@ function bumpBreakdown(
 }
 const DELINQUENT = "billing-delinquent",
   LINES = "billing-lines";
-function* blocked(): Transaction<boolean> {
+export function* blocked(): Transaction<boolean> {
   return (yield* scan(DELINQUENT, "", null, 1)).length > 0;
 }
 function lineKey(start: string, position: number) {
@@ -301,6 +301,21 @@ export function* checkoutState(at: string): Transaction<{
     revision: a?.revision ?? 0,
     anchor: a?.anchor ?? null,
   };
+}
+
+// Used for new metered work even when the offering has no up-front action fee.
+export function* runtimeAvailable(at: string, version: string): Transaction<boolean> {
+  instant(at);
+  const a = yield* get<Account>(ACCOUNT, "current");
+  if (
+    !a?.anchor ||
+    a.consent.priceVersion !== version ||
+    !activeAt(a.intervals.runtime, at) ||
+    (yield* blocked())
+  )
+    return false;
+  const period = yield* loadPeriod(a, at);
+  return !period.closed && add(period.usageMicros, period.reservedMicros) < a.consent.maximumMicros;
 }
 
 export function* activateCheckout(
@@ -578,23 +593,30 @@ export class BillingLedger {
   }
 
   async release(principal: Principal, organization: string, id: string): Promise<Reservation> {
-    const authorize = this.authorize;
-    return this.store.transact(organization, function* () {
-      yield* auth(authorize, principal, organization, false);
-      requiredId(id);
-      const r = yield* get<Reservation>(RESERVATION, id);
-      if (!r) notFound();
-      if (r.status === "released") return r;
-      if (r.status !== "reserved") conflict();
-      const p = yield* get<Period>(PERIOD, r.periodStart);
-      if (!p || p.closed) conflict();
-      p.reservedMicros -= r.reservedMicros;
-      bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);
-      r.status = "released";
-      yield* put(RESERVATION, id, r);
-      yield* put(PERIOD, p.start, p);
-      return r;
-    });
+    return this.store.transact(organization, () =>
+      this.releaseTransaction(principal, organization, id),
+    );
+  }
+
+  *releaseTransaction(
+    principal: Principal,
+    organization: string,
+    id: string,
+  ): Transaction<Reservation> {
+    yield* auth(this.authorize, principal, organization, false);
+    requiredId(id);
+    const r = yield* get<Reservation>(RESERVATION, id);
+    if (!r) notFound();
+    if (r.status === "released") return r;
+    if (r.status !== "reserved") conflict();
+    const p = yield* get<Period>(PERIOD, r.periodStart);
+    if (!p || p.closed) conflict();
+    p.reservedMicros -= r.reservedMicros;
+    bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);
+    r.status = "released";
+    yield* put(RESERVATION, id, r);
+    yield* put(PERIOD, p.start, p);
+    return r;
   }
 
   async view(principal: Principal, organization: string, at: string): Promise<BillingView> {

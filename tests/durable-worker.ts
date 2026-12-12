@@ -1,3 +1,4 @@
+import { supplementalContract } from "./supplemental-contract.ts";
 import { billingContract } from "./billing-contract.ts";
 import { faultContract } from "./fault-contract.ts";
 import { DurableObject } from "cloudflare:workers";
@@ -45,6 +46,10 @@ export class DurableStoreHarness extends DurableObject<Env> {
     await billingContract(this.store, organization);
   }
 
+  async supplemental(organization: string): Promise<void> {
+    await supplementalContract(this.store, organization);
+  }
+
   async seedRecovery(organization: string): Promise<string> {
     return seedRecovery(this.store, organization);
   }
@@ -56,7 +61,7 @@ export class DurableStoreHarness extends DurableObject<Env> {
 
 interface RequestBody {
   organization: string;
-  method: "run" | "runHostContract" | "seedRecovery" | "finishRecovery";
+  method: "run" | "supplemental" | "runHostContract" | "seedRecovery" | "finishRecovery";
   commands?: Command[];
   operationId?: string;
 }
@@ -75,6 +80,10 @@ export default {
           break;
         case "runHostContract":
           await stub.runHostContract(body.organization);
+          result = null;
+          break;
+        case "supplemental":
+          await stub.supplemental(body.organization);
           result = null;
           break;
         case "seedRecovery":

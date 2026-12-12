@@ -1,0 +1,349 @@
+import { describe, expect, test } from "bun:test";
+import { type AccountPageSession, createAccountPage } from "../src/billing/account-page.ts";
+import { type CheckoutTerms, SubscriptionCheckout } from "../src/billing/checkout.ts";
+import { type AccountAuthentication, createAccountApi } from "../src/billing/http.ts";
+import { BillingLedger } from "../src/billing/ledger.ts";
+import type { Authorize, Grants, Principal } from "../src/core/access.ts";
+import { Problem } from "../src/core/problem.ts";
+import { get, put } from "../src/storage/transaction.ts";
+import { memoryStore } from "./memory.ts";
+
+const pageUrl = "https://host.example/account";
+const apiBaseUrl = "https://host.example/api/v1";
+const csrfToken = "server-session-csrf-token-0123456789";
+const start = "2026-12-12T10:00:00.000Z";
+const principal: Principal = { organization: "acme", actor: "owner", sessionId: null };
+const terms: CheckoutTerms = {
+  currency: "USD",
+  taxMode: "inclusive",
+  minimumMicros: 2_000_000,
+  priceVersion: "mock-1",
+  billingPeriod: "utc-monthly-anniversary",
+  prices: {
+    management: { unit: "Runner", unitMicros: 10_000 },
+    runtime: { unit: "Resource", unitMicros: 20_000 },
+  },
+};
+const authorize: Authorize = function* (p) {
+  const rights = yield* get<Grants>("test-grants", p.actor);
+  if (!rights) throw new Problem(403, "forbidden");
+  return rights;
+};
+
+async function fixture() {
+  const store = memoryStore();
+  await store.transact("acme", function* () {
+    yield* put("test-grants", "owner", { write: true, billing: true });
+  });
+  let now = start;
+  let orderId = 0;
+  let session: AccountPageSession | null = {
+    audience: "web",
+    organizationLabel: "Acme <研究>",
+    csrfToken,
+    paymentMethod: { id: "mock-pm", label: "カード **** 4242 <安全>" },
+  };
+  const checkout = new SubscriptionCheckout(store, authorize, {
+    terms: () => terms,
+    paymentMethodUsable: function* (_p, _org, id) {
+      yield* get("test-payment", id);
+      return id === "mock-pm";
+    },
+    now: () => now,
+    newOrderId: () => `order-${++orderId}`,
+  });
+  const ledger = new BillingLedger(store, authorize);
+  const seen: string[] = [];
+  let decorateOrder = false;
+  let decorateUsage = false;
+  const api = createAccountApi({
+    baseUrl: apiBaseUrl,
+    checkout,
+    ledger,
+    now: () => now,
+    authenticate: async (): Promise<AccountAuthentication | null> =>
+      session?.audience === "web"
+        ? { principal, audience: "web", credential: "cookie", csrfToken: session.csrfToken }
+        : session?.audience === "mobile-read"
+          ? { principal, audience: "mobile-read", credential: "bearer" }
+          : null,
+  });
+  const page = createAccountPage({
+    pageUrl,
+    apiBaseUrl,
+    authenticate: async () => session,
+    apiFetch: async (apiRequest) => {
+      const headers = new Headers(apiRequest.headers);
+      if (session?.audience === "web") headers.set("Cookie", "session=trusted");
+      else headers.set("Authorization", `Bearer ${"a".repeat(43)}`);
+      const request = new Request(apiRequest, { headers });
+      seen.push(`${request.method} ${new URL(request.url).pathname}`);
+      const result = await api(request);
+      if (
+        decorateUsage &&
+        request.method === "GET" &&
+        new URL(request.url).pathname.endsWith("/usage") &&
+        result.ok
+      ) {
+        const value = (await result.json()) as { byApp: Record<string, unknown> };
+        value.byApp["<img src=x onerror=alert(1)>"] = {
+          usageMicros: 0,
+          reservedMicros: 0,
+        };
+        return Response.json(value);
+      }
+      if (
+        decorateOrder &&
+        request.method === "GET" &&
+        new URL(request.url).pathname.includes("/orders/") &&
+        result.ok
+      ) {
+        const value = (await result.json()) as { order: { terms: CheckoutTerms } };
+        value.order.terms.runtimeAllowance = {
+          method: "https://method.example/postpaid?x=<tag>",
+          asset: "USD",
+          maximumAmount: "10.00000000",
+        };
+        return Response.json(value);
+      }
+      return result;
+    },
+  });
+  const getPage = (url = pageUrl) =>
+    page(new Request(url, { headers: { Cookie: "session=trusted" } }));
+  const post = (fields: [string, string][], url = pageUrl, origin = "https://host.example") =>
+    page(
+      new Request(url, {
+        method: "POST",
+        headers: { Cookie: "session=trusted", Origin: origin },
+        body: new URLSearchParams(fields),
+      }),
+    );
+  const setSession = (value: AccountPageSession | null) => {
+    session = value;
+  };
+  const setNow = (value: string) => {
+    now = value;
+  };
+  return {
+    checkout,
+    ledger,
+    page,
+    get: getPage,
+    post,
+    setSession,
+    setNow,
+    seen,
+    setDecorateOrder: (value: boolean) => {
+      decorateOrder = value;
+    },
+    setDecorateUsage: (value: boolean) => {
+      decorateUsage = value;
+    },
+  };
+}
+function form(html: string, action: string, service?: string): string {
+  const found = [...html.matchAll(/<form[^>]*>([\s\S]*?)<\/form>/g)]
+    .map((match) => match[1] ?? "")
+    .find(
+      (part) =>
+        part.includes(`name="action" value="${action}"`) &&
+        (!service || part.includes(`name="service" value="${service}"`)),
+    );
+  if (!found) throw new Error(`missing ${action} form`);
+  return found;
+}
+function hidden(html: string, key: string): string {
+  const value = new RegExp(`name="${key}" value="([^"]+)"`).exec(html)?.[1];
+  if (!value) throw new Error(`missing ${key}`);
+  return value;
+}
+async function quote(f: Awaited<ReturnType<typeof fixture>>, services = ["management", "runtime"]) {
+  const html = await (await f.get()).text();
+  const q = form(html, "quote");
+  const fields: [string, string][] = [
+    ["action", "quote"],
+    ["csrf", hidden(q, "csrf")],
+    ["requestId", hidden(q, "requestId")],
+    ["maximum", "10.00"],
+    ...services.map((s) => ["service", s] as [string, string]),
+  ];
+  const response = await f.post(fields);
+  expect(response.status).toBe(303);
+  const url = response.headers.get("location");
+  if (!url) throw new Error("missing quote location");
+  return { response, url, fields };
+}
+async function approve(f: Awaited<ReturnType<typeof fixture>>, url: string) {
+  const screen = await (await f.get(url)).text();
+  const a = form(screen, "approve");
+  const fields: [string, string][] = [
+    ["action", "approve"],
+    ["csrf", hidden(a, "csrf")],
+    ["orderId", hidden(a, "orderId")],
+    ["confirm", "yes"],
+  ];
+  return { screen, fields, response: await f.post(fields) };
+}
+
+describe("server-rendered account page", () => {
+  test("one responsive screen escapes trusted labels and shows no raw credentials", async () => {
+    const f = await fixture();
+    f.setDecorateUsage(true);
+    const response = await f.get();
+    const html = await response.text();
+    expect(response.status).toBe(200);
+    expect(html).toContain('lang="ja"');
+    expect(html).toContain('name="viewport"');
+    expect(html).toContain("Acme &lt;研究&gt;");
+    expect(html).toContain("カード **** 4242 &lt;安全&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toContain("<img src=x onerror=alert(1)>");
+    expect(html).toContain("製品別の内訳");
+    expect(html).toContain("アプリ別の内訳");
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("session=trusted");
+    expect(html).not.toContain("mock-pm");
+    expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(response.headers.get("cache-control")).toContain("no-store");
+  });
+
+  test("quote is inert, resume shows terms, explicit POST approves and replay is safe", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    expect((await f.checkout.current(principal, "acme")).active).toEqual({
+      management: false,
+      runtime: false,
+    });
+    const viewed = await approve(f, quoted.url);
+    expect(viewed.screen).toContain("$2.00");
+    expect(viewed.screen).toContain("$10.00");
+    expect(viewed.screen).toContain("選んだサービスを有効にする");
+    expect(viewed.response.status).toBe(303);
+    const orderUrl = viewed.response.headers.get("location") ?? "";
+    expect(orderUrl).toContain("order=");
+    expect((await f.checkout.current(principal, "acme")).active).toEqual({
+      management: true,
+      runtime: true,
+    });
+    const replay = await f.post(viewed.fields);
+    expect(replay.status).toBe(303);
+    expect(await (await f.get(orderUrl)).text()).toContain("この注文は承認済みです");
+  });
+
+  test("runtime allowance cap and method appear inside the total before approval", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder(true);
+    const html = await (await f.get(quoted.url)).text();
+    expect(html).toContain("実行サービスの利用枠");
+    expect(html).toContain("USD 10.00000000");
+    expect(html).toContain("https://method.example/postpaid?x=&lt;tag&gt;");
+    expect(html).toContain("別の料金は加算されません");
+    expect(html).not.toContain("/runtime-authorization");
+  });
+
+  test("usage breakdown and per-service cancellation warn and replay without stopping the other", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    await approve(f, quoted.url);
+    await f.ledger.reserve(principal, "acme", {
+      id: "use-1",
+      service: "runtime",
+      meter: "resource",
+      appId: "app-1",
+      at: start,
+      priceVersion: "mock-1",
+      amountMicros: 500_000,
+    });
+    await f.ledger.settle(principal, "acme", "use-1", 500_000, start);
+    f.setNow("2026-12-12T10:01:00.000Z");
+    const screen = await (await f.get()).text();
+    expect(screen).toContain("app-1");
+    expect(screen).toContain("$0.50");
+    expect(screen).toContain("Takoserver 上のアプリとデータは残り");
+    const c = form(screen, "cancel", "management");
+    const fields: [string, string][] = [
+      ["action", "cancel"],
+      ["csrf", hidden(c, "csrf")],
+      ["service", "management"],
+      ["requestId", hidden(c, "requestId")],
+      ["confirm", "yes"],
+    ];
+    expect((await f.post(fields)).status).toBe(303);
+    expect((await f.post(fields)).status).toBe(303);
+    expect((await f.checkout.current(principal, "acme")).active).toEqual({
+      management: false,
+      runtime: true,
+    });
+    expect(await (await f.get()).text()).toContain(
+      'Takoserver の稼働 <span class="pill ">利用中</span>',
+    );
+  });
+
+  test("mobile-read is a pure status and usage screen without purchase controls", async () => {
+    const f = await fixture();
+    f.setSession({ audience: "mobile-read", organizationLabel: "Acme" });
+    const html = await (await f.get(`${pageUrl}?order=order-unknown`)).text();
+    expect(html).toContain("製品別の内訳");
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("/quotes");
+    expect(html).not.toContain("有効にする");
+    expect(html).not.toContain("支払い方法");
+    expect(html).not.toContain("<script");
+    expect(f.seen.some((route) => route.includes("/orders/"))).toBe(false);
+    expect(
+      (
+        await f.post([
+          ["action", "quote"],
+          ["csrf", csrfToken],
+        ])
+      ).status,
+    ).toBe(403);
+  });
+
+  test("invalid input, untrusted action and missing confirmation do not mutate", async () => {
+    const f = await fixture();
+    const pageHtml = await (await f.get()).text();
+    const q = form(pageHtml, "quote");
+    const base: [string, string][] = [
+      ["action", "quote"],
+      ["csrf", hidden(q, "csrf")],
+      ["requestId", hidden(q, "requestId")],
+      ["maximum", "10.00"],
+      ["service", "runtime"],
+    ];
+    expect((await f.post(base, pageUrl, "https://evil.example")).status).toBe(403);
+    expect((await f.post(base.map(([k, v]) => [k, k === "csrf" ? "wrong" : v]))).status).toBe(403);
+    expect((await f.post(base.map(([k, v]) => [k, k === "maximum" ? "1e6" : v]))).status).toBe(400);
+    expect((await f.post([...base, ["audience", "web"]])).status).toBe(400);
+    expect((await f.post([...base, ["service", "runtime"]])).status).toBe(400);
+    expect((await f.checkout.current(principal, "acme")).active).toEqual({
+      management: false,
+      runtime: false,
+    });
+    const quoted = await quote(f, ["runtime"]);
+    const approveForm = form(await (await f.get(quoted.url)).text(), "approve");
+    expect(
+      (
+        await f.post([
+          ["action", "approve"],
+          ["csrf", hidden(approveForm, "csrf")],
+          ["orderId", hidden(approveForm, "orderId")],
+        ])
+      ).status,
+    ).toBe(400);
+    expect((await f.checkout.current(principal, "acme")).active.runtime).toBe(false);
+  });
+
+  test("unauthenticated and service audiences cannot see purchase UI", async () => {
+    const f = await fixture();
+    f.setSession(null);
+    expect((await f.get()).status).toBe(401);
+    f.setSession({
+      audience: "service",
+      organizationLabel: "Acme",
+    } as unknown as AccountPageSession);
+    expect((await f.get()).status).toBe(403);
+  });
+});

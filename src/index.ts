@@ -27,6 +27,7 @@ export * as reservations from "./core/reservations.ts";
 export {
   SubscriptionCheckout,
   type CheckoutTerms,
+  type RuntimeAuthorization,
   type CheckoutOptions,
   type CheckoutApproval,
 } from "./billing/checkout.ts";
@@ -36,3 +37,21 @@ export {
   type AccountApiOptions,
   type AccountAuthentication,
 } from "./billing/http.ts";
+export {
+  createAccountPage,
+  type AccountPageOptions,
+  type AccountPageSession,
+} from "./billing/account-page.ts";
+export {
+  confirmFunding,
+  type FundingEvent,
+  type FundingRequest,
+  type FundingDecision,
+} from "./settlement/funding.ts";
+export {
+  createManagementApi,
+  type ManagementApiOptions,
+  type MachineIdentity,
+  type ManagementQuote,
+  type ManagementPriceCatalog,
+} from "./billing/management.ts";

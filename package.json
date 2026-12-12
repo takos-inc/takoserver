@@ -4,13 +4,14 @@
   "type": "module",
   "scripts": {
     "fmt": "biome format --write .",
-    "check": "biome format . && biome lint . && tsc --noEmit && bun test && bun run test:durable && bun run test:sqlite && bun run build",
+    "check": "biome format . && biome lint . && tsc --noEmit && bun test && bun run test:durable && bun run test:r2-persistence && bun run test:sqlite && bun run build",
     "build": "bun scripts/build.ts",
     "test:durable": "node --experimental-strip-types tests/durable.ts",
     "test:postgres": "bun tests/postgres.ts && bun tests/selfhost.ts && bun tests/crashes.ts && bun tests/payment-crash.ts",
     "test:probe": "bun scripts/core-probe.ts",
     "test:edge-probe": "node --experimental-strip-types scripts/durable-probe.ts",
-    "test:sqlite": "node --experimental-strip-types --test tests/sqlite.ts"
+    "test:r2-persistence": "node --experimental-strip-types tests/r2-persistence.ts",
+    "test:sqlite": "node --experimental-strip-types --test tests/sqlite.ts tests/sqlite-migrations.ts"
   },
   "dependencies": {
     "@noble/hashes": "2.5.0",
@@ -29,6 +30,7 @@
     "./selfhost": "./src/selfhost.ts",
     "./postgres": "./src/storage/postgres.ts",
     "./durable": "./src/storage/durable.ts",
+    "./edge": "./src/edge/index.ts",
     "./sqlite": "./src/sqlite/native.ts"
   }
 }
