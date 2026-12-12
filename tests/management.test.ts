@@ -104,7 +104,7 @@ async function fixture(runtime = false) {
     version = newVersion;
     runnerUnitMicros = unit;
   };
-  return { store, ledger, request, own, setNow, setPrice, setMeasured };
+  return { api, store, ledger, request, own, setNow, setPrice, setMeasured };
 }
 
 test("trusted quote, reserve and finalize charge once at the pinned integer price", async () => {
@@ -210,4 +210,29 @@ test("runtime reservation cannot be claimed as a management quote", async () => 
   expect(
     (await f.ledger.view(account, "org", start)).period?.byService.management.reservedMicros,
   ).toBe(0);
+});
+
+test("reserve and release accept empty transport streams but no JSON or undeclared bytes", async () => {
+  const f = await fixture();
+  f.own("empty", "app-a", "hosted-runner");
+  const q = await f.request("", {
+    workId: "empty",
+    appId: "app-a",
+    meter: "hosted-runner",
+    maxUnits: 1,
+  });
+  const send = (action: string, body: string, headers: Record<string, string> = {}) =>
+    f.api(
+      new Request(route + "/" + q.body.id + "/" + action, {
+        method: "POST",
+        headers: { Authorization: "Bearer machine-a", ...headers },
+        body,
+      }),
+    );
+  for (const action of ["reserve", "release"]) {
+    expect((await send(action, "{}")).status).toBe(400);
+    expect((await send(action, " ")).status).toBe(400);
+    expect((await send(action, "", { "Content-Length": "1" })).status).toBe(400);
+    expect((await send(action, "", { "Content-Length": "0" })).status).toBe(200);
+  }
 });

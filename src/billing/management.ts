@@ -365,6 +365,28 @@ async function jsonBody(request: Request): Promise<unknown> {
   }
 }
 
+// Fetch implementations can represent a zero-byte POST as either null or an
+// empty stream. Reject a declared payload or the very first actual byte.
+async function requireEmptyBody(request: Request) {
+  const length = request.headers.get("content-length");
+  if ((length !== null && length !== "0") || request.headers.has("content-encoding"))
+    fail(400, "invalid-request");
+  if (!request.body) return;
+  const reader = request.body.getReader();
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) return;
+      if (part.value.byteLength !== 0) {
+        await reader.cancel();
+        fail(400, "invalid-request");
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /** Mount only on a server-to-server route. Never reuse the public Account authentication callback. */
 export function createManagementApi(
   options: ManagementApiOptions,
@@ -431,7 +453,7 @@ export function createManagementApi(
         );
         return result(200, quoteShape(q));
       }
-      if (request.body !== null) fail(400, "invalid-request");
+      await requireEmptyBody(request);
       const q = await options.store.transact(organization, () =>
         action === "reserve" ? reserve(options, identity, id, now) : release(options, identity, id),
       );
