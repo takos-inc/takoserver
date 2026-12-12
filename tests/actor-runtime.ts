@@ -1,3 +1,4 @@
+import "./actor-service.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -88,9 +89,13 @@ test("Actor target, Binding, SQL and alarm survive context recreation and scoped
       constructor: Counter as never,
       env: {},
       versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
       async terminate() {},
     }),
-    authorize: async (uid) => target.assertActive(uid),
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
   });
   target = createActorTarget({
     organization: "org-a",
@@ -146,9 +151,13 @@ test("Actor response body holds the next same-ID turn until stream completion", 
       constructor: Streaming as never,
       env: {},
       versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
       async terminate() {},
     }),
-    authorize: async (uid) => target.assertActive(uid),
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
   });
   target = createActorTarget({
     organization: "org-a",
@@ -168,6 +177,100 @@ test("Actor response body holds the next same-ID turn until stream completion", 
     assert.equal(await (await second).text(), "second");
     assert.equal(starts, 2);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor IDs run independently while retirement drains another runtime's stream", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-process-"));
+  const store = memoryStore();
+  let target!: ReturnType<typeof createActorTarget>;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  class Streaming extends Counter {
+    override async fetch(request: Request) {
+      if (new URL(request.url).pathname !== "/stream") return super.fetch(request, {} as ActorTurn);
+      return new Response(
+        new ReadableStream({
+          async pull(controller) {
+            await gate;
+            controller.enqueue(new TextEncoder().encode("finished"));
+            controller.close();
+          },
+        }),
+      );
+    }
+  }
+  const options = {
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    select: async () => ({
+      constructor: Streaming as never,
+      env: {},
+      versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {},
+    }),
+    authorize: async (uid: string, _id: string, epoch?: number) => {
+      await target.assertActive(uid, epoch);
+    },
+  };
+  const firstRuntime = new LocalActorRuntime(options);
+  const secondRuntime = new LocalActorRuntime(options);
+  target = createActorTarget({
+    organization: "org-a",
+    store,
+    runtime: secondRuntime,
+    prepare: async () => "ready",
+  });
+  try {
+    await target.execute(job("create", 1), {});
+    const first = await firstRuntime.fetch(
+      "namespace-a",
+      "u_first",
+      new Request("https://example.test/stream"),
+    );
+    assert.equal(
+      await (
+        await secondRuntime.fetch(
+          "namespace-a",
+          "u_second",
+          new Request("https://example.test/other"),
+        )
+      ).text(),
+      "1",
+    );
+    let retired = false;
+    const deleting = target.execute(job("delete", 2), {}).then((result) => {
+      retired = true;
+      return result;
+    });
+    let fenced = false;
+    for (let attempt = 0; attempt < 100 && !fenced; attempt++) {
+      try {
+        await target.assertActive("namespace-a");
+      } catch (error) {
+        assert.equal((error as Error).name, "backend_unavailable");
+        fenced = true;
+      }
+      if (!fenced) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(fenced, true);
+    assert.equal(retired, false);
+    release();
+    assert.equal(await first.text(), "finished");
+    assert.equal((await deleting).status, "succeeded");
+    await assert.rejects(
+      firstRuntime.fetch("namespace-a", "u_first", new Request("https://example.test/again")),
+      { name: "backend_unavailable" },
+    );
+  } finally {
+    release();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -199,9 +302,13 @@ test("Actor alarm keeps failed delivery separate from a newly scheduled alarm", 
       constructor: AlarmActor as never,
       env: {},
       versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
       async terminate() {},
     }),
-    authorize: async (uid) => target.assertActive(uid),
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
   });
   target = createActorTarget({
     organization: "org-a",
@@ -284,9 +391,13 @@ test("Actor socket callbacks cold wake with attachment and settle terminal once"
       constructor: SocketActor as never,
       env: {},
       versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
       async terminate() {},
     }),
-    authorize: async (uid) => target.assertActive(uid),
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
   });
   target = createActorTarget({
     organization: "org-a",
@@ -324,7 +435,9 @@ test("Actor target stays unready without Deployment and reports later ABI mismat
     store,
     broker,
     select: async () => null,
-    authorize: async (uid) => target.assertActive(uid),
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
   });
   target = createActorTarget({
     organization: "org-a",

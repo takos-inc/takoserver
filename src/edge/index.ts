@@ -22,6 +22,7 @@ export {
   fetchKvCatalog,
   fetchStorageCatalog,
   fetchDomainCatalog,
+  createApplicationCatalog,
   applicationCatalog,
   edgeCatalog,
 } from "./fetch-forms.ts";
@@ -87,3 +88,5 @@ export {
   type EventExecution,
 } from "./event-runtime.ts";
 export { createEventScheduler, type EventTickResult } from "./event-scheduler.ts";
+export { versionInputVault, type VersionInputVault } from "./version-inputs.ts";
+export type { VersionLifecycle } from "./version-lifecycle.ts";

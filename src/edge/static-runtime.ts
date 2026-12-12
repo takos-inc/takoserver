@@ -30,6 +30,14 @@ import {
 
 import { approval, type Approval, type Preparation } from "./version-exports.ts";
 import { fetchIdentity, type FetchPlan } from "./fetch-plan.ts";
+import {
+  beginRetirement,
+  finishRetirement,
+  inspectVersion,
+  stageVersion,
+  type VersionLifecycle,
+} from "./version-lifecycle.ts";
+import { validateVersionInputs } from "./version-inputs.ts";
 type Ref = { resourceUid: string };
 type Version = {
   worker: Ref;
@@ -326,6 +334,7 @@ export function createStaticTarget(options: StaticTargetOptions): Target {
 export function createSelectorTarget(
   options: StaticTargetOptions,
   prepared?: (plan: FetchPlan) => Promise<Preparation>,
+  lifecycle?: VersionLifecycle,
 ): Target {
   const { selector, partition, organization, storage } = options;
   const suffix = normalizeHostname(options.suffix);
@@ -334,7 +343,11 @@ export function createSelectorTarget(
     if (owner !== organization) throw new Error("Invalid execution partition");
     return selector.transact(partition, tx);
   }
-  async function approve(uid: string, spec: Document) {
+  async function approve(
+    uid: string,
+    spec: Document,
+    staging?: { job: Job; inputs: Record<string, string> },
+  ) {
     if (!prepared) return null;
     const bundleUid = (spec.bundle as Ref).resourceUid;
     const bundle = await run(organization, () =>
@@ -347,8 +360,65 @@ export function createSelectorTarget(
     );
     if (!manifest) return null;
     const identity = fetchIdentity(organization, uid, spec, manifest.manifestSha256);
-    const result = await prepared({ ...identity, spec: structuredClone(spec) });
+    const plan = { ...identity, spec: structuredClone(spec) };
+    const sensitive =
+      Array.isArray(spec.requiredSensitiveVars) && spec.requiredSensitiveVars.length > 0;
+    if (sensitive && !lifecycle?.inputs) return null;
+    if (lifecycle) {
+      const admitted = await run(organization, function* () {
+        if (!staging) return yield* inspectVersion(plan);
+        const current = (yield* get<number>(GENERATION, uid)) ?? 0;
+        if (current >= staging.job.generation || (yield* receipt(staging.job))) return false;
+        return yield* stageVersion(plan);
+      });
+      if (!admitted) return null;
+      if (sensitive && lifecycle.inputs) {
+        if (staging) await lifecycle.inputs.seal(plan, staging.inputs);
+        if (!(await lifecycle.inputs.ready(plan))) return null;
+      }
+    }
+    const result = await (lifecycle && !staging ? lifecycle.inspect(plan) : prepared(plan));
     return approval(identity, spec, result);
+  }
+  async function retire(
+    job: Job,
+    mode: "execute" | "fence" | "reconcile",
+  ): Promise<Evidence | null> {
+    if (
+      !lifecycle ||
+      job.form !== WORKER_VERSION_FORM ||
+      job.action !== "delete" ||
+      !Object.hasOwn(job.spec, "bundle")
+    )
+      return null;
+    const check = await run(job.organization, function* () {
+      const prior = yield* receipt(job);
+      if (prior) return { prior };
+      const latest = (yield* get<number>(GENERATION, job.resourceUid)) ?? 0;
+      const stored = yield* get<Installed>(INSTALLED, job.resourceUid);
+      if (
+        latest >= job.generation ||
+        (stored && (stored.form !== job.form || stored.organization !== job.organization))
+      )
+        return { prior: yield* record(job, denied) };
+      const intent = yield* beginRetirement(job, mode !== "execute");
+      if (!intent && mode === "fence") return { prior: yield* record(job, denied) };
+      return { intent };
+    });
+    if (check.prior) return check.prior;
+    if (!check.intent) return { status: "unknown" };
+    const { plan } = check.intent;
+    if (plan && (await lifecycle.retire(plan)) !== true) return { status: "unknown" };
+    if (Array.isArray(job.spec.requiredSensitiveVars) && job.spec.requiredSensitiveVars.length) {
+      if (!lifecycle.inputs) return { status: "unknown" };
+      await lifecycle.inputs.retire(job.organization, job.resourceUid);
+    }
+    return run(job.organization, function* () {
+      const prior = yield* receipt(job);
+      if (prior) return prior;
+      yield* finishRetirement(job);
+      return yield* install(job, at());
+    });
   }
   const endpoint = (uid: string) =>
     normalizeHostname(
@@ -356,7 +426,9 @@ export function createSelectorTarget(
     );
   return {
     async execute(job, inputs) {
-      if (Object.keys(inputs).length) throw new Error("Unexpected private inputs");
+      if (job.form === WORKER_VERSION_FORM && job.action !== "delete")
+        validateVersionInputs(job.spec, inputs);
+      else if (Object.keys(inputs).length) throw new Error("Unexpected private inputs");
       const prior = await run(job.organization, () => receipt(job));
       if (prior) return prior;
       const preflight = await run(job.organization, function* () {
@@ -368,6 +440,12 @@ export function createSelectorTarget(
         );
       });
       if (!preflight) return run(job.organization, () => record(job, denied));
+      if (job.form === WORKER_VERSION_FORM && job.action === "delete") {
+        const retired = await retire(job, "execute");
+        if (retired) return retired;
+        if (Array.isArray(job.spec.requiredSensitiveVars) && job.spec.requiredSensitiveVars.length)
+          return { status: "unknown" };
+      }
       let manifest: VerifiedAssetManifest | undefined;
       let hostname: string | undefined;
       if (
@@ -452,7 +530,7 @@ export function createSelectorTarget(
         job.form === WORKER_VERSION_FORM &&
         Object.hasOwn(job.spec, "bundle")
       ) {
-        const identity = await approve(job.resourceUid, job.spec);
+        const identity = await approve(job.resourceUid, job.spec, { job, inputs });
         if (!identity) return run(job.organization, () => record(job, denied));
         approvals.set(job.resourceUid, identity);
       }
@@ -483,9 +561,14 @@ export function createSelectorTarget(
       );
     },
     async reconcile(job) {
-      return (await run(job.organization, () => receipt(job))) ?? { status: "unknown" };
+      return (
+        (await retire(job, "reconcile")) ??
+        (await run(job.organization, () => receipt(job))) ?? { status: "unknown" }
+      );
     },
     async fence(job) {
+      const retired = await retire(job, "fence");
+      if (retired) return retired;
       // The selector is the only publication point. An in-flight stage cannot publish through a fence.
       return run(job.organization, () =>
         record(job, { status: "failed", effect: "unknown", fenced: true }),

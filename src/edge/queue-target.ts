@@ -11,20 +11,25 @@ import {
 } from "./queue-forms.ts";
 import { batchInput, delay, queueError, sendInput } from "./queue-input.ts";
 
-type QueueState = {
-  name?: string;
-  generation: number;
-  phase: "ready" | "deleting" | "retired";
-  spec: QueueSpec;
-  count: number;
-  deletion?: string;
-};
-type ConsumerState = {
-  generation: number;
-  phase: "ready" | "deleting" | "retired";
-  spec: ConsumerSpec;
-  deletion?: string;
-};
+type Retired = { generation: number; phase: "retired" };
+type QueueState =
+  | Retired
+  | {
+      name?: string;
+      generation: number;
+      phase: "uncreated" | "ready" | "deleting";
+      spec: QueueSpec;
+      count: number;
+      deletion?: string;
+    };
+type ConsumerState =
+  | Retired
+  | {
+      generation: number;
+      phase: "uncreated" | "ready" | "deleting";
+      spec: ConsumerSpec;
+      deletion?: string;
+    };
 type Receipt = { job: string; result: Evidence };
 type Message = {
   id: string;
@@ -132,7 +137,8 @@ function* removeMessage(uid: string, row: Message): Transaction<void> {
   yield* remove(due(uid), timeKey(row.visibleAt, row.id));
   yield* remove(age(uid), timeKey(row.timestampMillis, row.id));
   const state = yield* get<QueueState>(Q, uid);
-  if (state) yield* put(Q, uid, { ...state, count: Math.max(0, state.count - 1) });
+  if (state && state.phase !== "retired")
+    yield* put(Q, uid, { ...state, count: Math.max(0, state.count - 1) });
 }
 function* expired(uid: string, row: Message, at: number): Transaction<boolean> {
   const state = yield* get<QueueState>(Q, uid);
@@ -200,6 +206,7 @@ export function localQueueTarget(options: QueueTargetOptions) {
     code:
       | "backend_unavailable"
       | "retirement_failed"
+      | "handler_mismatch"
       | "dependency_conflict" = "backend_unavailable",
     effect: "none" | "partial" | "unknown" = "none",
   ): Evidence => ({ status: "failed", fenced: true, effect, code });
@@ -228,17 +235,33 @@ export function localQueueTarget(options: QueueTargetOptions) {
         resumed = state?.phase === "deleting" && state.deletion === fingerprint;
       if (state?.phase === "retired" || (state && job.generation <= state.generation && !resumed))
         return yield* receipt(job.operationId, fingerprint, failed());
-      if (mode === "fence" && !resumed)
+      if (mode !== "execute" && !resumed) {
+        // No receipt and no in-progress DELETE in this atomic Store prove
+        // no effect. Remember that only this never-created UID may be repaired.
+        if (!state && job.action === "create" && job.generation === 1)
+          yield* put(Q, uid, {
+            phase: "uncreated",
+            generation: 1,
+            count: 0,
+            spec: spec!,
+            ...(identifier(job.resourceName) ? { name: job.resourceName } : {}),
+          } satisfies QueueState);
         return yield* receipt(job.operationId, fingerprint, failed());
-      if (job.action === "create") {
-        if (state || job.generation !== 1)
+      }
+      if (job.action !== "delete") {
+        if (
+          job.action === "create"
+            ? state || job.generation !== 1
+            : !state || (state.phase !== "uncreated" && state.phase !== "ready")
+        )
           return yield* receipt(job.operationId, fingerprint, failed());
         const next: QueueState = {
           ...(identifier(job.resourceName) ? { name: job.resourceName } : {}),
+          ...state,
           generation: job.generation,
           phase: "ready",
           spec: spec!,
-          count: 0,
+          count: state?.count ?? 0,
         };
         yield* put(Q, uid, next);
         return yield* receipt(job.operationId, fingerprint, {
@@ -246,27 +269,15 @@ export function localQueueTarget(options: QueueTargetOptions) {
           observation: qObservation(next),
         });
       }
-      if (job.action === "update") {
-        if (state?.phase !== "ready")
-          return yield* receipt(job.operationId, fingerprint, {
-            status: "failed",
-            fenced: true,
-            effect: "none",
-            code: "backend_unavailable",
-            observation: qObservation(undefined),
-          });
-        const next = { ...state, generation: job.generation, spec: spec! };
-        yield* put(Q, uid, next);
-        return yield* receipt(job.operationId, fingerprint, {
-          status: "succeeded",
-          observation: qObservation(next),
-        });
-      }
-      if (!state)
+      if (!state) {
+        if ((yield* scan(messages(uid), "", null, 1)).length)
+          return yield* receipt(job.operationId, fingerprint, failed());
+        yield* put(Q, uid, { phase: "retired", generation: job.generation } satisfies Retired);
         return yield* receipt(job.operationId, fingerprint, {
           status: "succeeded",
           observation: qObservation(undefined),
         });
+      }
       const next: QueueState = {
         ...state,
         generation: job.generation,
@@ -284,7 +295,7 @@ export function localQueueTarget(options: QueueTargetOptions) {
       const ageRows = yield* scan(age(uid), "", null, pageSize);
       for (const { key } of ageRows) yield* remove(age(uid), key);
       if (ageRows.length === pageSize) return { status: "unknown" };
-      yield* put(Q, uid, { ...next, phase: "retired", count: 0 });
+      yield* put(Q, uid, { generation: job.generation, phase: "retired" } satisfies Retired);
       return yield* receipt(job.operationId, fingerprint, {
         status: "succeeded",
         observation: qObservation(undefined),
@@ -312,27 +323,13 @@ export function localQueueTarget(options: QueueTargetOptions) {
       if (previous.job !== fingerprint) throw new Error("Conflicting consumer receipt");
       return previous.result;
     }
-    if (job.action !== "delete" && mode !== "fence") {
-      let valid: "ready" | "dependency_conflict" | "handler_mismatch";
+    let valid: "ready" | "dependency_conflict" | "handler_mismatch" = "ready";
+    if (job.action !== "delete" && mode === "execute") {
       try {
         valid = await port.verifyConsumer(spec!);
       } catch {
         return { status: "unknown" };
       }
-      if (valid !== "ready")
-        return store.transact(organization, function* () {
-          const seen = yield* get<Receipt>(R, job.operationId);
-          if (seen) {
-            if (seen.job !== fingerprint) throw new Error("Conflicting consumer receipt");
-            return seen.result;
-          }
-          return yield* receipt(job.operationId, fingerprint, {
-            status: "failed",
-            fenced: true,
-            effect: "none",
-            code: valid,
-          });
-        });
     }
     return store.transact(organization, function* () {
       const prior = yield* get<Receipt>(R, job.operationId);
@@ -344,17 +341,41 @@ export function localQueueTarget(options: QueueTargetOptions) {
       const resumed = state?.phase === "deleting" && state.deletion === fingerprint;
       if (state?.phase === "retired" || (state && job.generation <= state.generation && !resumed))
         return yield* receipt(job.operationId, fingerprint, failed());
-      if (mode === "fence" && !resumed)
-        return yield* receipt(job.operationId, fingerprint, failed());
-      if (job.action === "create") {
-        if (state || job.generation !== 1)
-          return yield* receipt(job.operationId, fingerprint, failed());
+      function* reject(
+        code:
+          | "backend_unavailable"
+          | "dependency_conflict"
+          | "handler_mismatch" = "backend_unavailable",
+      ): Transaction<Evidence> {
+        if (!state && job.action === "create" && job.generation === 1)
+          yield* put(C, uid, {
+            phase: "uncreated",
+            generation: 1,
+            spec: spec!,
+          } satisfies ConsumerState);
+        return yield* receipt(job.operationId, fingerprint, failed(code));
+      }
+      if (mode !== "execute" && !resumed) return yield* reject();
+      if (job.action !== "delete") {
+        if (
+          job.action === "create"
+            ? state || job.generation !== 1
+            : !state || (state.phase !== "ready" && state.phase !== "uncreated")
+        )
+          return yield* reject();
+        if (
+          state &&
+          (spec!.queue.resourceUid !== state.spec.queue.resourceUid ||
+            spec!.worker.resourceUid !== state.spec.worker.resourceUid)
+        )
+          return yield* reject();
+        if (valid !== "ready") return yield* reject(valid);
         const source = yield* get<QueueState>(Q, spec!.queue.resourceUid);
         const dlq = spec!.deadLetterQueue
           ? yield* get<QueueState>(Q, spec!.deadLetterQueue.resourceUid)
           : null;
         if (source?.phase !== "ready" || (spec!.deadLetterQueue && dlq?.phase !== "ready"))
-          return yield* receipt(job.operationId, fingerprint, failed("dependency_conflict"));
+          return yield* reject("dependency_conflict");
         const next: ConsumerState = { phase: "ready", generation: job.generation, spec: spec! };
         yield* put(C, uid, next);
         return yield* receipt(job.operationId, fingerprint, {
@@ -362,31 +383,14 @@ export function localQueueTarget(options: QueueTargetOptions) {
           observation: cObservation(next),
         });
       }
-      if (job.action === "update") {
-        if (state?.phase !== "ready") return yield* receipt(job.operationId, fingerprint, failed());
-        const source = yield* get<QueueState>(Q, spec!.queue.resourceUid);
-        const dlq = spec!.deadLetterQueue
-          ? yield* get<QueueState>(Q, spec!.deadLetterQueue.resourceUid)
-          : null;
-        if (source?.phase !== "ready" || (spec!.deadLetterQueue && dlq?.phase !== "ready"))
-          return yield* receipt(job.operationId, fingerprint, failed("dependency_conflict"));
-        if (
-          spec!.queue.resourceUid !== state.spec.queue.resourceUid ||
-          spec!.worker.resourceUid !== state.spec.worker.resourceUid
-        )
-          return yield* receipt(job.operationId, fingerprint, failed());
-        const next = { ...state, generation: job.generation, spec: spec! };
-        yield* put(C, uid, next);
-        return yield* receipt(job.operationId, fingerprint, {
-          status: "succeeded",
-          observation: cObservation(next),
-        });
-      }
-      if (!state)
+      if (!state) {
+        if ((yield* scan(B, uid + ":", null, 1)).length) return yield* reject();
+        yield* put(C, uid, { phase: "retired", generation: job.generation } satisfies Retired);
         return yield* receipt(job.operationId, fingerprint, {
           status: "succeeded",
           observation: cObservation(undefined),
         });
+      }
       // Commit the claim fence before waiting for in-flight invocations.
       const next: ConsumerState = {
         ...state,
@@ -396,8 +400,7 @@ export function localQueueTarget(options: QueueTargetOptions) {
       };
       yield* put(C, uid, next);
       if ((yield* scan<BatchRecord>(B, uid + ":", null, 1)).length) return { status: "unknown" };
-      next.phase = "retired";
-      yield* put(C, uid, next);
+      yield* put(C, uid, { generation: job.generation, phase: "retired" } satisfies Retired);
       return yield* receipt(job.operationId, fingerprint, {
         status: "succeeded",
         observation: cObservation(undefined),
@@ -648,7 +651,8 @@ export function localQueueTarget(options: QueueTargetOptions) {
         return "unavailable";
       const uid = consumer.spec.queue.resourceUid;
       const queue = await store.transact(organization, () => get<QueueState>(Q, uid));
-      name = queue?.name ?? (await port.queueName(uid));
+      if (queue?.phase !== "ready") return "empty";
+      name = queue.name ?? (await port.queueName(uid));
       if (!name || name.length > 128) return "unavailable";
     } catch {
       return "unavailable";

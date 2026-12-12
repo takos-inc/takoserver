@@ -17,12 +17,18 @@ export function fetchIdentity(
   spec: Document,
   manifestSha256: string,
 ): FetchIdentity {
-  const validated = validateFetchWorkerVersion(spec, [], null, {
-    kv: true,
-    bucket: true,
-    application: true,
-    container: true,
-  });
+  const validated = validateFetchWorkerVersion(
+    spec,
+    (spec.requiredSensitiveVars ?? []) as string[],
+    null,
+    {
+      sensitive: true,
+      kv: true,
+      bucket: true,
+      application: true,
+      container: true,
+    },
+  );
   if (canonical(validated.spec) !== canonical(spec)) throw new Error("Unnormalized fetch version");
   const workerUid = (spec.worker as Document).resourceUid as string;
   const bundleUid = (spec.bundle as Document).resourceUid as string;

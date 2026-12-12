@@ -3,7 +3,7 @@ import { Host, HostKeys, type Operation, type Target } from "../src/index.ts";
 import type { Document } from "../src/core/json.ts";
 import { get } from "../src/storage/transaction.ts";
 import {
-  applicationCatalog,
+  createApplicationCatalog,
   createFetchTarget,
   deliverServingAccess,
   type FetchPlan,
@@ -40,7 +40,7 @@ export const principal = { organization, actor: "owner", sessionId: null };
 type Ports = Partial<
   Pick<
     FetchTargetOptions,
-    "queue" | "consumer" | "cron" | "workflow" | "actor" | "customDomain" | "prepared"
+    "queue" | "consumer" | "cron" | "workflow" | "actor" | "customDomain" | "prepared" | "lifecycle"
   >
 >;
 export type FixturePlane = StaticPlane & { now: () => number };
@@ -55,6 +55,11 @@ export const compiler = (plan: FetchPlan): VersionExports => ({
 });
 export async function applicationFixture(
   options?: (plane: FixturePlane, reservations: ReturnType<typeof memoryStore>) => Ports,
+  policy?: {
+    sensitive?: boolean;
+    temporaryInputSeconds?: number;
+    operationTimeoutSeconds?: number;
+  },
 ) {
   let at = clockStart;
   const now = () => at;
@@ -112,7 +117,12 @@ export async function applicationFixture(
     capacity: 300,
     clock: now,
     keys: await HostKeys.fromBytes(new Uint8Array(32).fill(3), new Uint8Array(32).fill(7)),
-    forms: applicationCatalog.map((form) => ({ ...form, listed: true })),
+    forms: createApplicationCatalog({ sensitive: policy?.sensitive }).map((form) => ({
+      ...form,
+      listed: true,
+    })),
+    temporaryInputSeconds: policy?.temporaryInputSeconds,
+    operationTimeoutSeconds: policy?.operationTimeoutSeconds,
     authorize: function* () {
       yield* get("fixture", "grants");
       return { write: true, billing: true };

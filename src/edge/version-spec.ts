@@ -39,6 +39,7 @@ export type BindingProfile = Readonly<{
   kv?: boolean;
   bucket?: boolean;
   application?: boolean;
+  sensitive?: boolean;
   container?: boolean;
 }>;
 const applicationBindings = [
@@ -125,7 +126,11 @@ function normalizedDynamic(spec: Document, profile: BindingProfile): Document {
         Object.hasOwn(spec, "assets"))) ||
     (Object.hasOwn(spec, "vars") && spec.vars === null) ||
     (spec.requiredSensitiveVars !== undefined &&
-      (!Array.isArray(spec.requiredSensitiveVars) || spec.requiredSensitiveVars.length !== 0))
+      (!Array.isArray(spec.requiredSensitiveVars) ||
+        spec.requiredSensitiveVars.length > (profile.sensitive ? 64 : 0) ||
+        spec.requiredSensitiveVars.some(
+          (key) => typeof key !== "string" || !/^[A-Z][A-Z0-9_]{0,63}$/.test(key),
+        )))
   )
     return invalidSpec();
   if (Object.hasOwn(spec, "assets")) {
@@ -143,6 +148,11 @@ function normalizedDynamic(spec: Document, profile: BindingProfile): Document {
   if (!plain(vars) || Object.keys(vars).length > 64 || !validVarValue(vars, 0))
     return invalidSpec();
   const names = new Set(Object.keys(vars));
+  const required = [...((spec.requiredSensitiveVars ?? []) as string[])].sort();
+  for (const key of required) {
+    if (names.has(key)) return invalidSpec();
+    names.add(key);
+  }
   const sqliteBindings = bindings(spec.sqliteBindings, names);
   const kvBindings = bindings(spec.kvBindings, names, profile.kv === true);
   const bucketBindings = bindings(spec.bucketBindings, names, profile.bucket === true);
@@ -151,7 +161,7 @@ function normalizedDynamic(spec: Document, profile: BindingProfile): Document {
     bundle: { resourceUid: spec.bundle.resourceUid },
     handlers: [...spec.handlers].sort(),
     vars,
-    requiredSensitiveVars: [],
+    requiredSensitiveVars: required,
     sqliteBindings,
     kvBindings,
     bucketBindings,
@@ -255,8 +265,9 @@ export function validateFetchWorkerVersion(
   prior: Document | null,
   profile: BindingProfile = {},
 ): { spec: Document; references: Reference[] } {
-  if (privateNames.length) return invalidSpec();
   const normalized = normalizedDynamic(spec, profile);
+  if (canonical([...privateNames].sort()) !== canonical(normalized.requiredSensitiveVars))
+    return invalidSpec();
   if (prior) {
     const previous = normalizedDynamic(prior, profile);
     if (canonical(normalized) !== canonical(previous)) return invalidSpec();

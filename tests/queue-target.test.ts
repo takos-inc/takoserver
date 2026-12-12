@@ -361,3 +361,65 @@ test("a claimed batch settles under its original Consumer generation after PUT",
   expect((await target.exportPage(organization, "source", () => {})).messages).toHaveLength(0);
   expect((await target.exportPage(organization, "dead", () => {})).messages).toHaveLength(1);
 });
+
+test("a missed first delivery is fenced, and only a never-created queue can be repaired by PUT", async () => {
+  const s = setup();
+  const first = createQueue("source");
+  const target = s.open().queueTarget;
+  const noEffect = await target.reconcile(first);
+  expect(noEffect).toMatchObject({ status: "failed", effect: "none", fenced: true });
+  expect(await s.open().queueTarget.execute(first, {})).toEqual(noEffect);
+  const repair = job(AT_LEAST_ONCE_QUEUE_FORM, "source", "update", 2, queueSpec);
+  expect(await s.open().queueTarget.execute(repair, {})).toMatchObject({ status: "succeeded" });
+  const opened = s.open();
+  await opened.producer(organization, "source", () => {}).send("survived");
+  expect(await opened.queueTarget.execute(first, {})).toEqual(noEffect);
+  expect((await opened.exportPage(organization, "source", () => {})).messages).toHaveLength(1);
+  expect(
+    await opened.queueTarget.execute(
+      job(AT_LEAST_ONCE_QUEUE_FORM, "unknown", "update", 2, queueSpec),
+      {},
+    ),
+  ).toMatchObject({ status: "failed" });
+});
+
+test("a consumer rejected before effect keeps its original queue and worker through recovery", async () => {
+  const s = setup();
+  const first = createConsumer();
+  const result = await s.open().consumerTarget.execute(first, {});
+  expect(result).toMatchObject({ status: "failed", effect: "none", code: "dependency_conflict" });
+  const t = s.open();
+  await t.queueTarget.execute(createQueue("source"), {});
+  await t.queueTarget.execute(createQueue("dead"), {});
+  expect(await t.consumerTarget.execute(first, {})).toEqual(result);
+  const wrong = job(QUEUE_CONSUMER_FORM, "consumer", "update", 2, {
+    ...consumerSpec,
+    worker: { resourceUid: "other" },
+  });
+  expect(await t.consumerTarget.execute(wrong, {})).toMatchObject({ status: "failed" });
+  const repair = job(QUEUE_CONSUMER_FORM, "consumer", "update", 3, consumerSpec);
+  expect(await s.open().consumerTarget.execute(repair, {})).toMatchObject({ status: "succeeded" });
+  const opened = s.open();
+  await opened.producer(organization, "source", () => {}).send("recovered");
+  expect(await opened.dispatch("consumer")).toBe("delivered");
+});
+
+test("deleting absent state retires the UID permanently for queues and consumers", async () => {
+  const s = setup();
+  const t = s.open();
+  await t.queueTarget.execute(createQueue("source"), {});
+  await t.queueTarget.execute(createQueue("dead"), {});
+  for (const [name, first] of [
+    ["queueTarget", createQueue("unpublished")],
+    ["consumerTarget", createConsumer()],
+  ] as const) {
+    const remove = job(first.form, first.resourceUid, "delete", 2);
+    const deleted = await t[name].execute(remove, {});
+    expect(deleted).toMatchObject({ status: "succeeded" });
+    const restored = s.open()[name];
+    expect(await restored.execute(first, {})).toMatchObject({ status: "failed", effect: "none" });
+    expect(await restored.reconcile(remove)).toEqual(deleted);
+    const update = job(first.form, first.resourceUid, "update", 3, first.spec);
+    expect(await restored.execute(update, {})).toMatchObject({ status: "failed" });
+  }
+});

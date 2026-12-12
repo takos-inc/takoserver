@@ -34,3 +34,7 @@ A deployment must supply a trusted identity source, verified access to execution
 - [Additional fault cases](docs/supplemental.md) run against both storage adapters. They include two successive statements against the same standing allowance.
 - [Paid serving](docs/serving.md) binds an approved deployment to a short-lived grant, publishes the grant and selection together, and queues an independent stop on runtime cancellation. An operator must supply scheduling and authenticated delivery.
 - [Application execution](docs/application-runtime.md) describes the hidden catalogs, weighted selection, mixed static and dynamic sites, service bindings and event delivery. [Storage](docs/object-bucket.md), [custom domains](docs/custom-domain.md), [events](docs/event-scheduler.md) and [Container](docs/container.md) have separate qualification limits.
+- The [Durable Object restore test](docs/restore-durable.md) uses a local
+  checkpoint and independent effect witnesses. The separate [PostgreSQL
+  restore test](docs/restore-postgres.md) requires local Docker, a cached
+  PostgreSQL 17 image and enough temporary disk for a physical backup.

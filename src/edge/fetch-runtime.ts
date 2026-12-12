@@ -8,6 +8,7 @@ import { DURABLE_WORKFLOW_FORM } from "./workflow-forms.ts";
 import { AT_LEAST_ONCE_QUEUE_FORM, QUEUE_CONSUMER_FORM } from "./queue-forms.ts";
 import { WORKER_CRON_TRIGGER_FORM } from "./cron-runtime.ts";
 import type { Preparation } from "./version-exports.ts";
+import type { VersionLifecycle } from "./version-lifecycle.ts";
 import type { FetchPlan } from "./fetch-plan.ts";
 import { createSelectorTarget, type StaticTargetOptions } from "./static-runtime.ts";
 
@@ -23,24 +24,29 @@ export type FetchTargetOptions = StaticTargetOptions & {
   actor?: Target;
   workflow?: Target;
   container?: Target;
+  lifecycle?: VersionLifecycle;
   // Read the operator's preparation receipt for this exact immutable plan.
   // It must cover module graph, exports, placement, and all resolved bindings.
   prepared: (plan: FetchPlan) => Promise<Preparation>;
 };
 
 export function createFetchTarget(options: FetchTargetOptions): Target {
-  const selector = createSelectorTarget(options, async (plan) => {
-    for (const [field, target] of [
-      ["kvBindings", options.kv],
-      ["bucketBindings", options.bucket],
-      ["queueProducerBindings", options.queue],
-      ["actorBindings", options.actor],
-      ["workflowBindings", options.workflow],
-      ["containerBindings", options.container],
-    ] as const)
-      if (!target && Array.isArray(plan.spec[field]) && plan.spec[field].length) return false;
-    return options.prepared(plan);
-  });
+  const selector = createSelectorTarget(
+    options,
+    async (plan) => {
+      for (const [field, target] of [
+        ["kvBindings", options.kv],
+        ["bucketBindings", options.bucket],
+        ["queueProducerBindings", options.queue],
+        ["actorBindings", options.actor],
+        ["workflowBindings", options.workflow],
+        ["containerBindings", options.container],
+      ] as const)
+        if (!target && Array.isArray(plan.spec[field]) && plan.spec[field].length) return false;
+      return options.prepared(plan);
+    },
+    options.lifecycle,
+  );
   const { sqlite, organization } = options;
   const destinations = new Map<string, Target | undefined>([
     [WORKER_CUSTOM_DOMAIN_FORM, options.customDomain],

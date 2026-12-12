@@ -10,6 +10,8 @@ export type RecordState = {
   stagedRefs: string[];
   unresolved: string[];
   secrets: Sealed | null;
+  // Keyed, scoped equality proof only. Never part of a Resource or target Job.
+  privateCommitment?: string;
   staged: Sealed | null;
 };
 export type Receipt = { digest: string; operationId: string | null; deletedUid?: string };

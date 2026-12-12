@@ -1,5 +1,6 @@
 import { canonical, object, type Document } from "../core/json.ts";
 import type { Form, Resource } from "../core/model.ts";
+import { invalidSpec } from "../core/problem.ts";
 import { sqliteForms } from "../sqlite/forms.ts";
 import { EDGE_KV_NAMESPACE_FORM, storageForms } from "./storage-forms.ts";
 import { withServiceRequirements, withWorkerRequirement } from "./attachments.ts";
@@ -14,6 +15,7 @@ import { staticCatalog } from "./slots.ts";
 import { WORKER_DEPLOYMENT_FORM, WORKER_VERSION_FORM } from "./static-forms.ts";
 import { workerBundleForm } from "./worker-bundle.ts";
 import { validateFetchWorkerVersion, type BindingProfile } from "./version-spec.ts";
+import { validateVersionInputs } from "./version-inputs.ts";
 export { validateFetchWorkerVersion } from "./version-spec.ts";
 function closed(value: unknown, fields: readonly string[]): boolean {
   return (
@@ -36,6 +38,7 @@ function validateVersion(
   prior: Document | null,
   profile: BindingProfile = {},
 ) {
+  if (!Object.hasOwn(spec, "bundle") && names.length) return invalidSpec();
   return Object.hasOwn(spec, "bundle")
     ? validateFetchWorkerVersion(spec, names, prior, profile)
     : staticVersion.validate(spec, names, prior);
@@ -59,7 +62,12 @@ function readyFetchVersion(
   )
     return false;
   try {
-    const normalized = validateFetchWorkerVersion(resource.spec, [], null, profile).spec;
+    const normalized = validateFetchWorkerVersion(
+      resource.spec,
+      (resource.spec.requiredSensitiveVars ?? []) as string[],
+      null,
+      profile,
+    ).spec;
     return (
       (normalized.worker as { resourceUid: string }).resourceUid === workerUid &&
       canonical(normalized) === canonical(resource.spec) &&
@@ -102,6 +110,10 @@ function catalog(profile: BindingProfile): Form[] {
           withVersionProof({
             ...form,
             listed: false,
+            privateInputs: profile.sensitive === true,
+            immutablePrivateInputs: true,
+            validatePrivateInputs: validateVersionInputs,
+            failureCodes: ["secret_unavailable", "retirement_failed", "backend_unavailable"],
             validate: (spec, names, prior) => validateVersion(spec, names, prior, profile),
           }),
         );
@@ -139,12 +151,22 @@ const applicationForms: Form[] = [
   withWorkerRequirement(durableWorkflowForm, "workflow", proveVersionClass),
 ];
 
-export const applicationCatalog: Form[] = [
-  ...catalog({ kv: true, bucket: true, application: true }),
-  ...applicationForms,
-];
-export const edgeCatalog: Form[] = [
-  ...catalog({ kv: true, bucket: true, application: true, container: true }),
-  ...applicationForms,
-  containerForm,
-];
+// The private-input variant needs both an execution vault and retirement
+// evidence. Callers opt in only when they can supply those ports.
+export function createApplicationCatalog(
+  options: { sensitive?: boolean; container?: boolean } = {},
+): Form[] {
+  return [
+    ...catalog({
+      kv: true,
+      bucket: true,
+      application: true,
+      sensitive: options.sensitive,
+      container: options.container,
+    }),
+    ...applicationForms,
+    ...(options.container ? [containerForm] : []),
+  ];
+}
+export const applicationCatalog = createApplicationCatalog();
+export const edgeCatalog = createApplicationCatalog({ container: true });

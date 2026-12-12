@@ -116,7 +116,12 @@ export class Host {
     });
     const accepted = async (domainIntent?: DomainAdmissionIntent): Promise<Result> => {
       const inputs = mutation.action === "delete" ? undefined : mutation.body.privateInputs;
-      const sealed = inputs ? await keys.seal(principal.organization, uid, inputs) : null;
+      const [sealed, privateCommitment] = inputs
+        ? await Promise.all([
+            keys.seal(principal.organization, uid, inputs),
+            keys.digest("private-input-equality.v1", [principal.organization, uid, inputs]),
+          ])
+        : [null, undefined];
       if (sealed && this.options.temporaryInputSeconds)
         sealed.expiresAt = Date.parse(now) + this.options.temporaryInputSeconds * 1000;
       return this.run(principal, (grants) =>
@@ -134,6 +139,7 @@ export class Host {
           id,
           now,
           sealed,
+          privateCommitment,
           domainIntent,
         }),
       );

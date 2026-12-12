@@ -78,6 +78,9 @@ export interface Form {
   form: string;
   update: boolean;
   privateInputs: boolean;
+  // Immutable snapshots can be resupplied after lost temporary data, but a
+  // subsequent request must prove it carries exactly the original values.
+  immutablePrivateInputs?: boolean;
   interfaces: readonly string[];
   listed: boolean;
   failureCodes?: readonly TargetFailureCode[];

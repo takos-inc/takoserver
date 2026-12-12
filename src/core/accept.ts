@@ -42,6 +42,7 @@ export interface Admission {
   id: string;
   now: string;
   sealed: Sealed | null;
+  privateCommitment?: string;
   domainIntent?: DomainAdmissionIntent;
 }
 export function validateMutation(key: string, m: Mutation) {
@@ -150,6 +151,11 @@ export function* accept(a: Admission): Transaction<Result> {
     if (sealed) {
       if (next.retainedPrivateNames !== undefined) invalidSpec();
       form.validatePrivateInputs?.(next.spec, m.body.privateInputs!);
+      if (form.immutablePrivateInputs && sealed.names.length) {
+        if (!a.privateCommitment || (prior && state.privateCommitment !== a.privateCommitment))
+          invalidSpec();
+        state.privateCommitment = a.privateCommitment;
+      }
     }
     state.stagedRefs = yield* verifyReferences(forms, uid, next.references);
     if (

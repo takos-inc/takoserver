@@ -8,6 +8,7 @@ for (const [entry, target] of [
   ["src/sqlite/target.ts", "node"],
   ["src/edge/index.ts", "browser"],
   ["src/edge/actor-runtime.ts", "node"],
+  ["src/edge/actor-service.ts", "node"],
   ["src/edge/files.ts", "bun"],
   ["tests/durable-worker.ts", "browser"],
   ["tests/probe-worker.ts", "browser"],

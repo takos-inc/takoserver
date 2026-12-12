@@ -11,8 +11,15 @@ export type ActorTargetOptions = {
   runtime: Pick<LocalActorRuntime, "observe" | "retire">;
   // Trusted current Deployment and all accepted pending allocation check.
   prepare: (workerUid: string, className: string) => Promise<ActorPreparation>;
+  servingReady?: (workerUid: string, className: string) => Promise<boolean>;
   now?: () => number;
 };
+export type ActorNamespaceState = Readonly<{
+  workerUid: string;
+  className: string;
+  epoch: number;
+  generation: number;
+}>;
 type State = {
   generation: number;
   phase: "ready" | "deleting" | "retired";
@@ -27,9 +34,9 @@ const unavailable = () =>
   Object.assign(new Error("Actor namespace unavailable"), { name: "backend_unavailable" });
 
 export function createActorTarget(options: ActorTargetOptions): Target & {
-  assertActive: (namespaceUid: string) => Promise<void>;
+  assertActive: (namespaceUid: string, expectedEpoch?: number) => Promise<ActorNamespaceState>;
 } {
-  const { organization, store, runtime, prepare, now = Date.now } = options;
+  const { organization, store, runtime, prepare, servingReady, now = Date.now } = options;
   if (!identifier(organization) || !store || !runtime || typeof prepare !== "function")
     throw new TypeError("invalid Actor target options");
   const scope = (owner: string, uid: string, form: string) => {
@@ -56,9 +63,11 @@ export function createActorTarget(options: ActorTargetOptions): Target & {
           : "no-deployment";
     if (prepared === "unavailable") throw unavailable();
     const counters = await runtime.observe(uid);
+    const ready =
+      prepared === "ready" && (!servingReady || (await servingReady(workerUid, className)));
     return {
       ...actorNamespaceObservation(
-        prepared === "ready",
+        ready,
         counters.activeActorCount,
         counters.pendingAlarmCount,
         counters.openSocketCount,
@@ -214,12 +223,18 @@ export function createActorTarget(options: ActorTargetOptions): Target & {
         };
       return observation(resource.uid, state.spec);
     },
-    async assertActive(namespaceUid: string) {
+    async assertActive(namespaceUid: string, expectedEpoch?: number) {
       if (!identifier(namespaceUid)) throw unavailable();
       const state = await store.transact(organization, function* (): Transaction<State | null> {
         return yield* get<State>(stateBucket, namespaceUid);
       });
-      if (state?.phase !== "ready") throw unavailable();
+      if (
+        state?.phase !== "ready" ||
+        (expectedEpoch !== undefined && state.epoch !== expectedEpoch)
+      )
+        throw unavailable();
+      const { workerUid, className } = specOf(state.spec);
+      return { workerUid, className, epoch: state.epoch, generation: state.generation };
     },
   };
 }

@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Store } from "../storage/transaction.ts";
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { ActorSqliteStore } from "../sqlite/actor-storage.ts";
@@ -62,6 +66,9 @@ export type ActorSelection = Readonly<{
   constructor: ActorConstructor;
   env: Record<string, unknown>;
   versionUid: string;
+  namespaceEpoch: number;
+  // Recheck immediately before first callback; never replace this selected Version mid-turn.
+  isCurrent: () => Promise<boolean>;
   // Physical isolate/process retirement proof. Abort alone is not proof.
   terminate: () => Promise<void>;
 }>;
@@ -87,7 +94,7 @@ export type ActorRuntimeOptions = {
   store: Store;
   // Trusted integration ports must validate authorization, epoch and active Deployment.
   select: (namespaceUid: string, actorId: string) => Promise<ActorSelection | null>;
-  authorize: (namespaceUid: string, actorId: string) => Promise<void>;
+  authorize: (namespaceUid: string, actorId: string, expectedEpoch?: number) => Promise<void>;
   broker: ActorSocketBroker;
   now?: () => number;
 };
@@ -168,6 +175,46 @@ export class LocalActorRuntime {
   private readonly turns = new Map<string, TurnState>();
   private readonly retiring = new Set<string>();
   private readonly now: () => number;
+  private lockDirectory(namespaceUid: string): string {
+    const name = createHash("sha256").update(this.storageScope(namespaceUid)).digest("hex");
+    return join(this.options.root, ".actor-turn-locks", name);
+  }
+  private async fileLease(file: string): Promise<() => void> {
+    const db = new DatabaseSync(file, { timeout: 0 });
+    const deadline = Date.now() + 30_000;
+    try {
+      for (;;) {
+        try {
+          db.exec("BEGIN IMMEDIATE");
+          return () => {
+            try {
+              db.exec("ROLLBACK");
+            } finally {
+              db.close();
+            }
+          };
+        } catch (error) {
+          if (
+            !/SQLITE_(BUSY|LOCKED)|database is locked|database is busy/i.test(
+              error instanceof Error ? error.message : String(error),
+            )
+          )
+            throw error;
+          if (Date.now() >= deadline) throw err("backend_unavailable");
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+      }
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+  private processLease(namespaceUid: string, actorId: string): Promise<() => void> {
+    const directory = this.lockDirectory(namespaceUid);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const name = createHash("sha256").update(actorId).digest("hex");
+    return this.fileLease(join(directory, `${name}.sqlite`));
+  }
   private storageScope(namespaceUid: string): string {
     return `${this.options.organization}\0${namespaceUid}`;
   }
@@ -205,9 +252,12 @@ export class LocalActorRuntime {
     const tail = prior.then(() => next);
     this.queues.set(key, tail);
     await prior;
+    let unlock: (() => void) | undefined;
     try {
+      unlock = await this.processLease(namespaceUid, actorId);
       return await work();
     } finally {
+      unlock?.();
       release();
       if (this.queues.get(key) === tail) this.queues.delete(key);
     }
@@ -225,6 +275,7 @@ export class LocalActorRuntime {
     controller: AbortController,
     reservation: { response: Response | null },
     sockets: ActorSocket[],
+    namespaceEpoch: number,
     upgradeRequest?: Request,
   ): Promise<{ context: ActorContext; close: () => void }> {
     const sql = ActorSqliteStore.open(this.options.root, this.storageScope(namespaceUid), actorId);
@@ -232,7 +283,7 @@ export class LocalActorRuntime {
     const check = async () => {
       if (controller.signal.aborted || this.retiring.has(namespaceUid))
         throw err("backend_unavailable");
-      await this.options.authorize(namespaceUid, actorId);
+      await this.options.authorize(namespaceUid, actorId, namespaceEpoch);
       if (controller.signal.aborted || this.retiring.has(namespaceUid))
         throw err("backend_unavailable");
     };
@@ -334,7 +385,15 @@ export class LocalActorRuntime {
     } catch {
       throw err("backend_unavailable");
     }
-    if (!selection || !validActorAbi(selection.constructor)) throw err("backend_unavailable");
+    if (
+      !selection ||
+      !validActorAbi(selection.constructor) ||
+      !Number.isSafeInteger(selection.namespaceEpoch) ||
+      selection.namespaceEpoch < 1 ||
+      !(await selection.isCurrent())
+    )
+      throw err("backend_unavailable");
+    await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
     const controller = new AbortController();
     const reservation = { response: null as Response | null };
     const key = keyOf(namespaceUid, actorId);
@@ -352,23 +411,35 @@ export class LocalActorRuntime {
         controller,
         reservation,
         sockets,
+        selection.namespaceEpoch,
         upgradeRequest,
       );
       close = opened.close;
-      if (controller.signal.aborted || this.retiring.has(namespaceUid))
+      if (
+        controller.signal.aborted ||
+        this.retiring.has(namespaceUid) ||
+        !(await selection.isCurrent())
+      )
         throw err("backend_unavailable");
+      await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
       const context = opened.context;
       const instance = new selection.constructor(context, structuredClone(selection.env));
       const turn: ActorTurn = Object.freeze({ signal: controller.signal });
       if (instance.start) await instance.start(turn);
       if (controller.signal.aborted) throw err("request_aborted");
+      if (!(await selection.isCurrent())) throw err("backend_unavailable");
+      await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
       return await event(instance, turn, reservation);
     } finally {
       if (reservation.response)
         await this.options.broker.discard(reservation.response).catch(() => undefined);
-      close?.();
-      this.turns.delete(key);
-      resolveDone();
+      try {
+        await selection.terminate();
+      } finally {
+        close?.();
+        this.turns.delete(key);
+        resolveDone();
+      }
     }
   }
   async fetch(
@@ -624,23 +695,40 @@ export class LocalActorRuntime {
       } finally {
         if (timer) clearTimeout(timer);
       }
-      await this.options.broker.closeNamespace(namespaceUid, 1001);
-      ActorSqliteStore.deleteNamespace(this.options.root, this.storageScope(namespaceUid));
-      await this.options.store.transact(this.options.organization, function* (): Transaction<void> {
-        let after: string | null = null;
-        for (;;) {
-          const page: { key: string; value: AlarmState }[] = yield* scan<AlarmState>(
-            alarmBucket,
-            `${namespaceUid}:`,
-            after,
-            256,
-          );
-          for (const item of page) yield* remove(alarmBucket, item.key);
-          if (page.length < 256) return;
-          after = page[page.length - 1]?.key ?? null;
-        }
-      });
-      return true;
+      // The management target persists the deletion fence before calling retire.
+      // New turns recheck that fence after taking their per-ID lease. Drain every
+      // lease file that existed at the fence, including turns in other processes.
+      const directory = this.lockDirectory(namespaceUid);
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const files = readdirSync(directory, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /^[a-f0-9]{64}\.sqlite$/.test(entry.name))
+        .map((entry) => join(directory, entry.name));
+      const unlocks: (() => void)[] = [];
+      try {
+        for (const file of files) unlocks.push(await this.fileLease(file));
+        await this.options.broker.closeNamespace(namespaceUid, 1001);
+        ActorSqliteStore.deleteNamespace(this.options.root, this.storageScope(namespaceUid));
+        await this.options.store.transact(
+          this.options.organization,
+          function* (): Transaction<void> {
+            let after: string | null = null;
+            for (;;) {
+              const page: { key: string; value: AlarmState }[] = yield* scan<AlarmState>(
+                alarmBucket,
+                `${namespaceUid}:`,
+                after,
+                256,
+              );
+              for (const item of page) yield* remove(alarmBucket, item.key);
+              if (page.length < 256) return;
+              after = page[page.length - 1]?.key ?? null;
+            }
+          },
+        );
+        return true;
+      } finally {
+        for (const unlock of unlocks.reverse()) unlock();
+      }
     } catch {
       return false;
     }

@@ -30,7 +30,34 @@ class prototypes, and the authorized binding closure. The
 and closure digests to the normalized Version fingerprint. It is checked
 again for publication and refresh. Only the legacy fetch profile accepts a
 boolean preparation result. This code does not evaluate user JavaScript in
-the Host. WorkerVersion's optional private input capability remains disabled.
+the Host. WorkerVersion private inputs are disabled by default.
+
+## Private Version inputs
+
+`createApplicationCatalog({ sensitive: true })` enables the frozen
+`requiredSensitiveVars` validation in an unlisted catalog. The input names
+must match exactly. Each value is a non-empty Unicode string without NUL
+and has at most 16,384 code points. All values together fit in 65,536 UTF-8 bytes.
+A keyed comparison on the Host record keeps the original values immutable
+even after temporary delivery data expires. An explicit empty map declares
+no private variables.
+
+Configure the target with a [Version lifecycle](../src/edge/version-lifecycle.ts)
+and a [vault](../src/edge/version-inputs.ts) with dedicated execution storage
+and keys. Before preparing a script the selector records the prospective
+Version identity. The vault seals a copy bound to the organization, UID and
+Version fingerprint. Public observations, preparation metadata and selector
+state contain no private values. Readback checks the snapshot and the
+existing compiler receipt without provisioning. Opening a snapshot requires
+current execution authority before and after decryption. Only the trusted
+runtime may project the declared values into that invocation.
+
+Deletion records a retirement intent before asking the operator to fence
+preparation, code and I/O. A lost acknowledgement keeps references and the
+snapshot pending. A confirmed retirement erases the snapshot and leaves a
+tombstone to fence late delivery. This protocol needs an operator that can
+prove retirement and protect the vault. The [local tests](../tests/version-inputs.test.ts)
+exercise the protocol with a fixture operator.
 
 [Ingress](../src/edge/ingress.ts) makes one weighted draw in a dedicated
 selector, checks the lease, and pins the generation through dispatch.

@@ -40,6 +40,7 @@ export function approval(identity: FetchIdentity, spec: Document, input: unknown
       spec.handlers.length !== 1 ||
       spec.handlers[0] !== "fetch" ||
       spec.assets ||
+      (Array.isArray(spec.requiredSensitiveVars) && spec.requiredSensitiveVars.length !== 0) ||
       [
         "queueProducerBindings",
         "actorBindings",
