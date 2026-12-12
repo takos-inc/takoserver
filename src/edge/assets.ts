@@ -443,7 +443,7 @@ export function lookupAsset(pathname: string, manifest: VerifiedAssetManifest): 
   };
 }
 
-function rawPathname(url: string): string {
+export function rawPathname(url: string): string {
   const match = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/.exec(url);
   return match?.[1] || "/";
 }
@@ -471,10 +471,20 @@ async function findAsset(
 ): Promise<Response | null> {
   const file = manifest.files.find((item) => item.path === path);
   if (!file) return null;
+  return serveStaticAsset({ file, manifestSha256: manifest.manifestSha256 }, storage, head);
+}
+
+/** Private routing result for one request. No bundle inventory or body crosses the selector. */
+export type StaticSelection = Readonly<{ manifestSha256: string; file: VerifiedAssetFile }>;
+export async function serveStaticAsset(
+  { file, manifestSha256 }: StaticSelection,
+  storage: AssetBundleStorage,
+  head: boolean,
+): Promise<Response> {
   if (head) return assetResponse(file, null);
   let body: ReadableStream<Uint8Array> | null;
   try {
-    body = await storage.openBlob(file.sha256, manifest.manifestSha256);
+    body = await storage.openBlob(file.sha256, manifestSha256);
   } catch {
     return backendUnavailable();
   }

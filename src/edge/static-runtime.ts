@@ -5,7 +5,10 @@ import { normalizeHostname } from "../core/reservations.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
 import {
   AssetBundleError,
-  dispatchAssetRequest,
+  lookupAsset,
+  rawPathname,
+  serveStaticAsset,
+  type StaticSelection,
   stageAssetBundle,
   type AssetBundleStorage,
   type AssetSource,
@@ -13,6 +16,7 @@ import {
   type NotFoundHandling,
 } from "./assets.ts";
 import {
+  validBundleMetadata,
   MODULE_WORKER_FORM,
   STATIC_ASSET_BUNDLE_FORM,
   WORKER_DEPLOYMENT_FORM,
@@ -43,6 +47,13 @@ export type StaticPlane = {
 export type StaticTargetOptions = StaticPlane & {
   organization: string;
   source: AssetSource;
+  // Optional operator lookup for a previously staged bundle. Authenticate the
+  // owner's reference and verify the stored bytes before returning metadata.
+  resolveBundle?: (
+    organization: string,
+    uid: string,
+    sha256: string,
+  ) => Promise<VerifiedAssetManifest | null>;
   suffix: string;
   // The operator must verify actual TLS coverage and ingress ownership.
   ready: (hostname: string) => Promise<boolean>;
@@ -215,6 +226,14 @@ export function createStaticTarget(options: StaticTargetOptions): Target {
           manifest = old.observation.observed as VerifiedAssetManifest;
           if (!(await intact(manifest, storage)))
             return run(job.organization, () => record(job, denied));
+        } else if (options.resolveBundle) {
+          const digest = (job.spec.artifact as Document | undefined)?.sha256;
+          if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))
+            return run(job.organization, () => record(job, denied));
+          const resolved = await options.resolveBundle(job.organization, job.resourceUid, digest);
+          if (!resolved || !validBundleMetadata(job.spec, resolved, false))
+            return run(job.organization, () => record(job, denied));
+          manifest = resolved;
         } else {
           try {
             manifest = await stageAssetBundle(job.spec, options);
@@ -296,18 +315,46 @@ function* select(
   throw new Error("Unresolved selection");
 }
 
-export function staticIngress({ selector, partition, storage }: StaticPlane) {
+/** Called in the selector with only the hostname and encoded pathname. */
+export async function selectStaticAsset(
+  { selector, partition }: Pick<StaticPlane, "selector" | "partition">,
+  hostname: string,
+  pathname: string,
+): Promise<StaticSelection | null> {
+  if (
+    normalizeHostname(hostname) !== hostname ||
+    !pathname.startsWith("/") ||
+    /[?#]/.test(pathname)
+  )
+    return null;
+  const slot = randomSlot();
+  const selected = await selector.transact(partition, () => select(hostname, slot));
+  if (!selected) return null;
+  const { manifest, notFoundHandling } = selected;
+  const match = lookupAsset(pathname, manifest);
+  if (!match.valid) return null;
+  const file =
+    match.file ??
+    (notFoundHandling === "single_page_application"
+      ? manifest.files.find((entry) => entry.path === "index.html")
+      : null);
+  return file ? { manifestSha256: manifest.manifestSha256, file } : null;
+}
+
+export function staticIngress(plane: StaticPlane) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    if (url.protocol !== "https:" || url.port) return new Response(null, { status: 404 });
+    if (
+      url.protocol !== "https:" ||
+      url.port ||
+      (request.headers.has("Host") && request.headers.get("Host") !== url.host) ||
+      !["GET", "HEAD"].includes(request.method)
+    )
+      return new Response(null, { status: 404 });
     try {
-      const slot = randomSlot();
-      const selected = await selector.transact(partition, () => select(url.hostname, slot));
+      const selected = await selectStaticAsset(plane, url.hostname, rawPathname(request.url));
       if (!selected) return new Response(null, { status: 404 });
-      return await dispatchAssetRequest(request, selected.manifest, storage, {
-        notFoundHandling: selected.notFoundHandling,
-        runWorkerFirst: false,
-      });
+      return await serveStaticAsset(selected, plane.storage, request.method === "HEAD");
     } catch {
       return new Response(null, { status: 503 });
     }

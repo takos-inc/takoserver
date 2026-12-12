@@ -282,7 +282,15 @@ function staticBundleReady(resource: Resource, needIndex: boolean): boolean {
   } catch {
     return false;
   }
-  const observed = resource.observed;
+  return validBundleMetadata(resource.spec, resource.observed, needIndex);
+}
+
+/** A trusted storage resolver must still match the exact immutable declaration. */
+export function validBundleMetadata(
+  spec: Document,
+  observed: unknown,
+  needIndex: boolean,
+): boolean {
   if (
     !closedObject(
       observed,
@@ -303,9 +311,9 @@ function staticBundleReady(resource: Resource, needIndex: boolean): boolean {
     return false;
   try {
     if (
-      !closedObject(resource.spec.artifact, ["url", "sha256"], ["url", "sha256"]) ||
-      observed.manifestSha256 !== resource.spec.artifact.sha256 ||
-      canonical(validateArtifact(resource.spec.artifact)) !== canonical(resource.spec.artifact)
+      !closedObject(spec.artifact, ["url", "sha256"], ["url", "sha256"]) ||
+      observed.manifestSha256 !== spec.artifact.sha256 ||
+      canonical(validateArtifact(spec.artifact)) !== canonical(spec.artifact)
     )
       return false;
   } catch {
