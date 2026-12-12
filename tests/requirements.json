@@ -1,0 +1,387 @@
+{
+  "protocol": "takoform.com/v1",
+  "sources": [
+    {
+      "repository": "takoform",
+      "commit": "5fac681ad4e6090c26222b190bf5064755d4c26b",
+      "path": "conformance/v1/requirements.json",
+      "sha256": "478b42b8d7c026bf3488b937ae35da298ccaa17dd6d9b766e52d2956ce4f73b1"
+    },
+    {
+      "repository": "takoform-forms",
+      "commit": "fda21a944123654a533a15865d69a72231ec7298",
+      "path": "spec/forms.freeze.json",
+      "sha256": "ccda60c3adf5d3437c6c8b07d781c79e10164816650a8b3d56b5fdfc064b877f"
+    }
+  ],
+  "requirements": [
+    {
+      "id": "CORE-DISC-01",
+      "class": "core",
+      "section": "http.md#2-discovery",
+      "target": "scripts/probe-runner.ts :: CORE-DISC-01 discovery response, URL safety, and disabled routes",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-DISC-02",
+      "class": "core",
+      "section": "http.md#2-discovery",
+      "target": "scripts/probe-runner.ts :: CORE-DISC-02 discovery response, URL safety, and disabled routes",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-DISC-03",
+      "class": "core",
+      "section": "http.md#12-routes",
+      "target": "scripts/probe-runner.ts :: CORE-DISC-03 discovery response, URL safety, and disabled routes",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-HTTP-01",
+      "class": "core",
+      "section": "http.md#11-http",
+      "target": "scripts/probe-runner.ts :: CORE-HTTP-01 origin, framing, methods, and response headers",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-HTTP-02",
+      "class": "core",
+      "section": "http.md#13-json-and-framing",
+      "target": "scripts/probe-runner.ts :: CORE-HTTP-02 origin, framing, methods, and response headers",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-HTTP-03",
+      "class": "core",
+      "section": "http.md#14-header-fields",
+      "target": "scripts/probe-runner.ts :: CORE-HTTP-03 origin, framing, methods, and response headers",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-AUTH-01",
+      "class": "core",
+      "section": "http.md#31-authorization-and-visibility",
+      "target": "scripts/probe-runner.ts :: CORE-AUTH-01 authorization order, principal info, and tenant isolation",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-AUTH-02",
+      "class": "core",
+      "section": "http.md#31-authorization-and-visibility",
+      "target": "scripts/probe-runner.ts :: CORE-AUTH-02 authorization order, principal info, and tenant isolation",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-AUTH-03",
+      "class": "core",
+      "section": "http.md#31-authorization-and-visibility",
+      "target": "scripts/probe-runner.ts :: CORE-AUTH-03 authorization order, principal info, and tenant isolation",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-LOGIN-01",
+      "class": "core",
+      "section": "http.md#32-direct-login",
+      "target": "scripts/probe-runner.ts :: CORE-LOGIN-01 direct login approval, polling, sessions, and recovery",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-LOGIN-02",
+      "class": "core",
+      "section": "http.md#32-direct-login",
+      "target": "scripts/probe-runner.ts :: CORE-LOGIN-02 direct login approval, polling, sessions, and recovery",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-FORM-01",
+      "class": "core",
+      "section": "http.md#4-forms-catalog",
+      "target": "scripts/probe-runner.ts :: CORE-FORM-01 public catalog ordering, filters, and live resource lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-01",
+      "class": "core",
+      "section": "http.md#51-create",
+      "target": "scripts/probe-runner.ts :: CORE-RES-01 resource create, list, read, refresh, update, and delete lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-02",
+      "class": "core",
+      "section": "http.md#52-list",
+      "target": "scripts/probe-runner.ts :: CORE-RES-02 resource create, list, read, refresh, update, and delete lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-03",
+      "class": "core",
+      "section": "http.md#53-read-and-refresh",
+      "target": "scripts/probe-runner.ts :: CORE-RES-03 resource create, list, read, refresh, update, and delete lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-04",
+      "class": "core",
+      "section": "http.md#54-update",
+      "target": "scripts/probe-runner.ts :: CORE-RES-04 resource create, list, read, refresh, update, and delete lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-05",
+      "class": "core",
+      "section": "http.md#54-update",
+      "target": "scripts/probe-runner.ts :: CORE-RES-05 resource create, list, read, refresh, update, and delete lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-06",
+      "class": "core",
+      "section": "http.md#55-delete",
+      "target": "scripts/probe-runner.ts :: CORE-RES-06 resource create, list, read, refresh, update, and delete lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-RES-07",
+      "class": "core",
+      "section": "http.md#5-resources",
+      "target": "tests/fault-contract.ts :: CORE-RES-07 resource errors survive retention",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-REF-01",
+      "class": "core",
+      "section": "http.md#56-references",
+      "target": "scripts/probe-runner.ts :: CORE-REF-01 reference visibility and conflict handling",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-OP-01",
+      "class": "core",
+      "section": "http.md#6-operations",
+      "target": "scripts/probe-runner.ts :: CORE-OP-01 operation creation, replay, listing, and result visibility",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-OP-02",
+      "class": "core",
+      "section": "http.md#62-listing-and-reading-operations",
+      "target": "scripts/probe-runner.ts :: CORE-OP-02 operation creation, replay, listing, and result visibility",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-OP-03",
+      "class": "core",
+      "section": "http.md#6-operations",
+      "target": "tests/crashes.ts :: CORE-OP-03 interrupted operations and fenced timeout",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-IDEM-01",
+      "class": "core",
+      "section": "http.md#7-idempotency",
+      "target": "scripts/probe-runner.ts :: CORE-IDEM-01 idempotency key replay and request conflict behavior",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-IDEM-02",
+      "class": "core",
+      "section": "http.md#7-idempotency",
+      "target": "scripts/probe-runner.ts :: CORE-IDEM-02 idempotency key replay and request conflict behavior",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-PRIV-01",
+      "class": "core",
+      "section": "http.md#8-private-inputs",
+      "target": "scripts/probe-runner.ts :: CORE-PRIV-01 private input validation and secret handling",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-PRIV-02",
+      "class": "core",
+      "section": "http.md#8-private-inputs",
+      "target": "tests/fault-contract.ts :: CORE-PRIV-02 private input replacement, inheritance and expiry",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-PAGE-01",
+      "class": "core",
+      "section": "http.md#9-lists",
+      "target": "scripts/probe-runner.ts :: CORE-PAGE-01 cursor ordering, limits, and continuation",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-ERR-01",
+      "class": "core",
+      "section": "http.md#101-problem-responses",
+      "target": "scripts/probe-runner.ts :: CORE-ERR-01 problem responses and evaluation order",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-ERR-02",
+      "class": "core",
+      "section": "http.md#102-order-of-evaluation",
+      "target": "scripts/probe-runner.ts :: CORE-ERR-02 problem responses and evaluation order",
+      "result": "pending"
+    },
+    {
+      "id": "CORE-EXT-01",
+      "class": "core",
+      "section": "README.md#6-extensibility",
+      "target": "scripts/probe-runner.ts :: CORE-EXT-01 extension compatibility and unknown members",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-MON-01",
+      "class": "settlement",
+      "section": "settlement.md#2-money-tax-and-rounding",
+      "target": "scripts/probe-runner.ts :: SETT-MON-01 integer money, tax, and rounding boundaries",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-DISC-01",
+      "class": "settlement",
+      "section": "settlement.md#31-settlement-discovery",
+      "target": "scripts/probe-runner.ts :: SETT-DISC-01 settlement discovery profile and feature advertisement",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-OFF-01",
+      "class": "settlement",
+      "section": "settlement.md#32-offerings-and-tariffs",
+      "target": "scripts/probe-runner.ts :: SETT-OFF-01 offering and tariff validation and selection",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-SUM-01",
+      "class": "settlement",
+      "section": "settlement.md#33-billing-summary",
+      "target": "scripts/probe-runner.ts :: SETT-SUM-01 billing summary totals and ledger consistency",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-ALW-01",
+      "class": "settlement",
+      "section": "settlement.md#41-allowance-object-and-lifecycle",
+      "target": "scripts/probe-runner.ts :: SETT-ALW-01 allowance open, fund, close, retry, and payment lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-ALW-02",
+      "class": "settlement",
+      "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
+      "target": "scripts/probe-runner.ts :: SETT-ALW-02 allowance open, fund, close, retry, and payment lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-ALW-03",
+      "class": "settlement",
+      "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
+      "target": "scripts/probe-runner.ts :: SETT-ALW-03 allowance open, fund, close, retry, and payment lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-ALW-04",
+      "class": "settlement",
+      "section": "settlement.md#42-opening-funding-and-closing-an-allowance",
+      "target": "scripts/probe-runner.ts :: SETT-ALW-04 allowance open, fund, close, retry, and payment lifecycle",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-ALW-05",
+      "class": "settlement",
+      "section": "settlement.md#43-payment-redirects-ongoing-billing-and-crash-safety",
+      "target": "tests/billing-contract.ts :: SETT-ALW-05 standing postpaid cycle and receipt reconciliation",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-BIND-01",
+      "class": "settlement",
+      "section": "settlement.md#51-binding-resources-on-create-and-update",
+      "target": "scripts/probe-runner.ts :: SETT-BIND-01 resource creation, update, and billing binding changes",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-BIND-02",
+      "class": "settlement",
+      "section": "settlement.md#51-binding-resources-on-create-and-update",
+      "target": "scripts/probe-runner.ts :: SETT-BIND-02 resource creation, update, and billing binding changes",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-BIND-03",
+      "class": "settlement",
+      "section": "settlement.md#52-changing-a-resources-billing-binding",
+      "target": "scripts/probe-runner.ts :: SETT-BIND-03 resource creation, update, and billing binding changes",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-HOLD-01",
+      "class": "settlement",
+      "section": "settlement.md#53-holds",
+      "target": "scripts/probe-runner.ts :: SETT-HOLD-01 hold reserve, capture, release, and duplicate handling",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-LEDGER-01",
+      "class": "settlement",
+      "section": "settlement.md#6-usage-ledger",
+      "target": "scripts/probe-runner.ts :: SETT-LEDGER-01 usage record validation, aggregation, and deduplication",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-LEDGER-02",
+      "class": "settlement",
+      "section": "settlement.md#6-usage-ledger",
+      "target": "tests/settlement.test.ts :: SETT-LEDGER-02 meter partitioning and stop history",
+      "result": "pending"
+    },
+    {
+      "id": "SETT-EXIT-01",
+      "class": "settlement",
+      "section": "settlement.md#7-exit-protection",
+      "target": "tests/settlement.test.ts :: SETT-EXIT-01 exit grace and blocking",
+      "result": "pending"
+    }
+  ],
+  "prototype": {
+    "referenceHost": {
+      "passed": 42,
+      "total": 42
+    },
+    "nextCredit": 0,
+    "deltas": [
+      {
+        "area": "Requirement coverage",
+        "prototype": "Reference suite reached 42/42 after increasing timeout; this was not Next conformance.",
+        "next": "Map all exact 47 upstream IDs.",
+        "nextResult": "pending"
+      },
+      {
+        "area": "Persistence",
+        "prototype": "Initial PostgreSQL schema had 18 tables; exit SQL fragments were not fully integrated.",
+        "next": "Build behavior from an empty schema for each persistence implementation.",
+        "nextResult": "pending"
+      },
+      {
+        "area": "HTTP and failure handling",
+        "prototype": "HTTP, retry, recovery, and failure-injection coverage was incomplete.",
+        "next": "Add named tests for all fixed Core and Settlement requirements.",
+        "nextResult": "pending"
+      },
+      {
+        "area": "Identity and recovery",
+        "prototype": "Used pre-registered organizations and members; signup, org choice, and recovery remained unresolved.",
+        "next": "Cover Direct Login, isolation, retries, recovery, and settlement.",
+        "nextResult": "pending"
+      },
+      {
+        "area": "Runtime and delivery",
+        "prototype": "No complete process-stop, restore, delivery, Edge Form, or serving-platform qualification.",
+        "next": "Keep runtime and external integration as later qualification work.",
+        "nextResult": "pending"
+      }
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+# Takoserver Next
+
+Takoserver is an independent Takoform v1 Host. This branch contains the Next implementation under development. It does not run the previous service or migrate its records. No production catalog, supply, price, credentials or payment processor is configured.
+
+## Run the checks
+
+Use Bun 1.4.2 and Node.js 26. The portable suite uses a temporary Miniflare instance with local SQLite Durable Objects. The PostgreSQL suite requires Docker and a locally available `postgres:17-alpine` image. It creates disposable loopback-only instances with random credentials and does not accept an existing database URL.
+
+```sh
+bun install --frozen-lockfile
+bun run check
+bun run test:postgres
+```
+
+The [qualification notes](docs/qualification.md) describe the pinned upstream inputs, independent public HTTP probes and their incomplete coverage. The probe Forms and operator identities exist only in test code. The public probes return a nonzero status for incomplete coverage even if every executed check passed.
+
+## Embedding the Host
+
+- `src/index.ts` exposes the Web API, Host and commercial modules. Supply an explicitly verified Form catalog, stable independent keys, an authorization adapter, durable storage and an execution target. Only expose the returned fetch handler publicly. Membership changes, target dispatch, recovery and accounting are trusted operator capabilities.
+- `src/selfhost.ts` connects those services to a caller-owned PostgreSQL 17 connection. The operator provides the browser identity verifier and session context. [The self-host test](tests/selfhost.ts) runs approval, execution after restart and revocation with a disposable identity.
+- `src/storage/durable.ts` adapts one named SQLite-backed Durable Object to the same local transaction interface. The [local Worker](tests/durable-worker.ts) exercises the storage and Host contract. It is test code and must never be published.
+- `src/core/accept.ts` persists an operation, its idempotency receipt, capacity, references, applicable holds and delivery intent together. The target must permanently fence superseded attempts and reconcile by the same operation ID. Recovery drains persisted work after notification loss. Unknown effects stay reserved.
+- `src/settlement/` handles resource prices, authorizations and usage. `src/billing/` handles independent management and runtime contracts and combines them on an organization invoice. Runtime action holds and the monthly budget are reserved in one transaction when accounting is enabled. The test prices are illustrative.
+
+A deployment must supply a trusted identity source, verified access to execution targets and contract-specific billing. Test credentials, probe URLs, fake receipts and the in-memory Store must stay out of deployments. Recovery against real supply, verified export paths, full metering, and actual end-user application journeys remain qualification work.

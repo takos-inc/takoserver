@@ -1,0 +1,96 @@
+import { billingContract } from "./billing-contract.ts";
+import { faultContract } from "./fault-contract.ts";
+import { DurableObject } from "cloudflare:workers";
+import { durableStore } from "../src/storage/durable.ts";
+import type { Query, Store, Transaction } from "../src/storage/transaction.ts";
+import { finishRecovery, hostContract, seedRecovery } from "./host-contract.ts";
+
+interface Env {
+  STORE: DurableObjectNamespace<DurableStoreHarness>;
+}
+
+type Command = Query | { op: "fail" };
+
+export class DurableStoreHarness extends DurableObject<Env> {
+  private readonly store: Store;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.store = durableStore(ctx);
+  }
+
+  async run(organization: string, commands: Command[]): Promise<unknown[]> {
+    return this.store.transact(organization, function* (): Transaction<unknown[]> {
+      const results: unknown[] = [];
+      for (const command of commands) {
+        if (command.op === "fail") throw new Error("injected transaction failure");
+        results.push(yield command);
+      }
+      return results;
+    });
+  }
+
+  async increment(organization: string): Promise<number> {
+    return this.store.transact(organization, function* (): Transaction<number> {
+      const rows = yield { op: "get", bucket: "counter", key: "value" };
+      const next = Number(rows[0]?.value ?? "0") + 1;
+      yield { op: "put", bucket: "counter", key: "value", value: String(next) };
+      return next;
+    });
+  }
+
+  async runHostContract(organization: string): Promise<void> {
+    await hostContract(this.store, organization);
+    await faultContract(this.store, organization);
+    await billingContract(this.store, organization);
+  }
+
+  async seedRecovery(organization: string): Promise<string> {
+    return seedRecovery(this.store, organization);
+  }
+
+  async finishRecovery(organization: string, operationId: string): Promise<void> {
+    await finishRecovery(this.store, organization, operationId);
+  }
+}
+
+interface RequestBody {
+  organization: string;
+  method: "run" | "runHostContract" | "seedRecovery" | "finishRecovery";
+  commands?: Command[];
+  operationId?: string;
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      const body = (await request.json()) as RequestBody;
+      const stub = env.STORE.getByName(
+        new URL(request.url).searchParams.get("id") ?? body.organization,
+      );
+      let result: unknown;
+      switch (body.method) {
+        case "run":
+          result = await stub.run(body.organization, body.commands ?? []);
+          break;
+        case "runHostContract":
+          await stub.runHostContract(body.organization);
+          result = null;
+          break;
+        case "seedRecovery":
+          result = await stub.seedRecovery(body.organization);
+          break;
+        case "finishRecovery":
+          await stub.finishRecovery(body.organization, body.operationId ?? "");
+          result = null;
+          break;
+      }
+      return Response.json({ result });
+    } catch (error) {
+      return Response.json(
+        { error: error instanceof Error ? error.message : String(error) },
+        { status: 500 },
+      );
+    }
+  },
+};

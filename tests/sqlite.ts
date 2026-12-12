@@ -1,0 +1,223 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
+
+const digest = (sql: string) => createHash("sha256").update(sql, "utf8").digest("hex");
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), "takos-sqlite-"));
+  const db = NativeSqliteDatabase.create(root, "uid-a");
+  const sql = `
+    CREATE TABLE item(id INTEGER PRIMARY KEY, text TEXT, bytes BLOB);
+    CREATE TABLE audit(id INTEGER PRIMARY KEY);
+    CREATE TRIGGER item_audit AFTER INSERT ON item BEGIN
+      INSERT INTO audit(id) VALUES (new.id);
+    END;
+    CREATE VIRTUAL TABLE search USING fts5(text, tokenize='unicode61');
+  `;
+  db.applyMigration("001.sql", digest(sql), sql);
+  return {
+    root,
+    db,
+    cleanup: () => {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test("UID isolation, durable reopen, direct changes, BLOB and FTS5", async () => {
+  const f = fixture();
+  try {
+    assert.equal(
+      (
+        await f.db.execute("INSERT INTO item(text, bytes) VALUES (?1, ?2) RETURNING id", [
+          "hello",
+          { encoding: "base64", data: "AAEC" },
+        ])
+      ).rowsWritten,
+      1,
+    );
+    assert.deepEqual((await f.db.query("SELECT bytes FROM item")).rows[0]?.bytes, {
+      encoding: "base64",
+      data: "AAEC",
+    });
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM audit")).rows[0]?.n, 1);
+    assert.equal((await f.db.execute("SELECT count(*) AS n FROM audit")).rowsWritten, 0);
+    assert.equal(
+      (
+        await f.db.execute(
+          "WITH c(v) AS (VALUES ('cte')) INSERT INTO item(text) SELECT v FROM c RETURNING id",
+        )
+      ).rowsWritten,
+      1,
+    );
+    assert.equal(
+      (await f.db.execute("INSERT INTO search(text) VALUES ('日本語 検索')")).rowsWritten,
+      1,
+    );
+    assert.equal(
+      (await f.db.query("SELECT count(*) AS n FROM search WHERE search MATCH '日本語'")).rows[0]?.n,
+      1,
+    );
+    f.db.close();
+    const reopened = NativeSqliteDatabase.open(f.root, "uid-a");
+    try {
+      assert.equal((await reopened.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 2);
+      assert.deepEqual(
+        reopened.migrationEntries().map((entry) => entry.path),
+        ["001.sql"],
+      );
+    } finally {
+      reopened.close();
+    }
+    const other = NativeSqliteDatabase.create(f.root, "uid-b");
+    try {
+      await assert.rejects(other.query("SELECT * FROM item"), { name: "sql_error" });
+      assert.notEqual(
+        NativeSqliteDatabase.path(f.root, "uid-a"),
+        NativeSqliteDatabase.path(f.root, "uid-b"),
+      );
+    } finally {
+      other.close();
+    }
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("query always rolls back effects including trigger and transaction rolls back late invalid result", async () => {
+  const f = fixture();
+  try {
+    assert.deepEqual(
+      JSON.parse(
+        JSON.stringify(
+          await f.db.query("INSERT INTO item(text) VALUES ('temporary') RETURNING id"),
+        ),
+      ),
+      {
+        rows: [{ id: 1 }],
+        rowsWritten: 0,
+      },
+    );
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM audit")).rows[0]?.n, 0);
+    await assert.rejects(
+      f.db.transaction([
+        { sql: "INSERT INTO item(text) VALUES ('rolled')" },
+        { sql: "SELECT 9007199254740992 AS too_large" },
+      ]),
+      { name: "numeric_out_of_range" },
+    );
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM audit")).rows[0]?.n, 0);
+    const done = await f.db.transaction([
+      { sql: "INSERT INTO item(text) VALUES ('ok')" },
+      { sql: "SELECT text FROM item" },
+    ]);
+    assert.equal(done.results[0]?.rowsWritten, 1);
+    assert.equal(done.results[1]?.rows[0]?.text, "ok");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("runtime SQL boundaries and strict parameter shape", async () => {
+  const f = fixture();
+  try {
+    for (const sql of [
+      "SELECT 1; SELECT 2",
+      "BEGIN",
+      "CREATE TABLE no(id)",
+      "PRAGMA user_version",
+      "ATTACH ':memory:' AS other",
+      "SELECT * FROM sqlite_schema",
+      "SELECT * FROM _takos_migrations",
+      "SELECT ?1, ?",
+      "SELECT ?2",
+      "SELECT :name",
+      "SELECT 1 AS x, 2 AS x",
+      "SELECT * FROM pragma_data_version",
+    ])
+      await assert.rejects(f.db.execute(sql), { name: "sql_error" }, sql);
+    assert.equal(
+      (await f.db.query("SELECT 'CREATE TABLE' AS x; -- trailing comment")).rows[0]?.x,
+      "CREATE TABLE",
+    );
+    assert.equal((await f.db.query("SELECT ?1 AS x, ?2 AS y", [5, "yes"])).rows[0]?.y, "yes");
+    await assert.rejects(f.db.query("SELECT ? AS x", [true as never]), TypeError);
+    await assert.rejects(
+      f.db.query("SELECT ? AS x", [{ encoding: "base64", data: "AA=" }]),
+      TypeError,
+    );
+    await assert.rejects(f.db.query("SELECT ? AS x", [Number.MAX_SAFE_INTEGER + 1]), TypeError);
+    await assert.rejects(f.db.query("SELECT ? AS x", []), { name: "sql_error" });
+    await assert.rejects(
+      (f.db.execute as (...args: unknown[]) => Promise<unknown>)("SELECT 1", [], 3),
+      TypeError,
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("locked database reports busy and can be retried as a whole call", async () => {
+  const f = fixture();
+  const rival = new DatabaseSync(NativeSqliteDatabase.path(f.root, "uid-a"));
+  try {
+    rival.exec("BEGIN IMMEDIATE");
+    await assert.rejects(f.db.execute("INSERT INTO item(text) VALUES ('retry')"), { name: "busy" });
+    rival.exec("ROLLBACK");
+    assert.equal((await f.db.execute("INSERT INTO item(text) VALUES ('retry')")).rowsWritten, 1);
+  } finally {
+    if (rival.isTransaction) rival.exec("ROLLBACK");
+    rival.close();
+    f.cleanup();
+  }
+});
+
+test("oversize materialization rolls back an otherwise valid write", async () => {
+  const f = fixture();
+  try {
+    await assert.rejects(
+      f.db.execute("INSERT INTO item(text) VALUES (?1) RETURNING text || text AS doubled", [
+        "x".repeat(600_000),
+      ]),
+      { name: "sql_error" },
+    );
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM audit")).rows[0]?.n, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("migration failure rolls back schema and ledger; empty file is recorded", async () => {
+  const f = fixture();
+  try {
+    const failed = "CREATE TABLE nope(x); SELECT * FROM nonexistent;";
+    assert.throws(() => f.db.applyMigration("002.sql", "0".repeat(64), failed), TypeError);
+    assert.throws(() => f.db.applyMigration("../escape.sql", digest(failed), failed), TypeError);
+    assert.throws(() => f.db.applyMigration("002.sql", digest(failed), failed));
+    assert.deepEqual(
+      f.db.migrationEntries().map((e) => e.path),
+      ["001.sql"],
+    );
+    await assert.rejects(f.db.query("SELECT * FROM nope"), { name: "sql_error" });
+    f.db.applyMigration("002.sql", digest(" -- nothing\n"), " -- nothing\n");
+    assert.deepEqual(
+      f.db.migrationEntries().map((e) => e.path),
+      ["001.sql", "002.sql"],
+    );
+    assert.throws(() => f.db.applyMigration("002.sql", digest(""), ""), {
+      name: "migration_history_conflict",
+    });
+  } finally {
+    f.cleanup();
+  }
+});

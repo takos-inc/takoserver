@@ -1,0 +1,34 @@
+{
+  "name": "takoserver-next",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "fmt": "biome format --write .",
+    "check": "biome format . && biome lint . && tsc --noEmit && bun test && bun run test:durable && bun run test:sqlite && bun run build",
+    "build": "bun scripts/build.ts",
+    "test:durable": "node --experimental-strip-types tests/durable.ts",
+    "test:postgres": "bun tests/postgres.ts && bun tests/selfhost.ts && bun tests/crashes.ts && bun tests/payment-crash.ts",
+    "test:probe": "bun scripts/core-probe.ts",
+    "test:edge-probe": "node --experimental-strip-types scripts/durable-probe.ts",
+    "test:sqlite": "node --experimental-strip-types --test tests/sqlite.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.0",
+    "postgres": "3.4.8"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3",
+    "@biomejs/biome": "2.5.8",
+    "@cloudflare/workers-types": "5.20261210.1",
+    "miniflare": "5.20261208.1",
+    "esbuild": "0.28.2"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./selfhost": "./src/selfhost.ts",
+    "./postgres": "./src/storage/postgres.ts",
+    "./durable": "./src/storage/durable.ts",
+    "./sqlite": "./src/sqlite/native.ts"
+  }
+}

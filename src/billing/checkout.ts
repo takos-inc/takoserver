@@ -1,0 +1,319 @@
+import type { Authorize, Principal } from "../core/access.ts";
+import { canonical, identifier } from "../core/json.ts";
+import { Problem, invalid, notFound } from "../core/problem.ts";
+import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
+import {
+  activateCheckout,
+  cancelCheckout,
+  checkoutState,
+  type Consent,
+  type Service,
+} from "./ledger.ts";
+
+const ORDER = "billing-checkout-order";
+const REQUEST = "billing-checkout-request";
+const CANCELLATION = "billing-checkout-cancellation";
+const SERVICES: Service[] = ["management", "runtime"];
+
+export type CheckoutTerms = {
+  currency: "USD";
+  taxMode: "inclusive";
+  minimumMicros: number;
+  priceVersion: string;
+  billingPeriod: "utc-monthly-anniversary";
+  prices: Record<Service, { unit: string; unitMicros: number }>;
+};
+export type QuoteRequest = {
+  services: Service[];
+  maximumMicros: number;
+  paymentMethodId: string;
+};
+export type CheckoutOrder = {
+  id: string;
+  organization: string;
+  services: Service[];
+  terms: CheckoutTerms;
+  consent: Consent;
+  createdAt: string;
+  expiresAt: string;
+  accountRevision: number;
+  status: "pending" | "approved";
+  approvedAt: string | null;
+  approval: string | null;
+};
+export type CheckoutApproval = {
+  orderId: string;
+  accepted: true;
+  services: Service[];
+  terms: CheckoutTerms;
+  consent: Consent;
+};
+export type CheckoutStatus = {
+  order: CheckoutOrder;
+  state: "pending" | "expired" | "approved";
+  active: Record<Service, boolean>;
+};
+export type CheckoutCurrent = {
+  consent: Consent | null;
+  active: Record<Service, boolean>;
+  anchor: string | null;
+};
+export type CheckoutOptions = {
+  // These callbacks are trusted, synchronous/local inputs. They must not perform I/O.
+  terms: (organization: string) => CheckoutTerms;
+  paymentMethodUsable: (
+    principal: Principal,
+    organization: string,
+    paymentMethodId: string,
+  ) => Transaction<boolean>;
+  now?: () => string;
+  ttlSeconds?: number;
+  newOrderId?: () => string;
+};
+
+function conflict(): never {
+  throw new Problem(409, "billing-conflict");
+}
+function isInstant(value: string): boolean {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString() === value;
+}
+function validId(value: unknown): asserts value is string {
+  if (!identifier(value)) invalid();
+}
+function validMoney(value: number, positive = false): void {
+  if (!Number.isSafeInteger(value) || value < (positive ? 1 : 0)) invalid();
+}
+function selected(services: Service[]): Service[] {
+  if (
+    !Array.isArray(services) ||
+    !services.length ||
+    new Set(services).size !== services.length ||
+    services.some((service) => !SERVICES.includes(service))
+  )
+    invalid();
+  return SERVICES.filter((service) => services.includes(service));
+}
+function validateTerms(terms: CheckoutTerms): CheckoutTerms {
+  if (
+    terms.currency !== "USD" ||
+    terms.taxMode !== "inclusive" ||
+    terms.billingPeriod !== "utc-monthly-anniversary"
+  )
+    invalid();
+  validId(terms.priceVersion);
+  validMoney(terms.minimumMicros, true);
+  for (const service of SERVICES) {
+    const price = terms.prices?.[service];
+    if (!price || typeof price.unit !== "string" || !price.unit.trim()) invalid();
+    validMoney(price.unitMicros);
+  }
+  return terms;
+}
+function* authorize(
+  grant: Authorize,
+  principal: Principal,
+  organization: string,
+  write: boolean,
+): Transaction<void> {
+  if (!identifier(organization) || principal.organization !== organization)
+    throw new Problem(403, "forbidden");
+  const rights = yield* grant(principal);
+  if (!rights.billing || (write && !rights.write)) throw new Problem(403, "forbidden");
+}
+function stateOf(order: CheckoutOrder, now: string): CheckoutStatus["state"] {
+  return order.status === "approved" ? "approved" : now >= order.expiresAt ? "expired" : "pending";
+}
+
+export class SubscriptionCheckout {
+  private readonly now: () => string;
+  private readonly newOrderId: () => string;
+  private readonly ttlSeconds: number;
+
+  constructor(
+    private readonly store: Store,
+    private readonly grant: Authorize,
+    private readonly options: CheckoutOptions,
+  ) {
+    this.now = options.now ?? (() => new Date().toISOString());
+    this.newOrderId = options.newOrderId ?? (() => crypto.randomUUID());
+    this.ttlSeconds = options.ttlSeconds ?? 900;
+    if (!Number.isSafeInteger(this.ttlSeconds) || this.ttlSeconds < 1 || this.ttlSeconds > 86400)
+      invalid();
+  }
+
+  async quote(
+    principal: Principal,
+    organization: string,
+    request: QuoteRequest,
+    requestId?: string,
+  ): Promise<CheckoutOrder> {
+    const services = selected(request.services);
+    validId(request.paymentMethodId);
+    validMoney(request.maximumMicros, true);
+    if (requestId !== undefined) validId(requestId);
+    const encodedRequest = canonical({
+      services,
+      maximumMicros: request.maximumMicros,
+      paymentMethodId: request.paymentMethodId,
+    });
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const expiresAt = new Date(Date.parse(now) + this.ttlSeconds * 1000).toISOString();
+    const id = this.newOrderId();
+    validId(id);
+    const grant = this.grant,
+      options = this.options;
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, true);
+      if (requestId !== undefined) {
+        const prior = yield* get<{ request: string; orderId: string }>(REQUEST, requestId);
+        if (prior) {
+          if (prior.request !== encodedRequest) conflict();
+          const existing = yield* get<CheckoutOrder>(ORDER, prior.orderId);
+          if (!existing || existing.organization !== organization) conflict();
+          return existing;
+        }
+      }
+      const terms = validateTerms(options.terms(organization));
+      if (request.maximumMicros < terms.minimumMicros) invalid();
+      const consent: Consent = {
+        currency: terms.currency,
+        taxMode: terms.taxMode,
+        minimumMicros: terms.minimumMicros,
+        maximumMicros: request.maximumMicros,
+        priceVersion: terms.priceVersion,
+        paymentMethodId: request.paymentMethodId,
+      };
+      if (!(yield* options.paymentMethodUsable(principal, organization, request.paymentMethodId)))
+        throw new Problem(403, "payment-method-forbidden");
+      const state = yield* checkoutState(now);
+      if (services.some((service) => state.active[service])) conflict();
+      if (state.consent && canonical(state.consent) !== canonical(consent)) conflict();
+      if (yield* get<CheckoutOrder>(ORDER, id)) conflict();
+      const order: CheckoutOrder = {
+        id,
+        organization,
+        services,
+        terms,
+        consent,
+        createdAt: now,
+        expiresAt,
+        accountRevision: state.revision,
+        status: "pending",
+        approvedAt: null,
+        approval: null,
+      };
+      yield* put(ORDER, id, order);
+      if (requestId !== undefined)
+        yield* put(REQUEST, requestId, { request: encodedRequest, orderId: id });
+      return order;
+    });
+  }
+
+  async approve(
+    principal: Principal,
+    organization: string,
+    approval: CheckoutApproval,
+  ): Promise<CheckoutStatus> {
+    validId(approval.orderId);
+    if (approval.accepted !== true) invalid();
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const grant = this.grant,
+      options = this.options;
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, true);
+      const order = yield* get<CheckoutOrder>(ORDER, approval.orderId);
+      if (!order || order.organization !== organization) notFound();
+      const encoded = canonical(approval);
+      if (
+        encoded !==
+        canonical({
+          orderId: order.id,
+          accepted: true,
+          services: order.services,
+          terms: order.terms,
+          consent: order.consent,
+        })
+      )
+        conflict();
+      if (order.status === "approved") {
+        if (order.approval !== encoded) conflict();
+        return { order, state: "approved", active: (yield* checkoutState(now)).active };
+      }
+      if (now < order.createdAt || now >= order.expiresAt) conflict();
+      if (canonical(validateTerms(options.terms(organization))) !== canonical(order.terms))
+        conflict();
+      if (
+        !(yield* options.paymentMethodUsable(
+          principal,
+          organization,
+          order.consent.paymentMethodId,
+        ))
+      )
+        throw new Problem(403, "payment-method-forbidden");
+      yield* activateCheckout(order.consent, order.services, now, order.accountRevision);
+      order.status = "approved";
+      order.approvedAt = now;
+      order.approval = encoded;
+      yield* put(ORDER, order.id, order);
+      return { order, state: "approved", active: (yield* checkoutState(now)).active };
+    });
+  }
+
+  async status(
+    principal: Principal,
+    organization: string,
+    orderId: string,
+  ): Promise<CheckoutStatus> {
+    validId(orderId);
+    const now = this.now(),
+      grant = this.grant;
+    if (!isInstant(now)) invalid();
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, false);
+      const order = yield* get<CheckoutOrder>(ORDER, orderId);
+      if (!order || order.organization !== organization) notFound();
+      return { order, state: stateOf(order, now), active: (yield* checkoutState(now)).active };
+    });
+  }
+
+  async current(principal: Principal, organization: string): Promise<CheckoutCurrent> {
+    const now = this.now(),
+      grant = this.grant;
+    if (!isInstant(now)) invalid();
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, false);
+      const { consent, active, anchor } = yield* checkoutState(now);
+      return { consent, active, anchor };
+    });
+  }
+
+  async cancel(
+    principal: Principal,
+    organization: string,
+    request: { operationId: string; service: Service },
+  ): Promise<{ service: Service; stoppedAt: string }> {
+    validId(request.operationId);
+    selected([request.service]);
+    const now = this.now(),
+      grant = this.grant;
+    if (!isInstant(now)) invalid();
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, true);
+      const prior = yield* get<{ service: Service; stoppedAt: string }>(
+        CANCELLATION,
+        request.operationId,
+      );
+      if (prior) {
+        if (prior.service !== request.service) conflict();
+        return prior;
+      }
+      yield* cancelCheckout(request.service, now);
+      const result = { service: request.service, stoppedAt: now };
+      yield* put(CANCELLATION, request.operationId, result);
+      return result;
+    });
+  }
+}

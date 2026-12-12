@@ -1,0 +1,412 @@
+import { expect, test } from "bun:test";
+import {
+  SubscriptionCheckout,
+  type CheckoutApproval,
+  type CheckoutOptions,
+  type CheckoutTerms,
+} from "../src/billing/checkout.ts";
+import { BillingLedger } from "../src/billing/ledger.ts";
+import type { Authorize, Principal } from "../src/core/access.ts";
+import { get, put } from "../src/storage/transaction.ts";
+import { memoryStore } from "./memory.ts";
+
+const owner: Principal = { organization: "org", actor: "owner", sessionId: "session-a" };
+const other: Principal = { organization: "other", actor: "owner", sessionId: "session-b" };
+const terms: CheckoutTerms = {
+  currency: "USD",
+  taxMode: "inclusive",
+  minimumMicros: 2_000_000,
+  priceVersion: "test-revision-1",
+  billingPeriod: "utc-monthly-anniversary",
+  prices: {
+    management: { unit: "runner-minute", unitMicros: 300 },
+    runtime: { unit: "worker-request", unitMicros: 5 },
+  },
+};
+const authorize: Authorize = function* (principal) {
+  return (
+    (yield* get<{ write: boolean; billing: boolean }>("test-rights", principal.actor)) ?? {
+      write: true,
+      billing: true,
+    }
+  );
+};
+function fixture() {
+  const store = memoryStore();
+  let now = "2026-01-31T12:30:00.000Z";
+  let currentTerms = structuredClone(terms);
+  let id = 0;
+  const options: CheckoutOptions = {
+    now: () => now,
+    newOrderId: () => `order-${++id}`,
+    ttlSeconds: 60,
+    terms: () => currentTerms,
+    paymentMethodUsable: function* (_principal, _organization, method) {
+      return (yield* get<boolean>("test-payment-method", method)) ?? false;
+    },
+  };
+  const checkout = new SubscriptionCheckout(store, authorize, options);
+  return {
+    store,
+    checkout,
+    ledger: new BillingLedger(store, authorize),
+    setTime: (value: string) => {
+      now = value;
+    },
+    setTerms: (value: CheckoutTerms) => {
+      currentTerms = value;
+    },
+  };
+}
+async function allow(f: ReturnType<typeof fixture>) {
+  await f.store.transact("org", function* () {
+    yield* put("test-payment-method", "pm-a", true);
+  });
+}
+function approval(order: Awaited<ReturnType<SubscriptionCheckout["quote"]>>): CheckoutApproval {
+  return {
+    orderId: order.id,
+    accepted: true,
+    services: order.services,
+    terms: order.terms,
+    consent: order.consent,
+  };
+}
+
+test("quote is an expiring, organization-bound order and does not start billing", async () => {
+  const f = fixture();
+  await allow(f);
+  expect(await f.checkout.current(owner, "org")).toEqual({
+    consent: null,
+    active: { management: false, runtime: false },
+    anchor: null,
+  });
+  expect(await f.ledger.usageBreakdown(owner, "org", "2026-01-31T12:30:00.000Z")).toEqual({
+    asOf: "2026-01-31T12:30:00.000Z",
+    period: null,
+    active: { management: false, runtime: false },
+    usageMicros: 0,
+    reservedMicros: 0,
+    projectedMicros: 0,
+    minimumAdjustmentMicros: 0,
+    byService: {
+      management: { usageMicros: 0, reservedMicros: 0 },
+      runtime: { usageMicros: 0, reservedMicros: 0 },
+    },
+    byApp: {},
+    blocked: false,
+  });
+  const order = await f.checkout.quote(owner, "org", {
+    services: ["runtime", "management"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  expect(order.services).toEqual(["management", "runtime"]);
+  expect(order.consent.minimumMicros).toBe(2_000_000);
+  expect(
+    await f.store.transact("org", function* () {
+      return yield* get("billing-account", "current");
+    }),
+  ).toBeNull();
+  expect((await f.checkout.status(owner, "org", order.id)).state).toBe("pending");
+  await expect(f.checkout.status(other, "org", order.id)).rejects.toMatchObject({
+    code: "forbidden",
+  });
+  await expect(f.checkout.status(other, "other", order.id)).rejects.toMatchObject({
+    code: "not-found",
+  });
+  f.setTime("2026-01-31T12:31:00.000Z");
+  expect((await f.checkout.status(owner, "org", order.id)).state).toBe("expired");
+  await expect(f.checkout.approve(owner, "org", approval(order))).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  expect((await f.checkout.current(owner, "org")).active.runtime).toBe(false);
+});
+
+test("exact explicit consent activates both services atomically with one minimum", async () => {
+  const f = fixture();
+  await allow(f);
+  const order = await f.checkout.quote(owner, "org", {
+    services: ["management", "runtime"],
+    maximumMicros: 2_000_000,
+    paymentMethodId: "pm-a",
+  });
+  await expect(
+    f.checkout.approve(owner, "org", { ...approval(order), accepted: false as true }),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  await expect(
+    f.checkout.approve(owner, "org", {
+      ...approval(order),
+      consent: { ...order.consent, maximumMicros: 10_000_000 },
+    }),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  expect((await f.checkout.current(owner, "org")).consent).toBeNull();
+  expect((await f.checkout.approve(owner, "org", approval(order))).active).toEqual({
+    management: true,
+    runtime: true,
+  });
+  expect((await f.ledger.view(owner, "org", "2026-01-31T12:30:00.000Z")).projectedMicros).toBe(
+    2_000_000,
+  );
+  f.setTime("2026-02-01T12:30:00.000Z");
+  expect((await f.checkout.approve(owner, "org", approval(order))).state).toBe("approved");
+  expect((await f.checkout.current(owner, "org")).active).toEqual({
+    management: true,
+    runtime: true,
+  });
+  expect(
+    (await f.ledger.close(owner, "org", "2026-01-31T12:30:00.000Z", "2026-03-01T12:30:00.000Z"))
+      .totalMicros,
+  ).toBe(2_000_000);
+});
+
+test("stale prices, revoked payment method and lost billing membership reject approval", async () => {
+  const f = fixture();
+  await allow(f);
+  const order = await f.checkout.quote(owner, "org", {
+    services: ["runtime"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  f.setTerms({
+    ...terms,
+    prices: { ...terms.prices, runtime: { ...terms.prices.runtime, unitMicros: 6 } },
+  });
+  await expect(f.checkout.approve(owner, "org", approval(order))).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  f.setTerms(terms);
+  await f.store.transact("org", function* () {
+    yield* put("test-payment-method", "pm-a", false);
+  });
+  await expect(f.checkout.approve(owner, "org", approval(order))).rejects.toMatchObject({
+    code: "payment-method-forbidden",
+  });
+  await f.store.transact("org", function* () {
+    yield* put("test-payment-method", "pm-a", true);
+    yield* put("test-rights", "owner", { write: true, billing: false });
+  });
+  await expect(f.checkout.approve(owner, "org", approval(order))).rejects.toMatchObject({
+    code: "forbidden",
+  });
+  await f.store.transact("org", function* () {
+    yield* put("test-rights", "owner", { write: true, billing: true });
+  });
+  expect((await f.checkout.approve(owner, "org", approval(order))).state).toBe("approved");
+});
+
+test("simultaneous device orders fence the losing approval and cancellation fences stale quotes", async () => {
+  const f = fixture();
+  await allow(f);
+  const [first, second] = await Promise.all([
+    f.checkout.quote(owner, "org", {
+      services: ["runtime"],
+      maximumMicros: 10_000_000,
+      paymentMethodId: "pm-a",
+    }),
+    f.checkout.quote({ ...owner, sessionId: "session-b" }, "org", {
+      services: ["runtime"],
+      maximumMicros: 10_000_000,
+      paymentMethodId: "pm-a",
+    }),
+  ]);
+  const results = await Promise.allSettled([
+    f.checkout.approve(owner, "org", approval(first)),
+    f.checkout.approve({ ...owner, sessionId: "session-b" }, "org", approval(second)),
+  ]);
+  expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+  f.setTime("2026-01-31T12:30:01.000Z");
+  const stopped = await f.checkout.cancel(owner, "org", {
+    operationId: "cancel-1",
+    service: "runtime",
+  });
+  expect(
+    await f.checkout.cancel(owner, "org", { operationId: "cancel-1", service: "runtime" }),
+  ).toEqual(stopped);
+  expect((await f.checkout.current(owner, "org")).active.runtime).toBe(false);
+  const losing = results[0].status === "rejected" ? first : second;
+  await expect(f.checkout.approve(owner, "org", approval(losing))).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  const fresh = await f.checkout.quote(owner, "org", {
+    services: ["runtime"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  expect((await f.checkout.approve(owner, "org", approval(fresh))).active.runtime).toBe(true);
+});
+
+test("one-sided cancellation preserves the other service and an existing contract is not bought twice", async () => {
+  const f = fixture();
+  await allow(f);
+  const first = await f.checkout.quote(owner, "org", {
+    services: ["runtime"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  await f.checkout.approve(owner, "org", approval(first));
+  await expect(
+    f.checkout.quote(owner, "org", {
+      services: ["runtime"],
+      maximumMicros: 10_000_000,
+      paymentMethodId: "pm-a",
+    }),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  const management = await f.checkout.quote(owner, "org", {
+    services: ["management"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  expect((await f.checkout.approve(owner, "org", approval(management))).active).toEqual({
+    management: true,
+    runtime: true,
+  });
+  f.setTime("2026-01-31T12:30:01.000Z");
+  await f.checkout.cancel(owner, "org", {
+    operationId: "cancel-management",
+    service: "management",
+  });
+  expect((await f.checkout.current(owner, "org")).active).toEqual({
+    management: false,
+    runtime: true,
+  });
+  expect((await f.ledger.view(owner, "org", "2026-01-31T12:30:01.000Z")).projectedMicros).toBe(
+    2_000_000,
+  );
+});
+
+test("a pending order for the other service cannot approve after cancellation", async () => {
+  const f = fixture();
+  await allow(f);
+  const runtime = await f.checkout.quote(owner, "org", {
+    services: ["runtime"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  await f.checkout.approve(owner, "org", approval(runtime));
+  const management = await f.checkout.quote(owner, "org", {
+    services: ["management"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  f.setTime("2026-01-31T12:30:01.000Z");
+  await f.checkout.cancel(owner, "org", { operationId: "cancel-runtime", service: "runtime" });
+  await expect(f.checkout.approve(owner, "org", approval(management))).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  expect((await f.checkout.current(owner, "org")).active).toEqual({
+    management: false,
+    runtime: false,
+  });
+});
+
+test("quote request ID returns the same order after time and price advance", async () => {
+  const f = fixture();
+  await allow(f);
+  const request = {
+    services: ["runtime" as const],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  };
+  const first = await f.checkout.quote(owner, "org", request, "request-1");
+  f.setTime("2026-01-31T12:32:00.000Z");
+  f.setTerms({ ...terms, priceVersion: "test-revision-2" });
+  expect(await f.checkout.quote(owner, "org", request, "request-1")).toEqual(first);
+  await expect(
+    f.checkout.quote(owner, "org", { ...request, maximumMicros: 2_000_000 }, "request-1"),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  expect((await f.checkout.status(owner, "org", first.id)).state).toBe("expired");
+  expect((await f.checkout.current(owner, "org")).consent).toBeNull();
+});
+
+test("usage breakdown maintains product and runtime app totals through reserve, settle and release", async () => {
+  const f = fixture();
+  await allow(f);
+  const order = await f.checkout.quote(owner, "org", {
+    services: ["management", "runtime"],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  });
+  await f.checkout.approve(owner, "org", approval(order));
+  const at = "2026-01-31T12:30:00.000Z";
+  await f.ledger.reserve(owner, "org", {
+    id: "management-1",
+    service: "management",
+    meter: "hosted-runner",
+    appId: null,
+    at,
+    priceVersion: terms.priceVersion,
+    amountMicros: 500_000,
+  });
+  await f.ledger.reserve(owner, "org", {
+    id: "runtime-a",
+    service: "runtime",
+    meter: "resource",
+    appId: "app-a",
+    at,
+    priceVersion: terms.priceVersion,
+    amountMicros: 1_000_000,
+  });
+  await f.ledger.reserve(owner, "org", {
+    id: "runtime-b",
+    service: "runtime",
+    meter: "resource",
+    appId: "app-b",
+    at,
+    priceVersion: terms.priceVersion,
+    amountMicros: 1_000_000,
+  });
+  await f.ledger.settle(owner, "org", "management-1", 500_000, at);
+  await f.ledger.settle(owner, "org", "runtime-a", 1_000_000, at);
+  await f.ledger.release(owner, "org", "runtime-b");
+  const view = await f.ledger.usageBreakdown(owner, "org", at);
+  expect(view).toMatchObject({
+    asOf: at,
+    period: { start: at, end: "2026-02-28T12:30:00.000Z" },
+    active: { management: true, runtime: true },
+    usageMicros: 1_500_000,
+    reservedMicros: 0,
+    projectedMicros: 2_000_000,
+    minimumAdjustmentMicros: 500_000,
+    byService: {
+      management: { usageMicros: 500_000, reservedMicros: 0 },
+      runtime: { usageMicros: 1_000_000, reservedMicros: 0 },
+    },
+    byApp: {
+      "app-a": { usageMicros: 1_000_000, reservedMicros: 0 },
+      "app-b": { usageMicros: 0, reservedMicros: 0 },
+    },
+  });
+  await f.ledger.reserve(owner, "org", {
+    id: "runtime-b-2",
+    service: "runtime",
+    meter: "resource",
+    appId: "app-b",
+    at,
+    priceVersion: terms.priceVersion,
+    amountMicros: 1_000_000,
+  });
+  expect(await f.ledger.usageBreakdown(owner, "org", at)).toMatchObject({
+    projectedMicros: 2_500_000,
+    minimumAdjustmentMicros: 0,
+    byApp: { "app-b": { usageMicros: 0, reservedMicros: 1_000_000 } },
+  });
+  await f.ledger.reserve(owner, "org", {
+    id: "runtime-prototype-key",
+    service: "runtime",
+    meter: "resource",
+    appId: "constructor",
+    at,
+    priceVersion: terms.priceVersion,
+    amountMicros: 10,
+  });
+  expect(
+    Object.entries((await f.ledger.usageBreakdown(owner, "org", at)).byApp).find(
+      ([id]) => id === "constructor",
+    )?.[1],
+  ).toEqual({
+    usageMicros: 0,
+    reservedMicros: 10,
+  });
+});

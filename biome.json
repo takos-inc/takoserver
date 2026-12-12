@@ -1,0 +1,5 @@
+{
+  "files": { "includes": ["src/**", "scripts/**", "tests/**", "*.json", "!**/node_modules"] },
+  "formatter": { "indentStyle": "space", "lineWidth": 100 },
+  "linter": { "rules": { "recommended": true } }
+}

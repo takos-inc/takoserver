@@ -1,0 +1,247 @@
+import type { Principal } from "../core/access.ts";
+import { canonical, identifier } from "../core/json.ts";
+import type { Resource } from "../core/model.ts";
+import type { RecordState } from "../core/records.ts";
+import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
+import type { MeterReading, Settlement } from "../settlement/domain.ts";
+import { amount, ceilCharge, decimal } from "../settlement/money.ts";
+import type { OfferingRef, UsageRecord } from "../settlement/model.ts";
+import { get, put, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import { type BillingLedger, finishMeasurement, type Period, type Reservation } from "./ledger.ts";
+import { ATTRIBUTION, type Attribution } from "./attribution.ts";
+
+const ALLOCATION = "billing-meter-allocation";
+const RANGE = "billing-meter-range";
+export type RuntimeGrantRequest = {
+  id: string;
+  resourceUid: string;
+  allowanceId: string;
+  offering: OfferingRef;
+  componentId: string;
+  maxQuantity: string;
+  periodStart: string;
+  periodEnd: string;
+  reservedAt: string;
+};
+type RuntimeGrant = {
+  request: RuntimeGrantRequest;
+  appId: string;
+  meter: string;
+  unitPrice: string;
+  unitQuantity: string;
+  precision: number;
+  priceVersion: string;
+  reservedMicros: number;
+};
+export type RuntimeMeterResult = {
+  usage: UsageRecord;
+  reservation: Reservation;
+  absorbedAmount: string;
+};
+
+function microAmount(value: bigint): number {
+  if (value <= 0n || value % 100n !== 0n || value / 100n > BigInt(Number.MAX_SAFE_INTEGER))
+    invalidSpec();
+  return Number(value / 100n);
+}
+function billingId(id: string): string {
+  const value = `meter_${id}`;
+  if (!identifier(value)) invalid();
+  return value;
+}
+function rangePrefix(request: RuntimeGrantRequest): string {
+  const startMs = Date.parse(request.periodStart);
+  if (!Number.isFinite(startMs)) invalid();
+  const minute = new Date(Math.floor(startMs / 60000) * 60000).toISOString();
+  return `${request.resourceUid}:${request.componentId}:${minute}:`;
+}
+function rangeKey(request: RuntimeGrantRequest): string {
+  return `${rangePrefix(request)}${request.periodStart}:${request.id}`;
+}
+
+/** Internal adapter boundary. appFor derives attribution from Host-owned resource state. */
+export class RuntimeMeterAllocator {
+  constructor(
+    private readonly store: Store,
+    private readonly ledger: BillingLedger,
+    private readonly settlement: Settlement,
+    private readonly priceVersion: string,
+    private readonly appFor: (organization: string, resource: Resource) => string,
+  ) {}
+
+  async reserve(
+    principal: Principal,
+    organization: string,
+    request: RuntimeGrantRequest,
+  ): Promise<Reservation> {
+    return this.store.transact(organization, () =>
+      this.reserveTransaction(principal, organization, request),
+    );
+  }
+
+  *reserveTransaction(
+    principal: Principal,
+    organization: string,
+    request: RuntimeGrantRequest,
+  ): Transaction<Reservation> {
+    yield* this.ledger.authorizeTransaction(principal, organization);
+    if (
+      !identifier(request.id) ||
+      !identifier(request.resourceUid) ||
+      !identifier(request.allowanceId) ||
+      !identifier(request.componentId) ||
+      !identifier(this.priceVersion)
+    )
+      invalid();
+    const offering = this.settlement.offering(request.offering);
+    if (
+      offering.pricing !== "metered" ||
+      offering.asset !== "USD" ||
+      offering.billingPrecision !== 6
+    )
+      invalidSpec();
+    const component = offering.components.find(
+      (c) => c.kind === "metered" && c.id === request.componentId,
+    );
+    if (component?.kind !== "metered" || amount(component.unitPrice) === 0n) invalidSpec();
+    const reservedMicros = microAmount(
+      ceilCharge(
+        request.maxQuantity,
+        component.unitPrice,
+        component.unitQuantity,
+        offering.billingPrecision,
+      ),
+    );
+    const state = yield* get<RecordState>("resource", request.resourceUid);
+    if (!state?.resource.confirmed) invalidSpec();
+    const appId = this.appFor(organization, state.resource);
+    if (!identifier(appId)) invalid();
+    const grant: RuntimeGrant = {
+      request,
+      appId,
+      meter: component.meter,
+      unitPrice: component.unitPrice,
+      unitQuantity: component.unitQuantity,
+      precision: offering.billingPrecision,
+      priceVersion: this.priceVersion,
+      reservedMicros,
+    };
+    const previous = yield* get<RuntimeGrant>(ALLOCATION, request.id);
+    if (previous && canonical(previous) !== canonical(grant))
+      throw new Problem(409, "idempotency-conflict");
+    const reservation = yield* this.ledger.reserveTransaction(principal, organization, {
+      id: billingId(request.id),
+      service: "runtime",
+      meter: "resource",
+      appId,
+      at: request.periodStart,
+      priceVersion: this.priceVersion,
+      amountMicros: reservedMicros,
+    });
+    const period = yield* get<Period>("billing-period", reservation.periodStart);
+    if (!period || request.periodEnd > period.end) invalidSpec(); // Meter must split at the exact monthly boundary.
+    yield* this.settlement.reserveMeteredHold(
+      request.id,
+      request.allowanceId,
+      decimal(BigInt(reservedMicros) * 100n),
+      request.resourceUid,
+      request.componentId,
+      request.offering,
+      request.periodStart,
+      request.periodEnd,
+      request.reservedAt,
+    );
+    const prefix = rangePrefix(request);
+    let after: string | null = null;
+    while (true) {
+      const rows: { key: string; value: RuntimeGrantRequest }[] = yield* scan(
+        RANGE,
+        prefix,
+        after,
+        256,
+      );
+      if (
+        rows.some(
+          (row) =>
+            row.value.id !== request.id &&
+            row.value.allowanceId === request.allowanceId &&
+            canonical(row.value.offering) === canonical(request.offering) &&
+            row.value.periodStart < request.periodEnd &&
+            row.value.periodEnd > request.periodStart,
+        )
+      )
+        throw new Problem(409, "idempotency-conflict");
+      if (rows.length < 256) break;
+      after = rows.at(-1)?.key ?? null;
+    }
+    const attribution = {
+      allowanceId: request.allowanceId,
+      uid: request.resourceUid,
+    } satisfies Attribution;
+    const priorAttribution = yield* get<Attribution>(ATTRIBUTION, billingId(request.id));
+    if (priorAttribution && canonical(priorAttribution) !== canonical(attribution))
+      throw new Problem(409, "idempotency-conflict");
+    if (!priorAttribution) yield* put(ATTRIBUTION, billingId(request.id), attribution);
+    if (!previous) {
+      yield* put(ALLOCATION, request.id, grant);
+      yield* put(RANGE, rangeKey(request), request);
+    }
+    return reservation;
+  }
+
+  /** Call only with an authenticated executor's final measurement, including a proven zero. */
+  async record(
+    organization: string,
+    id: string,
+    trustedReading: MeterReading,
+    now: string,
+  ): Promise<RuntimeMeterResult> {
+    return this.store.transact(organization, () => this.recordTransaction(id, trustedReading, now));
+  }
+
+  *recordTransaction(
+    id: string,
+    trustedReading: MeterReading,
+    now: string,
+  ): Transaction<RuntimeMeterResult> {
+    if (!identifier(id)) invalid();
+    const grant = yield* get<RuntimeGrant>(ALLOCATION, id);
+    if (!grant) notFound();
+    if (
+      trustedReading.resourceUid !== grant.request.resourceUid ||
+      trustedReading.componentId !== grant.request.componentId ||
+      trustedReading.periodStart !== grant.request.periodStart ||
+      trustedReading.periodEnd > grant.request.periodEnd
+    )
+      invalidSpec();
+    const usage = yield* this.settlement.recordMeteredAgainstHold(id, trustedReading, now);
+    if (
+      !usage ||
+      usage.meter !== grant.meter ||
+      usage.allowanceId !== grant.request.allowanceId ||
+      canonical(usage.offering) !== canonical(grant.request.offering)
+    )
+      throw new Error("Metered attribution invariant");
+    const charge = amount(usage.amount);
+    if (charge % 100n !== 0n || charge / 100n > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error("Metered precision invariant");
+    const reservation = yield* finishMeasurement(
+      billingId(id),
+      Number(charge / 100n),
+      trustedReading.recordedAt,
+    );
+    if (trustedReading.periodEnd < grant.request.periodEnd)
+      yield* put(RANGE, rangeKey(grant.request), {
+        ...grant.request,
+        periodEnd: trustedReading.periodEnd,
+      });
+    const measured = ceilCharge(
+      trustedReading.quantity,
+      grant.unitPrice,
+      grant.unitQuantity,
+      grant.precision,
+    );
+    if (measured < charge) throw new Error("Metered charge invariant");
+    return { usage, reservation, absorbedAmount: decimal(measured - charge) };
+  }
+}

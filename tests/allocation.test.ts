@@ -1,0 +1,439 @@
+import { expect, test } from "bun:test";
+import { RuntimeMeterAllocator, type RuntimeGrantRequest } from "../src/billing/allocation.ts";
+import { BillingLedger } from "../src/billing/ledger.ts";
+import type { Authorize, Principal } from "../src/core/access.ts";
+import { Settlement, type MeterReading } from "../src/settlement/domain.ts";
+import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
+import { get, put } from "../src/storage/transaction.ts";
+import { memoryStore } from "./memory.ts";
+
+const anchor = "2026-01-31T12:30:00.000Z",
+  start = "2026-01-31T12:31:00.000Z",
+  end = "2026-01-31T12:32:00.000Z";
+const method = "https://example.test/postpaid/1.0.0",
+  form = "https://example.test/form/1.0.0",
+  meter = "https://example.test/meter/1.0.0";
+const ref = { id: "paid", revision: "r1" };
+const offering: Offering = {
+  ...ref,
+  form,
+  pricing: "metered",
+  asset: "USD",
+  taxMode: "inclusive",
+  billingPrecision: 6,
+  components: [{ id: "cpu", kind: "metered", meter, unitQuantity: "1", unitPrice: "0.000001" }],
+  exitGraceSeconds: 86400,
+  acceptedMethods: [method],
+  termsUrl: "https://example.test/terms",
+};
+const payment: PaymentMethod = {
+  method,
+  asset: "USD",
+  billingModel: "postpaid",
+  minAmount: "0",
+  maxAmount: "100",
+  supportsStanding: true,
+  maxWindowSeconds: 3600,
+  supportsTopUp: true,
+  refundPolicy: "none",
+  autonomous: true,
+};
+const principal: Principal = { organization: "org", actor: "owner", sessionId: null };
+const authorize: Authorize = function* () {
+  yield* get("test-grants", "current");
+  return { write: true, billing: true };
+};
+const noApproval: Authorize = function* () {
+  yield* get("test-grants", "current");
+  return { write: false, billing: false };
+};
+const request = (
+  id = "grant_1",
+  overrides: Partial<RuntimeGrantRequest> = {},
+): RuntimeGrantRequest => ({
+  id,
+  resourceUid: "res_1",
+  allowanceId: "alw_1",
+  offering: ref,
+  componentId: "cpu",
+  maxQuantity: "1",
+  periodStart: start,
+  periodEnd: end,
+  reservedAt: anchor,
+  ...overrides,
+});
+const reading = (
+  id = "measurement_1",
+  quantity = "1",
+  overrides: Partial<MeterReading> = {},
+): MeterReading => ({
+  measurementId: id,
+  resourceUid: "res_1",
+  componentId: "cpu",
+  quantity,
+  periodStart: start,
+  periodEnd: end,
+  recordedAt: "2026-01-31T12:32:01.000Z",
+  ...overrides,
+});
+
+async function fixture(allowanceCap = "10", budget = 10_000_000, auth = authorize) {
+  const store = memoryStore();
+  const settlement = new Settlement({
+    offerings: [offering],
+    active: [ref],
+    methods: [payment],
+    taxMode: "inclusive",
+    reconcileLimitSeconds: 60,
+    usageDelayLimitSeconds: 60,
+  });
+  const ledger = new BillingLedger(store, auth);
+  await ledger.consent(principal, "org", "consent_1", {
+    currency: "USD",
+    taxMode: "inclusive",
+    minimumMicros: 1,
+    maximumMicros: budget,
+    priceVersion: "mock_1",
+    paymentMethodId: "postpaid_1",
+  });
+  await ledger.start(principal, "org", "start_1", "runtime", anchor);
+  await store.transact("org", () =>
+    settlement.open(
+      true,
+      "open_key_12345678",
+      "digest",
+      "alw_1",
+      { method, asset: "USD", maxAmount: allowanceCap },
+      anchor,
+      true,
+    ),
+  );
+  const prepared = await store.transact("org", () =>
+    settlement.preflight(
+      "org",
+      form,
+      { offering: ref, allowanceId: "alw_1" },
+      null,
+      "create",
+      false,
+      anchor,
+    ),
+  );
+  await store.transact("org", () =>
+    settlement.acceptBinding(
+      "res_1",
+      prepared.settlement,
+      anchor,
+      prepared.holdAmount,
+      "create_1",
+      "create",
+    ),
+  );
+  await store.transact("org", () =>
+    put("resource", "res_1", {
+      resource: { uid: "res_1", createdAt: anchor, confirmed: { generation: 1, spec: {} } },
+    }),
+  );
+  const allocator = new RuntimeMeterAllocator(store, ledger, settlement, "mock_1", () => "app_1");
+  const balance = () => store.transact("org", () => settlement.allowance(true, "alw_1"));
+  return { store, ledger, settlement, allocator, balance };
+}
+
+test("one transaction reserves both caps and trusted reading charges each once", async () => {
+  const f = await fixture("0.000003", 3);
+  const reserved = await f.allocator.reserve(
+    principal,
+    "org",
+    request("grant_1", { maxQuantity: "2" }),
+  );
+  expect(reserved.reservedMicros).toBe(2);
+  expect((await f.balance()).heldAmount).toBe("0.000002");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(2);
+  expect(
+    (await f.allocator.reserve(principal, "org", request("grant_1", { maxQuantity: "2" })))
+      .reservedMicros,
+  ).toBe(2);
+  expect((await f.balance()).heldAmount).toBe("0.000002");
+  await expect(
+    f.allocator.reserve(principal, "org", request("grant_2", { maxQuantity: "2" })),
+  ).rejects.toMatchObject({ code: "billing-limit" });
+  expect((await f.balance()).heldAmount).toBe("0.000002");
+  const result = await f.allocator.record(
+    "org",
+    "grant_1",
+    reading("measurement_1", "3"),
+    "2026-01-31T12:32:01.000Z",
+  );
+  expect(result).toMatchObject({
+    absorbedAmount: "0.000001",
+    reservation: { settledMicros: 2, absorbedMicros: 0 },
+  });
+  expect(result.usage.amount).toBe("0.000002");
+  expect((await f.balance()).chargedAmount).toBe("0.000002");
+  expect((await f.balance()).heldAmount).toBe("0");
+  expect((await f.balance()).status).toBe("active");
+  const again = await f.allocator.record(
+    "org",
+    "grant_1",
+    reading("measurement_1", "3"),
+    "2026-01-31T12:33:00.000Z",
+  );
+  expect(again.usage.id).toBe(result.usage.id);
+  expect((await f.balance()).chargedAmount).toBe("0.000002");
+  await expect(
+    f.allocator.record("org", "grant_1", reading("measurement_1", "4"), "2026-01-31T12:33:00.000Z"),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  const invoice = await f.ledger.close(principal, "org", anchor, "2026-03-01T00:00:00.000Z");
+  expect(invoice.lines).toEqual([
+    {
+      operationId: "meter_grant_1",
+      service: "runtime",
+      meter: "resource",
+      appId: "app_1",
+      amountMicros: 2,
+    },
+  ]);
+  expect((await f.balance()).billedAmount).toBe("0.000002");
+});
+
+test("unknown execution retains funds; proven zero releases only its own hold", async () => {
+  const f = await fixture("0.000002", 2);
+  await f.allocator.reserve(principal, "org", request());
+  expect((await f.balance()).availableAmount).toBe("0.000001");
+  await expect(
+    f.allocator.record(
+      "org",
+      "grant_1",
+      reading("measurement_1", "0", { resourceUid: "other" }),
+      "2026-01-31T12:32:01.000Z",
+    ),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  const zero = await f.allocator.record(
+    "org",
+    "grant_1",
+    reading("measurement_1", "0"),
+    "2026-01-31T12:32:01.000Z",
+  );
+  expect(zero.usage.amount).toBe("0");
+  expect((await f.balance()).heldAmount).toBe("0");
+  expect((await f.balance()).availableAmount).toBe("0.000002");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(0);
+});
+
+test("competing grants get one last slot and no second allowance hold", async () => {
+  const f = await fixture("0.000001", 1);
+  const results = await Promise.allSettled([
+    f.allocator.reserve(principal, "org", request("left")),
+    f.allocator.reserve(principal, "org", request("right")),
+  ]);
+  expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(1);
+});
+
+test("Allowance refusal rolls back the monthly reservation and another hold", async () => {
+  const f = await fixture("0.000001", 10);
+  await expect(
+    f.allocator.reserve(principal, "org", request("too_large", { maxQuantity: "2" })),
+  ).rejects.toMatchObject({ code: "allowance-exhausted" });
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros ?? 0).toBe(0);
+  expect((await f.balance()).heldAmount).toBe("0");
+  await f.allocator.reserve(principal, "org", request("small"));
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+});
+
+test("a different ID cannot reserve the same meter interval twice", async () => {
+  const f = await fixture();
+  await f.allocator.reserve(principal, "org", request("original"));
+  await expect(f.allocator.reserve(principal, "org", request("duplicate"))).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(1);
+});
+
+test("unapproved, stale or forged grant cannot spend or change attribution", async () => {
+  const f = await fixture();
+  await expect(
+    f.allocator.reserve({ ...principal, organization: "other" }, "org", request()),
+  ).rejects.toMatchObject({ code: "forbidden" });
+  await expect(
+    f.allocator.reserve(
+      principal,
+      "org",
+      request("bad_price", { offering: { id: "paid", revision: "old" } }),
+    ),
+  ).rejects.toMatchObject({ code: "not-found" });
+  const stale = new RuntimeMeterAllocator(
+    f.store,
+    f.ledger,
+    f.settlement,
+    "old_price",
+    () => "app_1",
+  );
+  await expect(stale.reserve(principal, "org", request("stale_price"))).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  await f.allocator.reserve(principal, "org", request());
+  await expect(
+    f.allocator.reserve(principal, "org", request("grant_1", { maxQuantity: "2" })),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  const deniedLedger = new BillingLedger(f.store, noApproval);
+  const denied = new RuntimeMeterAllocator(f.store, deniedLedger, f.settlement, "mock_1", () => {
+    throw new Error("resource read before grant check");
+  });
+  await expect(denied.reserve(principal, "org", request("denied"))).rejects.toMatchObject({
+    code: "forbidden",
+  });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  const store = memoryStore(),
+    ledger = new BillingLedger(store, noApproval);
+  await expect(
+    ledger.consent(principal, "org", "consent", {
+      currency: "USD",
+      taxMode: "inclusive",
+      minimumMicros: 1,
+      maximumMicros: 1,
+      priceVersion: "mock_1",
+      paymentMethodId: "pm",
+    }),
+  ).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("monthly boundary must be split; late delivery stays in original period", async () => {
+  const f = await fixture();
+  const edge = "2026-02-28T12:30:00.000Z";
+  const first = request("old", {
+    periodStart: "2026-02-28T12:29:30.000Z",
+    periodEnd: edge,
+    reservedAt: "2026-02-28T12:29:00.000Z",
+  });
+  const crossing = request("crossing", {
+    periodStart: "2026-02-28T12:29:30.000Z",
+    periodEnd: "2026-02-28T12:30:30.000Z",
+    reservedAt: "2026-02-28T12:29:00.000Z",
+  });
+  await expect(f.allocator.reserve(principal, "org", crossing)).rejects.toMatchObject({
+    code: "invalid-spec",
+  });
+  await f.allocator.reserve(principal, "org", first);
+  const second = request("new", {
+    periodStart: edge,
+    periodEnd: "2026-02-28T12:30:30.000Z",
+    reservedAt: "2026-02-28T12:29:00.000Z",
+  });
+  await f.allocator.reserve(principal, "org", second);
+  const delivered = "2026-03-01T00:00:00.000Z";
+  await f.allocator.record(
+    "org",
+    "old",
+    reading("old_measurement", "1", {
+      periodStart: first.periodStart,
+      periodEnd: first.periodEnd,
+      recordedAt: delivered,
+    }),
+    delivered,
+  );
+  await f.allocator.record(
+    "org",
+    "new",
+    reading("new_measurement", "1", {
+      periodStart: second.periodStart,
+      periodEnd: second.periodEnd,
+      recordedAt: delivered,
+    }),
+    delivered,
+  );
+  expect((await f.ledger.view(principal, "org", first.periodStart)).period?.usageMicros).toBe(1);
+  expect((await f.ledger.view(principal, "org", second.periodStart)).period?.usageMicros).toBe(1);
+  expect((await f.balance()).chargedAmount).toBe("0.000002");
+});
+
+test("switch and cutoff reject unsplit or late new grants while existing hold stays accounted", async () => {
+  const f = await fixture();
+  const earlier = request("earlier");
+  await f.allocator.reserve(principal, "org", earlier);
+  await f.store.transact("org", () => f.settlement.cutoff("res_1", "2026-01-31T12:31:30.000Z"));
+  await expect(
+    f.allocator.reserve(
+      principal,
+      "org",
+      request("cutoff", { periodStart: "2026-01-31T12:31:30.000Z" }),
+    ),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  await f.allocator.record(
+    "org",
+    "earlier",
+    reading("earlier_measurement", "1", {
+      periodEnd: "2026-01-31T12:31:30.000Z",
+      recordedAt: "2026-01-31T12:33:00.000Z",
+    }),
+    "2026-01-31T12:33:00.000Z",
+  );
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  await f.store.transact("org", () =>
+    f.settlement.clearCutoff("res_1", "2026-01-31T12:31:40.000Z"),
+  );
+  const resumed = request("resumed", {
+    periodStart: "2026-01-31T12:31:40.000Z",
+    reservedAt: "2026-01-31T12:31:40.000Z",
+  });
+  await f.allocator.reserve(principal, "org", resumed);
+  await f.allocator.record(
+    "org",
+    "resumed",
+    reading("resumed_measurement", "1", { periodStart: resumed.periodStart }),
+    "2026-01-31T12:32:01.000Z",
+  );
+  expect((await f.balance()).chargedAmount).toBe("0.000002");
+});
+
+test("a switch partitions the old and new Allowance without reassigning a late receipt", async () => {
+  const f = await fixture();
+  const old = request("before_switch");
+  await f.allocator.reserve(principal, "org", old);
+  await f.store.transact("org", () =>
+    f.settlement.open(
+      true,
+      "open_key_87654321",
+      "digest",
+      "alw_2",
+      { method, asset: "USD", maxAmount: "1" },
+      anchor,
+      true,
+    ),
+  );
+  const edge = "2026-01-31T12:31:30.000Z";
+  await f.store.transact("org", () =>
+    f.settlement.switchBinding("org", "res_1", form, { offering: ref, allowanceId: "alw_2" }, edge),
+  );
+  await expect(
+    f.allocator.reserve(principal, "org", request("stale", { periodStart: edge })),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  await f.allocator.reserve(
+    principal,
+    "org",
+    request("after_switch", { allowanceId: "alw_2", periodStart: edge }),
+  );
+  const delivered = "2026-01-31T12:33:00.000Z";
+  const prior = await f.allocator.record(
+    "org",
+    "before_switch",
+    reading("old_switch_measurement", "1", { periodEnd: edge, recordedAt: delivered }),
+    delivered,
+  );
+  const next = await f.allocator.record(
+    "org",
+    "after_switch",
+    reading("new_switch_measurement", "1", { periodStart: edge, recordedAt: delivered }),
+    delivered,
+  );
+  expect([prior.usage.allowanceId, next.usage.allowanceId]).toEqual(["alw_1", "alw_2"]);
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  expect(
+    (await f.store.transact("org", () => f.settlement.allowance(true, "alw_2"))).chargedAmount,
+  ).toBe("0.000001");
+});
