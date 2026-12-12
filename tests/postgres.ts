@@ -1,3 +1,4 @@
+import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
 import { staticJourney } from "./static-journey.ts";
 import { billingContract } from "./billing-contract.ts";
@@ -105,7 +106,10 @@ await withPostgres(async (store, restart) => {
     [{ op: "put", bucket, key: "survives-restart", value: "durable" }],
     undefined,
   );
+  await kvRecovery(store, "seed");
   let currentStore = await restart();
+  await kvRecovery(currentStore, "resume");
+  console.log("KV value, cursor, receipt recovery and paged deletion passed");
   assert(
     (await read(currentStore, org, bucket, "survives-restart")) === "durable",
     "committed rows must survive a PostgreSQL restart",

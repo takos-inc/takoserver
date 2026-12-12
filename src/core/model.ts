@@ -66,6 +66,13 @@ export interface Form {
   listed: boolean;
   failureCodes?: readonly TargetFailureCode[];
   retainFailedReferences?: boolean;
+  // A target may attach a state observation to a failure only when that
+  // exact failure and the closed result shape are part of the Form contract.
+  acceptsFailureObservation?: (
+    job: Job,
+    failure: Extract<Evidence, { status: "failed" }>,
+    observation: Observation,
+  ) => boolean;
   // Optional Form invariants are evaluated under the same lock as reference changes.
   admit?: (resource: Resource, action: Action) => Transaction<void>;
   finish?: (resource: Resource, operation: Operation) => Transaction<void>;
@@ -112,6 +119,7 @@ export type Evidence =
       effect: Uncertain;
       fenced: true;
       code?: "private_inputs_expired" | TargetFailureCode;
+      observation?: Observation;
     }
   | { status: "unknown" };
 // A target must deduplicate by operation ID, fence by generation, and retain its receipt.

@@ -157,6 +157,8 @@ try {
   const supplemental = await request(mf, { organization: "supplemental", method: "supplemental" });
   assert.equal(supplemental.response.status, 200, JSON.stringify(supplemental.payload));
   assert.equal(supplemental.payload.result, null);
+  const beforeRestart = await request(mf, { organization: "kv-recovery", method: "seedKv" });
+  assert.equal(beforeRestart.response.status, 200, beforeRestart.payload.error);
   const recovery = await request(mf, { organization: org, method: "seedRecovery" });
   assert.equal(recovery.response.status, 200);
   const operationId = recovery.payload.result;
@@ -164,6 +166,9 @@ try {
   await mf.dispose();
 
   mf = createMiniflare();
+  const afterRestart = await request(mf, { organization: "kv-recovery", method: "resumeKv" });
+  assert.equal(afterRestart.response.status, 200, afterRestart.payload.error);
+  console.log("KV value, cursor, receipt recovery and paged deletion passed");
   const finish = await request(mf, { organization: org, method: "finishRecovery", operationId });
   assert.equal(
     finish.response.status,

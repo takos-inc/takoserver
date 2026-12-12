@@ -1,3 +1,4 @@
+import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
 import { billingContract } from "./billing-contract.ts";
 import { faultContract } from "./fault-contract.ts";
@@ -46,6 +47,10 @@ export class DurableStoreHarness extends DurableObject<Env> {
     await billingContract(this.store, organization);
   }
 
+  async storageRecovery(step: "seed" | "resume") {
+    await kvRecovery(this.store, step);
+  }
+
   async supplemental(organization: string): Promise<void> {
     await supplementalContract(this.store, organization);
   }
@@ -61,7 +66,14 @@ export class DurableStoreHarness extends DurableObject<Env> {
 
 interface RequestBody {
   organization: string;
-  method: "run" | "supplemental" | "runHostContract" | "seedRecovery" | "finishRecovery";
+  method:
+    | "seedKv"
+    | "resumeKv"
+    | "run"
+    | "supplemental"
+    | "runHostContract"
+    | "seedRecovery"
+    | "finishRecovery";
   commands?: Command[];
   operationId?: string;
 }
@@ -75,6 +87,11 @@ export default {
       );
       let result: unknown;
       switch (body.method) {
+        case "seedKv":
+        case "resumeKv":
+          await stub.storageRecovery(body.method === "seedKv" ? "seed" : "resume");
+          result = null;
+          break;
         case "run":
           result = await stub.run(body.organization, body.commands ?? []);
           break;

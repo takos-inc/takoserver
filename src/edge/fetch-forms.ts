@@ -2,6 +2,12 @@ import { canonical, identifier, object, type Document } from "../core/json.ts";
 import type { Form, Reference, Resource } from "../core/model.ts";
 import { invalidSpec } from "../core/problem.ts";
 import { SQLITE_DATABASE_FORM, sqliteForms } from "../sqlite/forms.ts";
+import {
+  EDGE_KV_NAMESPACE_FORM,
+  edgeKvBindingReference,
+  storageForms,
+  validEdgeKvNamespaceObservation,
+} from "./storage-forms.ts";
 import { staticCatalog } from "./slots.ts";
 import {
   MODULE_WORKER_FORM,
@@ -32,7 +38,6 @@ const fields = [
   "assets",
 ] as const;
 const emptyBindingFields = [
-  "kvBindings",
   "bucketBindings",
   "queueProducerBindings",
   "serviceBindings",
@@ -80,7 +85,30 @@ function validVarValue(value: unknown, depth: number): boolean {
   );
 }
 
-function normalizedDynamic(spec: Document): Document {
+type Binding = { name: string; resource: { resourceUid: string } };
+function bindings(value: unknown, names: Set<string>, enabled = true): Binding[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > (enabled ? 64 : 0)) return invalidSpec();
+  const result: Binding[] = [];
+  for (const binding of value) {
+    if (
+      !closed(binding, ["name", "resource"]) ||
+      typeof binding.name !== "string" ||
+      !bindingName.test(binding.name) ||
+      !ref(binding.resource) ||
+      names.has(binding.name)
+    )
+      return invalidSpec();
+    names.add(binding.name);
+    result.push({
+      name: binding.name,
+      resource: { resourceUid: binding.resource.resourceUid },
+    });
+  }
+  return result.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+function normalizedDynamic(spec: Document, allowKv: boolean): Document {
   if (
     !allowed(spec, fields) ||
     !ref(spec.worker) ||
@@ -101,29 +129,9 @@ function normalizedDynamic(spec: Document): Document {
   const vars = spec.vars ?? {};
   if (!plain(vars) || Object.keys(vars).length > 64 || !validVarValue(vars, 0))
     return invalidSpec();
-  if (
-    spec.sqliteBindings !== undefined &&
-    (!Array.isArray(spec.sqliteBindings) || spec.sqliteBindings.length > 64)
-  )
-    return invalidSpec();
   const names = new Set(Object.keys(vars));
-  const sqliteBindings: Array<{ name: string; resource: { resourceUid: string } }> = [];
-  for (const binding of (spec.sqliteBindings ?? []) as unknown[]) {
-    if (
-      !closed(binding, ["name", "resource"]) ||
-      typeof binding.name !== "string" ||
-      !bindingName.test(binding.name) ||
-      !ref(binding.resource) ||
-      names.has(binding.name)
-    )
-      return invalidSpec();
-    names.add(binding.name);
-    sqliteBindings.push({
-      name: binding.name,
-      resource: { resourceUid: binding.resource.resourceUid },
-    });
-  }
-  sqliteBindings.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const sqliteBindings = bindings(spec.sqliteBindings, names);
+  const kvBindings = bindings(spec.kvBindings, names, allowKv);
   const normalized: Document = {
     worker: { resourceUid: spec.worker.resourceUid },
     bundle: { resourceUid: spec.bundle.resourceUid },
@@ -131,6 +139,7 @@ function normalizedDynamic(spec: Document): Document {
     vars,
     requiredSensitiveVars: [],
     sqliteBindings,
+    kvBindings,
   };
   for (const field of emptyBindingFields) normalized[field] = [];
   return normalized;
@@ -173,28 +182,38 @@ export function validateFetchWorkerVersion(
   spec: Document,
   privateNames: readonly string[],
   prior: Document | null,
+  allowKv = false,
 ): { spec: Document; references: Reference[] } {
   if (privateNames.length) return invalidSpec();
-  const normalized = normalizedDynamic(spec);
+  const normalized = normalizedDynamic(spec, allowKv);
   if (prior) {
-    const previous = normalizedDynamic(prior);
+    const previous = normalizedDynamic(prior, allowKv);
     if (canonical(normalized) !== canonical(previous)) return invalidSpec();
   }
   const worker = normalized.worker as { resourceUid: string };
   const bundle = normalized.bundle as { resourceUid: string };
-  const bindings = normalized.sqliteBindings as Array<{
-    name: string;
-    resource: { resourceUid: string };
-  }>;
+  const sql = normalized.sqliteBindings as Binding[];
+  const kv = normalized.kvBindings as Binding[];
   return {
     spec: normalized,
     references: [
       { uid: worker.resourceUid, forms: [MODULE_WORKER_FORM] },
       { uid: bundle.resourceUid, forms: [WORKER_BUNDLE_FORM], ready: readyWorkerBundle },
-      ...bindings.map((binding) => ({
+      ...sql.map((binding) => ({
         uid: binding.resource.resourceUid,
         forms: [SQLITE_DATABASE_FORM],
         ready: readySqlite,
+      })),
+      ...kv.map(({ resource }) => ({
+        ...edgeKvBindingReference(resource.resourceUid),
+        ready: (r: Resource) =>
+          r.phase === "idle" &&
+          r.observedAt !== null &&
+          r.confirmed?.generation === r.generation &&
+          closed(r.confirmed.spec, []) &&
+          closed(r.spec, []) &&
+          validEdgeKvNamespaceObservation(r.observed, r.output) &&
+          r.observed.namespaceExists === true,
       })),
     ],
   };
@@ -208,13 +227,18 @@ function requiredStaticForm(url: string): Form {
 const staticVersion = requiredStaticForm(WORKER_VERSION_FORM);
 const staticDeployment = requiredStaticForm(WORKER_DEPLOYMENT_FORM);
 
-function validateVersion(spec: Document, names: readonly string[], prior: Document | null) {
+function validateVersion(
+  spec: Document,
+  names: readonly string[],
+  prior: Document | null,
+  allowKv = false,
+) {
   return Object.hasOwn(spec, "bundle")
-    ? validateFetchWorkerVersion(spec, names, prior)
+    ? validateFetchWorkerVersion(spec, names, prior, allowKv)
     : staticVersion.validate(spec, names, prior);
 }
 
-function readyFetchVersion(resource: Resource, workerUid: string): boolean {
+function readyFetchVersion(resource: Resource, workerUid: string, allowKv: boolean): boolean {
   if (
     resource.form !== WORKER_VERSION_FORM ||
     resource.phase !== "idle" ||
@@ -228,7 +252,7 @@ function readyFetchVersion(resource: Resource, workerUid: string): boolean {
   )
     return false;
   try {
-    const normalized = validateFetchWorkerVersion(resource.spec, [], null).spec;
+    const normalized = validateFetchWorkerVersion(resource.spec, [], null, allowKv).spec;
     return (
       (normalized.worker as { resourceUid: string }).resourceUid === workerUid &&
       canonical(normalized) === canonical(resource.spec) &&
@@ -239,7 +263,12 @@ function readyFetchVersion(resource: Resource, workerUid: string): boolean {
   }
 }
 
-function validateDeployment(spec: Document, names: readonly string[], prior: Document | null) {
+function validateDeployment(
+  spec: Document,
+  names: readonly string[],
+  prior: Document | null,
+  allowKv = false,
+) {
   const result = staticDeployment.validate(spec, names, prior);
   const worker = (result.spec.worker as { resourceUid: string }).resourceUid;
   return {
@@ -250,7 +279,7 @@ function validateDeployment(spec: Document, names: readonly string[], prior: Doc
       return {
         ...reference,
         ready: (resource: Resource) =>
-          (staticReady?.(resource) ?? false) || readyFetchVersion(resource, worker),
+          (staticReady?.(resource) ?? false) || readyFetchVersion(resource, worker, allowKv),
       };
     }),
   };
@@ -267,4 +296,22 @@ export const fetchCatalog: Form[] = [
   ),
   { ...workerBundleForm, listed: false },
   ...sqliteForms.map((form) => ({ ...form, listed: false })),
+];
+
+/** Explicit local opt-in. A bucket resource and unsupported binding types stay unavailable. */
+export const fetchKvCatalog: Form[] = [
+  ...fetchCatalog.map((form): Form => {
+    if (form.form === WORKER_VERSION_FORM)
+      return {
+        ...form,
+        validate: (spec, names, prior) => validateVersion(spec, names, prior, true),
+      };
+    if (form.form === WORKER_DEPLOYMENT_FORM)
+      return {
+        ...form,
+        validate: (spec, names, prior) => validateDeployment(spec, names, prior, true),
+      };
+    return form;
+  }),
+  ...storageForms.filter((f) => f.form === EDGE_KV_NAMESPACE_FORM),
 ];

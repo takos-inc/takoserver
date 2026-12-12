@@ -11,7 +11,8 @@ import {
   applicationIngress,
   deliverServingAccess,
   createFetchTarget,
-  fetchCatalog,
+  fetchKvCatalog,
+  localKvTarget,
   type FetchPlan,
 } from "../src/edge/index.ts";
 import { FileAssets } from "../src/edge/files.ts";
@@ -21,6 +22,7 @@ import {
   WORKER_ENDPOINT_FORM,
   WORKER_VERSION_FORM,
 } from "../src/edge/static-forms.ts";
+import { EDGE_KV_NAMESPACE_FORM } from "../src/edge/storage-forms.ts";
 import { WORKER_BUNDLE_FORM } from "../src/edge/worker-bundle.ts";
 import {
   SQLITE_DATABASE_FORM,
@@ -38,8 +40,18 @@ const { Miniflare, convertV4MiniflareOptions } = createRequire(join(process.cwd(
 const org = "fetch-sqlite-fixture";
 const digest = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const ref = (resourceUid: string) => ({ resourceUid });
-const code =
-  "export default { async fetch(_request, env) { const response = await env.DB.fetch('https://fixture.invalid/transaction', { method: 'POST' }); return new Response(response.body, { status: response.status, headers: { 'content-type': 'application/json' } }); } };";
+const code = `export default {
+  async fetch(_request,env) {
+    const response=await env.DB.fetch("https://fixture.invalid/transaction",{method:"POST"});
+    if(!response.ok)return response;
+    const {n}=await response.json();
+    const previous=await env.CACHE.fetch("https://fixture.invalid/latest");
+    if(!previous.ok)return previous;
+    const recorded=await env.CACHE.fetch("https://fixture.invalid/latest",{method:"PUT",body:String(n)});
+    if(!recorded.ok)return recorded;
+    return Response.json({n,previous:await previous.text()});
+  }
+};`;
 const manifestUrl = "https://fixture.example.invalid/worker/manifest.json";
 const fileUrl = "https://fixture.example.invalid/worker/index.mjs";
 const fileDigest = digest(code);
@@ -56,7 +68,7 @@ const manifest = JSON.stringify({
 });
 const manifestDigest = digest(manifest);
 
-test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t) => {
+test("closed fetch WorkerBundle uses selected SQLite and KV across a rollout", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "takoserver-fetch-sqlite-"));
   const storage = await FileAssets.open(join(root, "assets"));
   const sets = new Map<string, ValidatedMigrationSet>();
@@ -90,6 +102,8 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   let workerUid = "";
   let bundleUid = "";
   let dbUid = "";
+  let kvUid = "";
+  const kv = localKvTarget({ store: memoryStore(), organization: org, now: () => instant });
   const prepared = async (plan: FetchPlan) => {
     if (
       plan.organization !== org ||
@@ -97,6 +111,8 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
       plan.bundleUid !== bundleUid ||
       plan.manifestSha256 !== manifestDigest ||
       approved.get(plan.versionUid) !== canonical(plan.spec) ||
+      (plan.spec.kvBindings as { name: string; resource: { resourceUid: string } }[])?.[0]?.resource
+        .resourceUid !== kvUid ||
       (plan.spec.sqliteBindings as { name: string; resource: { resourceUid: string } }[])?.[0]
         ?.resource.resourceUid !== dbUid
     )
@@ -126,6 +142,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     requireServingLease: true,
     source,
     sqlite,
+    kv,
     prepared,
     suffix: "apps.example",
     ready: async () => true,
@@ -134,7 +151,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   const host = new Host({
     store: memoryStore(),
     keys: await HostKeys.fromBytes(new Uint8Array(32).fill(17), new Uint8Array(32).fill(19)),
-    forms: fetchCatalog.map((form) => ({ ...form, listed: true })),
+    forms: fetchKvCatalog.map((form) => ({ ...form, listed: true })),
     capacity: 30,
     authorize: function* () {
       yield* get("fixture", "rights");
@@ -166,6 +183,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     return settle(result.body);
   };
 
+  kvUid = await install(EDGE_KV_NAMESPACE_FORM, {});
   dbUid = await install(SQLITE_DATABASE_FORM, {});
   const sql = "CREATE TABLE counter(n INTEGER NOT NULL); INSERT INTO counter VALUES(0)";
   const sqlBytes = new TextEncoder().encode(sql);
@@ -204,8 +222,9 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     handlers: ["fetch"],
     vars: { revision },
     sqliteBindings: [{ name: "DB", resource: ref(dbUid) }],
+    kvBindings: [{ name: "CACHE", resource: ref(kvUid) }],
   });
-  const versionForm = fetchCatalog.find((form) => form.form === WORKER_VERSION_FORM);
+  const versionForm = fetchKvCatalog.find((form) => form.form === WORKER_VERSION_FORM);
   assert.ok(versionForm);
   const createVersion = async (revision: string, allow: boolean) => {
     const spec = versionSpec(revision);
@@ -215,6 +234,10 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     return op.resourceUid;
   };
   const versionOne = await createVersion("one", true);
+  await assert.rejects(
+    host.mutate(principal, crypto.randomUUID(), { action: "delete", uid: kvUid, generation: 1 }),
+    { code: "dependency-conflict" },
+  );
   const deploymentSpec = (version: string) => ({
     worker: ref(workerUid),
     versions: [{ workerVersion: ref(version), weight: 10000 }],
@@ -226,6 +249,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   assert.match(url, /^https:\/\/app-[a-f0-9]+\.apps\.example\/$/);
   let lastGate: (() => Promise<boolean>) | null = null;
   let lastBridge: ((request: Request) => Promise<Response>) | null = null;
+  let lastCache: ((request: Request) => Promise<Response>) | null = null;
   const ingress = applicationIngress(plane, async (selection, request, isCurrent) => {
     assert.equal(selection.organization, org);
     assert.equal(selection.workerUid, workerUid);
@@ -251,6 +275,23 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
       return Response.json({ n: result.results[1]?.rows[0]?.n });
     };
     lastBridge = bridge;
+    // Closed test bridge. Recheck the invocation for each storage operation,
+    // including after reading a streamed request body.
+    const cache = async (req: Request) => {
+      const payload = req.method === "PUT" ? await req.text() : null;
+      if (new URL(req.url).pathname !== "/latest" || !(await isCurrent()))
+        return new Response(null, { status: 503 });
+      const binding = kv.binding(org, kvUid, () => {
+        if (instant >= deadline) throw new Error("expired");
+      });
+      if (payload !== null) {
+        await binding.put("latest", payload);
+        return new Response(null, { status: 204 });
+      }
+      return new Response(await binding.get("latest"));
+    };
+    const deadline = instant + 60000;
+    lastCache = cache;
     const mf = new Miniflare(
       convertV4MiniflareOptions({
         rootPath: root,
@@ -258,7 +299,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
         modules: true,
         name: "trusted-fetch-sqlite-fixture",
         compatibilityDate: "2026-12-08",
-        serviceBindings: { DB: bridge },
+        serviceBindings: { DB: bridge, CACHE: cache },
         logRequests: false,
       }),
     );
@@ -276,7 +317,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     const response = await ingress(new Request(url));
     const body = await response.text();
     assert.equal(response.status, 200, body);
-    assert.deepEqual(JSON.parse(body), { n });
+    assert.deepEqual(JSON.parse(body), { n, previous: n === 1 ? "" : String(n - 1) });
   };
   const scope = { organization: org, workerUid, allowanceId: "fixture-runtime" };
   const grant = (generation: number, sequence: number) =>
@@ -294,6 +335,8 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   assert.equal((await ingress(new Request(url))).status, 404);
   await grant(1, 1);
   await fetchCounter(1);
+  const firstCache = lastCache as ((req: Request) => Promise<Response>) | null;
+  assert.ok(firstCache);
   const firstGate = lastGate as (() => Promise<boolean>) | null;
   const firstBridge = lastBridge as ((request: Request) => Promise<Response>) | null;
   if (!firstGate || !firstBridge) throw new Error("missing first dispatch bridge");
@@ -312,6 +355,14 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   const versionTwo = await createVersion("two", true);
   await change(deploymentUid, 1, deploymentSpec(versionTwo));
   assert.equal(await firstGate(), false, "old version grant retires at rollout");
+  assert.equal(
+    (
+      await firstCache(
+        new Request("https://fixture.invalid/latest", { method: "PUT", body: "stale" }),
+      )
+    ).status,
+    503,
+  );
   assert.equal((await firstBridge(new Request("https://fixture.invalid/transaction"))).status, 503);
   assert.equal((await ingress(new Request(url))).status, 404);
   await grant(2, 3);
@@ -343,6 +394,10 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   assert.equal(
     (await sqlite.binding(org, dbUid, () => true).query("SELECT n FROM counter")).rows[0]?.n,
     4,
+  );
+  assert.equal(
+    new TextDecoder().decode((await kv.binding(org, kvUid, () => {}).get("latest"))!),
+    "4",
   );
   assert.equal((await host.read(principal, bundleUid)).form, WORKER_BUNDLE_FORM);
 });

@@ -32,3 +32,5 @@ A deployment must supply a trusted identity source, verified access to execution
 - `confirmFunding` accepts a correlated outcome after operator verification. No payment callback route is installed. The operator must verify the processor and retain reconciliation evidence.
 - [Management metering](docs/management.md) binds the reservation to a machine, application and work ID. A separate collector verifies units at finalization.
 - [Additional fault cases](docs/supplemental.md) run against both storage adapters. They include two successive statements against the same standing allowance.
+- [Paid serving](docs/serving.md) binds an approved deployment to a short-lived grant, publishes the grant and selection together, and queues an independent stop on runtime cancellation. An operator must supply scheduling and authenticated delivery.
+- [Local fetch catalogs](docs/fetch-forms.md) include a closed WorkerBundle demonstration using native SQLite and an optional KV namespace. The `fetchKvCatalog` path requires a dedicated KV execution store. ObjectBucket and the complete Worker execution ABI remain unqualified.

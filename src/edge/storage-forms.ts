@@ -120,6 +120,13 @@ export function objectBucketBindingReference(resourceUid: string): Reference {
 export const storageForms: Form[] = [
   {
     form: EDGE_KV_NAMESPACE_FORM,
+    failureCodes: ["backend_unavailable"],
+    acceptsFailureObservation: (job, failure, o) =>
+      job.action === "update" &&
+      failure.effect === "none" &&
+      failure.code === "backend_unavailable" &&
+      validEdgeKvNamespaceObservation(o.observed, o.output) &&
+      o.observed.namespaceExists === false,
     update: true,
     privateInputs: false,
     interfaces: [],

@@ -17,7 +17,9 @@ export {
   verifyWorkerBundle,
   type VerifiedWorkerBundleManifest,
 } from "./worker-bundle.ts";
-export { fetchCatalog } from "./fetch-forms.ts";
+export { fetchCatalog, fetchKvCatalog } from "./fetch-forms.ts";
+export { localKvTarget, type KvTargetOptions } from "./kv-target.ts";
+export type { EdgeKvNamespaceBinding } from "./kv-binding.ts";
 export {
   createFetchTarget,
   type FetchPlan,

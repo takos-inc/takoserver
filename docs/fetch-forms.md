@@ -48,3 +48,39 @@ module. A Miniflare service binding bridges its fixed counter action to native
 SQLite. The test exercises an unsuccessful preparation, a successful rollout
 and endpoint removal. It does not provision Workers for Platforms, implement
 the full Worker ABI or perform a production cutover.
+
+## Local KV opt-in
+
+`fetchKvCatalog` adds the hidden EdgeKVNamespace 1.0.0 Form and accepts
+`kvBindings`. It keeps the original SQLite-only catalog unchanged. Names
+are unique across variables and both binding lists. Core checks each UID
+against the exact Form and a confirmed, complete observation. Even an
+unselected Version prevents deletion of any referenced namespace. The
+preparation callback must cover all assigned bindings. A missing KV target
+blocks preparation of a Version that needs it.
+
+Supply `localKvTarget({store, organization})` as the `kv` target. Use a
+dedicated execution store. The organization and namespace UID select the
+data. The immutable publication record, operation receipts and paged cleanup
+use that same store. A force update checks the existing namespace. A missing
+confirmed namespace is observed as absent and the update fails. Deletion
+prevents new binding operations from the first committed cleanup page until
+the namespace is gone. A later deployment cannot reuse that UID.
+
+Use the target's `binding(organization, resourceUid, authorize)` with a
+trusted, transaction-local check on every read and write. The caller supplies
+the active allocation and billing policy and must retain exit-grace access
+to the owner's data separately from worker access. The local implementation
+stores binary values in 32 KiB chunks, limits active cursors per namespace,
+orders keys by their UTF-8 bytes and reclaims expired values lazily. A local
+committed read can see a recent write immediately. Applications must still
+tolerate eventual consistency as required by the portable contract.
+
+The closed Worker test runs its SQLite counter and copies the last value
+through a test-only KV service bridge. It checks persistence across a switch
+and denies writes by a retired invocation. The SQLite-backed Durable Object
+and disposable PostgreSQL tests recover a multi-chunk value, cursor and
+operation receipt across process restart. These tests do not validate a
+distributed KV provider, maximum-size throughput, automatic metering, a
+general Worker binding ABI or production authorization. ObjectBucket has
+only private schema checks and is absent from both catalogs.

@@ -104,6 +104,11 @@ export function* settle(
   } else {
     if (result.fenced !== true || !["none", "partial", "unknown"].includes(result.effect))
       throw new Error("Missing final evidence");
+    if (result.observation !== undefined) {
+      if (!form?.acceptsFailureObservation?.(job, result, result.observation))
+        throw new Error("Unexpected failure observation");
+      updateObservation(r, result.observation);
+    }
     op.status = "failed";
     op.effect = result.effect;
     op.error =
