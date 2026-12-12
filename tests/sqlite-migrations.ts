@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -243,6 +243,127 @@ test("snapshot exports schema, data and ledger; restore validates and never over
       () => NativeSqliteDatabase.restore(f.root, "bad-image", altered, digest(altered)),
       { name: "backend_unavailable" },
     );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("authorized ALTER checks constraints and rewrites schema only within that statement", async () => {
+  const f = fixture();
+  try {
+    const first = {
+      path: "001.sql",
+      sql: [
+        "CREATE TABLE draft(id INTEGER PRIMARY KEY);",
+        "INSERT INTO draft VALUES (1);",
+        "ALTER TABLE draft ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard' CHECK(mode IN ('standard', 'strict'));",
+        "ALTER TABLE draft RENAME TO live;",
+        "CREATE TRIGGER stamp AFTER INSERT ON live BEGIN UPDATE live SET mode='strict' WHERE id=NEW.id; SELECT ';'; END;",
+        "INSERT INTO live(id) VALUES(2);",
+        " -- empty tail",
+      ].join("\n"),
+    };
+    assert.equal(f.db.applyMigrationSet(set([first]).verified).ready, true);
+    assert.deepEqual(
+      (await f.db.query("SELECT mode FROM live ORDER BY id")).rows.map((row) => row.mode),
+      ["standard", "strict"],
+    );
+    for (const suffix of [
+      "SELECT * FROM sqlite_temp_master;",
+      "SELECT name FROM temp.sqlite_schema;",
+      "PRAGMA quick_check('renamed');",
+      "SELECT * FROM pragma_quick_check('renamed', 'main');",
+      "ALTER TABLE _takos_migrations RENAME TO foreign_table;",
+      "PRAGMA defer_foreign_keys(ON); PRAGMA defer_foreign_keys = ON;",
+      "PRAGMA defer_foreign_keys = ON; PRAGMA defer_foreign_keys(OFF);",
+    ]) {
+      const plan = set([
+        first,
+        { path: "002.sql", sql: "ALTER TABLE live RENAME TO renamed; " + suffix },
+      ]).verified;
+      assert.throws(() => f.db.applyMigrationSet(plan), { name: "migration_sql_error" }, suffix);
+      assert.equal(f.db.migrationEntries().length, 1);
+    }
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM live")).rows[0]?.n, 2);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("migration parser consumes complete long statements, empty entries and late row failures", async () => {
+  const f = fixture();
+  try {
+    const entries = [
+      { path: "001.sql", sql: "; -- separator \n /* no statement */ ;" },
+      {
+        path: "002.sql",
+        sql:
+          "CREATE TABLE log(value TEXT); INSERT INTO log VALUES('" + "長".repeat(5000) + ";end');",
+      },
+      {
+        path: "003.sql",
+        sql:
+          "CREATE TRIGGER add_log AFTER INSERT ON log BEGIN SELECT 1;" +
+          " ".repeat(5000) +
+          "SELECT 2; END;",
+      },
+    ];
+    entries.push({
+      path: "comment.sql",
+      sql: "SELECT 1 -- " + "x".repeat(5000) + "; text in a line comment\n + 1; /* trailing */",
+    });
+    assert.equal(f.db.applyMigrationSet(set(entries).verified).ready, true);
+    assert.equal((await f.db.query("SELECT length(value) AS n FROM log")).rows[0]?.n, 5004);
+    const late = set([
+      ...entries,
+      {
+        path: "004.sql",
+        sql: "INSERT INTO log VALUES('bad'); SELECT 1 UNION ALL SELECT abs(-9223372036854775808);",
+      },
+    ]).verified;
+    assert.throws(() => f.db.applyMigrationSet(late), { name: "migration_sql_error" });
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM log")).rows[0]?.n, 1);
+    assert.equal(f.db.migrationEntries().length, entries.length);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("FTS5 rebuild checks internal versions without exposing PRAGMA to migrations", async () => {
+  const f = fixture();
+  try {
+    const first = {
+      path: "001.sql",
+      sql: [
+        "CREATE TABLE objects(content TEXT);",
+        "INSERT INTO objects VALUES('日本語の検索');",
+        "CREATE VIRTUAL TABLE objects_fts USING fts5(content,content='objects',content_rowid='rowid',tokenize='trigram');",
+        "INSERT INTO objects_fts(objects_fts) VALUES('rebuild');",
+      ].join("\n"),
+    };
+    assert.equal(f.db.applyMigrationSet(set([first]).verified).ready, true);
+    assert.equal(
+      (
+        await f.db.query("SELECT count(*) AS n FROM objects_fts WHERE objects_fts MATCH ?", [
+          "日本語",
+        ])
+      ).rows[0]?.n,
+      1,
+    );
+    for (const sql of [
+      "PRAGMA main.data_version;",
+      "SELECT * FROM pragma_data_version;",
+      "SELECT * FROM pragma_data_version LIMIT 0;",
+      "PRAGMA foreign_keys=OFF;",
+      "PRAGMA foreign_key_check;",
+    ]) {
+      const plan = set([
+        first,
+        { path: "002.sql", sql: "INSERT INTO objects_fts(objects_fts) VALUES('rebuild'); " + sql },
+      ]).verified;
+      assert.throws(() => f.db.applyMigrationSet(plan), { name: "migration_sql_error" }, sql);
+      assert.equal(f.db.migrationEntries().length, 1);
+    }
   } finally {
     f.cleanup();
   }

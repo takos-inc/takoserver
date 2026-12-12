@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { DatabaseSync, constants } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { ValidatedMigrationSet } from "./migration-set.ts";
 
 export type EdgeSqlBlobValue = { encoding: "base64"; data: string };
@@ -176,55 +176,27 @@ function initialKeyword(sql: string): string {
   return /^[A-Za-z]+/.exec(sql.slice(i))?.[0]?.toUpperCase() ?? "";
 }
 
-function deferPragmaSyntax(sql: string): boolean[] {
-  const chunks: string[] = [];
-  let start = 0;
-  let i = 0;
+// Only skip separators between statements. SQLite parses the statement itself,
+// including quoted semicolons, comments, and complete CREATE TRIGGER bodies.
+function statementStart(sql: string, offset: number): number {
+  let i = offset;
   while (i < sql.length) {
-    const c = sql[i];
-    if (c === "'" || c === '"' || c === "`" || c === "[") {
-      const close = c === "[" ? "]" : c;
-      i++;
-      while (i < sql.length) {
-        if (sql[i] === close) {
-          if (c !== "[" && sql[i + 1] === close) {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if (c === "-" && sql[i + 1] === "-") {
-      i += 2;
-      while (i < sql.length && sql[i] !== "\n") i++;
-      continue;
-    }
-    if (c === "/" && sql[i + 1] === "*") {
+    if (/[\t\n\f\r ;\uFEFF]/.test(sql[i] ?? "")) i++;
+    else if (sql.startsWith("--", i)) {
+      const end = sql.indexOf("\n", i + 2);
+      if (end === -1) return sql.length;
+      i = end + 1;
+    } else if (sql.startsWith("/*", i)) {
       const end = sql.indexOf("*/", i + 2);
-      i = end < 0 ? sql.length : end + 2;
-      continue;
-    }
-    if (c === ";") {
-      chunks.push(sql.slice(start, i));
-      start = i + 1;
-    }
-    i++;
+      if (end === -1) return sql.length;
+      i = end + 2;
+    } else break;
   }
-  chunks.push(sql.slice(start));
-  return chunks
-    .filter((chunk) => /^[\t\n\v\f\r ]*PRAGMA[\t\n\v\f\r ]+defer_foreign_keys\b/i.test(chunk))
-    .map(
-      (chunk) =>
-        [...chunk].every((character) => character.charCodeAt(0) <= 127) &&
-        /^[\t\n\v\f\r ]*PRAGMA[\t\n\v\f\r ]+defer_foreign_keys[\t\n\v\f\r ]*=[\t\n\v\f\r ]*(?:ON|OFF|TRUE|FALSE|1|0)[\t\n\v\f\r ]*$/i.test(
-          chunk,
-        ),
-    );
+  return i;
 }
+
+const deferAssignment =
+  /^PRAGMA[\t\n\v\f\r ]+defer_foreign_keys[\t\n\v\f\r ]*=[\t\n\v\f\r ]*(?:ON|OFF|TRUE|FALSE|1|0)[\t\n\v\f\r ]*(?:;|$)/i;
 
 function value(v: unknown): EdgeSqlValue {
   if (v === null) return null;
@@ -312,7 +284,9 @@ export class NativeSqliteDatabase {
   private internalLedger = false;
   private maintenance = false;
   private migration = false;
-  private migrationDeferSyntax: boolean[] = [];
+  private migrationDeferSyntax = false;
+  private migrationStepping = false;
+  private alterTable: string | null = null;
   private topLevelWrite = false;
   private constructor(db: DatabaseSync, file: string) {
     this.db = db;
@@ -324,13 +298,47 @@ export class NativeSqliteDatabase {
       if (this.maintenance) return constants.SQLITE_OK;
       if (action === constants.SQLITE_TRANSACTION && this.internalTransaction)
         return constants.SQLITE_OK;
+      // An authorized main-schema ALTER may cause SQLite itself to check
+      // existing values or rewrite references in the temporary catalog.
+      // The authorization is scoped to a single SQLite parser invocation.
+      if (this.migration && action === constants.SQLITE_ALTER_TABLE) {
+        if (arg1 !== "main" || !arg2 || system.has(arg2.toLowerCase()))
+          return constants.SQLITE_DENY;
+        this.alterTable = arg2;
+      }
+      if (
+        this.alterTable !== null &&
+        !source &&
+        database === "temp" &&
+        arg1 === "sqlite_temp_master" &&
+        (action === constants.SQLITE_READ || action === constants.SQLITE_UPDATE)
+      )
+        return constants.SQLITE_OK;
       if (action === constants.SQLITE_PRAGMA && this.migration) {
         const name = arg1?.toLowerCase();
         if (database && database.toLowerCase() !== "main") return constants.SQLITE_DENY;
         if (name && migrationReadPragmas.has(name) && arg2?.toLowerCase() !== "_takos_migrations")
           return constants.SQLITE_OK;
-        if (name === "defer_foreign_keys" && this.migrationDeferSyntax.shift())
+        if (
+          name === "quick_check" &&
+          !source &&
+          database === "main" &&
+          this.alterTable !== null &&
+          arg2 === this.alterTable
+        )
           return constants.SQLITE_OK;
+        // FTS5 checks the main DB version while stepping INSERT ... 'rebuild'.
+        // Direct PRAGMA runs at prepare time. The table-valued form is denied
+        // separately below, including in a SELECT that would return no rows.
+        if (
+          name === "data_version" &&
+          this.migrationStepping &&
+          database === "main" &&
+          !source &&
+          arg2 === null
+        )
+          return constants.SQLITE_OK;
+        if (name === "defer_foreign_keys" && this.migrationDeferSyntax) return constants.SQLITE_OK;
         return constants.SQLITE_DENY;
       }
       // FTS5 itself reads data_version. A top-level PRAGMA is rejected below
@@ -358,9 +366,12 @@ export class NativeSqliteDatabase {
       if (
         arg1 &&
         (this.migration
-          ? ["_takos_migrations", "sqlite_temp_master", "sqlite_temp_schema"].includes(
-              arg1.toLowerCase(),
-            )
+          ? [
+              "_takos_migrations",
+              "sqlite_temp_master",
+              "sqlite_temp_schema",
+              "pragma_data_version",
+            ].includes(arg1.toLowerCase())
           : system.has(arg1.toLowerCase()) || arg1.toLowerCase().startsWith("pragma_"))
       )
         return constants.SQLITE_DENY;
@@ -560,14 +571,47 @@ export class NativeSqliteDatabase {
       this.internalTransaction = false;
     }
   }
+  private prepareMigration(sql: string, offset: number) {
+    // Avoid converting the entire UTF-8 tail after every short statement.
+    // A probe that consumes the whole window could end in a string, comment
+    // or trigger. Only SQLite can tell us where the full statement ends.
+    const window = 4096;
+    if (sql.length - offset > window) {
+      try {
+        const first = this.db.prepare(sql.slice(offset, offset + window));
+        if (first.sourceSQL.length < window) return first;
+      } catch {
+        // Resolve any truncated token and report the complete parser error.
+      }
+      this.alterTable = null;
+    }
+    return this.db.prepare(sql.slice(offset));
+  }
   private migrationSql(sql: string): void {
-    this.migrationDeferSyntax = deferPragmaSyntax(sql);
+    if (sql.includes("\0")) throw error("sql_error", "NUL in migration");
     this.migration = true;
     try {
-      this.db.exec(sql);
+      let offset = statementStart(sql, 0);
+      while (offset < sql.length) {
+        this.alterTable = null;
+        this.migrationDeferSyntax = deferAssignment.test(sql.slice(offset));
+        const statement = this.prepareMigration(sql, offset);
+        const consumed = statement.sourceSQL.length;
+        if (!consumed) throw error("sql_error", "empty migration statement");
+        statement.setReadBigInts(true);
+        // Drain SELECT and RETURNING rows so even late errors roll back the file.
+        this.migrationStepping = true;
+        for (const _row of statement.iterate()) {
+          // No migration results are returned to the caller.
+        }
+        this.migrationStepping = false;
+        offset = statementStart(sql, offset + consumed);
+      }
     } finally {
+      this.alterTable = null;
+      this.migrationStepping = false;
       this.migration = false;
-      this.migrationDeferSyntax = [];
+      this.migrationDeferSyntax = false;
     }
   }
   private run(statement: { sql: string; params: Bound[] }): SqlResult {
