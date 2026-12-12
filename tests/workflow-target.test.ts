@@ -1,0 +1,472 @@
+import { expect, test } from "bun:test";
+import type { Job } from "../src/core/model.ts";
+import {
+  localWorkflowTarget,
+  type WorkflowContext,
+  type WorkflowSelectionRequest,
+  type WorkflowStep,
+} from "../src/edge/workflow-target.ts";
+import {
+  DURABLE_WORKFLOW_FORM,
+  validateWorkflowSpec,
+  validWorkflowObservation,
+} from "../src/edge/workflow-forms.ts";
+import { dataDocument } from "../src/edge/workflow-input.ts";
+import { memoryStore } from "./memory.ts";
+
+const organization = "workflow-test",
+  uid = "workflow-1";
+const spec = { worker: { resourceUid: "worker-1" }, className: "Report" };
+const job: Job = {
+  organization,
+  resourceUid: uid,
+  operationId: "create-1",
+  generation: 1,
+  form: DURABLE_WORKFLOW_FORM,
+  action: "create",
+  spec,
+};
+const error = (name: string) => ({ name });
+function harness(
+  run: WorkflowContext["run"],
+  options?: {
+    ready?: boolean;
+    retire?: () => Promise<boolean>;
+    retireOwner?: () => Promise<boolean>;
+    selectError?: (request: WorkflowSelectionRequest) => boolean;
+    current?: (request: WorkflowSelectionRequest) => Promise<boolean>;
+    openError?: (request: WorkflowSelectionRequest) => boolean;
+  },
+) {
+  const store = memoryStore();
+  let now = 1_000_000,
+    opens = 0,
+    retirements = 0;
+  const selections: WorkflowSelectionRequest[] = [];
+  const make = () =>
+    localWorkflowTarget({
+      store,
+      organization,
+      now: () => now,
+      select: async (request) => {
+        selections.push(request);
+        if (options?.selectError?.(request)) throw new Error("selection failure");
+        const current = options?.current;
+        return options?.ready === false
+          ? null
+          : {
+              versionUid: "v-1",
+              isCurrent: current ? () => current(request) : undefined,
+              open() {
+                if (options?.openError?.(request)) throw new Error("open failure");
+                opens++;
+                return {
+                  run,
+                  async retire() {
+                    retirements++;
+                    return options?.retire ? options.retire() : true;
+                  },
+                };
+              },
+            };
+      },
+      retireOwner: options?.retireOwner ?? (async () => true),
+      cleanupRows: 2,
+    });
+  return {
+    make,
+    selections,
+    get opens() {
+      return opens;
+    },
+    get retirements() {
+      return retirements;
+    },
+    setTime: (value: number) => {
+      now = value;
+    },
+  };
+}
+
+test("closed Form and DataDocument reject bad inputs without getter execution", () => {
+  expect(validateWorkflowSpec(spec, [], null).references).toEqual([
+    { uid: "worker-1", forms: ["https://edge.forms.takoform.com/forms/ModuleWorker/1.0.0/"] },
+  ]);
+  expect(() => validateWorkflowSpec({ ...spec, className: "default" }, [], null)).toThrow();
+  expect(() => validateWorkflowSpec({ ...spec, extra: 1 }, [], null)).toThrow();
+  expect(() => validateWorkflowSpec(spec, ["secret"], null)).toThrow();
+  expect(
+    validWorkflowObservation(
+      {
+        ready: true,
+        instanceCounts: {
+          queued: 0,
+          running: 0,
+          sleeping: 0,
+          waiting: 0,
+          complete: 0,
+          errored: 0,
+          terminated: 0,
+        },
+      },
+      {},
+    ),
+  ).toBe(true);
+  let reads = 0;
+  const document = Object.defineProperty({}, "bad", {
+    enumerable: true,
+    get() {
+      reads++;
+      return 1;
+    },
+  });
+  expect(() => dataDocument(document)).toThrow("invalid_params");
+  expect(reads).toBe(0);
+  expect(() => dataDocument({ name: "\ud800" })).toThrow(TypeError);
+  expect(dataDocument({ negative: -0, nested: { ok: 1 } })).toEqual({
+    negative: 0,
+    nested: { ok: 1 },
+  });
+});
+
+test("durable do and sleep replay after wake without repeating a committed effect", async () => {
+  let effects = 0;
+  const h = harness(async (_event, step: WorkflowStep) => {
+    const value = await step.do("charge", () => {
+      effects++;
+      return { count: effects };
+    });
+    await step.sleep("pause", 10);
+    return value;
+  });
+  const a = h.make();
+  expect(await a.target.execute(job, {})).toMatchObject({ status: "succeeded" });
+  const binding = a.binding(organization, uid, () => {});
+  const instance = await binding.create({ id: "order-1", params: { amount: 1 } });
+  expect(await instance.status()).toEqual({ status: "queued" });
+  expect(await a.advance(organization, uid, "order-1")).toBe(true);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect(effects).toBe(1);
+  h.setTime(1_009_999);
+  expect(await h.make().wakeDue(organization, uid)).toBe(0);
+  h.setTime(1_010_000);
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "complete", output: { count: 1 } });
+  expect(effects).toBe(1);
+  expect(h.opens).toBe(2);
+  expect(h.retirements).toBe(2);
+  expect(h.selections.every((s) => s.workerUid === "worker-1" && s.className === "Report")).toBe(
+    true,
+  );
+});
+
+test("wait consumes oldest matching event, preserves other types, and timeout is catchable", async () => {
+  const h = harness(async (_event, step) => {
+    try {
+      return await step.waitForEvent("answer", { type: "reply", timeoutSeconds: 5 });
+    } catch (e) {
+      if (e instanceof Error && e.name === "wait_timeout") return { timedOut: true };
+      throw e;
+    }
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  const first = await binding.create({ id: "first" });
+  await first.sendEvent({ type: "other", payload: { n: 1 } });
+  await a.advance(organization, uid, "first");
+  expect(await first.status()).toEqual({ status: "waiting" });
+  await first.sendEvent({ type: "reply", payload: { n: 2 } });
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await first.status()).toEqual({ status: "complete", output: { n: 2 } });
+  expect((await a.exportInstance(organization, uid, "first", () => {})).events).toEqual([]);
+  const second = await binding.create({ id: "second" });
+  await a.advance(organization, uid, "second");
+  h.setTime(1_005_000);
+  await h.make().wakeDue(organization, uid);
+  expect(await second.status()).toEqual({ status: "complete", output: { timedOut: true } });
+});
+
+test("retry uses a fresh context and terminal state purges unmatched events", async () => {
+  let attempts = 0;
+  const h = harness(async (_event, step) =>
+    step.do(
+      "retry",
+      () => {
+        if (++attempts === 1) throw new Error("transient");
+        return { ok: true };
+      },
+      { maxAttempts: 2, initialDelaySeconds: 0 },
+    ),
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "retry" });
+  await instance.sendEvent({ type: "unmatched" });
+  await a.advance(organization, uid, "retry");
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  await h.make().wakeDue(organization, uid);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(attempts).toBe(2);
+  expect(h.opens).toBe(2);
+  const history = await a.exportInstance(organization, uid, "retry", () => {});
+  expect(history.events).toEqual([]);
+  const retryStep = history.steps.retry;
+  if (!retryStep || !("attemptHistory" in retryStep)) throw new Error("Missing attempt history");
+  expect(retryStep.attemptHistory?.map((attempt) => attempt.outcome)).toEqual([
+    "failed",
+    "success",
+  ]);
+  await expect(instance.sendEvent({ type: "late" })).rejects.toMatchObject(
+    error("instance_terminal"),
+  );
+});
+
+test("a matching event hands off to a wait even when the unmatched queue is full", async () => {
+  const h = harness(async (_event, step) =>
+    step.waitForEvent("reply", { type: "reply", timeoutSeconds: 30 }),
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "large-queue" });
+  await a.advance(organization, uid, "large-queue");
+  expect(await instance.status()).toEqual({ status: "waiting" });
+  await instance.sendEvent({ type: "other", payload: { body: "x".repeat(1_048_525) } });
+  await expect(instance.sendEvent({ type: "other" })).rejects.toMatchObject(
+    error("event_queue_full"),
+  );
+  await instance.sendEvent({ type: "reply", payload: { ok: true } });
+  await h.make().wakeDue(organization, uid);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+});
+
+test("step quota and overlapping steps remain terminal even when application code catches errors", async () => {
+  const quota = harness(async (_event, step) => {
+    for (let index = 0; index < 1025; index++) {
+      try {
+        await step.sleep(`step-${index}`, 0);
+      } catch {
+        return { caught: true };
+      }
+    }
+    return {};
+  });
+  const a = quota.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "quota" });
+  await a.advance(organization, uid, "quota");
+  expect(await instance.status()).toEqual({
+    status: "errored",
+    error: { reason: "step_limit_exceeded" },
+  });
+
+  const overlap = harness(async (_event, step) => {
+    const first = step.sleep("first", 0);
+    try {
+      await step.sleep("second", 0);
+    } catch {}
+    await first;
+    return {};
+  });
+  const b = overlap.make();
+  await b.target.execute(job, {});
+  const other = await b.binding(organization, uid, () => {}).create({ id: "overlap" });
+  await b.advance(organization, uid, "overlap");
+  expect(await other.status()).toEqual({
+    status: "errored",
+    error: { reason: "step_definition_mismatch" },
+  });
+});
+
+test("a running owner requires recovery proof before fresh-context replay", async () => {
+  let contextProof = false,
+    staleProof = false,
+    effects = 0;
+  const h = harness(
+    async (_event, step) => {
+      await step.do("committed", () => {
+        effects++;
+        return { n: effects };
+      });
+      await step.sleep("pause", 10);
+      return {};
+    },
+    { retire: async () => contextProof, retireOwner: async () => staleProof },
+  );
+  const first = h.make();
+  await first.target.execute(job, {});
+  const instance = await first.binding(organization, uid, () => {}).create({ id: "recover" });
+  expect(await first.advance(organization, uid, "recover")).toBe(false);
+  expect(await instance.status()).toEqual({ status: "running" });
+  const recovered = h.make();
+  expect(await recovered.advance(organization, uid, "recover")).toBe(false);
+  expect(effects).toBe(1);
+  staleProof = true;
+  contextProof = true;
+  expect(await recovered.advance(organization, uid, "recover")).toBe(true);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect(effects).toBe(1);
+});
+
+test("only a genuine uncaught step error receives step_failed provenance", async () => {
+  const genuine = harness(async (_event, step) =>
+    step.do("fail", () => {
+      throw new Error("effect");
+    }),
+  );
+  const a = genuine.make();
+  await a.target.execute(job, {});
+  const first = await a.binding(organization, uid, () => {}).create({ id: "genuine" });
+  await a.advance(organization, uid, "genuine");
+  expect(await first.status()).toEqual({ status: "errored", error: { reason: "step_failed" } });
+  const spoof = harness(async () => {
+    throw Object.assign(new Error("spoof"), { name: "step_failed" });
+  });
+  const b = spoof.make();
+  await b.target.execute(job, {});
+  const second = await b.binding(organization, uid, () => {}).create({ id: "spoof" });
+  await b.advance(organization, uid, "spoof");
+  expect(await second.status()).toEqual({ status: "errored", error: { reason: "run_threw" } });
+});
+
+test("retirement proof blocks deletion, then resumed purge removes ID and history", async () => {
+  let proof = false;
+  const h = harness(
+    async (_event, step) => {
+      await step.sleep("long", 100);
+      return {};
+    },
+    { retire: async () => proof },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  const instance = await binding.create({ id: "held" });
+  await binding.create({ id: "queued-1" });
+  await binding.create({ id: "queued-2" });
+  expect(await a.advance(organization, uid, "held")).toBe(false);
+  expect(await instance.status()).toEqual({ status: "running" });
+  const deletion: Job = { ...job, operationId: "delete-1", generation: 2, action: "delete" };
+  expect(await a.target.execute(deletion, {})).toEqual({ status: "unknown" });
+  await expect(a.binding(organization, uid, () => {}).create({ id: "new" })).rejects.toMatchObject(
+    error("workflow_not_ready"),
+  );
+  proof = true;
+  expect(await a.target.reconcile(deletion)).toEqual({ status: "unknown" });
+  expect(await a.target.reconcile(deletion)).toMatchObject({
+    status: "succeeded",
+    observation: { observed: { ready: false, instanceCounts: { running: 0 } } },
+  });
+  await expect(instance.status()).rejects.toMatchObject(error("unknown_instance"));
+});
+
+test("an effect-none initial create can recover on the same UID through UPDATE", async () => {
+  const h = harness(async () => ({ ok: true }));
+  const a = h.make();
+  if (!a.target.fence) throw new Error("Missing fence");
+  expect(await a.target.fence(job)).toMatchObject({
+    status: "failed",
+    effect: "none",
+    fenced: true,
+  });
+  const recovery: Job = { ...job, action: "update", generation: 2, operationId: "recover-2" };
+  expect(await a.target.execute(recovery, {})).toMatchObject({ status: "succeeded" });
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "recovered" });
+  await a.advance(organization, uid, "recovered");
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(await a.target.execute(job, {})).toMatchObject({ status: "failed", effect: "none" });
+});
+
+test("DELETE of absent execution state fences old CREATE and cannot be resurrected", async () => {
+  const h = harness(async () => ({ ok: true }));
+  const a = h.make();
+  if (!a.target.fence) throw new Error("Missing fence");
+  expect(await a.target.fence(job)).toMatchObject({ status: "failed", effect: "none" });
+  const deletion: Job = { ...job, action: "delete", generation: 2, operationId: "delete-2" };
+  expect(await a.target.execute(deletion, {})).toMatchObject({
+    status: "succeeded",
+    observation: { observed: { ready: false } },
+  });
+  expect(await a.target.reconcile(deletion)).toMatchObject({ status: "succeeded" });
+  expect(await a.target.execute({ ...job, operationId: "old-create-new-key" }, {})).toMatchObject({
+    status: "failed",
+    effect: "none",
+  });
+  expect(
+    await a.target.execute(
+      { ...job, action: "update", generation: 3, operationId: "late-update" },
+      {},
+    ),
+  ).toMatchObject({ status: "failed", effect: "none" });
+});
+
+test("Unicode whitespace IDs and inherited step names survive indexed wake and replay", async () => {
+  let effects = 0;
+  const h = harness(async (_event, step) => {
+    await step.do("__proto__", () => {
+      effects++;
+      return { n: effects };
+    });
+    await step.sleep("constructor", 0);
+    return step.waitForEvent("toString", { type: "ready", timeoutSeconds: 10 });
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const id = " み🍵\0 ";
+  const binding = a.binding(organization, uid, () => {});
+  const instance = await binding.create({ id });
+  await instance.sendEvent({ type: "ready", payload: { ok: true } });
+  expect(await a.wakeDue(organization, uid, 1)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect((await binding.get(id)).id).toBe(id);
+  const history = await a.exportInstance(organization, uid, id, () => {});
+  expect(Object.keys(history.steps)).toEqual(["__proto__", "constructor", "toString"]);
+  expect(effects).toBe(1);
+});
+
+test("bounded wake pages use a persisted fair cursor and isolate failed selection", async () => {
+  let fail = false;
+  const h = harness(async () => ({ ok: true }), {
+    selectError: (request) => fail && request.instanceId === "b",
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  for (const id of ["a", "b", "c", "d"]) await binding.create({ id });
+  fail = true;
+  expect(await a.wakeDue(organization, uid, 2)).toBe(1);
+  expect(await a.wakeDue(organization, uid, 2)).toBe(2);
+  expect(await (await binding.get("b")).status()).toEqual({ status: "queued" });
+  fail = false;
+  expect(await h.make().wakeDue(organization, uid, 2)).toBe(1);
+  expect(await (await binding.get("b")).status()).toEqual({
+    status: "complete",
+    output: { ok: true },
+  });
+});
+
+test("stale selection and failed open cannot accept or retain an execution claim", async () => {
+  let current = false,
+    openFailure = false;
+  const h = harness(async () => ({ ok: true }), {
+    current: async (request) => request.instanceId === "" || current,
+    openError: () => openFailure,
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  await expect(binding.create({ id: "stale" })).rejects.toMatchObject(error("workflow_not_ready"));
+  current = true;
+  const instance = await binding.create({ id: "stale" });
+  current = false;
+  expect(await a.advance(organization, uid, "stale")).toBe(false);
+  expect(await instance.status()).toEqual({ status: "queued" });
+  current = true;
+  openFailure = true;
+  expect(await a.advance(organization, uid, "stale")).toBe(false);
+  expect(await instance.status()).toEqual({ status: "queued" });
+  openFailure = false;
+  expect(await a.advance(organization, uid, "stale")).toBe(true);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(h.opens).toBe(1);
+});

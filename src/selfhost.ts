@@ -1,4 +1,7 @@
 import type postgres from "postgres";
+import { createAccountPage, type AccountPageSession } from "./billing/account-page.ts";
+import { SubscriptionCheckout, type CheckoutOptions } from "./billing/checkout.ts";
+import { createAccountApi, type AccountAuthentication } from "./billing/http.ts";
 import { BillingLedger } from "./billing/ledger.ts";
 import type { RuntimeAccounting } from "./billing/runtime.ts";
 import { Problem } from "./core/problem.ts";
@@ -7,7 +10,29 @@ import type { LoginVerificationOptions } from "./identity/browser.ts";
 import { createIdentity, type IdentityOptions } from "./identity/index.ts";
 import { postgresStore } from "./storage/postgres.ts";
 
-type Options = Omit<
+export type SelfHostAccountAuthentication =
+  | (Extract<AccountAuthentication, { audience: "web" }> & {
+      organizationLabel: string;
+      paymentMethod: { id: string; label: string } | null;
+    })
+  | (Extract<AccountAuthentication, { credential: "bearer" }> & {
+      audience: "mobile-read";
+      organizationLabel: string;
+    })
+  | (Extract<AccountAuthentication, { credential: "bearer" }> & { audience: "service" });
+
+export type SelfHostAccountOptions = {
+  checkout: CheckoutOptions;
+  // One server-verified decision supplies both the public API and the page.
+  // It must recognize the original browser credential on either route.
+  authenticate: (request: Request) => Promise<SelfHostAccountAuthentication | null>;
+  onUnauthenticated?: (request: Request) => Promise<Response> | Response;
+  webOrigins?: string[];
+  maxRequestBytes?: number;
+  now?: () => string;
+};
+
+export type SelfHostOptions = Omit<
   ApiOptions,
   "store" | "identity" | "authorize" | "authenticate" | "verification" | "accounting" | "notify"
 > & {
@@ -17,16 +42,25 @@ type Options = Omit<
     receiptUrl?: (organization: string, periodStart: string) => string;
   };
   notify?: (organization: string, id: string) => Promise<void>;
+  account?: SelfHostAccountOptions;
 };
 
 // The operator supplies its IdP, DB connection, keys, and qualified implementations.
 // Only fetch is public. Membership provisioning and execution are operator-only capabilities.
-export async function createSelfHost(connection: postgres.Sql, options: Options) {
+export async function createSelfHost(connection: postgres.Sql, options: SelfHostOptions) {
+  const account = options.account;
+  const base = new URL(options.baseUrl);
+  const accountRoot = `${base.pathname.replace(/\/$/, "")}/account`;
+  const pageUrl = new URL("/account", base);
+  if (account && accountRoot === pageUrl.pathname)
+    throw new TypeError("Account API and page paths overlap; use a non-root API base URL");
+  if (account?.checkout.runtime && account.checkout.runtime.domain !== options.settlement?.domain)
+    throw new TypeError("Runtime checkout must use the Host Settlement domain");
   const store = await postgresStore(connection);
   const identity = createIdentity(store, { ...options.identity, baseUrl: options.baseUrl });
   const ledger = new BillingLedger(store, identity.authorize, options.accounting?.receiptUrl);
   const accounting = options.accounting ? { ...options.accounting, ledger } : undefined;
-  const { fetch, host } = createApi({
+  const { fetch: hostFetch, host } = createApi({
     ...options,
     accounting,
     store,
@@ -39,11 +73,68 @@ export async function createSelfHost(connection: postgres.Sql, options: Options)
       return identity.authenticateBearer(token);
     },
   });
+  const checkout = account
+    ? new SubscriptionCheckout(store, identity.authorize, account.checkout)
+    : undefined;
+  const accountApi =
+    account && checkout
+      ? createAccountApi({
+          baseUrl: options.baseUrl,
+          checkout,
+          ledger,
+          authenticate: account.authenticate,
+          webOrigins: account.webOrigins,
+          maxRequestBytes: account.maxRequestBytes,
+          now: account.now,
+        })
+      : undefined;
+  const accountPage =
+    account && accountApi
+      ? createAccountPage({
+          pageUrl: pageUrl.toString(),
+          apiBaseUrl: options.baseUrl,
+          authenticate: async (request): Promise<AccountPageSession | null> => {
+            const auth = await account.authenticate(request);
+            if (!auth || auth.audience === "service") return null;
+            if (auth.audience === "web") {
+              if (!request.headers.has("Cookie") || request.headers.has("Authorization"))
+                return null;
+              return {
+                audience: "web",
+                organizationLabel: auth.organizationLabel,
+                csrfToken: auth.csrfToken,
+                paymentMethod: auth.paymentMethod,
+              };
+            }
+            if (request.headers.has("Cookie") || !request.headers.has("Authorization")) return null;
+            return { audience: "mobile-read", organizationLabel: auth.organizationLabel };
+          },
+          onUnauthenticated: account.onUnauthenticated,
+          apiFetch: (apiRequest, browserRequest) => {
+            // The local bridge forwards only the credential. The account API
+            // authenticates it again and enforces its own role and CSRF checks.
+            const headers = new Headers(apiRequest.headers);
+            const cookie = browserRequest.headers.get("Cookie");
+            const authorization = browserRequest.headers.get("Authorization");
+            if (cookie) headers.set("Cookie", cookie);
+            if (authorization) headers.set("Authorization", authorization);
+            return accountApi(new Request(apiRequest, { headers }));
+          },
+        })
+      : undefined;
+  const fetch = (request: Request): Promise<Response> => {
+    if (accountPage && new URL(request.url).pathname === pageUrl.pathname)
+      return accountPage(request);
+    const path = new URL(request.url).pathname;
+    if (accountApi && (path === accountRoot || path.startsWith(`${accountRoot}/`)))
+      return accountApi(request);
+    return hostFetch(request);
+  };
   async function drain(organization: string, after: string | null = null, limit = 64) {
     await host.maintain(organization, limit);
     const ids = await host.pending(organization, after, limit);
     for (const id of ids) await host.dispatch(organization, id, options.target);
     return { attempted: ids.length, next: ids.length === limit ? (ids.at(-1) ?? null) : null };
   }
-  return { fetch, identity, ledger, drain };
+  return { fetch, identity, ledger, checkout, drain };
 }

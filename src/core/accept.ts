@@ -6,8 +6,15 @@ import { bindAction } from "./binding.ts";
 import { get, put, type Transaction } from "../storage/transaction.ts";
 import type { Grants } from "./access.ts";
 import { canonical, identifier, object } from "./json.ts";
-import type { Sealed } from "./keys.ts";
+import { retainInputs, type Sealed } from "./keys.ts";
 import type { Form, Mutation, Operation, Result } from "./model.ts";
+import {
+  assertDomainAdmission,
+  assertNoForeignDomainAdmission,
+  bindDomainOccupancy,
+  finishDomainAdmission,
+  type DomainAdmissionIntent,
+} from "./domain-admission.ts";
 import { busy, invalid, invalidSpec, notFound, Problem } from "./problem.ts";
 import {
   checkDelete,
@@ -35,6 +42,7 @@ export interface Admission {
   id: string;
   now: string;
   sealed: Sealed | null;
+  domainIntent?: DomainAdmissionIntent;
 }
 export function validateMutation(key: string, m: Mutation) {
   if (!/^[A-Za-z0-9._:-]{16,128}$/.test(key)) invalid();
@@ -78,6 +86,8 @@ export function* accept(a: Admission): Transaction<Result> {
     const body = yield* operation(receipt.operationId);
     return { status: body.status === "pending" ? 202 : 200, body };
   }
+  if (a.domainIntent) yield* assertDomainAdmission(key, digest, a.domainIntent);
+  else yield* assertNoForeignDomainAdmission(key);
   if (!a.grants.write) throw new Problem(403, "forbidden");
   const before = prior ? refs(prior) : new Set<string>();
   let state: RecordState;
@@ -135,7 +145,12 @@ export function* accept(a: Admission): Transaction<Result> {
       m.body.spec,
       inputs?.names ?? [],
       prior ? (r.confirmed?.spec ?? r.spec) : null,
+      sealed !== null,
     );
+    if (sealed) {
+      if (next.retainedPrivateNames !== undefined) invalidSpec();
+      form.validatePrivateInputs?.(next.spec, m.body.privateInputs!);
+    }
     state.stagedRefs = yield* verifyReferences(forms, uid, next.references);
     if (
       m.action === "update" &&
@@ -149,7 +164,11 @@ export function* accept(a: Admission): Transaction<Result> {
       yield* retain(key, null, now);
       return { status: 204 };
     }
-    state.staged = inputs;
+    state.staged =
+      next.retainedPrivateNames === undefined
+        ? inputs
+        : retainInputs(inputs, next.retainedPrivateNames);
+    if (!r.confirmed && next.initialOutput) r.output = next.initialOutput;
     r.spec = next.spec;
     r.phase = "pending";
   }
@@ -180,5 +199,9 @@ export function* accept(a: Admission): Transaction<Result> {
     operationId: id,
     ...(m.action === "delete" ? { deletedUid: uid } : {}),
   });
+  if (a.domainIntent) {
+    yield* bindDomainOccupancy(uid, a.principal.organization, a.domainIntent);
+    yield* finishDomainAdmission(key, a.domainIntent);
+  }
   return { status: 202, body: op };
 }

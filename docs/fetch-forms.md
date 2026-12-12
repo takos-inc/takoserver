@@ -37,9 +37,9 @@ exports in isolation, provisioning immutable scripts and binding the authorized
 storage. This library never imports application JavaScript into its Host.
 
 `applicationIngress` draws one weighted slot per request. A static hit reads
-the asset directly. A script hit passes only the selected identity, original
-request and a callback to recheck the same endpoint, slot, version and
-deployment generation. Dispatch must recheck the allocation, spend authority
+the asset directly. A script hit passes the selected identity, original
+request, declared service capabilities and a callback to recheck the
+same endpoint, slot, version and deployment generation. Dispatch must recheck the allocation, spend authority
 and active route before invoking a script and before any later binding access.
 The current route check does not terminate running code or open connections.
 
@@ -82,5 +82,6 @@ and denies writes by a retired invocation. The SQLite-backed Durable Object
 and disposable PostgreSQL tests recover a multi-chunk value, cursor and
 operation receipt across process restart. These tests do not validate a
 distributed KV provider, maximum-size throughput, automatic metering, a
-general Worker binding ABI or production authorization. ObjectBucket has
-only private schema checks and is absent from both catalogs.
+general Worker binding ABI or production authorization. The larger
+[application profiles](application-runtime.md) add an opt-in
+[ObjectBucket target](object-bucket.md), service bindings and events.

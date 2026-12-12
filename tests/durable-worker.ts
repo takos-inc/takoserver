@@ -1,3 +1,4 @@
+import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
 import { billingContract } from "./billing-contract.ts";
@@ -8,6 +9,7 @@ import type { Query, Store, Transaction } from "../src/storage/transaction.ts";
 import { finishRecovery, hostContract, seedRecovery } from "./host-contract.ts";
 
 interface Env {
+  OBJECTS: R2Bucket;
   STORE: DurableObjectNamespace<DurableStoreHarness>;
 }
 
@@ -49,6 +51,10 @@ export class DurableStoreHarness extends DurableObject<Env> {
 
   async storageRecovery(step: "seed" | "resume") {
     await kvRecovery(this.store, step);
+    await bucketRecovery(this.store, step, this.env.OBJECTS);
+    const records = await this.env.OBJECTS.list({ prefix: "object-bucket-v1/" });
+    if ((step === "seed") !== records.objects.length > 0)
+      throw new Error("Unexpected bucket contents");
   }
 
   async supplemental(organization: string): Promise<void> {

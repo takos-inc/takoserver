@@ -83,8 +83,8 @@ async function readReceipt(job: Job): Promise<Evidence | undefined> {
 const target: Target = {
   async execute(job) {
     await recordExecutionAttempt(job);
-    if (selectedStage === "before-effect") {
-      console.log("READY before-effect");
+    if (selectedStage === "before-effect" || selectedStage === "lost-effect") {
+      console.log(`READY ${selectedStage}`);
       await waitForKill();
     }
     const receipt = await saveReceipt(job);

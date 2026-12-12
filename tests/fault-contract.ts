@@ -22,6 +22,7 @@ export async function faultContract(store: Store, organization: string) {
     operationTimeoutSeconds: 4,
   });
   const secrets: string[] = [];
+  const failedSecrets: string[] = [];
   const recorder: Target = {
     ...target,
     async execute(job, inputs) {
@@ -68,7 +69,8 @@ export async function faultContract(store: Store, organization: string) {
   );
   await host.dispatch(organization, change.id, {
     ...target,
-    async execute() {
+    async execute(_job, inputs) {
+      failedSecrets.push(inputs.key ?? "");
       return { status: "failed", effect: "none", fenced: true };
     },
   });
@@ -76,9 +78,15 @@ export async function faultContract(store: Store, organization: string) {
   check(
     failure.phase === "error" &&
       failure.lastError?.code === "execution_failed" &&
+      failure.lastError.message === "Execution failed" &&
+      failure.lastError.action === "update" &&
+      failure.lastError.effect === "none" &&
+      failure.lastError.at === new Date(now).toISOString() &&
+      failedSecrets[0] === "new-private-value" &&
       failure.confirmed?.generation === 1,
-    "last confirmed state survives failure",
+    "staged replacement reaches the target but failed execution preserves the confirmed state",
   );
+  const retainedError = JSON.stringify(failure.lastError);
   now += 86400000;
   check(
     (await host.maintain(organization)).pruned === 0,
@@ -89,14 +97,15 @@ export async function faultContract(store: Store, organization: string) {
   await host.maintain(organization);
   await rejectCode(host.operation(p, change.id), "not-found");
   check(
-    (await host.read(p, uid)).lastError?.action === "update",
-    "CORE-RES-07 lastError independent of operation retention",
+    JSON.stringify((await host.read(p, uid)).lastError) === retainedError,
+    "CORE-RES-07 complete lastError survives Operation retention expiry",
   );
   const retry = operation(await host.mutate(p, key("retry"), update(2, "new")));
   await rejectCode(host.mutate(p, key("retry"), update(2, "new", {})), "idempotency-conflict");
   await host.dispatch(organization, retry.id, recorder);
   check(
-    (await host.read(p, uid)).lastError === null &&
+    (await host.read(p, uid)).phase === "idle" &&
+      (await host.read(p, uid)).lastError === null &&
       secrets[1] === secrets[0] &&
       secrets[0] === "test-only-private-value",
     "CORE-PRIV-02 preserve on failed replacement",
@@ -162,4 +171,21 @@ export async function faultContract(store: Store, organization: string) {
   const replace = operation(await host.mutate(p, key("unlink"), update(7, "unlink")));
   await host.dispatch(organization, replace.id, target);
   await host.mutate(p, key("del"), del);
+  const committed = operation(
+    await host.mutate(p, key("commit-private"), update(8, "committed", { key: "committed-value" })),
+  );
+  await host.dispatch(organization, committed.id, recorder);
+  const inherited = operation(
+    await host.mutate(p, key("inherit-committed"), update(9, "inherited")),
+  );
+  await host.dispatch(organization, inherited.id, recorder);
+  const finalResource = await host.read(p, uid);
+  check(
+    secrets.at(-2) === "committed-value" &&
+      secrets.at(-1) === "committed-value" &&
+      finalResource.phase === "idle" &&
+      finalResource.lastError === null &&
+      finalResource.confirmed?.generation === 10,
+    "CORE-PRIV-02 successful replacement commits and absent privateInputs inherits it",
+  );
 }

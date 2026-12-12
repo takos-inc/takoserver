@@ -17,7 +17,14 @@ export {
   verifyWorkerBundle,
   type VerifiedWorkerBundleManifest,
 } from "./worker-bundle.ts";
-export { fetchCatalog, fetchKvCatalog } from "./fetch-forms.ts";
+export {
+  fetchCatalog,
+  fetchKvCatalog,
+  fetchStorageCatalog,
+  fetchDomainCatalog,
+  applicationCatalog,
+  edgeCatalog,
+} from "./fetch-forms.ts";
 export { localKvTarget, type KvTargetOptions } from "./kv-target.ts";
 export type { EdgeKvNamespaceBinding } from "./kv-binding.ts";
 export {
@@ -29,3 +36,54 @@ export {
 export { applicationIngress } from "./static-runtime.ts";
 export { deliverServingAccess } from "./serving.ts";
 export type { ServingCandidate, ServingLease, ServingStop } from "../billing/serving.ts";
+export { localBucketTarget, type BucketTargetOptions } from "./bucket-target.ts";
+export type { ObjectBucketBinding } from "./bucket-input.ts";
+export {
+  workerCustomDomainForm,
+  createCustomDomainTarget,
+  type CustomDomainAuthority,
+  type DomainScope,
+} from "./custom-domain.ts";
+export { selectorDomainAuthority, type CertificateAuthority } from "./domain-selector.ts";
+
+export {
+  selectHandler,
+  checkHandlerVersions,
+  type HandlerRequirement,
+  type HandlerSelection,
+  type FetchDispatch,
+  type WorkerService,
+  type ServiceBindings,
+} from "./ingress.ts";
+export type { Preparation, VersionExports } from "./version-exports.ts";
+export {
+  localQueueTarget,
+  type QueueRuntimePort,
+  type DeliveredBatch,
+  type QueueTargetOptions,
+} from "./queue-target.ts";
+export {
+  createCronTarget,
+  processCronTick,
+  type CronEvent,
+  type CronTargetOptions,
+} from "./cron-runtime.ts";
+export {
+  localWorkflowTarget,
+  type WorkflowSelection,
+  type WorkflowTargetOptions,
+} from "./workflow-target.ts";
+export { createActorTarget, type ActorTargetOptions } from "./actor-target.ts";
+export { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
+export {
+  createContainerTarget,
+  type ContainerRuntimePort,
+  type ContainerTargetOptions,
+} from "./container-target.ts";
+export { createContainerBinding, type ContainerBindingOptions } from "./container-binding.ts";
+export {
+  createEventRuntime,
+  type EventRuntimeOptions,
+  type EventExecution,
+} from "./event-runtime.ts";
+export { createEventScheduler, type EventTickResult } from "./event-scheduler.ts";

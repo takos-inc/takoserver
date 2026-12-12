@@ -13,11 +13,37 @@ import type { HostKeys } from "./keys.ts";
 import type { Form, Mutation, Result, Target, Evidence, Resource } from "./model.ts";
 import { operation, resource } from "./records.ts";
 import { busy, Problem } from "./problem.ts";
+import {
+  clearRejectedDomainAdmission,
+  completeDomainRelease,
+  dueDomainReleases,
+  enqueueDomainRelease,
+  markDomainUncertain,
+  nextDomainAdmissionDeadline,
+  nextDomainReleaseDeadline,
+  planDomainAdmission,
+  readDomainRelease,
+  resolveDomainAdmission,
+  retryDomainRelease,
+  staleDomainAdmissions,
+  WORKER_CUSTOM_DOMAIN_FORM,
+  type DomainAdmissionIntent,
+  type DomainRelease,
+} from "./domain-admission.ts";
+import {
+  pinDomain,
+  releaseDomain,
+  reserveDomain,
+  type DomainReservations,
+  type ReservationOwner,
+} from "./reservations.ts";
 
 export type HostOptions = {
   accounting?: RuntimeAccounting;
   profile?: Settlement;
   store: Store;
+  /** A router-backed global store; domain claims must be shared by every organization. */
+  domainReservations?: DomainReservations;
   keys: HostKeys;
   forms: readonly Form[];
   capacity: number;
@@ -41,6 +67,8 @@ export class Host {
         throw new RangeError("Invalid expiry");
     }
     this.forms = new Map(options.forms.map((f) => [f.form, f]));
+    if (this.forms.get(WORKER_CUSTOM_DOMAIN_FORM)?.listed && !options.domainReservations)
+      throw new Error("WorkerCustomDomain requires global domain reservations");
     if (
       this.forms.size !== options.forms.length ||
       !Number.isSafeInteger(options.capacity) ||
@@ -55,37 +83,156 @@ export class Host {
       return yield* fn(grants);
     });
   }
+  private async finishDomainRelease(organization: string, row: DomainRelease): Promise<boolean> {
+    const reservations = this.options.domainReservations;
+    if (!reservations) return false;
+    try {
+      await releaseDomain(reservations, row.hostname, row.id, row.owner, {
+        kind: "fenced-retired",
+        ...row.owner,
+      });
+      await this.options.store.transact(organization, () => completeDomainRelease(row));
+      return true;
+    } catch {
+      await this.options.store.transact(organization, () =>
+        retryDomainRelease(row, this.time() + 60_000),
+      );
+      return false;
+    }
+  }
   async mutate(principal: Principal, key: string, input: Mutation): Promise<Result> {
     const mutation = structuredClone(input);
     validateMutation(key, mutation);
-    const uid = mutation.action === "create" ? "res_" + crypto.randomUUID() : mutation.uid;
-    const id = "op_" + crypto.randomUUID();
+    let uid = mutation.action === "create" ? `res_${crypto.randomUUID()}` : mutation.uid;
+    let id = `op_${crypto.randomUUID()}`;
     const { keys, capacity } = this.options;
-    const inputs = mutation.action === "delete" ? undefined : mutation.body.privateInputs;
-    const [digest, sealed] = await Promise.all([
-      keys.digest("mutation", [principal.organization, mutation]),
-      inputs ? keys.seal(principal.organization, uid, inputs) : null,
-    ]);
+    const digest = await keys.digest("mutation", [principal.organization, mutation]);
     const now = new Date(this.time()).toISOString();
-    if (sealed && this.options.temporaryInputSeconds)
-      sealed.expiresAt = Date.parse(now) + this.options.temporaryInputSeconds * 1000;
-    return this.run(principal, (grants) =>
-      accept({
-        principal,
-        accounting: this.options.accounting,
-        profile: this.options.profile,
-        forms: this.forms,
-        capacity,
-        mutation,
+    const reservations = this.options.domainReservations;
+    const owner = (intent: DomainAdmissionIntent): ReservationOwner => ({
+      organization: principal.organization,
+      operationId: intent.operationId,
+      generation: intent.generation,
+    });
+    const accepted = async (domainIntent?: DomainAdmissionIntent): Promise<Result> => {
+      const inputs = mutation.action === "delete" ? undefined : mutation.body.privateInputs;
+      const sealed = inputs ? await keys.seal(principal.organization, uid, inputs) : null;
+      if (sealed && this.options.temporaryInputSeconds)
+        sealed.expiresAt = Date.parse(now) + this.options.temporaryInputSeconds * 1000;
+      return this.run(principal, (grants) =>
+        accept({
+          principal,
+          accounting: this.options.accounting,
+          profile: this.options.profile,
+          forms: this.forms,
+          capacity,
+          mutation,
+          grants,
+          key,
+          digest,
+          uid,
+          id,
+          now,
+          sealed,
+          domainIntent,
+        }),
+      );
+    };
+    const pinAccepted = async (intent: DomainAdmissionIntent, result: Result): Promise<void> => {
+      if (
+        !reservations ||
+        result.status === 204 ||
+        result.body.id !== intent.operationId ||
+        result.body.status !== "pending"
+      )
+        return;
+      try {
+        await pinDomain(reservations, intent.hostname, intent.operationId, owner(intent));
+      } catch {
+        // A fast, definitively effect-free failure may have released the claim.
+        const current = await this.operation(principal, intent.operationId);
+        if (current.status === "failed" && current.effect === "none") return;
+        throw new Problem(503, "temporarily-unavailable");
+      }
+    };
+    if (!reservations) return accepted();
+    let plan = await this.run(principal, (grants) =>
+      planDomainAdmission(
+        this.forms,
         grants,
         key,
         digest,
-        uid,
+        mutation,
         id,
-        now,
-        sealed,
-      }),
+        uid,
+        crypto.randomUUID(),
+        capacity,
+        this.time(),
+      ),
     );
+    if (plan?.kind === "cleanup") {
+      const stale = plan.intent;
+      await releaseDomain(reservations, stale.hostname, stale.operationId, owner(stale), {
+        kind: "not-accepted",
+        ...owner(stale),
+      });
+      await this.run(principal, () => clearRejectedDomainAdmission(key, stale));
+      plan = await this.run(principal, (grants) =>
+        planDomainAdmission(
+          this.forms,
+          grants,
+          key,
+          digest,
+          mutation,
+          id,
+          uid,
+          crypto.randomUUID(),
+          capacity,
+          this.time(),
+        ),
+      );
+    }
+    if (!plan) return accepted();
+    if (plan.kind === "replay") {
+      const result = await accepted();
+      if (plan.intent) await pinAccepted(plan.intent, result);
+      return result;
+    }
+    if (plan.kind !== "reserve") throw new Problem(503, "temporarily-unavailable");
+    const intent = plan.intent;
+    uid = intent.resourceUid;
+    id = intent.operationId;
+    const claim = await reserveDomain(reservations, intent.hostname, id, owner(intent));
+    if (claim.state === "released") throw new Problem(503, "temporarily-unavailable");
+    try {
+      const result = await accepted(intent);
+      await pinAccepted(intent, result);
+      return result;
+    } catch (error) {
+      let resolution: "accepted" | "rejected" | "superseded";
+      try {
+        resolution = await this.run(principal, () => resolveDomainAdmission(key, digest, intent));
+      } catch {
+        throw new Problem(503, "temporarily-unavailable");
+      }
+      if (resolution === "accepted") {
+        const result = await accepted();
+        await pinAccepted(intent, result);
+        return result;
+      }
+      if (resolution === "rejected") {
+        try {
+          await releaseDomain(reservations, intent.hostname, id, owner(intent), {
+            kind: "not-accepted",
+            ...owner(intent),
+          });
+        } catch {
+          throw new Problem(503, "temporarily-unavailable");
+        }
+        throw error;
+      }
+      throw new Problem(503, "temporarily-unavailable");
+    }
   }
   async switchBilling(p: Principal, key: string, uid: string, generation: number, body: Document) {
     const profile = this.options.profile;
@@ -120,7 +267,18 @@ export class Host {
     });
     if (!refresh) return r;
     if (r.phase === "pending" || r.phase === "deleting") busy(r.lastOperation);
-    const observed = await refresh.observe(p.organization, r).catch(() => {
+    const startedAt = new Date(this.time()).toISOString();
+    const observed = await refresh.observe(p.organization, r).catch(async () => {
+      if (profile)
+        await this.run(p, () =>
+          profile.extendHostDelay(
+            uid,
+            r.settlement?.allowanceId ?? null,
+            r.generation,
+            startedAt,
+            new Date(this.time()).toISOString(),
+          ),
+        );
       throw new Problem(503, "temporarily-unavailable");
     });
     return this.run(p, function* () {
@@ -143,16 +301,62 @@ export class Host {
   }
   // Called by the platform alarm or the self-host operator's scheduler, even when there is no traffic.
   async maintain(organization: string, limit = 64) {
-    const { store, profile } = this.options;
+    const { store, profile, domainReservations: reservations } = this.options;
     const now = new Date(this.time()).toISOString();
-    return store.transact(organization, function* () {
-      const released = profile ? yield* profile.releaseExpiredHolds(now, limit, settleAction) : 0;
-      const pruned = yield* prune(now, limit);
-      return { released, pruned, more: released === limit || pruned === limit };
-    });
+    const { released, pruned, domainRecovery, dueReleases } = await store.transact(
+      organization,
+      function* () {
+        const released = profile ? yield* profile.releaseExpiredHolds(now, limit, settleAction) : 0;
+        const pruned = yield* prune(now, limit);
+        const domainRecovery = reservations
+          ? yield* staleDomainAdmissions(Date.parse(now), Math.min(limit, 256))
+          : { stale: [], more: false };
+        const dueReleases = reservations
+          ? yield* dueDomainReleases(Date.parse(now), Math.min(limit, 256))
+          : { rows: [], more: false };
+        return { released, pruned, domainRecovery, dueReleases };
+      },
+    );
+    let domainRecoveryPending = false;
+    if (reservations)
+      for (const { key, intent } of domainRecovery.stale) {
+        const owner: ReservationOwner = {
+          organization,
+          operationId: intent.operationId,
+          generation: intent.generation,
+        };
+        try {
+          await releaseDomain(reservations, intent.hostname, intent.operationId, owner, {
+            kind: "not-accepted",
+            ...owner,
+          });
+          await store.transact(organization, () => clearRejectedDomainAdmission(key, intent));
+        } catch {
+          domainRecoveryPending = true;
+        }
+      }
+    for (const row of dueReleases.rows)
+      if (!(await this.finishDomainRelease(organization, row))) domainRecoveryPending = true;
+    return {
+      released,
+      pruned,
+      more:
+        released === limit ||
+        pruned === limit ||
+        domainRecovery.more ||
+        dueReleases.more ||
+        domainRecoveryPending,
+    };
   }
   async nextMaintenance(organization: string) {
-    return this.options.store.transact(organization, nextDeadline);
+    const domainsEnabled = !!this.options.domainReservations;
+    return this.options.store.transact(organization, function* () {
+      const ordinary = yield* nextDeadline();
+      const domain = domainsEnabled ? yield* nextDomainAdmissionDeadline() : null;
+      const release = domainsEnabled ? yield* nextDomainReleaseDeadline() : null;
+      const deadlines = [ordinary, domain, release].filter((v): v is number => v !== null);
+      return deadlines.length ? Math.min(...deadlines) : null;
+    });
   }
   async pending(organization: string, after: string | null = null, limit = 100) {
     const rows = await this.options.store.transact(organization, () =>
@@ -191,14 +395,54 @@ export class Host {
       // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.
       return;
     }
-    return store.transact(organization, () =>
-      settle(
-        job,
-        evidence,
-        new Date(this.time()).toISOString(),
-        this.options.profile,
-        this.forms.get(job.form),
-      ),
-    );
+    const profile = this.options.profile;
+    const form = this.forms.get(job.form);
+    const settlementTime = new Date(this.time()).toISOString();
+    const result = await store.transact(organization, function* () {
+      const before = yield* operation(job.operationId);
+      if (before.status !== "pending") return { settled: before, release: false };
+      const previous =
+        job.form === WORKER_CUSTOM_DOMAIN_FORM ? (yield* resource(job.resourceUid)).resource : null;
+      const op = yield* settle(job, evidence, settlementTime, profile, form);
+      if (!previous || op.status === "pending") return { settled: op, release: false };
+      if (op.status === "failed" && op.effect !== "none")
+        yield* markDomainUncertain(job.resourceUid);
+      let release = false;
+      const hostname = previous.spec.hostname;
+      if (typeof hostname !== "string") throw new Error("Missing domain hostname");
+      if (op.status === "succeeded" && job.action === "delete")
+        release = yield* enqueueDomainRelease(
+          job.resourceUid,
+          organization,
+          hostname,
+          op.generation,
+          "delete",
+          previous.lastError?.effect ?? null,
+          !!previous.confirmed,
+          Date.parse(settlementTime),
+        );
+      if (
+        op.status === "failed" &&
+        op.effect === "none" &&
+        job.action !== "delete" &&
+        !previous.confirmed
+      )
+        release = yield* enqueueDomainRelease(
+          job.resourceUid,
+          organization,
+          hostname,
+          op.generation,
+          "none",
+          previous.lastError?.effect ?? null,
+          false,
+          Date.parse(settlementTime),
+        );
+      return { settled: op, release };
+    });
+    if (result.release) {
+      const release = await store.transact(organization, () => readDomainRelease(job.resourceUid));
+      if (release) await this.finishDomainRelease(organization, release);
+    }
+    return result.settled;
   }
 }

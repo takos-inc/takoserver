@@ -539,6 +539,37 @@ export class Settlement {
     }
     return b.current;
   }
+  /**
+   * Trusted Host-side refresh/export outage hook. The caller first authorizes
+   * the attempt and supplies its original Allowance; a delayed result must not
+   * extend a different binding or revive an already expired exit window.
+   * Repeating the same observation is a no-op after the first durable write.
+   */
+  *extendHostDelay(
+    uid: string,
+    allowanceId: string | null,
+    generation: number,
+    startedAt: string,
+    endedAt: string,
+  ): Transaction<ResourceSettlement | null> {
+    const start = timestamp(startedAt);
+    const end = timestamp(endedAt);
+    if (end < start) invalidSpec();
+    const b = yield* get<Binding>("settlement_binding", uid);
+    if (!b) return null;
+    if (
+      !allowanceId ||
+      b.current.allowanceId !== allowanceId ||
+      !b.current.exitDeadline ||
+      startedAt > b.current.exitDeadline
+    )
+      return b.current;
+    const state = yield* get<RecordState>("resource", uid);
+    const a = yield* get<Allowance>("allowance", allowanceId);
+    if (!state?.resource.confirmed || state.resource.generation !== generation || !a?.stoppedAt)
+      return b.current;
+    return yield* this.extendExit(uid, addSeconds(endedAt, b.current.exitGraceSeconds));
+  }
   /** Call when a pending Operation is finally unblocked; grants a fresh full exit interval. */
   *releaseBlock(uid: string, unblockedAt: string): Transaction<ResourceSettlement | null> {
     const b = yield* get<Binding>("settlement_binding", uid);

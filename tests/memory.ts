@@ -12,6 +12,11 @@ export function memoryStore(): Store {
       let step = tx.next();
       while (!step.done) {
         const q = step.value;
+        // Match the real Store's indexed-key alphabet in focused tests too.
+        const keys = q.op === "scan" ? [q.prefix || null, q.after] : [q.key];
+        for (const item of [q.bucket, ...keys]) {
+          if (item !== null && !/^[\x21-\x7e]+$/.test(item)) throw new Error("Invalid Store key");
+        }
         const data = snapshot.get(q.bucket) ?? new Map<string, string>();
         snapshot.set(q.bucket, data);
         switch (q.op) {

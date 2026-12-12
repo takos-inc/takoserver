@@ -4,6 +4,8 @@ import { type Principal, Problem } from "../src/index.ts";
 import { Settlement } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod, SettlementConfig } from "../src/settlement/model.ts";
 import { get, put, type Store } from "../src/storage/transaction.ts";
+import { standingLedgerContract } from "./standing-ledger-contract.ts";
+import { exitContract } from "./exit-contract.ts";
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -344,6 +346,24 @@ export async function supplementalContract(store: Store, organization: string): 
       point.amount === "0.000001",
     "meter readings split at the exact switch and the boundary point uses the new segment",
   );
+  const rounded = await store.transact(organization, () =>
+    settlement.recordMeteredParts(
+      { ...measurement, measurementId: "supp-independent-rounding", quantity: "2" },
+      [
+        { periodStart: start, periodEnd: boundary, quantity: "1" },
+        { periodStart: boundary, periodEnd: measurement.periodEnd, quantity: "1" },
+      ],
+      measurement.recordedAt,
+    ),
+  );
+  check(
+    JSON.stringify(rounded.map((row) => [row.allowanceId, row.amount])) ===
+      JSON.stringify([
+        ["supp-alw-old", "0.000001"],
+        ["supp-alw-new", "0.000001"],
+      ]),
+    "each switch segment applies its own exact decimal ceiling",
+  );
 
   // SETT-EXIT-01: a confirmed resource gets a full grace period after Allowance close.
   const stop = "2026-12-12T00:02:00.000Z";
@@ -357,4 +377,6 @@ export async function supplementalContract(store: Store, organization: string): 
     binding?.current.exitDeadline === "2026-12-12T00:03:00.000Z",
     "confirmed resource gets the complete configured exit grace from close",
   );
+  await standingLedgerContract(store, organization);
+  await exitContract(store, organization);
 }

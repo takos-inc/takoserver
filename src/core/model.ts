@@ -57,7 +57,23 @@ export type TargetFailureCode =
   | "migration_history_conflict"
   | "migration_sql_error"
   | "backend_unavailable"
-  | "artifact_invalid";
+  | "artifact_invalid"
+  | "dependency_conflict"
+  | "handler_mismatch"
+  | "dns_verification_failed"
+  | "tls_unavailable"
+  | "route_unavailable"
+  | "retirement_failed"
+  | "cleanup_failed"
+  | "execution_failed"
+  | "dlq_cycle"
+  | "class_abi_mismatch"
+  | "health_failed"
+  | "image_invalid"
+  | "image_too_large"
+  | "image_unavailable"
+  | "secret_unavailable"
+  | "startup_failed";
 export interface Form {
   form: string;
   update: boolean;
@@ -75,13 +91,25 @@ export interface Form {
   ) => boolean;
   // Optional Form invariants are evaluated under the same lock as reference changes.
   admit?: (resource: Resource, action: Action) => Transaction<void>;
-  finish?: (resource: Resource, operation: Operation) => Transaction<void>;
+  finish?: (
+    resource: Resource,
+    operation: Operation,
+    delivery?: { job: Job; result: Evidence },
+  ) => Transaction<void>;
   // Return only normalized, non-sensitive data. Every reference must be declared here.
   validate: (
     spec: Document,
     privateNames: readonly string[],
     prior: Document | null,
-  ) => { spec: Document; references: Reference[] };
+    privateInputsPresent?: boolean,
+  ) => {
+    spec: Document;
+    references: Reference[];
+    retainedPrivateNames?: readonly string[];
+    initialOutput?: Document;
+  };
+  // Called only for explicit replacement. It must never retain or report values.
+  validatePrivateInputs?: (spec: Document, values: Readonly<Record<string, string>>) => void;
 }
 export type Mutation =
   | {
@@ -105,6 +133,8 @@ export type Mutation =
 export type Result = { status: 204 } | { status: 200 | 202; body: Operation };
 export interface Job {
   organization: string;
+  // Immutable display name copied by the Host. Never use it in place of a UID.
+  resourceName?: string;
   operationId: string;
   resourceUid: string;
   generation: number;
@@ -113,7 +143,8 @@ export interface Job {
   spec: Document;
 }
 export type Evidence =
-  | { status: "succeeded"; observation: Observation }
+  // Trusted, non-public Form evidence stays out of Resource, Operation, and logs.
+  | { status: "succeeded"; observation: Observation; receipt?: Document }
   | {
       status: "failed";
       effect: Uncertain;

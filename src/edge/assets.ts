@@ -559,7 +559,12 @@ export async function dispatchAssetRequest(
     : null;
   if (!response && key.valid && options.notFoundHandling === "single_page_application")
     response = await findAsset("index.html", manifest, storage, request.method === "HEAD");
-  if (response) return response;
+  if (response) {
+    // An unused streaming 404 must not keep its execution context alive.
+    // A cancellation handshake with a remote Worker must not block the asset.
+    if (workerResponse?.body) void workerResponse.body.cancel().catch(() => {});
+    return response;
+  }
   if (workerResponse) return workerResponse;
   if (fetchHandler) return fetchHandler(request);
   return new Response(null, { status: 404 });

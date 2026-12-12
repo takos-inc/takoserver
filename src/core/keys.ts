@@ -1,5 +1,5 @@
 import { canonical } from "./json.ts";
-import { invalid } from "./problem.ts";
+import { invalid, invalidSpec } from "./problem.ts";
 
 const utf8 = new TextEncoder();
 const decode = new TextDecoder("utf-8", { fatal: true });
@@ -18,7 +18,23 @@ function unpack(s: string) {
   if (encode(bytes) !== s) invalid();
   return bytes;
 }
-export type Sealed = { names: string[]; iv: string; data: string; expiresAt?: number };
+type Cipher = { iv: string; data: string };
+export type Sealed = { names: string[]; expiresAt?: number } & (
+  | Cipher
+  | { snapshot: string; values: Cipher[] }
+);
+
+// An omitted input may narrow an already sealed set without decrypting it in
+// the transaction. Each ciphertext is authenticated to its snapshot and name.
+export function retainInputs(sealed: Sealed | null, names: readonly string[]): Sealed | null {
+  if (!names.length) return null;
+  if (!sealed || new Set(names).size !== names.length) return invalidSpec();
+  const sorted = [...names].sort();
+  if (canonical(sorted) === canonical(sealed.names)) return sealed;
+  if (!("values" in sealed)) return invalidSpec();
+  const values = sorted.map((name) => sealed.values[sealed.names.indexOf(name)] ?? invalidSpec());
+  return { ...sealed, names: sorted, values };
+}
 export class HostKeys {
   private constructor(
     private readonly comparison: CryptoKey,
@@ -73,25 +89,61 @@ export class HostKeys {
     }
   }
   async seal(organization: string, uid: string, inputs: Record<string, string>): Promise<Sealed> {
-    const iv = crypto.getRandomValues(new Uint8Array(12)),
-      names = Object.keys(inputs).sort();
-    const data = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: utf8.encode(canonical([organization, uid, names])) },
-      this.encryption,
-      utf8.encode(canonical(inputs)),
+    const names = Object.keys(inputs).sort();
+    const encrypt = async (aad: unknown, value: unknown): Promise<Cipher> => {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv,
+          additionalData: utf8.encode(canonical(aad)),
+        },
+        this.encryption,
+        utf8.encode(canonical(value)),
+      );
+      return { iv: encode(iv), data: encode(data) };
+    };
+    // Only the bounded Form profile can request subset retention. Avoid a
+    // crypto call per member for arbitrary larger Core envelopes.
+    if (!names.length || names.length > 64)
+      return { names, ...(await encrypt([organization, uid, names], inputs)) };
+    const snapshot = crypto.randomUUID();
+    const values = await Promise.all(
+      names.map((name) => encrypt(["member", organization, uid, snapshot, name], inputs[name])),
     );
-    return { names, iv: encode(iv), data: encode(data) };
+    return { names, snapshot, values };
   }
   async open(organization: string, uid: string, sealed: Sealed): Promise<Record<string, string>> {
-    const bytes = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv: unpack(sealed.iv),
-        additionalData: utf8.encode(canonical([organization, uid, sealed.names])),
-      },
-      this.encryption,
-      unpack(sealed.data),
+    const decrypt = async (aad: unknown, cipher: Cipher) => {
+      const bytes = await crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: unpack(cipher.iv),
+          additionalData: utf8.encode(canonical(aad)),
+        },
+        this.encryption,
+        unpack(cipher.data),
+      );
+      return JSON.parse(decode.decode(bytes));
+    };
+    if (!("values" in sealed)) return decrypt([organization, uid, sealed.names], sealed);
+    if (
+      !sealed.names.length ||
+      sealed.names.length !== sealed.values.length ||
+      new Set(sealed.names).size !== sealed.names.length
+    )
+      return invalid();
+    return Object.fromEntries(
+      await Promise.all(
+        sealed.names.map(async (name, index) => {
+          const value = await decrypt(
+            ["member", organization, uid, sealed.snapshot, name],
+            sealed.values[index]!,
+          );
+          if (typeof value !== "string") return invalid();
+          return [name, value];
+        }),
+      ),
     );
-    return JSON.parse(decode.decode(bytes));
   }
 }

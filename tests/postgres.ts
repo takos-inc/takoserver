@@ -1,3 +1,4 @@
+import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
 import { staticJourney } from "./static-journey.ts";
@@ -107,8 +108,11 @@ await withPostgres(async (store, restart) => {
     undefined,
   );
   await kvRecovery(store, "seed");
+  await bucketRecovery(store, "seed");
   let currentStore = await restart();
   await kvRecovery(currentStore, "resume");
+  await bucketRecovery(currentStore, "resume");
+  console.log("ObjectBucket SQL streaming, range, multipart, restart and retirement passed");
   console.log("KV value, cursor, receipt recovery and paged deletion passed");
   assert(
     (await read(currentStore, org, bucket, "survives-restart")) === "durable",

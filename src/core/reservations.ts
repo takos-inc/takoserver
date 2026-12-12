@@ -31,6 +31,20 @@ export interface CapacityReservation {
 export type ReleaseEvidence =
   | { kind: "not-accepted"; organization: string; operationId: string; generation: number }
   | { kind: "fenced-retired"; organization: string; operationId: string; generation: number };
+// Each mutation runs at the single hostname owner. Remote deployments send
+// just these typed parameters, never a caller-supplied transaction closure.
+export interface DomainReservationAuthority {
+  reserve(hostname: string, id: string, owner: ReservationOwner): Promise<DomainReservation>;
+  pin(hostname: string, id: string, owner: ReservationOwner): Promise<DomainReservation>;
+  confirm(hostname: string, id: string, owner: ReservationOwner): Promise<DomainReservation>;
+  release(
+    hostname: string,
+    id: string,
+    owner: ReservationOwner,
+    evidence: ReleaseEvidence,
+  ): Promise<DomainReservation>;
+}
+export type DomainReservations = Store | DomainReservationAuthority;
 export interface CapacityPool {
   limit: number;
   reserved: number;
@@ -106,7 +120,7 @@ export function normalizeHostname(input: string): string {
 }
 
 export async function reserveDomain(
-  store: Store,
+  store: DomainReservations,
   input: string,
   requestId: string,
   owner: ReservationOwner,
@@ -114,6 +128,7 @@ export async function reserveDomain(
   const hostname = normalizeHostname(input);
   validRequestId(requestId);
   validateOwner(owner);
+  if (!("transact" in store)) return store.reserve(hostname, requestId, owner);
   return store.transact(domainOwner(hostname), () => reserveDomainTx(hostname, requestId, owner));
 }
 function* reserveDomainTx(
@@ -134,14 +149,24 @@ function* reserveDomainTx(
   return row;
 }
 
-export function pinDomain(store: Store, input: string, id: string, owner: ReservationOwner) {
+export function pinDomain(
+  store: DomainReservations,
+  input: string,
+  id: string,
+  owner: ReservationOwner,
+) {
   return transitionDomain(store, input, id, owner, "pin");
 }
-export function confirmDomain(store: Store, input: string, id: string, owner: ReservationOwner) {
+export function confirmDomain(
+  store: DomainReservations,
+  input: string,
+  id: string,
+  owner: ReservationOwner,
+) {
   return transitionDomain(store, input, id, owner, "confirm");
 }
 function transitionDomain(
-  store: Store,
+  store: DomainReservations,
   input: string,
   id: string,
   owner: ReservationOwner,
@@ -150,6 +175,7 @@ function transitionDomain(
   const hostname = normalizeHostname(input);
   validRequestId(id);
   validateOwner(owner);
+  if (!("transact" in store)) return store[action](hostname, id, owner);
   return store.transact(domainOwner(hostname), () =>
     transitionDomainTx(hostname, id, owner, action),
   );
@@ -176,7 +202,7 @@ function* transitionDomainTx(
 }
 
 export async function releaseDomain(
-  store: Store,
+  store: DomainReservations,
   input: string,
   id: string,
   owner: ReservationOwner,
@@ -187,6 +213,7 @@ export async function releaseDomain(
   validateOwner(owner);
   validateEvidence(evidence);
   if (!sameOwner(owner, evidence)) problem(409, "idempotency-conflict");
+  if (!("transact" in store)) return store.release(hostname, id, owner, evidence);
   return store.transact(domainOwner(hostname), () =>
     releaseDomainTx(hostname, id, owner, evidence),
   );
@@ -198,7 +225,14 @@ function* releaseDomainTx(
   evidence: ReleaseEvidence,
 ): Transaction<DomainReservation> {
   const row = yield* get<DomainReservation>(DOMAIN_RECEIPT, requestKey(id));
-  if (!row || row.hostname !== hostname) problem(404, "not-found");
+  if (!row) {
+    // Fence a reserve that may still be in flight after organization rejection.
+    if (evidence.kind !== "not-accepted") problem(404, "not-found");
+    const tombstone: DomainReservation = { id, hostname, owner, state: "released" };
+    yield* put(DOMAIN_RECEIPT, requestKey(id), tombstone);
+    return tombstone;
+  }
+  if (row.hostname !== hostname) problem(404, "not-found");
   assertOwner(row, owner);
   if (row.state === "released") return row;
   if (

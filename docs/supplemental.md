@@ -16,9 +16,10 @@ Store, so the same contract can run against memory, PostgreSQL, and workerd adap
   new segment. Existing `tests/settlement.test.ts` coverage still supplies stop history, delete
   cutoff, recovery, cap, and zero-cost cases.
 - `SETT-EXIT-01`: closing the current Allowance gives a confirmed Resource the configured full
-  grace interval beginning at the stop time. Existing settlement tests cover blocking and outage
-  extensions; this supplemental assertion does not claim to exercise every exit operation or
-  restart path in the frozen requirement.
+  grace interval beginning at the stop time. The [exit contract](../tests/exit-contract.ts)
+  also checks late confirmation, release after an outstanding operation,
+  generation-specific outage extensions, rejected stale evidence and free DELETE.
+  A live provider must still support owner export and verified retention.
 
 The existing Core requirements remain assigned to their current suites: `CORE-RES-07` and
 `CORE-PRIV-02` are exercised in `tests/fault-contract.ts`. `CORE-OP-03` is exercised in
@@ -42,6 +43,9 @@ a synthetic payment with a receipt held outside the Worker. It terminates
 the Worker with SIGKILL and reopens the same directory. It checks the pending
 and reconciling states before recovery, the same IDs on replay, the deadline
 fence, the external calls, an empty outbox, and one collection across lookup
-and replay. The external service is a fixture in the surviving Node process.
+and replay for the interrupted period. The next anniversary period is
+collected separately. The external service is a fixture in the surviving
+Node process. The [standing ledger](../tests/standing-ledger-contract.ts)
+also checks the boundary between billing sources.
 This does not cover an outage of both systems, refunds, a deployed Worker,
 or any additional IDs in the published probe.

@@ -27,6 +27,7 @@ function createMiniflare(): Miniflare {
     modules: true,
     name: "durable-store-test",
     compatibilityDate: "2026-12-08",
+    r2Buckets: ["OBJECTS"],
     durableObjects: { STORE: { className: "DurableStoreHarness", useSQLite: true } },
     resourcePersistencePath: persistencePath,
     logRequests: false,
@@ -168,6 +169,7 @@ try {
   mf = createMiniflare();
   const afterRestart = await request(mf, { organization: "kv-recovery", method: "resumeKv" });
   assert.equal(afterRestart.response.status, 200, afterRestart.payload.error);
+  console.log("ObjectBucket DO/R2 streaming, range, multipart, restart and retirement passed");
   console.log("KV value, cursor, receipt recovery and paged deletion passed");
   const finish = await request(mf, { organization: org, method: "finishRecovery", operationId });
   assert.equal(

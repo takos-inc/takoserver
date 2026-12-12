@@ -288,7 +288,7 @@ export function parseStaticAssetManifest(input: Uint8Array | string): StaticAsse
   return { files };
 }
 
-function staticBundleReady(resource: Resource, needIndex: boolean): boolean {
+export function staticBundleReady(resource: Resource, needIndex: boolean): boolean {
   if (
     resource.phase !== "idle" ||
     !resource.confirmed ||

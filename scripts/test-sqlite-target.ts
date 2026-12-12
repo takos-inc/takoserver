@@ -7,7 +7,7 @@ import { build } from "esbuild";
 // in Node, with node:sqlite external and no TypeScript loader in the service.
 const root = await mkdtemp(join(tmpdir(), "ts-next-sqlite-runner-"));
 try {
-  const suites = ["sqlite-target", "fetch-sqlite"];
+  const suites = ["sqlite-target", "fetch-sqlite", "actor-runtime"];
   const selected = process.argv[2] ? suites.filter((s) => s === process.argv[2]) : suites;
   if (!selected.length) throw new Error("Unknown SQLite test suite");
   if (selected.includes("sqlite-target"))

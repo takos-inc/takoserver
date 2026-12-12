@@ -178,6 +178,7 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
     },
     { stage: "before-effect", organization: "crash-before-effect", ready: "READY before-effect" },
     { stage: "after-receipt", organization: "crash-after-receipt", ready: "READY after-receipt" },
+    { stage: "lost-effect", organization: "crash-lost-effect", ready: "READY lost-effect" },
   ];
   let store = initialStore;
 
@@ -195,6 +196,60 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
 
     store = await restart();
     const { host } = await fixture(store, scenario.organization);
+    if (scenario.stage === "lost-effect") {
+      const initial = await readHostState(store, scenario.organization, operationId, uid);
+      let now = Date.parse(initial.operation.createdAt) + 1_000;
+      const { host: timedHost } = await fixture(store, scenario.organization, 4, {
+        operationTimeoutSeconds: 30,
+        clock: () => now,
+      });
+      let reconciliations = 0;
+      let fences = 0;
+      const uncertain: Target = {
+        ...recoveryTarget(store, scenario.organization),
+        async execute() {
+          throw new Error("claimed delivery must never execute again");
+        },
+        async reconcile() {
+          reconciliations++;
+          return { status: "unknown" };
+        },
+        async fence() {
+          fences++;
+          return { status: "failed", effect: "unknown", fenced: true };
+        },
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await timedHost.dispatch(scenario.organization, operationId, uncertain);
+        const current = await readHostState(store, scenario.organization, operationId, uid);
+        assert(
+          current.operation.status === "pending" &&
+            current.operation.reconciling &&
+            current.operation.effect === "unknown",
+          "unknown receipt must remain reconciling before the timeout",
+        );
+      }
+      now = Date.parse(initial.operation.createdAt) + 30_000;
+      await timedHost.dispatch(scenario.organization, operationId, uncertain);
+      const current = await readHostState(store, scenario.organization, operationId, uid);
+      assert(
+        current.operation.status === "failed" &&
+          !current.operation.reconciling &&
+          current.operation.effect === "unknown" &&
+          current.resource.confirmed === null,
+        "deadline must commit a terminal unknown-effect failure",
+      );
+      await timedHost.dispatch(scenario.organization, operationId, uncertain);
+      assert(reconciliations === 2 && fences === 1, "reconcile twice and fence exactly once");
+      assert(
+        Number(await getValue(store, scenario.organization, "crash-test-attempts", operationId)) ===
+          1 &&
+          (await getValue(store, scenario.organization, "crash-test-effects", "total")) ===
+            undefined,
+        "terminal unknown result must not repeat execution or create an effect",
+      );
+      continue;
+    }
     await host.dispatch(
       scenario.organization,
       operationId,

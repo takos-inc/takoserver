@@ -5,7 +5,12 @@ import { resource } from "../core/records.ts";
 import { get, put, remove, type Transaction } from "../storage/transaction.ts";
 import { staticForms, WORKER_ENDPOINT_FORM, WORKER_DEPLOYMENT_FORM } from "./static-forms.ts";
 
-const deployment = "edge-deployment";
+import { proveVersionClass } from "./version-exports.ts";
+import {
+  DEPLOYMENT_SLOT as deployment,
+  withWorkerRequirement,
+  withDeploymentRequirements,
+} from "./attachments.ts";
 const endpoint = "edge-endpoint";
 function slot(r: Resource) {
   const ref = r.spec.worker;
@@ -66,7 +71,9 @@ function* finish(r: Resource, op: Operation): Transaction<void> {
 
 // This private catalog remains absent from discovery until every execution ABI is available.
 export const staticCatalog = staticForms.map((f) =>
-  f.form === WORKER_DEPLOYMENT_FORM || f.form === WORKER_ENDPOINT_FORM
-    ? { ...f, admit, finish }
-    : f,
+  f.form === WORKER_ENDPOINT_FORM
+    ? withWorkerRequirement({ ...f, admit, finish }, "http")
+    : f.form === WORKER_DEPLOYMENT_FORM
+      ? withDeploymentRequirements({ ...f, admit, finish }, proveVersionClass)
+      : f,
 );

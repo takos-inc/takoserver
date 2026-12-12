@@ -20,6 +20,7 @@ export function* claim(organization: string, id: string, now: string): Transacti
     organization,
     operationId: id,
     resourceUid: r.uid,
+    resourceName: r.name,
     generation: op.generation,
     form: r.form,
     action: op.action,
@@ -131,7 +132,7 @@ export function* settle(
     state.stagedRefs = [];
     yield* saveResource(r.uid, before, state);
   }
-  if (form?.finish) yield* form.finish(r, op);
+  if (form?.finish) yield* form.finish(r, op, { job, result });
   yield* put("operation", op.id, op);
   const intent = yield* get<Pending>("outbox", op.id);
   if (!intent?.claimed) throw new Error("Missing delivery intent");

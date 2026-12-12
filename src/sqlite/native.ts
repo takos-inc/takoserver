@@ -6,10 +6,11 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readFileSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync, constants } from "node:sqlite";
 import { ValidatedMigrationSet } from "./migration-set.ts";
 
@@ -306,16 +307,19 @@ const migrationReadPragmas = new Set([
 
 export class NativeSqliteDatabase {
   private readonly db: DatabaseSync;
+  private readonly file: string;
   private internalTransaction = false;
   private internalLedger = false;
   private maintenance = false;
   private migration = false;
   private migrationDeferSyntax: boolean[] = [];
   private topLevelWrite = false;
-  private constructor(db: DatabaseSync) {
+  private constructor(db: DatabaseSync, file: string) {
     this.db = db;
+    this.file = file;
     db.enableDefensive(true);
-    db.exec("PRAGMA foreign_keys=ON");
+    if (!existsSync(`${file}.fence`)) db.exec("PRAGMA journal_mode=WAL");
+    db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
     db.setAuthorizer((action, arg1, arg2, database, source) => {
       if (this.maintenance) return constants.SQLITE_OK;
       if (action === constants.SQLITE_TRANSACTION && this.internalTransaction)
@@ -379,6 +383,8 @@ export class NativeSqliteDatabase {
   static create(root: string, uid: string): NativeSqliteDatabase {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const path = NativeSqliteDatabase.path(root, uid);
+    if (existsSync(`${path}.fence`))
+      throw error("backend_unavailable", "database placement is fenced");
     try {
       closeSync(openSync(path, "wx", 0o600));
     } catch {
@@ -387,7 +393,7 @@ export class NativeSqliteDatabase {
     const db = new DatabaseSync(path);
     try {
       db.exec("CREATE TABLE _takos_migrations(path TEXT PRIMARY KEY, hash TEXT NOT NULL)");
-      return new NativeSqliteDatabase(db);
+      return new NativeSqliteDatabase(db, path);
     } catch (e) {
       db.close();
       throw e;
@@ -396,21 +402,70 @@ export class NativeSqliteDatabase {
   static open(root: string, uid: string): NativeSqliteDatabase {
     const path = NativeSqliteDatabase.path(root, uid);
     if (!existsSync(path)) throw error("backend_unavailable", "database absent");
-    return new NativeSqliteDatabase(new DatabaseSync(path));
+    return new NativeSqliteDatabase(new DatabaseSync(path), path);
   }
   close(): void {
     this.db.close();
+  }
+
+  // A durable marker is checked after obtaining SQLite's writer lock. This
+  // closes the check/lock race with another connection during handoff.
+  private checkFence(): void {
+    if (existsSync(`${this.file}.fence`))
+      throw error("backend_unavailable", "database placement is fenced");
+  }
+
+  fenceForRelocation(destination: string, generation: number): void {
+    if (!Number.isSafeInteger(generation) || generation < 1 || !destination)
+      throw new TypeError("invalid placement generation");
+    const marker = `${this.file}.fence`;
+    const intent = JSON.stringify({ destination, generation });
+    this.internalTransaction = true;
+    try {
+      this.db.exec("BEGIN EXCLUSIVE");
+    } finally {
+      this.internalTransaction = false;
+    }
+    try {
+      if (existsSync(marker)) {
+        if (readFileSync(marker, "utf8") !== intent)
+          throw error("backend_unavailable", "conflicting relocation intent");
+      } else {
+        writeFileSync(marker, intent, { flag: "wx", mode: 0o600 });
+        const fd = openSync(marker, "r");
+        try {
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        const dir = openSync(dirname(this.file), "r");
+        try {
+          fsyncSync(dir);
+        } finally {
+          closeSync(dir);
+        }
+      }
+      this.tx("COMMIT");
+    } catch (e) {
+      if (this.db.isTransaction) this.tx("ROLLBACK");
+      throw e;
+    }
   }
 
   // A bounded, point-in-time SQLite image for operator-controlled exit/backup.
   // This is intentionally not exposed to the Worker binding.
   exportSnapshot(): { bytes: Uint8Array; sha256: string } {
     this.maintenance = true;
+    const temporary = `${this.file}.${randomUUID()}.backup`;
     let bytes: Uint8Array;
     try {
-      bytes = this.db.serialize();
+      // SQLite itself reads a consistent snapshot, including committed WAL
+      // frames. Copying the main file or serialize() is not a backup protocol.
+      this.db.exec(`VACUUM INTO '${temporary.replaceAll("'", "''")}'`);
+      bytes = readFileSync(temporary);
     } finally {
       this.maintenance = false;
+      if (existsSync(temporary)) unlinkSync(temporary);
     }
     if (bytes.length > 64 * 1024 * 1024)
       throw error("backend_unavailable", "snapshot exceeds initial in-memory export bound");
@@ -558,6 +613,7 @@ export class NativeSqliteDatabase {
     const statement = input(sql, params);
     try {
       this.tx("BEGIN IMMEDIATE");
+      this.checkFence();
       const result = this.run(statement);
       if (size(canonical(result)) > 8_388_608) throw error("sql_error", "result too large");
       this.tx("COMMIT");
@@ -576,6 +632,7 @@ export class NativeSqliteDatabase {
     const statement = input(sql, params);
     try {
       this.tx("BEGIN IMMEDIATE");
+      this.checkFence();
       const result = this.run(statement);
       const output = { rows: result.rows, rowsWritten: 0 as const };
       if (size(canonical(output)) > 8_388_608) throw error("sql_error", "result too large");
@@ -600,6 +657,7 @@ export class NativeSqliteDatabase {
     });
     try {
       this.tx("BEGIN IMMEDIATE");
+      this.checkFence();
       const results: SqlResult[] = [];
       for (const item of inputs) {
         results.push(this.run(item));
@@ -616,6 +674,7 @@ export class NativeSqliteDatabase {
   // Administrative migration entrypoint. The caller owns manifest validation,
   // authorization and sequencing. No migration SQL is accepted from a Worker.
   applyMigration(path: string, hash: string, sql: string): void {
+    this.checkFence();
     if (
       typeof path !== "string" ||
       !path ||
@@ -650,6 +709,7 @@ export class NativeSqliteDatabase {
     }
     try {
       this.tx("BEGIN IMMEDIATE");
+      this.checkFence();
       this.migrationSql(sql);
       this.internalLedger = true;
       this.db.prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)").run(path, hash);
@@ -688,6 +748,7 @@ export class NativeSqliteDatabase {
       if (!target) throw new TypeError("validated set changed");
       try {
         this.tx("BEGIN IMMEDIATE");
+        this.checkFence();
         const applied = this.migrationEntries();
         if (
           applied.length > set.entries.length ||

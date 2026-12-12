@@ -135,6 +135,18 @@ export const storageForms: Form[] = [
   },
   {
     form: OBJECT_BUCKET_FORM,
+    failureCodes: [
+      "dependency_conflict",
+      "retirement_failed",
+      "backend_unavailable",
+      "cleanup_failed",
+    ],
+    acceptsFailureObservation: (job, failure, o) =>
+      job.action === "update" &&
+      failure.effect === "none" &&
+      failure.code === "backend_unavailable" &&
+      validObjectBucketObservation(o.observed, o.output) &&
+      o.observed.bucketExists === false,
     update: true,
     privateInputs: false,
     interfaces: [],
