@@ -1,11 +1,12 @@
 import { RuntimeMeterAllocator } from "../src/billing/allocation.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
-import { type Principal, Problem } from "../src/index.ts";
+import { createApi, HostKeys, type Principal, Problem } from "../src/index.ts";
 import { Settlement } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod, SettlementConfig } from "../src/settlement/model.ts";
 import { get, put, type Store } from "../src/storage/transaction.ts";
-import { standingLedgerContract } from "./standing-ledger-contract.ts";
 import { exitContract } from "./exit-contract.ts";
+import { form, target } from "./host-contract.ts";
+import { standingLedgerContract } from "./standing-ledger-contract.ts";
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -163,6 +164,66 @@ export async function supplementalContract(store: Store, organization: string): 
     const invoice = await ledger.close(p, organization, expectedPeriod, closeAt);
     return invoice;
   }
+  const apiRoot = "https://fixture.example.test/takoform/v1";
+  const credential = crypto.randomUUID();
+  const apiKeys = await HostKeys.fromBytes(
+    new Uint8Array(32).fill(32),
+    new Uint8Array(32).fill(33),
+  );
+  async function verifyStatement(at: string, expected: string, invoiceAmount: string) {
+    const api = createApi({
+      keys: apiKeys,
+      baseUrl: apiRoot,
+      capacity: 16,
+      store,
+      authorize,
+      target,
+      clock: () => Date.parse(at),
+      forms: [{ ...form, form: recurringOffering.form }],
+      async authenticate(req) {
+        if (req.headers.get("authorization") !== "Bearer " + credential)
+          throw new Problem(401, "unauthenticated");
+        return p;
+      },
+      settlement: {
+        domain: recurring,
+        termsUrl: recurringOffering.termsUrl,
+        verifyPostpaid: async () => false,
+      },
+    });
+    const read = async (path: string) => {
+      const response = await api.fetch(
+        new Request(apiRoot + path, { headers: { authorization: "Bearer " + credential } }),
+      );
+      check(response.status === 200, `HTTP standing read ${path}: ${response.status}`);
+      return await response.json();
+    };
+    const allowance = (await read("/allowances/supp-standing")) as {
+      billedAmount: string;
+      status: string;
+      receiptUrl: string;
+    };
+    const summary = (await read("/billing/summary")) as {
+      principal: string;
+      latestReceipts: { kind: string; total: string; url: string }[];
+      currencies: { billedSpend: string }[];
+    };
+    check(
+      allowance.status === "active" && allowance.billedAmount === expected,
+      "standing Allowance stays active with cumulative billed amount",
+    );
+    check(
+      summary.principal === organization &&
+        summary.latestReceipts.some(
+          (row) =>
+            row.kind === "invoice" &&
+            row.total === invoiceAmount &&
+            row.url === allowance.receiptUrl,
+        ) &&
+        summary.currencies.some((row) => row.billedSpend === invoiceAmount),
+      "HTTP summary and standing receipt match the current invoice",
+    );
+  }
   const firstInvoice = await cycle(
     "supp-cycle-one",
     "2026-02-01T00:00:00.000Z",
@@ -170,6 +231,7 @@ export async function supplementalContract(store: Store, organization: string): 
     "2026-01-31T12:30:00.000Z",
     "2026-02-28T12:30:00.000Z",
   );
+  await verifyStatement("2026-02-28T12:30:01.000Z", "0.7", "0.7");
   const afterFirst = await store.transact(organization, () =>
     recurring.allowance(true, "supp-standing"),
   );
@@ -186,6 +248,7 @@ export async function supplementalContract(store: Store, organization: string): 
     "2026-02-28T12:30:00.000Z",
     "2026-03-31T12:31:00.000Z",
   );
+  await verifyStatement("2026-03-31T12:31:00.000Z", "1.6", "0.9");
   const afterSecond = await store.transact(organization, () =>
     recurring.allowance(true, "supp-standing"),
   );

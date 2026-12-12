@@ -1,7 +1,7 @@
-import { Host } from "../src/core/host.ts";
 import { HostKeys } from "../src/core/keys.ts";
 import type { Job, Target } from "../src/core/model.ts";
 import { Problem } from "../src/core/problem.ts";
+import { createApi, type Resource } from "../src/index.ts";
 import { Settlement } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
 import { get, put, type Store } from "../src/storage/transaction.ts";
@@ -71,21 +71,6 @@ export async function exitContract(store: Store, organization: string): Promise<
     usageDelayLimitSeconds: 10,
   });
   const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(4), new Uint8Array(32).fill(5));
-  const host = new Host({
-    store,
-    keys,
-    forms: [form],
-    capacity: 12,
-    profile: settlement,
-    authorize: function* (actor) {
-      if (actor.organization !== organization || actor.actor !== "owner")
-        throw new Problem(403, "forbidden");
-      yield* get("exit-contract", "authorization-check");
-      return { write: true, billing: true };
-    },
-    clock: () => now,
-    operationTimeoutSeconds: 300,
-  });
   const target: Target = {
     async execute(job: Job) {
       return {
@@ -103,6 +88,41 @@ export async function exitContract(store: Store, organization: string): Promise<
       return { observed: { value: resource.spec.value }, output: {}, observedAt: at() };
     },
   };
+  const baseUrl = "https://exit.example.test/takoform/v1";
+  const token = crypto.randomUUID();
+  const { host, fetch } = createApi({
+    baseUrl,
+    target,
+    async authenticate(req) {
+      if (req.headers.get("authorization") !== "Bearer " + token)
+        throw new Problem(401, "unauthenticated");
+      return p;
+    },
+    store,
+    keys,
+    forms: [form],
+    capacity: 12,
+    settlement: {
+      domain: settlement,
+      termsUrl: priced.termsUrl,
+      verifyPostpaid: async () => false,
+    },
+    authorize: function* (actor) {
+      if (actor.organization !== organization || actor.actor !== "owner")
+        throw new Problem(403, "forbidden");
+      yield* get("exit-contract", "authorization-check");
+      return { write: true, billing: true };
+    },
+    clock: () => now,
+    operationTimeoutSeconds: 300,
+  });
+  async function wire(path: string, options: RequestInit = {}) {
+    const headers = new Headers(options.headers);
+    headers.set("authorization", "Bearer " + token);
+    const response = await fetch(new Request(baseUrl + path, { ...options, headers }));
+    check(response.status === 200, `exit HTTP ${path}: ${response.status}`);
+    return (await response.json()) as Resource;
+  }
   async function open(id: string, maxAmount = "1") {
     await store.transact(organization, () =>
       settlement.open(
@@ -212,7 +232,7 @@ export async function exitContract(store: Store, organization: string): Promise<
     "a request begun after the deadline cannot revive exit",
   );
   now = iso("2026-12-12T00:01:50.000Z");
-  const refreshed = await host.read(p, confirmed.resourceUid, target);
+  const refreshed = await wire("/resources/" + confirmed.resourceUid + "?refresh=true");
   check(
     refreshed.settlement?.exitDeadline === extended.settlement.exitDeadline,
     "refresh remains usable during the extended window",
@@ -233,12 +253,21 @@ export async function exitContract(store: Store, organization: string): Promise<
   // Compute pausing is optional for a Form; seed a billing-imposed pause to
   // verify the required automatic resume if this Host elects to use it.
   await paused(confirmed.resourceUid);
-  const moved = await host.switchBilling(
-    p,
-    key("exit-switch-free"),
-    confirmed.resourceUid,
-    refreshed.generation,
-    { offering: { id: free.id, revision: free.revision } },
+  const move = () =>
+    wire("/resources/" + confirmed.resourceUid + "/billing", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": key("exit-switch-free"),
+        "expected-generation": String(refreshed.generation),
+      },
+      body: JSON.stringify({ offering: { id: free.id, revision: free.revision } }),
+    });
+  const moved = await move();
+  const movedAgain = await move();
+  check(
+    movedAgain.uid === moved.uid && movedAgain.generation === moved.generation,
+    "replay of exit switch preserves generation",
   );
   check(
     moved.settlement?.allowanceId === null &&
