@@ -1,5 +1,5 @@
-import type { ServingCandidate } from "../billing/serving.ts";
-import { publishServingCandidate, servingLeaseFor } from "./serving.ts";
+import type { ServingCandidate, ServingLease } from "../billing/serving.ts";
+import { publishServingCandidate, scheduledLease, servingLeaseFor } from "./serving.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { canonical, type Document } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
@@ -273,6 +273,22 @@ async function intact(manifest: VerifiedAssetManifest, storage: AssetBundleStora
     if (digestString(hash.digest()) !== digest) return false;
   }
   return true;
+}
+
+/** Internal renewal hint only. An expired grant must never authorize application traffic. */
+export function readServingSchedule({
+  selector,
+  partition,
+  organization,
+  workerUid,
+}: Pick<StaticTargetOptions, "selector" | "partition" | "organization"> & {
+  workerUid: string;
+}): Promise<ServingLease | null> {
+  return selector.transact(partition, function* () {
+    const active = yield* get<Active>(ACTIVE, workerUid);
+    if (!active?.paid || active.paid.organization !== organization) return null;
+    return yield* scheduledLease(organization, workerUid, active.uid, active.paid.generation);
+  });
 }
 
 export function createStaticTarget(options: StaticTargetOptions): Target {

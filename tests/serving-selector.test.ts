@@ -4,6 +4,8 @@ import {
   publishServingCandidate,
   servingLeaseFor,
 } from "../src/edge/serving.ts";
+import { readServingSchedule } from "../src/edge/static-runtime.ts";
+import { put, remove } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const lease = {
@@ -111,4 +113,36 @@ test("publication compares the exact candidate, expiry and latest stop inside th
   const replacement = { ...next, allowanceId: "replacement", sequence: 5 };
   expect(await publish({ ...candidate, lease: replacement })).toBe(true);
   expect(await access(3000, 2)).toEqual(replacement);
+});
+
+test("a renewal hint survives lease expiry but never authorizes traffic, deletion or a different generation", async () => {
+  const { send, access, selector } = fixture();
+  const scope = {
+    selector,
+    partition: "worker",
+    organization: lease.organization,
+    workerUid: lease.workerUid,
+  };
+  const activate = (generation: number) =>
+    selector.transact(scope.partition, () =>
+      put("static-active", scope.workerUid, {
+        uid: lease.deploymentUid,
+        versions: [],
+        paid: { organization: lease.organization, generation },
+      }),
+    );
+  await send(lease);
+  expect(await readServingSchedule(scope)).toBeNull();
+  await activate(1);
+  expect(await access(lease.expiresAt)).toBeNull();
+  expect(await readServingSchedule(scope)).toEqual(lease);
+  expect(await readServingSchedule({ ...scope, organization: "other" })).toBeNull();
+  await activate(2);
+  expect(await readServingSchedule(scope)).toBeNull();
+  await activate(1);
+  await send(stop);
+  expect(await readServingSchedule(scope)).toBeNull();
+  await send({ ...lease, sequence: 3, allowanceId: "other" });
+  await selector.transact(scope.partition, () => remove("static-active", scope.workerUid));
+  expect(await readServingSchedule(scope)).toBeNull();
 });

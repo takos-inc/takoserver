@@ -275,6 +275,7 @@ test("cancel queues one stop, delivery pages worker leases and retries dropped a
   const first = await f.checkout.servingLease(owner, organization, "dep-1");
   const second = await f.checkout.servingLease(owner, organization, "dep-2");
   f.setTime("2026-01-31T12:30:35.567Z");
+  expect(await f.checkout.hasRuntimeStops(organization)).toBe(false);
   const result = await f.checkout.cancel(owner, organization, {
     operationId: "cancel-runtime-1",
     service: "runtime",
@@ -311,6 +312,7 @@ test("cancel queues one stop, delivery pages worker leases and retries dropped a
       1,
     ),
   ).rejects.toThrow("response lost");
+  expect(await f.checkout.hasRuntimeStops(organization)).toBe(true);
   expect(
     await f.checkout.deliverRuntimeStops(
       organization,
@@ -330,6 +332,7 @@ test("cancel queues one stop, delivery pages worker leases and retries dropped a
     ),
   ).toBe(1);
   expect(await f.checkout.deliverRuntimeStops(organization, async () => {})).toBe(0);
+  expect(await f.checkout.hasRuntimeStops(organization)).toBe(false);
   expect(received).toHaveLength(3);
   expect(received[0]).toEqual(received[1]);
   expect(new Set(received.map((stop) => stop.workerUid))).toEqual(

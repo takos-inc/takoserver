@@ -69,6 +69,19 @@ export function* servingLeaseFor(
   generation: number,
   now: number,
 ): Transaction<ServingLease | null> {
+  const lease = yield* scheduledLease(organization, workerUid, uid, generation);
+  return lease && Number.isSafeInteger(now) && now >= lease.issuedAt && now < lease.expiresAt
+    ? lease
+    : null;
+}
+
+// For the scheduler only. This lookup deliberately includes expired leases.
+export function* scheduledLease(
+  organization: string,
+  workerUid: string,
+  uid: string,
+  generation: number,
+): Transaction<ServingLease | null> {
   const message = yield* get<Authority>(ACCESS, key(organization, workerUid));
   if (
     !message ||
@@ -77,10 +90,7 @@ export function* servingLeaseFor(
     message.organization !== organization ||
     message.workerUid !== workerUid ||
     message.deploymentUid !== uid ||
-    message.generation !== generation ||
-    !Number.isSafeInteger(now) ||
-    now < message.issuedAt ||
-    now >= message.expiresAt
+    message.generation !== generation
   )
     return null;
   return message;

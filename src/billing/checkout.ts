@@ -17,6 +17,7 @@ import {
 } from "./ledger.ts";
 import {
   deliverServingStops,
+  hasServingStops,
   nextServingSequence,
   queueServingStop,
   recordServingLease,
@@ -501,6 +502,10 @@ export class SubscriptionCheckout {
       yield* recordServingLease(lease);
       return lease;
     });
+  }
+
+  hasRuntimeStops(organization: string): Promise<boolean> {
+    return hasServingStops(this.store, organization);
   }
 
   /** Trusted operator delivery. A rejected send leaves its stop durable for retry. */

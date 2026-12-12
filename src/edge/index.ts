@@ -1,5 +1,6 @@
 export {
   createStaticTarget,
+  readServingSchedule,
   staticIngress,
   selectStaticAsset,
   type StaticPlane,

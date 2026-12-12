@@ -157,6 +157,14 @@ export function* queueServingStop(
   } satisfies StopEvent);
 }
 
+/** Check the durable stop queue without making an external call or walking its recipients. */
+export async function hasServingStops(store: Store, organization: string): Promise<boolean> {
+  if (!identifier(organization)) invalid();
+  return store.transact(organization, function* () {
+    return (yield* scan(STOP, "", null, 1)).length > 0;
+  });
+}
+
 /** Trusted operator call; send is at-least-once and the receiver must dedupe sequence. */
 export async function deliverServingStops(
   store: Store,
