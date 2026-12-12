@@ -1,4 +1,4 @@
-import { prune } from "./maintenance.ts";
+import { prune, nextDeadline } from "./maintenance.ts";
 import { settleAction } from "../billing/runtime.ts";
 import type { RuntimeAccounting } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
@@ -150,6 +150,9 @@ export class Host {
       const pruned = yield* prune(now, limit);
       return { released, pruned, more: released === limit || pruned === limit };
     });
+  }
+  async nextMaintenance(organization: string) {
+    return this.options.store.transact(organization, nextDeadline);
   }
   async pending(organization: string, after: string | null = null, limit = 100) {
     const rows = await this.options.store.transact(organization, () =>

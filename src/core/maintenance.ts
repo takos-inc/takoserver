@@ -32,3 +32,16 @@ export function* prune(now: string, limit: number): Transaction<number> {
   }
   return count;
 }
+
+// The first eligible instant is strictly after the inclusive retention or hold bound.
+export function* nextDeadline(): Transaction<number | null> {
+  let next: number | null = null;
+  for (const bucket of [RETAIN, "settlement_due"]) {
+    const [row] = yield* scan(bucket, "", null, 1);
+    if (!row) continue;
+    const deadline = Date.parse(row.key.slice(0, 24)) + 1;
+    if (!Number.isSafeInteger(deadline)) throw new Error("Invalid maintenance deadline");
+    if (next === null || deadline < next) next = deadline;
+  }
+  return next;
+}
