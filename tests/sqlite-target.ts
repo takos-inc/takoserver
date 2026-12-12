@@ -331,8 +331,10 @@ for (const stop of [true, false])
     const set = await f.store(verified(initial, "UPDATE counter SET n=n+4"));
     const spec = specFor(uid, set);
     const op = await f.create(APPLICATION, spec);
+    const pending = await f.call<Resource>(`/resources/${op.resourceUid}`, 200);
     const job: Job = {
       organization,
+      resourceName: pending.name,
       form: APPLICATION,
       action: "create",
       spec,
@@ -340,22 +342,31 @@ for (const stop of [true, false])
       generation: 1,
       resourceUid: op.resourceUid,
     };
+    let interruption: { job: Job; status: number | null; stderr: string } | undefined;
     const lost: Target = {
       async execute(actual) {
-        assert.deepEqual(actual, job);
         f.target.close();
         const child = spawnSync(
           process.execPath,
-          [fileURLToPath(new URL("./interrupt.mjs", import.meta.url)), f.root, JSON.stringify(job)],
+          [
+            fileURLToPath(new URL("./interrupt.mjs", import.meta.url)),
+            f.root,
+            JSON.stringify(actual),
+          ],
           { encoding: "utf8" },
         );
-        assert.equal(child.status, 43, child.stderr);
+        interruption = { job: actual, status: child.status, stderr: child.stderr };
         throw new Error("Simulated lost response");
       },
       reconcile: async () => ({ status: "unknown" }),
       observe: (owner, r) => f.target.observe(owner, r),
     };
     assert.equal(await f.api.host.dispatch(organization, op.id, lost), undefined);
+    // The Host treats every thrown adapter error as unknown. Check the point
+    // reached by the child outside that catch boundary.
+    assert.ok(interruption);
+    assert.deepEqual(interruption.job, job);
+    assert.equal(interruption.status, 43, interruption.stderr);
     f.restart();
     const binding = f.target.binding(organization, uid, () => true);
     assert.equal((await binding.query("SELECT n FROM counter")).rows[0]?.n, 1);
