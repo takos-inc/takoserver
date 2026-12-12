@@ -49,6 +49,19 @@ export async function withPostgres<T>(
       { ...process.env, POSTGRES_PASSWORD: password },
     );
     const connect = async (): Promise<Store> => {
+      // During initdb the mapped port can reset connections while the
+      // postmaster only accepts local sockets. Wait for the final TCP
+      // listener in the disposable container, before opening our pool.
+      docker(
+        [
+          "exec",
+          name,
+          "sh",
+          "-ec",
+          'until pg_isready -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do sleep 0.2; done',
+        ],
+        60_000,
+      );
       const mapping = docker(["port", name, "5432/tcp"]);
       const port = Number(mapping.slice(mapping.lastIndexOf(":") + 1));
       if (!Number.isInteger(port) || port < 1)
@@ -63,19 +76,11 @@ export async function withPostgres<T>(
         backoff: () => 0.1,
         onnotice: () => {},
       });
-      let lastError: unknown;
-      for (let attempt = 0; attempt < 30; attempt += 1) {
-        try {
-          const [version] =
-            await sql`SELECT current_setting('server_version_num')::integer / 10000 AS major`;
-          if (version?.major !== 17) throw new Error("Expected PostgreSQL 17");
-          return await postgresStore(sql);
-        } catch (error) {
-          lastError = error;
-          await new Promise((resolve) => setTimeout(resolve, 200));
-        }
-      }
-      throw new Error("PostgreSQL 17 test container did not become ready", { cause: lastError });
+      // Never retry initialization or swallow a schema/version failure.
+      const [version] =
+        await sql`SELECT current_setting('server_version_num')::integer / 10000 AS major`;
+      if (version?.major !== 17) throw new Error("Expected PostgreSQL 17");
+      return postgresStore(sql);
     };
 
     const store = await connect();
