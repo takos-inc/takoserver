@@ -24,3 +24,5 @@ export {
   type FetchTargetOptions,
 } from "./fetch-runtime.ts";
 export { applicationIngress } from "./static-runtime.ts";
+export { deliverServingAccess } from "./serving.ts";
+export type { ServingLease, ServingStop } from "../billing/serving.ts";

@@ -1,0 +1,54 @@
+# Runtime authorization at the application selector
+
+This opt-in path is for paid deployments using the shared postpaid checkout.
+A deployment earns no authority from a selector record alone. The private
+operator sets `requireServingLease: true` on the target before publishing
+the deployment. The selector persists that setting and reads only its own
+local state on an application request. Self-hosted operators who do not use
+the checkout may continue to use their own access policy.
+
+## Grant and renewal
+
+1. The trusted management adapter calls
+   `checkout.servingLease(principal, organization, deploymentUid)` under the
+   same transaction and account checks as the approved runtime grant.
+   It requires a confirmed deployment backed by that allowance. The result
+   is for one organization, ModuleWorker, deployment UID and generation.
+2. Deliver this internal record to the matching selector with
+   `deliverServingAccess`. The transport must authenticate the sender and
+   derive the recipient independently. Never expose the receiver to end
+   users, untrusted Workers, or anonymous network input. The record has no
+   signature for transport across a public channel.
+3. Renew before expiry. The current upper bound is 60 seconds, shortened at
+   the billing boundary. A missing, mismatched, premature or expired grant
+   blocks new requests. A new deployment generation cannot reuse the old
+   grant. Its activation currently has a gap until the matching grant arrives.
+   A new grant cannot raise an allowance or reserve money. Metered execution
+   still needs separate bounded reservations and trusted measurement.
+
+## Stop and recovery
+
+Runtime cancellation closes the current allowance and persists a stop event
+in the same organization transaction. Management cancellation does neither.
+An operator calls `checkout.deliverRuntimeStops(organization, send, limit)`
+in bounded batches. The protected callback delivers to each named selector.
+The durable event and per-Worker index allow restart after acknowledgement
+loss. A higher sequence supersedes earlier leases and duplicates are safe.
+The selector checks authorization for both static and dynamic selections.
+
+A stop prevents new selection when received. If notification is lost, the
+previous grant can still admit requests until its deadline, subject to clock
+accuracy. No post-stop use may be added to the customer's invoice. The
+operator must account for the residual cost. A stopped endpoint remains
+a managed resource until explicitly deleted. This protocol does not erase
+application data, abort existing streams or provide a background scheduler.
+
+## Qualification
+
+Use `bun test tests/serving*.test.ts` for local grant and delivery checks.
+The cross-product checkout in `takos-control:examples/next-checkout` checks
+the published site before and after cancellation. Production requires a
+trusted time source, renewal and stop delivery workers, per-application
+propagation measurements, and validation of behavior at the rollover and
+termination boundaries. The local TTL is an engineering setting, not a
+customer service commitment.

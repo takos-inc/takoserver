@@ -9,6 +9,7 @@ import { canonical, type Document } from "../src/core/json.ts";
 import { Host, HostKeys, type Operation } from "../src/index.ts";
 import {
   applicationIngress,
+  deliverServingAccess,
   createFetchTarget,
   fetchCatalog,
   type FetchPlan,
@@ -83,7 +84,8 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     },
   };
   const selector = memoryStore();
-  const plane = { selector, partition: "fetch-fixture", storage };
+  let instant = 1000;
+  const plane = { selector, partition: "fetch-fixture", storage, now: () => instant };
   const approved = new Map<string, string>();
   let workerUid = "";
   let bundleUid = "";
@@ -121,6 +123,7 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   const target = createFetchTarget({
     ...plane,
     organization: org,
+    requireServingLease: true,
     source,
     sqlite,
     prepared,
@@ -275,6 +278,21 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
     assert.equal(response.status, 200, body);
     assert.deepEqual(JSON.parse(body), { n });
   };
+  const scope = { organization: org, workerUid, allowanceId: "fixture-runtime" };
+  const grant = (generation: number, sequence: number) =>
+    deliverServingAccess(
+      { ...scope, ...plane },
+      {
+        ...scope,
+        generation,
+        sequence,
+        deploymentUid,
+        issuedAt: instant,
+        expiresAt: instant + 60000,
+      },
+    );
+  assert.equal((await ingress(new Request(url))).status, 404);
+  await grant(1, 1);
   await fetchCounter(1);
   const firstGate = lastGate as (() => Promise<boolean>) | null;
   const firstBridge = lastBridge as ((request: Request) => Promise<Response>) | null;
@@ -288,16 +306,29 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
       body: { spec: deploymentSpec(rejected) },
     }),
   );
+  await grant(1, 2);
+  assert.equal(await firstGate(), true, "renewal keeps a currently valid binding");
   await fetchCounter(2);
   const versionTwo = await createVersion("two", true);
   await change(deploymentUid, 1, deploymentSpec(versionTwo));
   assert.equal(await firstGate(), false, "old version grant retires at rollout");
   assert.equal((await firstBridge(new Request("https://fixture.invalid/transaction"))).status, 503);
+  assert.equal((await ingress(new Request(url))).status, 404);
+  await grant(2, 3);
   await fetchCounter(3);
   assert.equal((await host.read(principal, deploymentUid)).generation, 2);
   const oldGate = lastGate as (() => Promise<boolean>) | null;
   const oldBridge = lastBridge as ((request: Request) => Promise<Response>) | null;
   if (!oldGate || !oldBridge) throw new Error("missing dispatch bridge");
+  instant += 60000;
+  assert.equal(await oldGate(), false);
+  assert.equal((await ingress(new Request(url))).status, 404);
+  await grant(2, 4);
+  assert.equal(await oldGate(), false, "a new lease cannot revive an expired invocation");
+  await fetchCounter(4);
+  const currentGate = lastGate as (() => Promise<boolean>) | null;
+  if (!currentGate) throw new Error("missing renewed grant");
+  assert.equal(await currentGate(), true);
   const removed = await host.mutate(principal, crypto.randomUUID(), {
     action: "delete",
     uid: endpointUid,
@@ -305,12 +336,13 @@ test("closed fetch WorkerBundle uses only its selected SQLite binding", async (t
   });
   if (removed.status === 204) throw new Error("unexpected no-op delete");
   await settle(removed.body);
+  assert.equal(await currentGate(), false);
   assert.equal((await ingress(new Request(url))).status, 404);
   assert.equal(await oldGate(), false);
   assert.equal((await oldBridge(new Request("https://fixture.invalid/transaction"))).status, 503);
   assert.equal(
     (await sqlite.binding(org, dbUid, () => true).query("SELECT n FROM counter")).rows[0]?.n,
-    3,
+    4,
   );
   assert.equal((await host.read(principal, bundleUid)).form, WORKER_BUNDLE_FORM);
 });

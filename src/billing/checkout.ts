@@ -1,5 +1,7 @@
 import type { Authorize, Principal } from "../core/access.ts";
 import { canonical, identifier } from "../core/json.ts";
+import type { RecordState } from "../core/records.ts";
+import type { Operation } from "../core/model.ts";
 import { Problem, invalid, notFound } from "../core/problem.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import { amount, decimal } from "../settlement/money.ts";
@@ -9,9 +11,19 @@ import {
   runtimeAvailable,
   cancelCheckout,
   checkoutState,
+  periodBounds,
   type Consent,
   type Service,
 } from "./ledger.ts";
+import {
+  deliverServingStops,
+  nextServingSequence,
+  queueServingStop,
+  recordServingLease,
+  servingWorker,
+  type ServingLease,
+  type ServingStop,
+} from "./serving.ts";
 
 const BINDING = "billing-runtime-grant";
 const ORIGIN = "billing-runtime-origin";
@@ -191,6 +203,56 @@ function stateOf(order: CheckoutOrder, now: string): CheckoutStatus["state"] {
   return order.status === "approved" ? "approved" : now >= order.expiresAt ? "expired" : "pending";
 }
 
+function* runtimeGrant(
+  grant: Authorize,
+  principal: Principal,
+  organization: string,
+  now: string,
+  options: CheckoutOptions,
+): Transaction<{ authorization: RuntimeAuthorization; periodEnd: number }> {
+  yield* authorize(grant, principal, organization, true);
+  const binding = yield* get<Grant>(BINDING, "current");
+  const config = options.runtime;
+  if (!binding || !config) notFound();
+  const order = yield* get<CheckoutOrder>(ORDER, binding.orderId);
+  const terms = order?.terms.runtimeAllowance;
+  if (
+    !order ||
+    order.organization !== organization ||
+    order.status !== "approved" ||
+    !terms ||
+    terms.method !== config.method ||
+    (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
+    !(yield* runtimeAvailable(now, order.consent.priceVersion)) ||
+    !(yield* options.paymentMethodUsable(principal, organization, order.consent.paymentMethodId)) ||
+    !(yield* config.backingConfirmed(organization, structuredClone(order)))
+  )
+    notFound();
+  const allowance = yield* config.domain.allowance(true, binding.allowanceId);
+  if (
+    allowance.status !== "active" ||
+    allowance.stoppedAt ||
+    allowance.windowExpiresAt !== null ||
+    allowance.method !== terms.method ||
+    allowance.asset !== terms.asset ||
+    allowance.maxAmount !== terms.maximumAmount ||
+    amount(allowance.availableAmount) === 0n
+  )
+    notFound();
+  const anchor = (yield* checkoutState(now)).anchor;
+  if (!anchor) notFound();
+  return {
+    authorization: {
+      ...terms,
+      id: allowance.id,
+      hostOrigin: config.hostOrigin,
+      principal: organization,
+      chargeAllowed: true,
+    },
+    periodEnd: Date.parse(periodBounds(anchor, now).end),
+  };
+}
+
 export class SubscriptionCheckout {
   private readonly now: () => string;
   private readonly newOrderId: () => string;
@@ -368,47 +430,63 @@ export class SubscriptionCheckout {
       options = this.options;
     if (!isInstant(now)) invalid();
     return this.store.transact(organization, function* () {
-      yield* authorize(grant, principal, organization, true);
-      const binding = yield* get<Grant>(BINDING, "current");
-      const config = options.runtime;
-      if (!binding || !config) notFound();
-      const order = yield* get<CheckoutOrder>(ORDER, binding.orderId);
-      const terms = order?.terms.runtimeAllowance;
-      if (
-        !order ||
-        order.organization !== organization ||
-        order.status !== "approved" ||
-        !terms ||
-        terms.method !== config.method ||
-        (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
-        !(yield* runtimeAvailable(now, order.consent.priceVersion)) ||
-        !(yield* options.paymentMethodUsable(
-          principal,
-          organization,
-          order.consent.paymentMethodId,
-        )) ||
-        !(yield* config.backingConfirmed(organization, structuredClone(order)))
-      )
-        notFound();
-      const a = yield* config.domain.allowance(true, binding.allowanceId);
-      if (
-        a.status !== "active" ||
-        a.stoppedAt ||
-        a.windowExpiresAt !== null ||
-        a.method !== terms.method ||
-        a.asset !== terms.asset ||
-        a.maxAmount !== terms.maximumAmount ||
-        amount(a.availableAmount) === 0n
-      )
-        notFound();
-      return {
-        ...terms,
-        id: a.id,
-        hostOrigin: config.hostOrigin,
-        principal: organization,
-        chargeAllowed: true as const,
-      };
+      return (yield* runtimeGrant(grant, principal, organization, now, options)).authorization;
     });
+  }
+
+  /** Trusted management call; never exposed as a public Resource endpoint. */
+  async servingLease(
+    principal: Principal,
+    organization: string,
+    deploymentUid: string,
+  ): Promise<ServingLease> {
+    validId(deploymentUid);
+    const now = this.now(),
+      grant = this.grant,
+      options = this.options;
+    if (!isInstant(now)) invalid();
+    const issuedAt = Date.parse(now);
+    return this.store.transact(organization, function* () {
+      const { authorization, periodEnd } = yield* runtimeGrant(
+        grant,
+        principal,
+        organization,
+        now,
+        options,
+      );
+      const state = yield* get<RecordState>("resource", deploymentUid);
+      const resource = state?.resource;
+      if (!resource || resource.uid !== deploymentUid) notFound();
+      const operation =
+        resource.phase === "error"
+          ? yield* get<Operation>("operation", resource.lastOperation)
+          : null;
+      const assignment = servingWorker(resource, operation, authorization.id);
+      if (!assignment) notFound();
+      const expiresAt = Math.min(issuedAt + 60_000, periodEnd);
+      if (!Number.isSafeInteger(expiresAt) || expiresAt <= issuedAt) notFound();
+      const lease: ServingLease = {
+        organization,
+        workerUid: assignment.workerUid,
+        deploymentUid,
+        generation: assignment.generation,
+        allowanceId: authorization.id,
+        issuedAt,
+        expiresAt,
+        sequence: yield* nextServingSequence(issuedAt),
+      };
+      yield* recordServingLease(lease);
+      return lease;
+    });
+  }
+
+  /** Trusted operator delivery. A rejected send leaves its stop durable for retry. */
+  deliverRuntimeStops(
+    organization: string,
+    send: (stop: ServingStop) => Promise<void>,
+    limit = 32,
+  ): Promise<number> {
+    return deliverServingStops(this.store, organization, send, limit);
   }
 
   async status(
@@ -470,6 +548,7 @@ export class SubscriptionCheckout {
           if (existing.status !== "closed" && existing.status !== "closing") {
             yield* config.domain.close(true, closeKey, canonical(request), existing.id, now);
           }
+          yield* queueServingStop(organization, binding.allowanceId, Date.parse(now));
           yield* remove(BINDING, "current");
         }
       }

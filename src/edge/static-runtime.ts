@@ -1,3 +1,4 @@
+import { servingLeaseFor } from "./serving.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { canonical, type Document } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
@@ -44,13 +45,18 @@ type Installed = {
   spec: Document;
   observation: Observation;
 };
-type Active = { uid: string; versions: Selection[] };
+type Active = {
+  uid: string;
+  versions: Selection[];
+  paid?: { organization: string; generation: number };
+};
 type Route = { uid: string; worker: string };
 export type StaticPlane = {
   // Dedicated selector/target store. No management Store or Host is required for dispatch.
   selector: Store;
   partition: string;
   storage: AssetBundleStorage;
+  now?: () => number;
 };
 export type StaticTargetOptions = StaticPlane & {
   organization: string;
@@ -65,7 +71,8 @@ export type StaticTargetOptions = StaticPlane & {
   suffix: string;
   // The operator must verify actual TLS coverage and ingress ownership.
   ready: (hostname: string) => Promise<boolean>;
-  now?: () => number;
+  // Persist this policy with every active selection.
+  requireServingLease?: boolean;
 };
 const INSTALLED = "static-installed",
   ACTIVE = "static-active",
@@ -109,6 +116,7 @@ function* install(
   manifest?: VerifiedAssetManifest,
   hostname?: string,
   approvals?: ReadonlyMap<string, FetchIdentity>,
+  requireLease = false,
 ): Transaction<Evidence> {
   const prior = yield* receipt(job);
   if (prior) return prior;
@@ -193,7 +201,15 @@ function* install(
       }
       if (!versions.length || versions.reduce((sum, v) => sum + v.weight, 0) !== 10000)
         return yield* record(job, denied);
-      yield* put(ACTIVE, worker.resourceUid, { uid, versions: selectedVersions } satisfies Active);
+      if (active?.paid && active.paid.organization !== job.organization)
+        return yield* record(job, denied);
+      const paid =
+        active?.paid || requireLease ? { organization: job.organization, generation } : undefined;
+      yield* put(ACTIVE, worker.resourceUid, {
+        uid,
+        versions: selectedVersions,
+        paid,
+      } satisfies Active);
       r.observation.observed = { active: true, ready: true, selectedVersions };
       break;
     }
@@ -380,7 +396,9 @@ export function createSelectorTarget(
           approvals.set(version.uid, identity);
         }
       }
-      return run(job.organization, () => install(job, at(), manifest, hostname, approvals));
+      return run(job.organization, () =>
+        install(job, at(), manifest, hostname, approvals, options.requireServingLease),
+      );
     },
     async reconcile(job) {
       return (await run(job.organization, () => receipt(job))) ?? { status: "unknown" };
@@ -437,18 +455,41 @@ function randomSlot(): number {
     if (value !== undefined && value < 60000) return value % 10000;
   }
 }
+type LeaseWindow = { allowanceId: string; issuedAt: number; expiresAt: number };
 type WorkerRoute = {
+  lease: LeaseWindow | null;
   executable: FetchIdentity;
   endpointUid: string;
   deploymentUid: string;
   generation: number;
 };
-type AssetRoute = { manifest: VerifiedAssetManifest; notFoundHandling: NotFoundHandling };
-function* select(hostname: string, slot: number): Transaction<AssetRoute | WorkerRoute | null> {
+type AssetRoute = {
+  lease: LeaseWindow | null;
+  manifest: VerifiedAssetManifest;
+  notFoundHandling: NotFoundHandling;
+};
+function* select(
+  hostname: string,
+  slot: number,
+  now: number,
+): Transaction<AssetRoute | WorkerRoute | null> {
   const route = yield* get<Route>(ROUTES, hostname);
   if (!route) return null;
   const active = yield* get<Active>(ACTIVE, route.worker);
   if (!active) throw new Error("Missing active deployment");
+  const grant = active.paid
+    ? yield* servingLeaseFor(
+        active.paid.organization,
+        route.worker,
+        active.uid,
+        active.paid.generation,
+        now,
+      )
+    : null;
+  if (active.paid && !grant) return null;
+  const lease = grant
+    ? { allowanceId: grant.allowanceId, issuedAt: grant.issuedAt, expiresAt: grant.expiresAt }
+    : null;
   for (const part of active.versions) {
     slot -= part.weight;
     if (slot >= 0) continue;
@@ -459,6 +500,7 @@ function* select(hostname: string, slot: number): Transaction<AssetRoute | Worke
       if (!deployment || version.executable.workerUid !== route.worker) break;
       return {
         executable: version.executable,
+        lease,
         endpointUid: route.uid,
         deploymentUid: active.uid,
         generation: deployment.generation,
@@ -468,6 +510,7 @@ function* select(hostname: string, slot: number): Transaction<AssetRoute | Worke
     const bundle = yield* existing(assets.bundle.resourceUid, STATIC_ASSET_BUNDLE_FORM);
     if (!bundle) break;
     return {
+      lease,
       manifest: bundle.observation.observed as VerifiedAssetManifest,
       notFoundHandling: assets.notFoundHandling,
     };
@@ -475,9 +518,22 @@ function* select(hostname: string, slot: number): Transaction<AssetRoute | Worke
   throw new Error("Unresolved selection");
 }
 
+// A selector may have queued behind storage. Check the clock again when
+// the transaction returns, before accepting either kind of new invocation.
+function withinLease(route: AssetRoute | WorkerRoute, now: number) {
+  return (
+    route.lease === null ||
+    (Number.isSafeInteger(now) && now >= route.lease.issuedAt && now < route.lease.expiresAt)
+  );
+}
+function pinnedRoute(route: WorkerRoute) {
+  const { lease, ...selection } = route;
+  return canonical({ ...selection, allowanceId: lease?.allowanceId ?? null });
+}
+
 /** Called in the selector with only the hostname and encoded pathname. */
 export async function selectStaticAsset(
-  { selector, partition }: Pick<StaticPlane, "selector" | "partition">,
+  { selector, partition, now }: Pick<StaticPlane, "selector" | "partition" | "now">,
   hostname: string,
   pathname: string,
 ): Promise<StaticSelection | null> {
@@ -488,8 +544,10 @@ export async function selectStaticAsset(
   )
     return null;
   const slot = randomSlot();
-  const selected = await selector.transact(partition, () => select(hostname, slot));
-  if (!selected || "executable" in selected) return null;
+  const at = (now ?? Date.now)();
+  const selected = await selector.transact(partition, () => select(hostname, slot, at));
+  if (!selected || "executable" in selected || !withinLease(selected, (now ?? Date.now)()))
+    return null;
   return selectFile(selected, pathname);
 }
 function selectFile(selected: AssetRoute, pathname: string): StaticSelection | null {
@@ -549,12 +607,26 @@ export function applicationIngress(
     try {
       if (normalizeHostname(url.hostname) !== url.hostname) return missing();
       const slot = randomSlot();
-      const current = () => selector.transact(partition, () => select(url.hostname, slot));
+      const current = async () => {
+        const clock = plane.now ?? Date.now;
+        const at = clock();
+        const route = await selector.transact(partition, () => select(url.hostname, slot, at));
+        return route && withinLease(route, clock()) ? route : null;
+      };
       const result = await current();
       if (!result) return missing();
       if ("executable" in result) {
-        const pinned = canonical(result);
-        const isCurrent = async () => canonical(await current()) === pinned;
+        const pinned = pinnedRoute(result);
+        const isCurrent = async () => {
+          const latest = await current();
+          // Renewal never extends an invocation beyond its original grant.
+          return (
+            withinLease(result, (plane.now ?? Date.now)()) &&
+            !!latest &&
+            "executable" in latest &&
+            pinnedRoute(latest) === pinned
+          );
+        };
         return await dispatch(Object.freeze({ ...result.executable }), request, isCurrent);
       }
       if (!["GET", "HEAD"].includes(request.method)) return missing();
