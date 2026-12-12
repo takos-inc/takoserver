@@ -2,10 +2,32 @@
 
 This opt-in path is for paid deployments using the shared postpaid checkout.
 A deployment earns no authority from a selector record alone. The private
-operator sets `requireServingLease: true` on the target before publishing
-the deployment. The selector persists that setting and reads only its own
+operator sets `requireServingLease: true` and supplies `prepareServing`
+on the target before publishing the deployment. The selector persists that setting and reads only its own
 local state on an application request. Self-hosted operators who do not use
 the checkout may continue to use their own access policy.
+
+## Publish a paid deployment
+
+The trusted callback obtains `checkout.prepareServing(principal, job)` for
+the exact, already claimed Host operation. The organization transaction
+checks the active contract, payment backing, allowance, pending action,
+resource, spec, generation and any action hold. It records a stop destination
+even if the selector never receives the reply. Return the candidate only
+to that deployment operation. Never send it as a renewal.
+
+The selector verifies the operation ID, scope, time and sequence and commits
+the grant, selected versions and receipt in one local transaction. A newer
+stop wins. A rejected candidate or unavailable version leaves the prior
+selection untouched. A failed action releases its hold without adding a
+usage line. A retry reads the receipt. Once a deployment uses this path,
+a later update cannot drop the callback and silently downgrade its policy.
+
+The old selection is usable while its own lease remains valid. If preparation
+takes longer, or the operator cannot deliver renewals, requests fail closed.
+This does not guarantee uninterrupted service during long outages. Setting
+only `requireServingLease` keeps the more restrictive two-step workflow that
+blocks a newly selected generation until a separate grant arrives.
 
 ## Grant and renewal
 
@@ -22,7 +44,7 @@ the checkout may continue to use their own access policy.
 3. Renew before expiry. The current upper bound is 60 seconds, shortened at
    the billing boundary. A missing, mismatched, premature or expired grant
    blocks new requests. A new deployment generation cannot reuse the old
-   grant. Its activation currently has a gap until the matching grant arrives.
+   grant.
    A new grant cannot raise an allowance or reserve money. Metered execution
    still needs separate bounded reservations and trusted measurement.
 

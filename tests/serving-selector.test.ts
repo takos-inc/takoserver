@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { deliverServingAccess, servingLeaseFor } from "../src/edge/serving.ts";
+import {
+  deliverServingAccess,
+  publishServingCandidate,
+  servingLeaseFor,
+} from "../src/edge/serving.ts";
 import { memoryStore } from "./memory.ts";
 
 const lease = {
@@ -27,7 +31,7 @@ function fixture() {
     selector.transact("worker", () =>
       servingLeaseFor("owner", worker, "deployment", generation, now),
     );
-  return { send, access };
+  return { send, access, selector };
 }
 
 test("a paid selector needs an exact unexpired grant, including after delayed delivery", async () => {
@@ -64,4 +68,47 @@ test("stop wins across reorder and lost acknowledgement while a new contract has
   await send(stop);
   expect(await access(3000)).toEqual({ ...lease, sequence: 3, allowanceId: "second" });
   await expect(send({ ...lease, sequence: 3, allowanceId: "changed" })).rejects.toThrow();
+});
+
+test("publication compares the exact candidate, expiry and latest stop inside the selector transaction", async () => {
+  const { send, access, selector } = fixture();
+  const scope = {
+    organization: lease.organization,
+    workerUid: lease.workerUid,
+    deploymentUid: lease.deploymentUid,
+    generation: 2,
+    operationId: "rollout",
+  };
+  const next = { ...lease, generation: 2, sequence: 2 };
+  const candidate = { operationId: scope.operationId, lease: next };
+  const publish = (value: typeof candidate, at = 3000) =>
+    selector.transact("worker", () => publishServingCandidate(value, scope, at));
+  await send(lease);
+  for (const patch of [
+    { generation: 1 },
+    { organization: "other" },
+    { deploymentUid: "different" },
+    { workerUid: "wrong" },
+    { sequence: 1 },
+    { expiresAt: 61001 },
+  ]) {
+    expect(await publish({ ...candidate, lease: { ...next, ...patch } })).toBe(false);
+  }
+  expect(await publish({ ...candidate, operationId: "other" })).toBe(false);
+  expect(await publish(candidate, 999)).toBe(false);
+  expect(await publish(candidate, 61000)).toBe(false);
+  await expect(
+    selector.transact("worker", function* () {
+      expect(yield* publishServingCandidate(candidate, scope, 3000)).toBe(true);
+      throw new Error("selection aborted");
+    }),
+  ).rejects.toThrow("selection aborted");
+  expect(await access(3000)).toEqual(lease);
+  await send({ ...stop, sequence: 3 });
+  expect(await publish(candidate)).toBe(false);
+  expect(await publish({ ...candidate, lease: { ...next, sequence: 4 } })).toBe(false);
+  expect(await access(3000, 2)).toBeNull();
+  const replacement = { ...next, allowanceId: "replacement", sequence: 5 };
+  expect(await publish({ ...candidate, lease: replacement })).toBe(true);
+  expect(await access(3000, 2)).toEqual(replacement);
 });

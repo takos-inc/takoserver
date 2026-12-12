@@ -342,3 +342,81 @@ test("cancel queues one stop, delivery pages worker leases and retries dropped a
     f.checkout.deliverRuntimeStops(organization, async () => {}, 257),
   ).rejects.toMatchObject({ code: "invalid-request" });
 });
+
+test("a candidate is scoped to the claimed delivery, exact spec, live allowance and pending hold", async () => {
+  const f = await fixture();
+  const resource = await seed(f, "dep-1", "worker-1", {
+    phase: "pending",
+    confirmed: null,
+    observedAt: null,
+  });
+  const op: Operation = {
+    id: resource.lastOperation,
+    resourceUid: resource.uid,
+    action: "create",
+    generation: 1,
+    status: "pending",
+    effect: "unknown",
+    reconciling: true,
+    createdAt: resource.createdAt,
+    updatedAt: resource.createdAt,
+    settlement: { status: "held", allowanceId: f.allowanceId, holdAmount: "0.000001" },
+  };
+  const save = (claimed: boolean, change: Partial<Operation> = {}) =>
+    f.store.transact(organization, function* () {
+      yield* put("operation", op.id, { ...op, ...change });
+      yield* put("outbox", op.id, { key: "create", claimed });
+    });
+  const job = {
+    organization,
+    resourceUid: resource.uid,
+    operationId: op.id,
+    action: op.action,
+    form,
+    generation: 1,
+    spec: resource.spec,
+  };
+  await save(false);
+  await expect(f.checkout.prepareServing(owner, job)).rejects.toMatchObject({ code: "not-found" });
+  await save(true);
+  for (const patch of [
+    { spec: {} },
+    { action: "delete" as const },
+    { generation: 2 },
+    { operationId: "other" },
+  ]) {
+    await expect(f.checkout.prepareServing(owner, { ...job, ...patch })).rejects.toMatchObject({
+      code: "not-found",
+    });
+  }
+  await expect(
+    f.checkout.prepareServing({ ...owner, organization: "other" }, job),
+  ).rejects.toMatchObject({ code: "forbidden" });
+  const candidate = await f.checkout.prepareServing(owner, job);
+  expect(candidate.operationId).toBe(op.id);
+  expect(candidate.lease).toMatchObject({
+    organization,
+    workerUid: "worker-1",
+    deploymentUid: resource.uid,
+    generation: 1,
+    allowanceId: f.allowanceId,
+    sequence: 1,
+  });
+  await expect(f.checkout.servingLease(owner, organization, job.resourceUid)).rejects.toMatchObject(
+    { code: "not-found" },
+  );
+  for (const change of [
+    { reconciling: false },
+    { status: "succeeded" as const },
+    { settlement: { ...op.settlement!, status: "released" as const } },
+    { settlement: { ...op.settlement!, allowanceId: "other" } },
+  ]) {
+    await save(true, change);
+    await expect(f.checkout.prepareServing(owner, job)).rejects.toMatchObject({
+      code: "not-found",
+    });
+  }
+  await save(true);
+  f.setPayment(false);
+  await expect(f.checkout.prepareServing(owner, job)).rejects.toMatchObject({ code: "not-found" });
+});

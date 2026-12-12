@@ -1,4 +1,5 @@
-import { servingLeaseFor } from "./serving.ts";
+import type { ServingCandidate } from "../billing/serving.ts";
+import { publishServingCandidate, servingLeaseFor } from "./serving.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { canonical, type Document } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
@@ -48,7 +49,7 @@ type Installed = {
 type Active = {
   uid: string;
   versions: Selection[];
-  paid?: { organization: string; generation: number };
+  paid?: { organization: string; generation: number; atomic?: boolean };
 };
 type Route = { uid: string; worker: string };
 export type StaticPlane = {
@@ -73,6 +74,8 @@ export type StaticTargetOptions = StaticPlane & {
   ready: (hostname: string) => Promise<boolean>;
   // Persist this policy with every active selection.
   requireServingLease?: boolean;
+  // An exact claimed deployment can switch its authorization with its versions.
+  prepareServing?: (job: Job) => Promise<ServingCandidate | null>;
 };
 const INSTALLED = "static-installed",
   ACTIVE = "static-active",
@@ -117,6 +120,7 @@ function* install(
   hostname?: string,
   approvals?: ReadonlyMap<string, FetchIdentity>,
   requireLease = false,
+  candidate?: ServingCandidate,
 ): Transaction<Evidence> {
   const prior = yield* receipt(job);
   if (prior) return prior;
@@ -203,8 +207,26 @@ function* install(
         return yield* record(job, denied);
       if (active?.paid && active.paid.organization !== job.organization)
         return yield* record(job, denied);
+      if (active?.paid?.atomic && !candidate) return yield* record(job, denied);
+      if (
+        candidate &&
+        !(yield* publishServingCandidate(
+          candidate,
+          {
+            organization: job.organization,
+            workerUid: worker.resourceUid,
+            deploymentUid: uid,
+            generation,
+            operationId: job.operationId,
+          },
+          Date.parse(at),
+        ))
+      )
+        return yield* record(job, denied);
       const paid =
-        active?.paid || requireLease ? { organization: job.organization, generation } : undefined;
+        active?.paid || requireLease || candidate
+          ? { organization: job.organization, generation, atomic: !!candidate }
+          : undefined;
       yield* put(ACTIVE, worker.resourceUid, {
         uid,
         versions: selectedVersions,
@@ -396,8 +418,18 @@ export function createSelectorTarget(
           approvals.set(version.uid, identity);
         }
       }
+      let candidate: ServingCandidate | undefined;
+      if (
+        job.action !== "delete" &&
+        job.form === WORKER_DEPLOYMENT_FORM &&
+        options.prepareServing
+      ) {
+        const grant = await options.prepareServing(structuredClone(job));
+        if (!grant) return run(job.organization, () => record(job, denied));
+        candidate = structuredClone(grant);
+      }
       return run(job.organization, () =>
-        install(job, at(), manifest, hostname, approvals, options.requireServingLease),
+        install(job, at(), manifest, hostname, approvals, options.requireServingLease, candidate),
       );
     },
     async reconcile(job) {

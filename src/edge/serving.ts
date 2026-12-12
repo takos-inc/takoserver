@@ -1,5 +1,5 @@
 import { canonical, identifier } from "../core/json.ts";
-import type { ServingLease, ServingStop } from "../billing/serving.ts";
+import type { ServingCandidate, ServingLease, ServingStop } from "../billing/serving.ts";
 import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
 
 const ACCESS = "selector-runtime-access";
@@ -84,4 +84,46 @@ export function* servingLeaseFor(
   )
     return null;
   return message;
+}
+
+// Check ordering and install the grant in the same transaction that selects
+// the new versions. A stale candidate cannot displace a stop or later grant.
+export function* publishServingCandidate(
+  candidate: ServingCandidate,
+  scope: {
+    organization: string;
+    workerUid: string;
+    deploymentUid: string;
+    generation: number;
+    operationId: string;
+  },
+  now: number,
+): Transaction<boolean> {
+  if (!candidate || !identifier(candidate.operationId) || Object.keys(candidate).length !== 2)
+    return false;
+  const lease = candidate.lease;
+  if (
+    candidate.operationId !== scope.operationId ||
+    !lease ||
+    !valid(lease) ||
+    "stoppedAt" in lease ||
+    lease.organization !== scope.organization ||
+    lease.workerUid !== scope.workerUid ||
+    lease.deploymentUid !== scope.deploymentUid ||
+    lease.generation !== scope.generation ||
+    !Number.isSafeInteger(now) ||
+    now < lease.issuedAt ||
+    now >= lease.expiresAt
+  )
+    return false;
+  const id = key(scope.organization, scope.workerUid);
+  const prior = yield* get<Authority>(ACCESS, id);
+  if (
+    prior &&
+    (prior.sequence >= lease.sequence ||
+      ("stoppedAt" in prior && prior.allowanceId === lease.allowanceId))
+  )
+    return false;
+  yield* put(ACCESS, id, lease);
+  return true;
 }

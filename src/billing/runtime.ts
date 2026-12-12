@@ -4,7 +4,12 @@ import { Problem } from "../core/problem.ts";
 import { amount } from "../settlement/money.ts";
 
 import { get, put, type Transaction } from "../storage/transaction.ts";
-import { type BillingLedger, finishMeasurement, runtimeAvailable } from "./ledger.ts";
+import {
+  type BillingLedger,
+  finishMeasurement,
+  releaseReservation,
+  runtimeAvailable,
+} from "./ledger.ts";
 
 export type RuntimeAccounting = {
   ledger: BillingLedger;
@@ -61,9 +66,9 @@ export function* settleAction(op: Operation, at: string): Transaction<void> {
     op.settlement.status === "held"
   )
     throw new Error("Invalid billing attribution");
-  yield* finishMeasurement(
-    op.id,
-    op.settlement.status === "captured" ? toMicros(op.settlement.holdAmount) : 0,
-    at,
-  );
+  if (op.settlement.status === "released") {
+    yield* releaseReservation(op.id);
+    return;
+  }
+  yield* finishMeasurement(op.id, toMicros(op.settlement.holdAmount), at);
 }

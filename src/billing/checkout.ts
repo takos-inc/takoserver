@@ -1,7 +1,7 @@
 import type { Authorize, Principal } from "../core/access.ts";
 import { canonical, identifier } from "../core/json.ts";
-import type { RecordState } from "../core/records.ts";
-import type { Operation } from "../core/model.ts";
+import type { Pending, RecordState } from "../core/records.ts";
+import type { Job, Operation } from "../core/model.ts";
 import { Problem, invalid, notFound } from "../core/problem.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import { amount, decimal } from "../settlement/money.ts";
@@ -21,6 +21,8 @@ import {
   queueServingStop,
   recordServingLease,
   servingWorker,
+  candidateWorker,
+  type ServingCandidate,
   type ServingLease,
   type ServingStop,
 } from "./serving.ts";
@@ -440,6 +442,24 @@ export class SubscriptionCheckout {
     organization: string,
     deploymentUid: string,
   ): Promise<ServingLease> {
+    return this.issueServingLease(principal, organization, deploymentUid);
+  }
+
+  /** Trusted delivery adapter only, while the Host's original operation is claimed. */
+  async prepareServing(principal: Principal, job: Job): Promise<ServingCandidate> {
+    const input = structuredClone(job);
+    return {
+      operationId: input.operationId,
+      lease: await this.issueServingLease(principal, input.organization, input.resourceUid, input),
+    };
+  }
+
+  private async issueServingLease(
+    principal: Principal,
+    organization: string,
+    deploymentUid: string,
+    job?: Job,
+  ): Promise<ServingLease> {
     validId(deploymentUid);
     const now = this.now(),
       grant = this.grant,
@@ -458,10 +478,13 @@ export class SubscriptionCheckout {
       const resource = state?.resource;
       if (!resource || resource.uid !== deploymentUid) notFound();
       const operation =
-        resource.phase === "error"
+        job || resource.phase === "error"
           ? yield* get<Operation>("operation", resource.lastOperation)
           : null;
-      const assignment = servingWorker(resource, operation, authorization.id);
+      if (job && !(yield* get<Pending>("outbox", job.operationId))?.claimed) notFound();
+      const assignment = job
+        ? candidateWorker(resource, operation, job, authorization.id)
+        : servingWorker(resource, operation, authorization.id);
       if (!assignment) notFound();
       const expiresAt = Math.min(issuedAt + 60_000, periodEnd);
       if (!Number.isSafeInteger(expiresAt) || expiresAt <= issuedAt) notFound();

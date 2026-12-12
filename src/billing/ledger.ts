@@ -604,19 +604,7 @@ export class BillingLedger {
     id: string,
   ): Transaction<Reservation> {
     yield* auth(this.authorize, principal, organization, false);
-    requiredId(id);
-    const r = yield* get<Reservation>(RESERVATION, id);
-    if (!r) notFound();
-    if (r.status === "released") return r;
-    if (r.status !== "reserved") conflict();
-    const p = yield* get<Period>(PERIOD, r.periodStart);
-    if (!p || p.closed) conflict();
-    p.reservedMicros -= r.reservedMicros;
-    bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);
-    r.status = "released";
-    yield* put(RESERVATION, id, r);
-    yield* put(PERIOD, p.start, p);
-    return r;
+    return yield* releaseReservation(id);
   }
 
   async view(principal: Principal, organization: string, at: string): Promise<BillingView> {
@@ -825,6 +813,23 @@ export class BillingLedger {
       return invoice;
     });
   }
+}
+
+// A cancelled hold returns capacity without creating a usage line.
+export function* releaseReservation(id: string): Transaction<Reservation> {
+  requiredId(id);
+  const r = yield* get<Reservation>(RESERVATION, id);
+  if (!r) notFound();
+  if (r.status === "released") return r;
+  if (r.status !== "reserved") conflict();
+  const p = yield* get<Period>(PERIOD, r.periodStart);
+  if (!p || p.closed) conflict();
+  p.reservedMicros -= r.reservedMicros;
+  bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);
+  r.status = "released";
+  yield* put(RESERVATION, id, r);
+  yield* put(PERIOD, p.start, p);
+  return r;
 }
 
 // Only a confirmed internal receipt can finish an already authorized reservation.

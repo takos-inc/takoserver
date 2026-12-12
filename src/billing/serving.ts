@@ -1,5 +1,5 @@
 import { canonical, identifier, object, type Document } from "../core/json.ts";
-import type { Operation, Resource } from "../core/model.ts";
+import type { Job, Operation, Resource } from "../core/model.ts";
 import { invalid, Problem } from "../core/problem.ts";
 import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
 
@@ -13,6 +13,8 @@ export type ServingLease = {
   expiresAt: number;
   sequence: number;
 };
+
+export type ServingCandidate = { operationId: string; lease: ServingLease };
 
 export type ServingStop = {
   organization: string;
@@ -197,4 +199,39 @@ export async function deliverServingStops(
     if (delivered >= limit) break;
   }
   return delivered;
+}
+
+// A candidate can be installed only by this exact, already claimed
+// operation. It is never a renewal of the previously selected generation.
+export function candidateWorker(
+  resource: Resource,
+  operation: Operation | null,
+  job: Job,
+  allowanceId: string,
+) {
+  if (
+    job.form !== WORKER_DEPLOYMENT_FORM ||
+    job.action === "delete" ||
+    resource.form !== job.form ||
+    resource.phase !== "pending" ||
+    resource.lastOperation !== job.operationId ||
+    resource.generation !== job.generation ||
+    canonical(resource.spec) !== canonical(job.spec) ||
+    resource.settlement?.allowanceId !== allowanceId ||
+    resource.settlement.paused ||
+    resource.settlement.exitDeadline !== null ||
+    operation?.id !== job.operationId ||
+    operation.status !== "pending" ||
+    !operation.reconciling ||
+    operation.resourceUid !== job.resourceUid ||
+    operation.action !== job.action ||
+    operation.generation !== job.generation ||
+    (operation.settlement &&
+      (operation.settlement.allowanceId !== allowanceId || operation.settlement.status !== "held"))
+  )
+    return null;
+  const workerUid = refUid(resource.spec.worker);
+  if (!workerUid || (resource.confirmed && refUid(resource.confirmed.spec.worker) !== workerUid))
+    return null;
+  return { workerUid, generation: job.generation };
 }
