@@ -113,6 +113,82 @@ function body<T>(response: Response): Promise<T> {
 }
 
 describe("public account checkout HTTP", () => {
+  test("standalone recovery is bound to its authenticated actor and separate from Workspace requests", async () => {
+    const f = await prepared();
+    const result = await f.request("/quotes", "POST", quote, {
+      "Idempotency-Key": "standalone-quote-01",
+    });
+    expect(result.status).toBe(201);
+    const order = await body<{ id: string }>(result);
+    expect(await body(await f.request("/checkout-context"))).toMatchObject({
+      pendingOrderId: order.id,
+    });
+    await f.setGrant("acme", "other", { write: true, billing: true });
+    f.set({
+      principal: { ...owner, actor: "other" },
+      audience: "web",
+      credential: "cookie",
+      csrfToken: csrf,
+    });
+    expect(await body(await f.request("/checkout-context"))).toMatchObject({
+      pendingOrderId: null,
+    });
+    expect((await f.request(`/orders/${order.id}`)).status).toBe(404);
+    const auth = { Cookie: "", Authorization: bearer };
+    for (const selector of ["web", "standalone", undefined]) {
+      f.set({
+        principal: owner,
+        audience: "service",
+        credential: "bearer",
+        ...(selector ? { checkoutScope: selector } : {}),
+      });
+      expect((await f.request(`/orders/${order.id}`, "GET", undefined, auth)).status).toBe(404);
+    }
+  });
+  test("purchase context restores a scoped quote while status and mobile stay redacted", async () => {
+    const f = await prepared();
+    f.set({
+      principal: owner,
+      audience: "service",
+      credential: "bearer",
+      checkoutScope: "selected-workspace",
+    });
+    const auth = { Cookie: "", Authorization: bearer };
+    const first = await f.request(
+      "/quotes",
+      "POST",
+      { ...quote, services: ["management"] },
+      { ...auth, "Idempotency-Key": "scoped-quote-000001" },
+    );
+    expect(first.status).toBe(201);
+    const order = await body<{ id: string }>(first);
+    expect(
+      await body<unknown>(await f.request("/checkout-context", "GET", undefined, auth)),
+    ).toEqual({
+      paymentMethodId: null,
+      paymentMethodUnavailable: false,
+      pendingOrderId: order.id,
+    });
+    expect(
+      JSON.stringify(await body(await f.request("/status", "GET", undefined, auth))),
+    ).not.toContain("paymentMethodId");
+    f.set({ principal: owner, audience: "mobile-read", credential: "bearer" });
+    expect((await f.request("/checkout-context", "GET", undefined, auth)).status).toBe(403);
+    f.set({
+      principal: owner,
+      audience: "service",
+      credential: "bearer",
+      checkoutScope: "other-workspace",
+    });
+    expect((await f.request(`/orders/${order.id}`, "GET", undefined, auth)).status).toBe(404);
+    expect(
+      (
+        await body<{ pendingOrderId: string | null }>(
+          await f.request("/checkout-context", "GET", undefined, auth),
+        )
+      ).pendingOrderId,
+    ).toBeNull();
+  });
   test("quote is inert and idempotent; exact approval activates only selected services", async () => {
     const f = await prepared();
     const key = "quote-replay-key-0001";

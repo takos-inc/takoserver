@@ -7,7 +7,12 @@ import type { BillingLedger, Consent, Service } from "./ledger.ts";
 
 export type AccountAuthentication =
   | { principal: Principal; audience: "web"; credential: "cookie"; csrfToken: string }
-  | { principal: Principal; audience: "service" | "mobile-read"; credential: "bearer" };
+  | {
+      principal: Principal;
+      audience: "service" | "mobile-read";
+      credential: "bearer";
+      checkoutScope?: string;
+    };
 export type AccountApiOptions = {
   baseUrl: string;
   checkout: SubscriptionCheckout;
@@ -279,19 +284,27 @@ export function createAccountApi(
           ? "runtime-authorization"
           : url.pathname === `${root}/status`
             ? "status"
-            : url.pathname === `${root}/usage`
-              ? "usage"
-              : url.pathname === `${root}/quotes`
-                ? "quote"
-                : url.pathname === `${root}/cancellations`
-                  ? "cancel"
-                  : match?.[2] === "approve"
-                    ? "approve"
-                    : match
-                      ? "order"
-                      : null;
+            : url.pathname === `${root}/checkout-context`
+              ? "checkout-context"
+              : url.pathname === `${root}/usage`
+                ? "usage"
+                : url.pathname === `${root}/quotes`
+                  ? "quote"
+                  : url.pathname === `${root}/cancellations`
+                    ? "cancel"
+                    : match?.[2] === "approve"
+                      ? "approve"
+                      : match
+                        ? "order"
+                        : null;
       if (url.search || url.hash || !route) return fail(404, "not-found");
-      const expected = ["status", "usage", "order", "runtime-authorization"].includes(route)
+      const expected = [
+        "status",
+        "checkout-context",
+        "usage",
+        "order",
+        "runtime-authorization",
+      ].includes(route)
         ? "GET"
         : "POST";
       if (request.method !== expected)
@@ -334,6 +347,21 @@ export function createAccountApi(
       }
       const principal = auth.principal,
         organization = principal.organization;
+      const selected = auth.audience === "service" ? auth.checkoutScope : undefined;
+      if (
+        selected !== undefined &&
+        (typeof selected !== "string" || !selected || selected.length > 1024)
+      )
+        return fail(401, "unauthenticated");
+      // The two authenticated entry points never share a pending order.
+      // Session rotation preserves the scope, which also includes the
+      // organization partition and authenticated actor in SubscriptionCheckout.
+      const checkoutScope =
+        auth.audience === "web"
+          ? "web"
+          : selected === undefined
+            ? undefined
+            : `service:${selected}`;
       if (route === "runtime-authorization") {
         if (auth.audience !== "service" || origin !== null) return fail(403, "forbidden");
         return respond(
@@ -352,6 +380,14 @@ export function createAccountApi(
           allowed,
         );
       }
+      if (route === "checkout-context") {
+        return respond(
+          200,
+          await options.checkout.context(principal, organization, checkoutScope),
+          origin,
+          allowed,
+        );
+      }
       if (route === "usage")
         return respond(
           200,
@@ -362,7 +398,7 @@ export function createAccountApi(
       if (route === "order")
         return respond(
           200,
-          await options.checkout.status(principal, organization, match?.[1] ?? ""),
+          await options.checkout.status(principal, organization, match?.[1] ?? "", checkoutScope),
           origin,
           allowed,
         );
@@ -376,6 +412,7 @@ export function createAccountApi(
             quoteBody(value),
             key(request),
             approvalBytes,
+            checkoutScope,
           ),
           origin,
           allowed,
@@ -387,6 +424,7 @@ export function createAccountApi(
             principal,
             organization,
             approvalBody(value, match?.[1] ?? ""),
+            checkoutScope,
           ),
           origin,
           allowed,

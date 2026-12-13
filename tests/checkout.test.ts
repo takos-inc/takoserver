@@ -66,6 +66,78 @@ async function allow(f: ReturnType<typeof fixture>) {
     yield* put("test-payment-method", "pm-a", true);
   });
 }
+
+test("trusted workspace scope restores only its own live quote and hides an unavailable retained method", async () => {
+  const f = fixture();
+  await f.store.transact("org", function* () {
+    yield* put("test-payment-method", "pm-a", true);
+    yield* put("test-payment-method", "pm-b", true);
+  });
+  const scope = "workspace-b";
+  const unscoped = await f.checkout.quote(
+    owner,
+    "org",
+    {
+      services: ["management"],
+      maximumMicros: 4_000_000,
+      paymentMethodId: "pm-b",
+    },
+    "request-unscoped-001",
+  );
+  await expect(f.checkout.status(owner, "org", unscoped.id, scope)).rejects.toMatchObject({
+    status: 404,
+  });
+  const quote = await f.checkout.quote(
+    owner,
+    "org",
+    {
+      services: ["management"],
+      maximumMicros: 4_000_000,
+      paymentMethodId: "pm-b",
+    },
+    "request-original-0001",
+    65_536,
+    scope,
+  );
+  expect((await f.checkout.context(owner, "org", scope)).pendingOrderId).toBe(quote.id);
+  expect((await f.checkout.context(owner, "org", "workspace-a")).pendingOrderId).toBeNull();
+  await expect(f.checkout.status(owner, "org", quote.id, "workspace-a")).rejects.toMatchObject({
+    status: 404,
+  });
+  await expect(
+    f.checkout.approve(owner, "org", approval(quote), "workspace-a"),
+  ).rejects.toMatchObject({ status: 404 });
+  await expect(
+    f.checkout.quote(
+      owner,
+      "org",
+      {
+        services: ["management"],
+        maximumMicros: 4_000_000,
+        paymentMethodId: "pm-b",
+      },
+      "request-original-0001",
+      65_536,
+      "workspace-a",
+    ),
+  ).rejects.toMatchObject({ status: 404 });
+  await f.checkout.approve(owner, "org", approval(quote), scope);
+  expect((await f.checkout.context(owner, "org", scope)).pendingOrderId).toBeNull();
+  expect(await f.checkout.context(owner, "org", scope)).toEqual({
+    paymentMethodId: "pm-b",
+    paymentMethodUnavailable: false,
+    pendingOrderId: null,
+  });
+  await f.store.transact("org", function* () {
+    yield* put("test-payment-method", "pm-b", false);
+  });
+  expect(await f.checkout.context(owner, "org", scope)).toEqual({
+    paymentMethodId: null,
+    paymentMethodUnavailable: true,
+    pendingOrderId: null,
+  });
+  expect((await f.checkout.context(other, "other", scope)).pendingOrderId).toBeNull();
+});
 function approval(order: Awaited<ReturnType<SubscriptionCheckout["quote"]>>): CheckoutApproval {
   return {
     orderId: order.id,

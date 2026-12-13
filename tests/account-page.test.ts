@@ -39,6 +39,8 @@ async function fixture() {
   const catalog = { ...terms };
   let runnerUnitMicros = 10_000;
   let orderId = 0;
+  let eligible = true;
+  let failContext = false;
   let session: AccountPageSession | null = {
     audience: "web",
     organizationLabel: "Acme <研究>",
@@ -56,7 +58,7 @@ async function fixture() {
     terms: () => catalog,
     paymentMethodUsable: function* (_p, _org, id) {
       yield* get("test-payment", id);
-      return id === "mock-pm";
+      return eligible && id === "mock-pm";
     },
     now: () => now,
     newOrderId: () => `order-${++orderId}`,
@@ -87,6 +89,8 @@ async function fixture() {
       else headers.set("Authorization", `Bearer ${"a".repeat(43)}`);
       const request = new Request(apiRequest, { headers });
       seen.push(`${request.method} ${new URL(request.url).pathname}`);
+      if (failContext && new URL(request.url).pathname.endsWith("/checkout-context"))
+        throw new Error("fixture unavailable");
       const result = await api(request);
       if (
         decorateUsage &&
@@ -212,6 +216,16 @@ async function fixture() {
     post,
     setSession,
     setNow,
+    revokeMethod() {
+      eligible = false;
+    },
+    breakContext() {
+      failContext = true;
+    },
+    readOnly: () =>
+      store.transact("acme", function* () {
+        yield* put("test-grants", "owner", { write: false, billing: true });
+      }),
     changePrices() {
       catalog.priceVersion = "mock-2";
       runnerUnitMicros = 12_345;
@@ -272,6 +286,88 @@ async function approve(f: Awaited<ReturnType<typeof fixture>>, url: string) {
 }
 
 describe("server-rendered account page", () => {
+  test("a dashboard GET recovers a lost quote redirect in a new browser session", async () => {
+    const f = await fixture();
+    const original = await quote(f);
+    f.setSession({
+      audience: "web",
+      organizationLabel: "Acme",
+      csrfToken: "x".repeat(48),
+      paymentMethod: { id: "mock-pm", label: "Eligible" },
+    });
+    const recovered = form(await (await f.get()).text(), "approve");
+    expect(hidden(recovered, "orderId")).toBe(
+      new URL(original.url).searchParams.get("order") ?? "",
+    );
+    expect(hidden(recovered, "csrf")).toBe("x".repeat(48));
+    expect(f.seen.filter((entry) => entry.endsWith("/quotes"))).toHaveLength(1);
+    expect((await f.checkout.current(principal, "acme")).active.runtime).toBe(false);
+    f.changePrices();
+    expect(await (await f.get()).text()).not.toContain('name="action" value="approve"');
+  });
+
+  test("an unavailable retained method never presents a stale approval", async () => {
+    const f = await fixture();
+    await approve(f, (await quote(f, ["management"])).url);
+    const next = await quote(f, ["runtime"]);
+    f.revokeMethod();
+    for (const response of [await f.get(), await f.get(next.url)]) {
+      const body = await response.text();
+      expect(body).toContain("前の支払い方法を現在利用できません");
+      expect(body).not.toContain('name="action" value="approve"');
+      expect(body).not.toContain('name="action" value="quote"');
+    }
+  });
+
+  test("a read-only billing member keeps usage access if checkout is forbidden", async () => {
+    const f = await fixture();
+    await quote(f);
+    await f.readOnly();
+    const read = await f.get();
+    expect(read.status).toBe(200);
+    const html = await read.text();
+    expect(html).toContain("製品別の内訳");
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("mock-pm");
+  });
+
+  test("a failed method lookup cannot leak an exception or submit a quote", async () => {
+    const f = await fixture();
+    const page = form(await (await f.get()).text(), "quote");
+    f.breakContext();
+    const attempt = await f.post([
+      ["action", "quote"],
+      ["csrf", hidden(page, "csrf")],
+      ["requestId", hidden(page, "requestId")],
+      ["service", "management"],
+      ["maximum", "10.00"],
+    ]);
+    expect(attempt.status).toBe(503);
+    expect(f.seen.some((entry) => entry.endsWith("/quotes"))).toBe(false);
+  });
+  test("an existing agreement does not offer or submit the wrong session payment method", async () => {
+    const f = await fixture();
+    const first = await quote(f, ["management"]);
+    expect((await approve(f, first.url)).response.status).toBe(303);
+    f.setSession({
+      audience: "web",
+      organizationLabel: "Acme",
+      csrfToken,
+      paymentMethod: { id: "other-pm", label: "Other card" },
+    });
+    const html = await (await f.get()).text();
+    expect(html).toContain("前の支払い方法を現在利用できません");
+    expect(html).not.toContain('name="action" value="quote"');
+    const attempt = await f.post([
+      ["action", "quote"],
+      ["csrf", csrfToken],
+      ["requestId", "wrong-method-000001"],
+      ["service", "runtime"],
+      ["maximum", "10.00"],
+    ]);
+    expect(attempt.status).toBe(409);
+    expect((await f.checkout.current(principal, "acme")).active.runtime).toBe(false);
+  });
   test("one responsive screen escapes trusted labels and shows no raw credentials", async () => {
     const f = await fixture();
     f.setDecorateUsage(true);

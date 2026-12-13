@@ -1,5 +1,5 @@
 import { identifier, object } from "../core/json.ts";
-import type { CheckoutOrder, CheckoutStatus } from "./checkout.ts";
+import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
 import { validCheckoutTerms, type RuntimeRate } from "./rates.ts";
 
@@ -27,7 +27,13 @@ type Status = {
   active: Record<Service, boolean>;
   anchor: string | null;
 };
-type View = { status: Status; usage: UsageBreakdown; order: CheckoutStatus | null };
+type View = {
+  status: Status;
+  usage: UsageBreakdown;
+  order: CheckoutStatus | null;
+  canManage: boolean;
+  paymentMethodAvailable: boolean;
+};
 const serviceNames: Record<Service, string> = {
   management: "Takosumi の管理",
   runtime: "Takoserver の稼働",
@@ -61,6 +67,15 @@ function randomKey(): string {
 }
 function safeId(value: unknown): value is string {
   return identifier(value);
+}
+function validContext(value: unknown): value is CheckoutContext {
+  return (
+    object(value) &&
+    (value.paymentMethodId === null || safeId(value.paymentMethodId)) &&
+    typeof value.paymentMethodUnavailable === "boolean" &&
+    (!value.paymentMethodUnavailable || value.paymentMethodId === null) &&
+    (value.pendingOrderId === null || safeId(value.pendingOrderId))
+  );
 }
 function validSession(value: AccountPageSession): boolean {
   if (
@@ -299,8 +314,8 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     (name) => !view.status.active[name],
   );
   if (!available.length) return "";
-  if (!session.paymentMethod)
-    return `<section class="card"><h2>サービスの追加</h2><p>登録済みの支払い方法が必要です。アカウント管理者に確認してください。</p></section>`;
+  if (!session.paymentMethod || !view.paymentMethodAvailable)
+    return `<section class="card"><h2>サービスの追加</h2><p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
     .map(
       (name) =>
@@ -470,9 +485,9 @@ function render(
     : notice
       ? `<div class="notice" role="status">${esc(notice)}</div>`
       : "";
-  const web = session.audience === "web";
+  const web = session.audience === "web" && view.canManage;
   const purchase = web
-    ? `${view.order ? orderCard(view.order, session) : ""}<div class="grid">${quoteForm(view, session)}${cancelCards(view, session)}</div>`
+    ? `${view.order ? orderCard(view.order, view.paymentMethodAvailable ? session : { ...session, paymentMethod: null }) : ""}<div class="grid">${quoteForm(view, session)}${cancelCards(view, session)}</div>`
     : "";
   const heading = `<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
   const blocked = view.usage.blocked
@@ -539,23 +554,48 @@ export function createAccountPage(
     session: AccountPageSession,
     orderId: string | null,
   ): Promise<View> {
-    const [statusResponse, usageResponse] = await Promise.all([
+    const [statusResponse, usageResponse, contextResponse] = await Promise.all([
       call(browser, "/status"),
       call(browser, "/usage"),
+      session.audience === "web" ? call(browser, "/checkout-context") : Promise.resolve(null),
     ]);
-    if (!statusResponse.ok || !usageResponse.ok) throw new TypeError("Account API unavailable");
+    if (
+      !statusResponse.ok ||
+      !usageResponse.ok ||
+      (contextResponse && !contextResponse.ok && contextResponse.status !== 403)
+    )
+      throw new TypeError("Account API unavailable");
     const [status, usage] = await Promise.all([json(statusResponse), json(usageResponse)]);
     if (!validStatus(status) || !validUsage(usage)) throw new TypeError("Invalid account data");
+    const context = contextResponse?.ok ? await json(contextResponse) : null;
+    if (contextResponse?.ok && !validContext(context))
+      throw new TypeError("Invalid checkout context");
+    const purchase = validContext(context) ? context : null;
+    const selected = orderId ?? purchase?.pendingOrderId;
     let order: CheckoutStatus | null = null;
-    if (session.audience === "web" && orderId) {
-      const response = await call(browser, `/orders/${orderId}`);
+    if (session.audience === "web" && purchase && selected) {
+      const response = await call(browser, `/orders/${selected}`);
       if (response.status === 404) throw new RangeError("Order not found");
       if (!response.ok) throw new TypeError("Order unavailable");
       const decoded = await json(response);
-      if (!validOrder(decoded)) throw new TypeError("Invalid order data");
+      if (!validOrder(decoded) || decoded.order.id !== selected)
+        throw new TypeError("Invalid order data");
       order = decoded;
     }
-    return { status, usage, order };
+    return {
+      status,
+      usage,
+      order,
+      canManage: purchase !== null,
+      paymentMethodAvailable:
+        session.audience === "web" &&
+        !!session.paymentMethod &&
+        !!purchase &&
+        !purchase.paymentMethodUnavailable &&
+        (status.consent
+          ? purchase.paymentMethodId === session.paymentMethod.id
+          : purchase.paymentMethodId === null),
+    };
   }
   return async (request) => {
     const url = new URL(request.url);
@@ -649,6 +689,19 @@ export function createAccountPage(
         amount === null
       )
         return error("サービスと月間上限を確認してください。", 400);
+      try {
+        const response = await call(request, "/checkout-context");
+        if (response.status === 403) return error("この操作の権限を確認できません。", 403);
+        const context = response.ok ? await json(response) : null;
+        if (!validContext(context)) throw new TypeError("Invalid checkout context");
+        if (
+          context.paymentMethodUnavailable ||
+          (context.paymentMethodId !== null && context.paymentMethodId !== session.paymentMethod.id)
+        )
+          return error("前の支払い方法を確認してから、見積もりを作り直してください。", 409);
+      } catch {
+        return error("支払い方法を確認できません。時間をおいてもう一度お試しください。", 503);
+      }
       body = {
         services: selected,
         maximumMicros: amount,
@@ -670,7 +723,8 @@ export function createAccountPage(
       try {
         const response = await call(request, `/orders/${id}`);
         const data = await json(response);
-        if (!response.ok || !validOrder(data)) throw new TypeError("Invalid order");
+        if (!response.ok || !validOrder(data) || data.order.id !== id)
+          throw new TypeError("Invalid order");
         status = data;
       } catch {
         return error("注文を確認できません。", 409);

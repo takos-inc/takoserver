@@ -48,6 +48,8 @@ import {
 import { BINDING, ORDER, type Grant } from "./approved-rates.ts";
 const ORIGIN = "billing-runtime-origin";
 const REQUEST = "billing-checkout-request";
+const PENDING = "billing-checkout-pending";
+const ORDER_SCOPE = "billing-checkout-order-scope";
 const CANCELLATION = "billing-checkout-cancellation";
 const SERVICES: Service[] = ["management", "runtime"];
 
@@ -92,6 +94,11 @@ export type CheckoutCurrent = {
   consent: Consent | null;
   active: Record<Service, boolean>;
   anchor: string | null;
+};
+export type CheckoutContext = {
+  paymentMethodId: string | null;
+  paymentMethodUnavailable: boolean;
+  pendingOrderId: string | null;
 };
 export type CheckoutOptions = {
   // These callbacks are trusted, synchronous/local inputs. They must not perform I/O.
@@ -208,6 +215,17 @@ function* authorize(
   const rights = yield* grant(principal);
   if (!rights.billing || (write && !rights.write)) throw new Problem(403, "forbidden");
 }
+function resumeKey(principal: Principal, scope: string | undefined): string | null {
+  if (scope === undefined) return null;
+  if (typeof scope !== "string" || !/^[a-zA-Z0-9_.:-]{1,1032}$/.test(scope)) invalid();
+  return JSON.stringify([principal.actor, scope]);
+}
+function* checkOrderScope(order: CheckoutOrder, key: string | null): Transaction<void> {
+  const recorded = yield* get<string>(ORDER_SCOPE, order.id);
+  // Pre-scope approved orders retain their original read and replay semantics.
+  if (recorded === null && order.status === "approved") return;
+  if (recorded !== key) notFound();
+}
 function stateOf(order: CheckoutOrder, now: string): CheckoutStatus["state"] {
   if (order.status === "approved") return "approved";
   return !("rates" in order.terms) || now >= order.expiresAt ? "expired" : "pending";
@@ -286,7 +304,9 @@ export class SubscriptionCheckout {
     request: QuoteRequest,
     requestId?: string,
     approvalLimit = 65_536,
+    resumeScope?: string,
   ): Promise<CheckoutOrder> {
+    const key = resumeKey(principal, resumeScope);
     request = structuredClone(request);
     const services = selected(request.services);
     validId(request.paymentMethodId);
@@ -312,6 +332,7 @@ export class SubscriptionCheckout {
           if (prior.request !== encodedRequest) conflict();
           const existing = yield* get<CheckoutOrder>(ORDER, prior.orderId);
           if (!existing || existing.organization !== organization) conflict();
+          yield* checkOrderScope(existing, key);
           return existing;
         }
       }
@@ -353,6 +374,10 @@ export class SubscriptionCheckout {
         throw new Problem(422, "invalid-spec");
       if (terms.runtimeAllowance) yield* put(ORIGIN, id, options.runtime?.hostOrigin);
       yield* put(ORDER, id, order);
+      if (key !== null) {
+        yield* put(PENDING, key, id);
+        yield* put(ORDER_SCOPE, id, key);
+      }
       if (requestId !== undefined)
         yield* put(REQUEST, requestId, { request: encodedRequest, orderId: id });
       return order;
@@ -363,6 +388,7 @@ export class SubscriptionCheckout {
     principal: Principal,
     organization: string,
     approval: CheckoutApproval,
+    resumeScope?: string,
   ): Promise<CheckoutStatus> {
     approval = structuredClone(approval);
     validId(approval.orderId);
@@ -377,6 +403,7 @@ export class SubscriptionCheckout {
       yield* authorize(grant, principal, organization, true);
       const order = yield* get<CheckoutOrder>(ORDER, approval.orderId);
       if (!order || order.organization !== organization) notFound();
+      yield* checkOrderScope(order, resumeKey(principal, resumeScope));
       const encoded = canonical(approval);
       if (
         encoded !==
@@ -538,6 +565,7 @@ export class SubscriptionCheckout {
     principal: Principal,
     organization: string,
     orderId: string,
+    resumeScope?: string,
   ): Promise<CheckoutStatus> {
     validId(orderId);
     const now = this.now(),
@@ -548,6 +576,7 @@ export class SubscriptionCheckout {
       yield* authorize(grant, principal, organization, false);
       const order = yield* get<CheckoutOrder>(ORDER, orderId);
       if (!order || order.organization !== organization) notFound();
+      yield* checkOrderScope(order, resumeKey(principal, resumeScope));
       const { active, revision } = yield* checkoutState(now);
       let state = stateOf(order, now);
       if (
@@ -570,6 +599,49 @@ export class SubscriptionCheckout {
       yield* authorize(grant, principal, organization, false);
       const { consent, active, anchor } = yield* checkoutState(now);
       return { consent, active, anchor };
+    });
+  }
+
+  /** Purchase-only read. A missing trusted scope never discovers an order. */
+  async context(
+    principal: Principal,
+    organization: string,
+    resumeScope?: string,
+  ): Promise<CheckoutContext> {
+    const key = resumeKey(principal, resumeScope);
+    const now = this.now(),
+      grant = this.grant,
+      options = this.options;
+    if (!isInstant(now)) invalid();
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, true);
+      const current = yield* checkoutState(now);
+      const method = current.consent?.paymentMethodId ?? null;
+      const usable =
+        method === null || (yield* options.paymentMethodUsable(principal, organization, method));
+      let pendingOrderId: string | null = null;
+      if (key !== null) {
+        const id = yield* get<string>(PENDING, key);
+        const order = id ? yield* get<CheckoutOrder>(ORDER, id) : null;
+        if (
+          order &&
+          order.id === id &&
+          order.organization === organization &&
+          (yield* get<string>(ORDER_SCOPE, order.id)) === key &&
+          order.status === "pending" &&
+          stateOf(order, now) === "pending" &&
+          order.accountRevision === current.revision &&
+          canonical(
+            purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
+          ) === canonical(order.terms)
+        )
+          pendingOrderId = order.id;
+      }
+      return {
+        paymentMethodId: usable ? method : null,
+        paymentMethodUnavailable: method !== null && !usable,
+        pendingOrderId,
+      };
     });
   }
 
