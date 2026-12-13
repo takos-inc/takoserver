@@ -326,5 +326,16 @@ export function createEventScheduler(options: EventSchedulerOptions) {
     }
     return result;
   }
-  return { wrap, tick };
+  /** Local read only. The private wake owner sets its resource polling
+   * cadence and the scheduling clock stays inside the event Store. */
+  async function wakePlan(hasCronWork: () => Transaction<boolean>) {
+    const minute = currentMinute();
+    return store.transact(organization, function* () {
+      const resources = (yield* scan(ACTIVE, "", null, 1)).length > 0;
+      if (!(yield* hasCronWork())) return { resources, cronAt: null };
+      const clock = yield* get<Clock>(CLOCK, CLOCK_KEY);
+      return { resources, cronAt: clock ? clock.lastMinute + MINUTE_MS : minute };
+    });
+  }
+  return { wrap, tick, wakePlan };
 }

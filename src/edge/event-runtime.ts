@@ -1,6 +1,7 @@
 import type { Store } from "../storage/transaction.ts";
 import {
   createCronTarget,
+  hasCronWork,
   processCronTick,
   type CronTargetOptions,
   type CronEvent,
@@ -129,6 +130,7 @@ export function createEventRuntime({ plane, store, organization, execution }: Ev
       workflow: scheduler.wrap(workflow.target),
     },
     tick: scheduler.tick,
+    wakePlan: () => scheduler.wakePlan(hasCronWork),
     queue,
     workflow,
   };

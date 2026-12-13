@@ -125,9 +125,12 @@ async function fixture() {
 
 test("a single Host persists and fences queue, cron, actor and workflow selections through cutover", async () => {
   const f = await fixture();
+  const idle = { resources: false, cronAt: null };
+  expect(await f.runtime.wakePlan()).toEqual(idle);
   const uid = await f.newWorker(),
     worker = ref(uid);
   const queue = await f.install(AT_LEAST_ONCE_QUEUE_FORM, { messageRetentionSeconds: 600 });
+  expect(await f.restart().wakePlan()).toEqual({ resources: true, cronAt: null });
   const queueName = (await f.host.read(principal, queue)).name;
   const workflow = await f.install(DURABLE_WORKFLOW_FORM, { worker, className: "Report" });
   const actor = await f.install(ACTOR_NAMESPACE_FORM, { worker, className: "Counter" });
@@ -166,6 +169,8 @@ test("a single Host persists and fences queue, cron, actor and workflow selectio
     retryDelaySeconds: 0,
   });
   const cron = await f.install(WORKER_CRON_TRIGGER_FORM, { worker, cron: "0 12 * * *" });
+  const due = f.plane.now() + 1000;
+  expect(await f.runtime.wakePlan()).toEqual({ resources: true, cronAt: due });
   const producer = f.runtime.queue.producer(organization, queue, auth);
   await producer.send("hello");
   const instance = await wf.create({ id: "report-one" });
@@ -182,7 +187,10 @@ test("a single Host persists and fences queue, cron, actor and workflow selectio
   await expect(f.remove(queue)).rejects.toMatchObject(conflict);
   f.advance(1000);
   const restarted = f.restart();
+  expect(await restarted.wakePlan()).toEqual({ resources: true, cronAt: due });
+  expect(f.deliveries).toEqual([]);
   const pass = await restarted.tick();
+  expect(await restarted.wakePlan()).toEqual({ resources: true, cronAt: due + 60_000 });
   expect(pass.failed).toBe(0);
   expect(f.deliveries.sort()).toEqual(
     [
@@ -214,6 +222,7 @@ test("a single Host persists and fences queue, cron, actor and workflow selectio
   await f.remove(consumer);
   await expect(f.remove(deployment, 2)).rejects.toMatchObject(conflict);
   await f.remove(cron);
+  expect(await restarted.wakePlan()).toEqual({ resources: true, cronAt: null });
   await f.remove(deployment, 2);
   expect(await selectHandler(f.plane, organization, uid, { kind: "queue" })).toBeNull();
   expect((await f.host.read(principal, workflow, f.target)).observed.ready).toBe(false);
@@ -223,6 +232,7 @@ test("a single Host persists and fences queue, cron, actor and workflow selectio
   await f.remove(workflow);
   await f.remove(actor);
   await f.remove(queue);
+  expect(await f.restart().wakePlan()).toEqual(idle);
   expect((await f.restart().tick()).resourceAttempted).toBe(0);
   await f.remove(uid);
 });

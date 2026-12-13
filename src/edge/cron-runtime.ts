@@ -246,6 +246,15 @@ function observation(cron: string | null, at: number, ready = true): Observation
  * deployment immediately before calling its scheduled handler. Repeated ticks
  * and restart recovery share the durable (trigger, cron, minute) receipt.
  */
+// The scheduler's next alarm only needs existence. A periodic probe must
+// not evaluate every schedule or disturb pending or running deliveries.
+export function* hasCronWork(): Transaction<boolean> {
+  for (const table of [SCHEDULE, PENDING, RUNNING]) {
+    if ((yield* scan(table, "", null, 1)).length) return true;
+  }
+  return false;
+}
+
 export async function processCronTick(
   options: CronTargetOptions,
   scheduledTime: number,

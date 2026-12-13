@@ -15,4 +15,14 @@ wake owner per organization and retain the handler's delivery deduplication.
 
 Active Resource UIDs have a separate durable round-robin cursor. Handler failure is isolated to that UID and does not stop the next one. A crash after cursor advancement may delay a UID until the next circuit; it cannot erase the active entry. With both cron backlog and active UIDs, each tick divides work between them; one-item ticks alternate. The supplied queue, Consumer, and workflow handlers must inspect their own durable due work, enforce generation and authority, and be safe under repeated calls. Queue handlers should call retention collection and delivery; Consumer handlers should recover expired custody and dispatch; workflow handlers should wake and recover. The scheduler itself grants no Binding or execution authority.
 
+The composed event runtime exposes a read-only `wakePlan()`. It inspects
+one row at most from each of the existing active, schedule, pending and running
+indexes plus the saved minute cursor. `resources` indicates whether queue,
+consumer or workflow polling is needed. `cronAt` gives the next UTC minute
+to process, including overdue work, or `null` if no Cron work remains.
+Reading a plan never seeds or advances the clock. Use this hint only with
+the actual event runtime and its Cron store. Custom scheduler handlers can
+own different indexes. The wake owner must protect registration against a
+concurrent decision to go idle.
+
 An operator timer or alarm must call `tick` repeatedly. No request path starts background polling. Minutes before the first wrapped Cron registration or first tick cannot be reconstructed; existing Resources created without the wrapper require an explicit trusted backfill or successful reconciliation. A lost registry write stays pending only if the Host continues Operation reconciliation. Clock correctness, scheduler Store durability, handler idempotence, and real runtime retirement remain external qualification inputs. This source does not claim live timing, provider delivery, or production readiness.
