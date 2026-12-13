@@ -235,14 +235,16 @@ export function createEventScheduler(options: EventSchedulerOptions) {
       return candidate <= minute ? candidate : null;
     });
   }
-  async function advanceMinute(minute: number): Promise<void> {
-    await store.transact(organization, function* () {
+  async function advanceMinute(minute: number): Promise<boolean> {
+    return store.transact(organization, function* () {
       const state = yield* get<Clock>(CLOCK, CLOCK_KEY);
       if (!state) throw new Error("Missing scheduler clock");
-      if (state.lastMinute < minute) {
-        state.lastMinute = minute;
-        yield* put(CLOCK, CLOCK_KEY, state);
-      }
+      // No transaction spans the external callback. Registration may have
+      // rewound the cursor in the meantime. Never skip that newly due work.
+      if (state.lastMinute !== minute - MINUTE_MS) return false;
+      state.lastMinute = minute;
+      yield* put(CLOCK, CLOCK_KEY, state);
+      return true;
     });
   }
   async function nextActive(): Promise<{ uid: string; value: Active } | null> {
@@ -301,7 +303,7 @@ export function createEventScheduler(options: EventSchedulerOptions) {
       result.cronAttempted++;
       try {
         await handlers.cron(next);
-        await advanceMinute(next);
+        if (!(await advanceMinute(next))) break;
         result.cronAdvanced++;
       } catch {
         result.failed++;

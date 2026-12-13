@@ -6,6 +6,13 @@ This is an isolated local scheduler for the hidden queue, Consumer, workflow, an
 
 `tick({limit})` does at most `limit` handler attempts per call (default 64, range 1–256). It persists a UTC minute cursor for `handlers.cron(minute)`, where `minute` is an epoch millisecond value divisible by 60,000. Before invoking a wrapped `WorkerCronTrigger/1.0.0/` create or update, it stores that operation's minute. On successful registration, including a later reconciliation after a lost reply, it seeds or rewinds the cursor to that minute. Later ticks process every subsequent missed minute in order after downtime, over as many bounded calls as needed. A rewind can replay minutes already handled for other triggers, so the Cron handler must deduplicate by minute and trigger identity. Without a wrapped Cron registration, the first tick establishes the current minute as the start of service. A failed minute is retried on the next tick and never skipped.
 
+The scheduler rereads the stored predecessor after a Cron callback returns.
+If another operation rewound the clock or a concurrent tick already advanced
+it, the old callback cannot overwrite that cursor. Its attempt counts toward
+the limit. The next tick resumes from the durable minute. Advancing the cursor
+does not prevent duplicate attempts during overlapping calls. Use a single
+wake owner per organization and retain the handler's delivery deduplication.
+
 Active Resource UIDs have a separate durable round-robin cursor. Handler failure is isolated to that UID and does not stop the next one. A crash after cursor advancement may delay a UID until the next circuit; it cannot erase the active entry. With both cron backlog and active UIDs, each tick divides work between them; one-item ticks alternate. The supplied queue, Consumer, and workflow handlers must inspect their own durable due work, enforce generation and authority, and be safe under repeated calls. Queue handlers should call retention collection and delivery; Consumer handlers should recover expired custody and dispatch; workflow handlers should wake and recover. The scheduler itself grants no Binding or execution authority.
 
 An operator timer or alarm must call `tick` repeatedly. No request path starts background polling. Minutes before the first wrapped Cron registration or first tick cannot be reconstructed; existing Resources created without the wrapper require an explicit trusted backfill or successful reconciliation. A lost registry write stays pending only if the Host continues Operation reconciliation. Clock correctness, scheduler Store durability, handler idempotence, and real runtime retirement remain external qualification inputs. This source does not claim live timing, provider delivery, or production readiness.

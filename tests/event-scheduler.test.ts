@@ -260,3 +260,45 @@ test("limit one alternates cron backlog and active resources without starving ei
   await expect(scheduler.tick({ limit: 0 })).rejects.toBeInstanceOf(TypeError);
   await expect(scheduler.tick({ limit: 257 })).rejects.toBeInstanceOf(TypeError);
 });
+
+test("a delayed registration can rewind the clock while a later cron handler is running", async () => {
+  const s = setup();
+  let available = false;
+  const registration = job(WORKER_CRON_TRIGGER_FORM, "late-trigger", "create", 1);
+  const wrapped = s.open().wrap(
+    target({
+      execute: async () => ({ status: "unknown" }),
+      reconcile: async () => (available ? success : { status: "unknown" }),
+    }),
+  );
+  expect(await wrapped.execute(registration, {})).toEqual({ status: "unknown" });
+  await s.open().tick({ limit: 1 });
+  s.advance(120_000);
+  expect((await s.open().tick({ limit: 2 })).cronAdvanced).toBe(2);
+  s.calls.length = 0;
+
+  // The operation from 600,000 becomes visible during the 780,000 callback.
+  // Completing that callback must leave the new 660,000 wake due.
+  const noop = async () => {};
+  const driver = createEventScheduler({
+    store: s.store,
+    organization,
+    now: () => 780_000,
+    handlers: {
+      queue: noop,
+      consumer: noop,
+      workflow: noop,
+      cron: async (minute) => {
+        expect(minute).toBe(780_000);
+        available = true;
+        expect(await wrapped.reconcile(registration)).toEqual(success);
+      },
+    },
+  });
+  const interrupted = await driver.tick({ limit: 1 });
+  s.advance(60_000);
+  await s.open().tick({ limit: 3 });
+  expect(s.calls.map((call) => call.value)).toEqual([660_000, 720_000, 780_000]);
+  expect(interrupted).toMatchObject({ cronAttempted: 1, cronAdvanced: 0, failed: 0 });
+  expect((await s.open().tick({ limit: 3 })).cronAttempted).toBe(0);
+});
