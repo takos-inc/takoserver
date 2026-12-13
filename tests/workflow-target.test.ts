@@ -75,6 +75,7 @@ function harness(
     });
   return {
     make,
+    store,
     selections,
     get opens() {
       return opens;
@@ -87,6 +88,142 @@ function harness(
     },
   };
 }
+
+test("workflow meter keeps exact checkpoint times across boundary, replay, and deletion", async () => {
+  let effects = 0;
+  const h = harness(async (_event, step) => {
+    await step.do("effect", () => ({ count: ++effects }));
+    await step.sleep("pause", 20);
+    return step.waitForEvent("answer", { type: "answer", timeoutSeconds: 30 });
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  const instance = await binding.create({ id: "secret-caller-id", params: { secret: "private" } });
+  const read = (from: number, to: number, after: string | null = null, limit = 256) =>
+    h.make().meterEvents(organization, uid, from, to, after, limit, () => {});
+  expect((await read(960_000, 1_020_000)).events).toEqual([]);
+  await a.advance(organization, uid, instance.id);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect((await read(960_000, 1_020_000)).events.map((event) => event.kind)).toEqual([
+    "start",
+    "do",
+    "sleep",
+  ]);
+  expect((await read(1_020_000, 1_080_000)).events).toEqual([]);
+  h.setTime(1_020_000);
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "waiting" });
+  await instance.sendEvent({ type: "answer", payload: { ok: true } });
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(effects).toBe(1);
+  expect((await read(960_000, 1_020_000)).events).toHaveLength(3);
+  expect((await read(1_020_000, 1_080_000)).events.map((event) => event.kind)).toEqual([
+    "waitForEvent",
+  ]);
+  const firstPage = await read(960_000, 1_080_000, null, 2);
+  expect(firstPage.events).toHaveLength(2);
+  const secondPage = await read(960_000, 1_080_000, firstPage.next, 2);
+  expect(secondPage.events).toHaveLength(2);
+  expect(new Set([...firstPage.events, ...secondPage.events].map((event) => event.id)).size).toBe(
+    4,
+  );
+  expect(JSON.stringify([...firstPage.events, ...secondPage.events])).not.toContain("secret");
+  await a.advance(organization, uid, instance.id);
+  await expect(binding.create({ id: instance.id })).rejects.toMatchObject(error("instance_exists"));
+  expect((await read(960_000, 1_080_000)).events).toHaveLength(4);
+  const deletion: Job = { ...job, action: "delete", generation: 2, operationId: "delete-meter" };
+  expect(await a.target.execute(deletion, {})).toMatchObject({ status: "succeeded" });
+  expect((await read(960_000, 1_080_000)).events).toHaveLength(4);
+  await expect(binding.create({ id: "secret-caller-id" })).rejects.toMatchObject(
+    error("workflow_not_ready"),
+  );
+  expect((await read(960_000, 1_080_000)).events).toHaveLength(4);
+  await expect(
+    a.meterEvents(organization, uid, 960_000, 1_080_000, null, 256, () => {
+      throw error("forbidden");
+    }),
+  ).rejects.toMatchObject(error("forbidden"));
+});
+
+test("workflow retry meter counts committed attempts once and old instances do not gain starts", async () => {
+  let attempts = 0;
+  const h = harness(async (_event, step) =>
+    step.do(
+      "attempt",
+      () => {
+        if (++attempts === 1) throw new Error("retry");
+        return { ok: true };
+      },
+      { maxAttempts: 2, initialDelaySeconds: 0 },
+    ),
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  await binding.create({ id: "old" });
+  const key = `i:${Array.from(new TextEncoder().encode("old"), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  await h.store.transact(organization, function* () {
+    const [row] = yield { op: "get", bucket: `workflow-instance:${uid}`, key };
+    if (!row) throw new Error("Missing instance");
+    const legacy = JSON.parse(row.value);
+    delete legacy.meterId;
+    delete legacy.meterSequence;
+    delete legacy.meterStarted;
+    yield { op: "put", bucket: `workflow-instance:${uid}`, key, value: JSON.stringify(legacy) };
+  });
+  await a.advance(organization, uid, "old");
+  expect(await (await binding.get("old")).status()).toEqual({ status: "sleeping" });
+  await h.make().wakeDue(organization, uid);
+  expect(await (await binding.get("old")).status()).toEqual({
+    status: "complete",
+    output: { ok: true },
+  });
+  const events = (await a.meterEvents(organization, uid, 960_000, 1_020_000, null, 256, () => {}))
+    .events;
+  expect(events.map((event) => event.kind)).toEqual(["do", "do"]);
+  expect(attempts).toBe(2);
+  await a.advance(organization, uid, "old");
+  expect(
+    (await a.meterEvents(organization, uid, 960_000, 1_020_000, null, 256, () => {})).events,
+  ).toEqual(events);
+});
+
+test("failed checkpoint counts once while an unstarted terminated instance counts zero", async () => {
+  const h = harness(async (_event, step) =>
+    step.do("fail", () => {
+      throw new Error("failure");
+    }),
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  const stopped = await binding.create({ id: "unstarted" });
+  await stopped.terminate();
+  await a.advance(organization, uid, "unstarted");
+  const failed = await binding.create({ id: "failed" });
+  await a.advance(organization, uid, "failed");
+  expect(await failed.status()).toEqual({ status: "errored", error: { reason: "step_failed" } });
+  const beforeStop = await a.meterEvents(
+    organization,
+    uid,
+    960_000,
+    1_000_001,
+    null,
+    256,
+    () => {},
+  );
+  expect(beforeStop.events.map((event) => event.kind)).toEqual(["start", "do"]);
+  h.setTime(1_020_000);
+  await a.advance(organization, uid, "failed");
+  expect(
+    (await a.meterEvents(organization, uid, 1_000_001, 1_080_000, null, 256, () => {})).events,
+  ).toEqual([]);
+  expect(
+    (await a.meterEvents(organization, uid, 960_000, 1_000_001, null, 256, () => {})).events,
+  ).toEqual(beforeStop.events);
+});
 
 test("closed Form and DataDocument reject bad inputs without getter execution", () => {
   expect(validateWorkflowSpec(spec, [], null).references).toEqual([
@@ -298,6 +435,16 @@ test("a running owner requires recovery proof before fresh-context replay", asyn
   const instance = await first.binding(organization, uid, () => {}).create({ id: "recover" });
   expect(await first.advance(organization, uid, "recover")).toBe(false);
   expect(await instance.status()).toEqual({ status: "running" });
+  const metered = await first.meterEvents(
+    organization,
+    uid,
+    960_000,
+    1_020_000,
+    null,
+    256,
+    () => {},
+  );
+  expect(metered.events.map((event) => event.kind)).toEqual(["start", "do", "sleep"]);
   const recovered = h.make();
   expect(await recovered.advance(organization, uid, "recover")).toBe(false);
   expect(effects).toBe(1);
@@ -306,6 +453,9 @@ test("a running owner requires recovery proof before fresh-context replay", asyn
   expect(await recovered.advance(organization, uid, "recover")).toBe(true);
   expect(await instance.status()).toEqual({ status: "sleeping" });
   expect(effects).toBe(1);
+  expect(
+    await recovered.meterEvents(organization, uid, 960_000, 1_020_000, null, 256, () => {}),
+  ).toEqual(metered);
 });
 
 test("only a genuine uncaught step error receives step_failed provenance", async () => {
@@ -461,10 +611,16 @@ test("stale selection and failed open cannot accept or retain an execution claim
   current = false;
   expect(await a.advance(organization, uid, "stale")).toBe(false);
   expect(await instance.status()).toEqual({ status: "queued" });
+  expect(
+    (await a.meterEvents(organization, uid, 960_000, 1_020_000, null, 256, () => {})).events,
+  ).toEqual([]);
   current = true;
   openFailure = true;
   expect(await a.advance(organization, uid, "stale")).toBe(false);
   expect(await instance.status()).toEqual({ status: "queued" });
+  expect(
+    (await a.meterEvents(organization, uid, 960_000, 1_020_000, null, 256, () => {})).events,
+  ).toEqual([]);
   openFailure = false;
   expect(await a.advance(organization, uid, "stale")).toBe(true);
   expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });

@@ -48,3 +48,31 @@ used. A real executor still needs to enforce the selection callback's weighted
 Deployment and class ABI decisions, external-effect fencing, scheduling, and
 isolation. Form advertising must remain disabled until those conditions are
 verified end to end.
+
+## Operator-side workflow step evidence
+
+The target records `https://edge.forms.takoform.com/meters/workflow-steps/1.0.0`
+as immutable one-unit events in its dedicated Store. Instance creation and
+selection alone record nothing. A start is counted at the first durable
+execution authorization after the selected context opens and owner fencing is
+checked. A completed `step.do` attempt is counted when its result or failure
+history is committed; every committed retry attempt counts once. `sleep` and
+`waitForEvent` count once when the first pending or immediately completed
+checkpoint is committed. Wake completion, event handoff, replay, termination,
+and failed or stale execution claims add no units. Pre-meter instance records
+without the explicit start marker cannot acquire a retroactive start count.
+
+Each event stores its original millisecond time, a random non-caller identity,
+and a monotonic instance sequence in the same transaction as its execution
+transition. No input parameters, step names, results, or caller instance IDs
+enter the meter event. `meterEvents` requires the exact organization and an
+operator authority callback, and returns at most 256 events per page for a
+half-open `[from, to)` range. A reader can split UTC 60-second intervals at
+an Allowance switch, stop, or DELETE cutoff and count only events actually
+inside each part. Repeated reads return the same event IDs for deduplication.
+Workflow deletion purges instance history but retains these evidence rows for
+late reconciliation. This path does not create UsageRecords, set prices,
+activate an Offering, or authorize billing. An operator still has to enforce
+settlement, stop boundaries, and evidence retention before charging or pruning
+the ledger. One row is retained per start or checkpoint, so capacity planning
+and an operator-owned retention policy are required before production use.

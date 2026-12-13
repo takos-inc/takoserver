@@ -17,6 +17,7 @@ import {
   type WorkflowSpec,
   type WorkflowStatus,
 } from "./workflow-forms.ts";
+import { readWorkflowMeter, recordWorkflowMeter } from "./workflow-meter.ts";
 
 export type WorkflowFailure =
   | "run_threw"
@@ -113,6 +114,11 @@ type StepRecord =
     };
 type Instance = {
   id: string;
+  /** Random, non-caller identifier for immutable meter rows. */
+  meterId?: string;
+  meterSequence?: number;
+  /** Missing on pre-meter records; those records must never acquire a new start. */
+  meterStarted?: boolean;
   status: WorkflowStatus;
   createdAt: number;
   terminalAt?: number;
@@ -556,6 +562,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
           throw new TypeError("Invalid instance ID");
         const params = dataDocument(input.params, true);
         const id = (input.id as string | undefined) ?? crypto.randomUUID();
+        const meterId = crypto.randomUUID();
         const snapshot = await access(function* () {
           const state = yield* get<State>(STATE, uid);
           if (state?.phase !== "ready") throw workflowError("workflow_not_ready");
@@ -579,6 +586,9 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             throw workflowError("instance_exists");
           yield* put(INSTANCE(uid), instanceKey(id), {
             id,
+            meterId,
+            meterSequence: 0,
+            meterStarted: false,
             status: "queued",
             createdAt: now(),
             epoch: 0,
@@ -600,7 +610,26 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       },
     };
   }
-  return { target, binding, advance: drive, wakeDue, exportInstance };
+  return { target, binding, advance: drive, wakeDue, exportInstance, meterEvents };
+
+  /** Operator-side evidence only. The authority callback is evaluated in the read transaction. */
+  async function meterEvents(
+    owner: string,
+    uid: string,
+    from: number,
+    to: number,
+    after: string | null,
+    limit: number,
+    authorize: WorkflowAuthority,
+  ) {
+    checkScope(owner, uid);
+    if (typeof authorize !== "function") throw new TypeError("Workflow authority required");
+    return transact(function* () {
+      const grant = authorize();
+      if (grant !== undefined) yield* grant;
+      return yield* readWorkflowMeter(uid, from, to, after, limit);
+    });
+  }
 
   async function exportInstance(
     owner: string,
@@ -710,6 +739,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     if (!selection || !identifier(selection.versionUid)) return false;
     if (!(await currentSelection(selection))) return false;
     const epoch = instance.epoch + 1;
+    const legacyMeterId = crypto.randomUUID();
     const claimed = await transact(function* () {
       const currentState = yield* get<State>(STATE, uid),
         current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
@@ -725,6 +755,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       current.epoch = epoch;
       current.status = "running";
       current.versionUid = selection.versionUid;
+      if (!current.meterId) current.meterId = legacyMeterId;
       yield* put(INSTANCE(uid), instanceKey(id), current);
       return true;
     });
@@ -758,17 +789,25 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       await releaseClaim();
       return false;
     }
-    const owned = () =>
-      transact(function* () {
+    const owned = (start = false) => {
+      const startedAt = now();
+      return transact(function* () {
         const state = yield* get<State>(STATE, uid);
         const current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
-        return (
+        const valid =
           state?.phase === "ready" &&
           current?.epoch === epoch &&
           current.status === "running" &&
-          !current.stopRequested
-        );
+          !current.stopRequested;
+        if (!valid) return false;
+        if (start && current.meterStarted === false) {
+          yield* recordWorkflowMeter(uid, current, startedAt, "start");
+          current.meterStarted = true;
+          yield* put(INSTANCE(uid), instanceKey(id), current);
+        }
+        return true;
       });
+    };
     if (!(await owned())) {
       try {
         await context.retire();
@@ -858,11 +897,12 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 (error instanceof Error &&
                   ["invalid_params", "document_too_large"].includes(error.name));
             }
+            const committedAt = now();
             const attempts = (retry?.attempts ?? 0) + 1;
             const attemptHistory: Attempt[] = [
               ...(retry?.attemptHistory ?? []),
               {
-                at: now(),
+                at: committedAt,
                 outcome: failed ? "failed" : "success",
                 ...(value === undefined ? {} : { value }),
               },
@@ -882,7 +922,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                     kind: "do",
                     state: "pending",
                     attempts,
-                    due: now() + Math.min(config.maxDelaySeconds, delay) * 1000,
+                    due: committedAt + Math.min(config.maxDelaySeconds, delay) * 1000,
                     retry: config,
                     attemptHistory,
                   }
@@ -902,7 +942,14 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 latest.stopRequested
               )
                 return false;
+              const previous = stepOf(latest, name);
+              if (
+                (previous?.kind === "do" ? (previous.attemptHistory?.length ?? 0) : 0) !==
+                attempts - 1
+              )
+                return false;
               setStep(latest, name, next);
+              yield* recordWorkflowMeter(uid, latest, committedAt, "do");
               yield* put(INSTANCE(uid), instanceKey(id), latest);
               return true;
             });
@@ -928,14 +975,34 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
               | undefined;
             if (record && now() < record.due) return interrupt();
             if (!record && validated > 0) {
-              await saveStep(uid, id, epoch, name, {
-                kind: "sleep",
-                state: "pending",
-                due: now() + validated * 1000,
-              });
+              const startedAt = now();
+              if (
+                !(await saveStep(
+                  uid,
+                  id,
+                  epoch,
+                  name,
+                  {
+                    kind: "sleep",
+                    state: "pending",
+                    due: startedAt + validated * 1000,
+                  },
+                  startedAt,
+                ))
+              )
+                return interrupt();
               return interrupt();
             }
-            if (!(await saveStep(uid, id, epoch, name, { kind: "sleep", state: "success" })))
+            if (
+              !(await saveStep(
+                uid,
+                id,
+                epoch,
+                name,
+                { kind: "sleep", state: "success" },
+                record ? undefined : now(),
+              ))
+            )
               return interrupt();
           },
         ) as Promise<void>;
@@ -967,6 +1034,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
               (event) => event.type === type && event.acceptedAt <= due,
             );
             if (match) {
+              const committedAt = now();
               const committed = await transact(function* () {
                 const latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id)),
                   state = yield* get<State>(STATE, uid);
@@ -985,6 +1053,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                   state: "success",
                   ...(match.payload === undefined ? {} : { value: match.payload }),
                 });
+                if (!record) yield* recordWorkflowMeter(uid, latest, committedAt, "waitForEvent");
                 yield* put(INSTANCE(uid), instanceKey(id), latest);
                 return true;
               });
@@ -1002,8 +1071,18 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 return interrupt();
               throw hostError("wait_timeout");
             }
-            if (!record)
-              await saveStep(uid, id, epoch, name, { kind: "wait", state: "pending", due, type });
+            if (
+              !record &&
+              !(await saveStep(
+                uid,
+                id,
+                epoch,
+                name,
+                { kind: "wait", state: "pending", due, type },
+                now(),
+              ))
+            )
+              return interrupt();
             return interrupt();
           },
         ) as Promise<DataDocument | undefined>;
@@ -1011,7 +1090,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     };
     const outcome = Promise.resolve()
       .then(async () => {
-        if (abort.signal.aborted || !(await owned()) || abort.signal.aborted)
+        if (abort.signal.aborted || !(await owned(true)) || abort.signal.aborted)
           throw workflowError("backend_unavailable");
         return context.run(
           { instanceId: id, ...(instance.params === undefined ? {} : { params: instance.params }) },
@@ -1082,13 +1161,22 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     epoch: number,
     name: string,
     record: StepRecord,
+    meterAt?: number,
   ) {
     return transact(function* () {
       const current = yield* get<Instance>(INSTANCE(uid), instanceKey(id)),
         state = yield* get<State>(STATE, uid);
       if (state?.phase !== "ready" || !current || current.epoch !== epoch || current.stopRequested)
         return false;
+      if (meterAt !== undefined && stepOf(current, name)) return false;
       setStep(current, name, record);
+      if (meterAt !== undefined)
+        yield* recordWorkflowMeter(
+          uid,
+          current,
+          meterAt,
+          record.kind === "wait" ? "waitForEvent" : "sleep",
+        );
       yield* put(INSTANCE(uid), instanceKey(id), current);
       return true;
     });
