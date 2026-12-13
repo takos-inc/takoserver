@@ -40,9 +40,11 @@ After each scenario, the harness closes the target, opens the same files again, 
 
 The process writes one JSON document to stdout with schema `takoserver.sqlite-workload.v1`. It includes runtime and workload inputs, database count, scenario, exact work and noisy-operation counts, total elapsed time, throughput, sample and error counts, p50/p95/p99 elapsed milliseconds overall and by operation and UID, plus expected and observed durable counts for each UID. The output is suitable for saving and comparing local runs.
 
+For each scenario, `dispatch.all` and `dispatch.neighbors` separate time in the queue (`waitMs`) from time spent after selection (`runMs`, including the grant recheck, opening the native session, SQL, validation, cleanup and promise settlement). Both include every dispatched operation. Time spent before submission is visible only in the end-to-end samples. `dispatch.notDispatched` counts calls rejected before selection. A successful run requires exactly one timing per binding call for every UID. Setup and post-reopen checks are outside the sample. At concurrency above 64 an individual database may hit its admission limit.
+
 Percentiles use the nearest-rank sample (`ceil(p * n)`). Group throughput uses each group's successful sample count divided by the whole scenario's elapsed time. Error operations are excluded from latency samples, included in error counts/details, and set a nonzero process exit code. Correctness mismatches throw and also set a nonzero exit code.
 
-## Local observation on 2026-12-13
+## Local observation on 2026-12-13 before WAL retention and fair scheduling
 
 Node 26.1.0 on Linux with `--databases 1,10,100 --workload 600 --concurrency 8`
 completed 3,600 operations with zero errors, including the post-reopen checks.

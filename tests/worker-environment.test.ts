@@ -7,6 +7,7 @@ import {
   versionInputVault,
   type WorkerBindingFactories,
 } from "../src/edge/index.ts";
+import type { SqliteBinding } from "../src/sqlite/target.ts";
 import { memoryStore } from "./memory.ts";
 
 const ref = (resourceUid: string) => ({ resourceUid });
@@ -239,4 +240,51 @@ test("incomplete resolution, changed Version, aborted preparation and lost snaps
   });
   expect(() => (env.ACTOR as { get: () => unknown }).get()).toThrow("unavailable");
   expect(f.effects).toEqual([]);
+});
+
+test("SQL projection copies all caller-owned input before the async grant check", async () => {
+  const f = await fixture();
+  const seen: unknown[] = [];
+  const env = await f.open({
+    ...f.factories,
+    sqliteBindings: () => ({
+      execute: async (sql, params) => {
+        seen.push({ sql, params });
+        return { rows: [], rowsWritten: 1 };
+      },
+      query: async (sql, params) => {
+        seen.push({ sql, params });
+        return { rows: [], rowsWritten: 0 };
+      },
+      transaction: async (statements) => {
+        seen.push(statements);
+        return { results: [] };
+      },
+    }),
+  });
+  const db = env.SQL as SqliteBinding;
+  const params = [1];
+  const blob = { encoding: "base64" as const, data: "AAEC" };
+  const statement = { sql: "SELECT ?", params: [blob] };
+  const batch = [statement];
+  const first = db.execute("INSERT INTO t VALUES (?)", params);
+  const second = db.query("SELECT ?", [blob]);
+  const third = db.transaction(batch);
+  params[0] = 2;
+  blob.data = "AA==";
+  statement.sql = "DELETE FROM t";
+  statement.params.length = 0;
+  await Promise.all([first, second, third]);
+  const original = { encoding: "base64", data: "AAEC" };
+  expect(seen).toEqual([
+    { sql: "INSERT INTO t VALUES (?)", params: [1] },
+    { sql: "SELECT ?", params: [original] },
+    [{ sql: "SELECT ?", params: [original] }],
+  ]);
+  await expect(db.transaction(new Array(1))).rejects.toThrow(TypeError);
+  await expect(Reflect.apply(db.query, db, ["SELECT 1", [], 1])).rejects.toThrow(TypeError);
+  await expect(db.transaction([Object.assign(new Date(), { sql: "SELECT 1" })])).rejects.toThrow(
+    TypeError,
+  );
+  expect(seen).toHaveLength(3);
 });

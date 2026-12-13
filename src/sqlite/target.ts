@@ -10,6 +10,8 @@ import {
   SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
   sqliteForms,
 } from "./forms.ts";
+import { localSqliteAdmission } from "./admission.ts";
+import { captureStatement, captureTransaction } from "./input.ts";
 import { NativeSqliteDatabase } from "./native.ts";
 import { ValidatedMigrationSet } from "./migration-set.ts";
 
@@ -462,24 +464,55 @@ export class LocalSqliteTarget implements Target {
   binding(organization: string, uid: string, authorized: () => boolean): SqliteBinding {
     this.#check(organization);
     this.#live(uid, DATABASE);
-    const call = async <T>(fn: (db: NativeSqliteDatabase) => Promise<T>) => {
-      this.#check(organization);
-      if (authorized() !== true) throw new Error("Inactive SQLite binding");
-      if (this.#journal.prepare("SELECT op FROM attempt WHERE uid=? AND result IS NULL").get(uid))
-        throw new Error("SQLite operation in progress");
-      const db = this.#db(uid);
+    const unavailable = () =>
+      Object.assign(new Error("Inactive SQLite binding"), { name: "backend_unavailable" });
+    const check = () => {
       try {
-        // Set up any extra handle before a write can commit.
-        this.#keepWalOpen(uid);
-        return fn(db);
-      } finally {
-        db.close();
+        this.#check(organization);
+        if (authorized() === true) return;
+      } catch {
+        // Never expose placement errors or operator grant details to a guest.
       }
+      throw unavailable();
+    };
+    const call = <T>(fn: (db: NativeSqliteDatabase) => Promise<T>) => {
+      check();
+      return localSqliteAdmission.submit(organization, uid, () => {
+        // Nothing is reserved while waiting. A stop, delete, rotation, or
+        // closed target must take precedence over an older queued call.
+        check();
+        try {
+          if (
+            this.#journal.prepare("SELECT op FROM attempt WHERE uid=? AND result IS NULL").get(uid)
+          )
+            throw unavailable();
+          const db = this.#db(uid);
+          try {
+            this.#keepWalOpen(uid);
+            // NativeSqliteDatabase completes the entire transaction on this
+            // stack and reports SQL failures as rejected Promises.
+            return fn(db);
+          } finally {
+            db.close();
+          }
+        } catch {
+          throw unavailable();
+        }
+      });
     };
     const binding: SqliteBinding = {
-      execute: (...args) => call((db) => db.execute(...args)),
-      query: (...args) => call((db) => db.query(...args)),
-      transaction: (...args) => call((db) => db.transaction(...args)),
+      execute: async (sql, params, ...extra) => {
+        const stmt = captureStatement(sql, params, extra);
+        return call((db) => db.execute(stmt.sql, stmt.params));
+      },
+      query: async (sql, params, ...extra) => {
+        const stmt = captureStatement(sql, params, extra);
+        return call((db) => db.query(stmt.sql, stmt.params));
+      },
+      transaction: async (statements, ...extra) => {
+        const inputs = captureTransaction(statements, extra);
+        return call((db) => db.transaction(inputs));
+      },
     };
     return Object.freeze(binding);
   }

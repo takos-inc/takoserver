@@ -13,7 +13,7 @@
     "test:probe": "bun scripts/core-probe.ts",
     "test:edge-probe": "node --experimental-strip-types scripts/durable-probe.ts",
     "test:r2-persistence": "node --experimental-strip-types tests/r2-persistence.ts",
-    "test:sqlite": "node --experimental-strip-types --test tests/sqlite.ts tests/sqlite-migrations.ts tests/sqlite-relocation.ts tests/actor-sql.ts && bun scripts/test-sqlite-target.ts"
+    "test:sqlite": "node --experimental-strip-types --test tests/sqlite.ts tests/sqlite-admission.ts tests/sqlite-migrations.ts tests/sqlite-relocation.ts tests/actor-sql.ts && bun scripts/test-sqlite-target.ts"
   },
   "dependencies": {
     "@noble/hashes": "2.5.0",

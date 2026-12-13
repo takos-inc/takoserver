@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
 
+import { payloadSelect, RESULT_LIMIT } from "./sqlite-result-limit.ts";
+
 const digest = (sql: string) => createHash("sha256").update(sql, "utf8").digest("hex");
 
 function fixture() {
@@ -257,6 +259,65 @@ test("migration failure rolls back schema and ledger; empty file is recorded", a
     assert.throws(() => f.db.applyMigration("002.sql", digest(""), ""), {
       name: "migration_history_conflict",
     });
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("all statements and closed input objects are checked before executing any SQL", async () => {
+  const f = fixture();
+  try {
+    const sparse = new Array(2);
+    sparse[0] = { sql: "SELECT * FROM nonexistent" };
+    await assert.rejects(f.db.transaction(sparse), TypeError);
+    const hidden = Object.defineProperty({ sql: "SELECT 1" }, "extra", { value: 5 });
+    const symbol = { sql: "SELECT 1", [Symbol("other")]: true };
+    for (const s of [hidden, symbol, Object.assign(new Date(), { sql: "SELECT 1" })]) {
+      await assert.rejects(f.db.transaction([{ sql: "bad syntax" }, s]), TypeError);
+    }
+    const valid = { encoding: "base64" as const, data: "AA==" };
+    await assert.rejects(
+      f.db.query("SELECT ? AS b", [Object.defineProperty({ ...valid }, "other", { value: 0 })]),
+      TypeError,
+    );
+    for (const data of [
+      "AB==",
+      "AAB=",
+      "AA==\n",
+      "AA",
+      "AA-=",
+      Buffer.alloc(1_000_001).toString("base64"),
+    ]) {
+      await assert.rejects(f.db.query("SELECT ? AS b", [{ ...valid, data }]), TypeError);
+    }
+    const data = Buffer.alloc(1_000_000).toString("base64");
+    assert.equal(
+      (await f.db.query("SELECT length(?) AS n", [{ ...valid, data }])).rows[0]?.n,
+      1_000_000,
+    );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("transaction counts the complete result envelope and rolls back a one-byte overflow", async () => {
+  const f = fixture();
+  try {
+    const prefix = {
+      sql: "INSERT INTO item(text) SELECT 'a' FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10))",
+    };
+    const fixedBytes = Buffer.byteLength(JSON.stringify({ rows: [], rowsWritten: 10 }));
+    const statement = (bytes: number) => {
+      const [sql, a, b, r] = payloadSelect(bytes, fixedBytes);
+      return { sql, params: ["a".repeat(1_000_000), a, b, r] };
+    };
+    const exact = await f.db.transaction([prefix, statement(RESULT_LIMIT)]);
+    assert.equal(exact.results[0]?.rowsWritten, 10);
+    assert.equal(Buffer.byteLength(JSON.stringify(exact)), RESULT_LIMIT);
+    await assert.rejects(f.db.transaction([prefix, statement(RESULT_LIMIT + 1)]), {
+      name: "sql_error",
+    });
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM audit")).rows[0]?.n, 10);
   } finally {
     f.cleanup();
   }

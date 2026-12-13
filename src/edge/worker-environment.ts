@@ -1,4 +1,5 @@
 import { identifier, type Document } from "../core/json.ts";
+import { captureSqlCall } from "../sqlite/input.ts";
 import type { SqliteBinding } from "../sqlite/target.ts";
 import type { ActorNamespaceBinding } from "./actor-binding.ts";
 import type { ObjectBucketBinding } from "./bucket-input.ts";
@@ -88,11 +89,12 @@ function project(
       continue;
     }
     view[name] = async (...args: unknown[]) => {
+      const captured = kind === "sqliteBindings" ? captureSqlCall(name, args) : args;
       if (!(await grant.current())) {
         if (kind === "containerBindings") throw new ContainerError("backend_unavailable");
         throw unavailable();
       }
-      const result = await Reflect.apply(method, source, args);
+      const result = await Reflect.apply(method, source, captured);
       if (kind === "workflowBindings" && !nested)
         return project(kind, result, ["status", "sendEvent", "terminate"], grant, "workflow");
       return result;

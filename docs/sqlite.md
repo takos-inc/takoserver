@@ -27,7 +27,12 @@ An exclusive SQLite lease lives for the process lifetime in each organization di
 
 Application records the initial ledger length before native writes. After a crash, the target checks the pinned files and ledger before applying the remaining prefix. A deadline stops new file execution. The target inspects existing commits, retains pending work if the outcome cannot be established, and returns the original receipt on redelivery. SQL text and file contents stay out of operation errors. The disposable [HTTP and process interruption suite](../tests/sqlite-target.ts) covers lease collision, failure and recovery, reference protection, late delivery and retirement. The Worker-facing adapter exposes only three SQL calls, each guarded by the operator's current authorization callback.
 
-### Local connection lifetime
+### Local scheduling and connection lifetime
+
+Every local target in a Node isolate submits binding calls to one in-memory queue. A turn chooses an organization and then a database in round-robin order, preserving FIFO order for each pair. It starts one call per event-loop turn and waits for completion. Limits include the active call and currently allow 64 calls per database, 256 per organization, and 1,024 in this isolate. Excess calls reject with `backend_unavailable` before executing SQL. The queue never retries a write. These provisional limits bound task counts only. Operators still need to limit request bytes, CPU and time separately. Long statements run synchronously and cannot be preempted by this scheduler.
+
+The Worker projection copies and validates arguments before its first asynchronous grant check. The local binding also captures arguments before queueing. An operator must supply a live grant callback. The binding checks it at admission and again at dispatch. Waiting acquires no native connection or placement lease. Closing a target, retiring a UID, or revoking the grant prevents a queued call from opening a database. A process crash can discard waiting calls. The queue provides neither persistent receipts nor automatic replay.
+
 
 Every binding call rechecks authorization, pending operations and UID ownership, then runs on a fresh native connection. This prevents connection state such as `last_insert_rowid()` or `total_changes()` from carrying over to another request. The transaction still checks the placement fence after acquiring the writer lock.
 

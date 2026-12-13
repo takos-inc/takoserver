@@ -14,68 +14,21 @@ import { dirname, join } from "node:path";
 import { constants, DatabaseSync } from "node:sqlite";
 import { ValidatedMigrationSet } from "./migration-set.ts";
 
-export type EdgeSqlBlobValue = { encoding: "base64"; data: string };
-export type EdgeSqlValue = null | number | string | EdgeSqlBlobValue;
+import { serializedSqlResultBytes, serializedTransactionBytes } from "./result-size.ts";
+import {
+  captureStatement,
+  captureTransaction,
+  utf8,
+  size,
+  type EdgeSqlValue,
+  type Statement,
+  type CapturedStatement,
+} from "./input.ts";
+
+export type { EdgeSqlBlobValue, EdgeSqlValue, Statement } from "./input.ts";
 export type Row = Record<string, EdgeSqlValue>;
-export type Statement = { sql: string; params?: EdgeSqlValue[] };
 export type SqlResult = { rows: Row[]; rowsWritten: number };
-type Bound = null | number | string | Buffer;
-const enc = new TextEncoder();
-const size = (s: string) => enc.encode(s).length;
 const error = (name: string, message: string) => Object.assign(new Error(message), { name });
-const plain = (v: unknown): v is Record<string, unknown> =>
-  v !== null &&
-  typeof v === "object" &&
-  [Object.prototype, null].includes(Object.getPrototypeOf(v));
-const utf8 = (s: string) =>
-  !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(s);
-const canonical = (v: unknown): string =>
-  Array.isArray(v)
-    ? `[${v.map(canonical).join(",")}]`
-    : plain(v)
-      ? `{${Object.keys(v)
-          .sort()
-          .map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`)
-          .join(",")}}`
-      : JSON.stringify(v);
-
-function bound(v: unknown): Bound {
-  if (v === null) return null;
-  if (typeof v === "number") {
-    if (!Number.isFinite(v) || Math.abs(v) > Number.MAX_SAFE_INTEGER)
-      throw new TypeError("numeric parameter out of range");
-    return Object.is(v, -0) ? 0 : v;
-  }
-  if (typeof v === "string") {
-    if (!utf8(v) || size(v) > 1_000_000) throw new TypeError("invalid text parameter");
-    return v;
-  }
-  if (
-    plain(v) &&
-    Object.keys(v).length === 2 &&
-    v.encoding === "base64" &&
-    typeof v.data === "string" &&
-    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(v.data)
-  ) {
-    const b = Buffer.from(v.data, "base64");
-    if (b.length <= 1_000_000 && b.toString("base64") === v.data) return b;
-  }
-  throw new TypeError("invalid SQL parameter");
-}
-
-function input(sql: unknown, params: unknown): { sql: string; params: Bound[] } {
-  if (typeof sql !== "string" || !utf8(sql) || size(sql) > 100_000)
-    throw new TypeError("invalid SQL string");
-  if (params !== undefined && (!Array.isArray(params) || params.length > 100))
-    throw new TypeError("invalid SQL parameters");
-  const supplied = params === undefined ? [] : (params as unknown[]);
-  const values: Bound[] = [];
-  for (let index = 0; index < supplied.length; index++) {
-    if (!Object.hasOwn(supplied, index)) throw new TypeError("sparse SQL parameters");
-    values.push(bound(supplied[index]));
-  }
-  return { sql, params: values };
-}
 
 // prepare() silently ignores text after the first SQL statement. Parse boundaries
 // and placeholder tokens; SQLite itself remains the authoritative SQL parser.
@@ -651,7 +604,10 @@ export class NativeSqliteDatabase {
       this.migrationDeferSyntax = false;
     }
   }
-  private run(statement: { sql: string; params: Bound[] }): SqlResult {
+  private run(
+    statement: CapturedStatement,
+    rollbackOnly = false,
+  ): { result: SqlResult; resultBytes: number } {
     if (inspect(statement.sql) !== statement.params.length)
       throw error("sql_error", "parameter count mismatch");
     if (["PRAGMA", "EXPLAIN"].includes(initialKeyword(statement.sql)))
@@ -669,34 +625,38 @@ export class NativeSqliteDatabase {
       )
         throw error("sql_error", "invalid columns");
       const rows: Row[] = [];
-      let resultBytes = size('{"rows":[],"rowsWritten":0}');
+      let rowsBytes = 0;
+      const bound = statement.params.map((value) =>
+        value !== null && typeof value === "object" ? Buffer.from(value.data, "base64") : value,
+      );
       if (names.length) {
-        for (const raw of stmt.iterate(...statement.params)) {
+        for (const raw of stmt.iterate(...bound)) {
           if (rows.length >= 10_000) throw error("sql_error", "too many rows");
           const row: Row = Object.create(null);
           for (const name of names) row[name] = value(raw[name]);
-          const rowBytes = size(canonical(row));
+          const rowBytes = Buffer.byteLength(JSON.stringify(row), "utf8");
           if (rowBytes > 2_000_000) throw error("sql_error", "row too large");
-          resultBytes += rowBytes + (rows.length ? 1 : 0);
-          if (resultBytes > 8_388_608) throw error("sql_error", "result too large");
+          rowsBytes += rowBytes + (rows.length ? 1 : 0);
+          if (serializedSqlResultBytes(rowsBytes, 0) > 8_388_608)
+            throw error("sql_error", "result too large");
           rows.push(row);
         }
-      } else stmt.run(...statement.params);
+      } else stmt.run(...bound);
       const writes = this.db.prepare("SELECT changes() AS n").get() as { n: number };
-      const rowsWritten = topLevelWrite ? writes.n : 0;
-      return { rows, rowsWritten };
+      const rowsWritten = topLevelWrite && !rollbackOnly ? writes.n : 0;
+      const resultBytes = serializedSqlResultBytes(rowsBytes, rowsWritten);
+      if (resultBytes > 8_388_608) throw error("sql_error", "result too large");
+      return { result: { rows, rowsWritten }, resultBytes };
     } catch (e) {
       throw mapped(e);
     }
   }
   async execute(sql: string, params?: EdgeSqlValue[], ...extra: never[]): Promise<SqlResult> {
-    if (extra.length) throw new TypeError("too many arguments");
-    const statement = input(sql, params);
+    const statement = captureStatement(sql, params, extra);
     try {
       this.tx("BEGIN IMMEDIATE");
       this.checkFence();
-      const result = this.run(statement);
-      if (size(canonical(result)) > 8_388_608) throw error("sql_error", "result too large");
+      const { result } = this.run(statement);
       this.tx("COMMIT");
       return result;
     } catch (e) {
@@ -709,14 +669,12 @@ export class NativeSqliteDatabase {
     params?: EdgeSqlValue[],
     ...extra: never[]
   ): Promise<SqlResult & { rowsWritten: 0 }> {
-    if (extra.length) throw new TypeError("too many arguments");
-    const statement = input(sql, params);
+    const statement = captureStatement(sql, params, extra);
     try {
       this.tx("BEGIN IMMEDIATE");
       this.checkFence();
-      const result = this.run(statement);
+      const { result } = this.run(statement, true);
       const output = { rows: result.rows, rowsWritten: 0 as const };
-      if (size(canonical(output)) > 8_388_608) throw error("sql_error", "result too large");
       this.tx("ROLLBACK");
       return output;
     } catch (e) {
@@ -725,24 +683,18 @@ export class NativeSqliteDatabase {
     }
   }
   async transaction(statements: Statement[], ...extra: never[]): Promise<{ results: SqlResult[] }> {
-    if (extra.length || !Array.isArray(statements) || !statements.length || statements.length > 100)
-      throw new TypeError("invalid statements");
-    const inputs = statements.map((s) => {
-      if (
-        !plain(s) ||
-        !Object.hasOwn(s, "sql") ||
-        Object.keys(s).some((k) => k !== "sql" && k !== "params")
-      )
-        throw new TypeError("invalid statement");
-      return input(s.sql, s.params);
-    });
+    const inputs = captureTransaction(statements, extra);
     try {
       this.tx("BEGIN IMMEDIATE");
       this.checkFence();
       const results: SqlResult[] = [];
+      let resultsBytes = 0;
       for (const item of inputs) {
-        results.push(this.run(item));
-        if (size(canonical({ results })) > 8_388_608) throw error("sql_error", "result too large");
+        const { result, resultBytes } = this.run(item);
+        resultsBytes += resultBytes + (results.length ? 1 : 0);
+        if (serializedTransactionBytes(resultsBytes) > 8_388_608)
+          throw error("sql_error", "result too large");
+        results.push(result);
       }
       this.tx("COMMIT");
       return { results };

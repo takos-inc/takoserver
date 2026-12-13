@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { ActorSqliteStore } from "../src/sqlite/actor-storage.ts";
 
+import { payloadSelect, RESULT_LIMIT } from "./sqlite-result-limit.ts";
+
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "actor-sql-"));
   const db = ActorSqliteStore.open(root, "namespace-a", "actor-a");
@@ -71,6 +73,49 @@ test("private actor SQL rolls back late failures and protects unsafe statements"
       { name: "numeric_out_of_range" },
     );
     assert.equal((await f.db.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Actor SQL accounts for exact serialized result boundaries and rolls transactions back", async () => {
+  const f = fixture();
+  try {
+    const [sql, charsA, charsB, remainder] = payloadSelect(RESULT_LIMIT);
+    const payload = "a".repeat(1_000_000);
+    const exact = await f.db.transaction([{ sql, params: [payload, charsA, charsB, remainder] }]);
+    assert.equal(Buffer.byteLength(JSON.stringify(exact)), RESULT_LIMIT);
+
+    await f.db.execute("CREATE TABLE marker(value TEXT)");
+    const [tooLargeSql, tooLargeCharsA, tooLargeCharsB, tooLargeRemainder] = payloadSelect(
+      RESULT_LIMIT + 1,
+      Buffer.byteLength('{"rows":[],"rowsWritten":1}'),
+    );
+    await assert.rejects(
+      f.db.transaction([
+        { sql: "INSERT INTO marker(value) VALUES ('must roll back')" },
+        {
+          sql: tooLargeSql,
+          params: [payload, tooLargeCharsA, tooLargeCharsB, tooLargeRemainder],
+        },
+      ]),
+      { name: "result_too_large" },
+    );
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM marker")).rows[0]?.n, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Actor SQL accepts 10,000 small Unicode rows and rejects 10,001", async () => {
+  const f = fixture();
+  try {
+    const query = (count: number) =>
+      `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ${count}) SELECT '魚"' AS value FROM seq`;
+    const result = await f.db.execute(query(10_000));
+    assert.equal(result.rows.length, 10_000);
+    assert.equal(result.rows[0]?.value, '魚"');
+    await assert.rejects(f.db.execute(query(10_001)), { name: "result_too_large" });
   } finally {
     f.cleanup();
   }

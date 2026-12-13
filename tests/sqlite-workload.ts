@@ -12,6 +12,7 @@ import {
   sqliteForms,
 } from "../src/sqlite/forms.ts";
 import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
+import { localSqliteAdmission, type SqliteTiming } from "../src/sqlite/admission.ts";
 import { LocalSqliteTarget } from "../src/sqlite/target.ts";
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
@@ -229,17 +230,29 @@ function percentile(values: number[], fraction: number) {
   return required(sorted[Math.ceil(fraction * sorted.length) - 1]);
 }
 
+function distribution(samples: number[]) {
+  return {
+    p50: percentile(samples, 0.5),
+    p95: percentile(samples, 0.95),
+    p99: percentile(samples, 0.99),
+  };
+}
+
+function phases(timings: SqliteTiming[]) {
+  return {
+    sampleCount: timings.length,
+    waitMs: distribution(timings.map((t) => t.waitMs)),
+    runMs: distribution(timings.map((t) => t.runMs)),
+  };
+}
+
 function stats(samples: number[], errors: number, elapsedMs: number) {
   return {
     sampleCount: samples.length,
     errors,
     elapsedMs,
     throughputPerSecond: elapsedMs > 0 ? (samples.length * 1000) / elapsedMs : 0,
-    latencyMs: {
-      p50: percentile(samples, 0.5),
-      p95: percentile(samples, 0.95),
-      p99: percentile(samples, 0.99),
-    },
+    latencyMs: distribution(samples),
   };
 }
 
@@ -311,40 +324,55 @@ async function runScenario(
     ["completion", 0],
   ]);
   let cursor = 0;
+  const timings: SqliteTiming[] = [];
+  const unsubscribe = localSqliteAdmission.observe((timing) => timings.push(timing));
   const started = performance.now();
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, scenario.operations.length) }, async () => {
-      while (true) {
-        const index = cursor++;
-        if (index >= scenario.operations.length) return;
-        const operation = required(scenario.operations[index]);
-        const uid = required(fixture.uids[operation.database]);
-        const before = performance.now();
-        try {
-          await perform(
-            required(fixture.bindings[operation.database]),
-            uid,
-            operation.database,
-            operation.ordinal,
-            operation.kind,
-          );
-          const elapsed = performance.now() - before;
-          samples.push(elapsed);
-          required(samplesByUid.get(uid)).push(elapsed);
-          required(samplesByKind.get(operation.kind)).push(elapsed);
-          const counts = required(counters.get(uid));
-          if (operation.kind === "like") counts.likes++;
-          if (operation.kind === "search") counts.searches++;
-          if (operation.kind === "completion") counts.completions++;
-        } catch (error) {
-          errors.push(`${operation.kind} on ${uid}: ${String(error)}`);
-          errorsByUid.set(uid, required(errorsByUid.get(uid)) + 1);
-          errorsByKind.set(operation.kind, required(errorsByKind.get(operation.kind)) + 1);
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, scenario.operations.length) }, async () => {
+        while (true) {
+          const index = cursor++;
+          if (index >= scenario.operations.length) return;
+          const operation = required(scenario.operations[index]);
+          const uid = required(fixture.uids[operation.database]);
+          const before = performance.now();
+          try {
+            await perform(
+              required(fixture.bindings[operation.database]),
+              uid,
+              operation.database,
+              operation.ordinal,
+              operation.kind,
+            );
+            const elapsed = performance.now() - before;
+            samples.push(elapsed);
+            required(samplesByUid.get(uid)).push(elapsed);
+            required(samplesByKind.get(operation.kind)).push(elapsed);
+            const counts = required(counters.get(uid));
+            if (operation.kind === "like") counts.likes++;
+            if (operation.kind === "search") counts.searches++;
+            if (operation.kind === "completion") counts.completions++;
+          } catch (error) {
+            errors.push(`${operation.kind} on ${uid}: ${String(error)}`);
+            errorsByUid.set(uid, required(errorsByUid.get(uid)) + 1);
+            errorsByKind.set(operation.kind, required(errorsByKind.get(operation.kind)) + 1);
+          }
         }
-      }
-    }),
-  );
+      }),
+    );
+  } finally {
+    unsubscribe();
+  }
   const elapsedMs = performance.now() - started;
+  assert(timings.every((t) => t.organization === ORGANIZATION && samplesByUid.has(t.uid)));
+  assert(timings.length >= samples.length && timings.length <= scenario.operations.length);
+  if (!errors.length) {
+    // Every operation makes one binding call. Check the UID as well as the total.
+    const measured = new Map<string, number>();
+    for (const { uid } of timings) measured.set(uid, (measured.get(uid) ?? 0) + 1);
+    for (const [uid, times] of samplesByUid)
+      assert.equal(measured.get(uid) ?? 0, times.length, `mismatched timing count for ${uid}`);
+  }
 
   fixture.reopen();
   const durable = [];
@@ -394,6 +422,11 @@ async function runScenario(
   const neighbors = fixture.uids.slice(1);
   return {
     summary: stats(samples, errors.length, elapsedMs),
+    dispatch: {
+      all: phases(timings),
+      neighbors: neighbors.length ? phases(timings.filter((t) => t.uid !== fixture.uids[0])) : null,
+      notDispatched: scenario.operations.length - timings.length,
+    },
     neighbors:
       neighbors.length === 0
         ? null

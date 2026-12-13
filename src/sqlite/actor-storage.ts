@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { DatabaseSync, constants } from "node:sqlite";
 import type { EdgeSqlValue, Row, SqlResult, Statement } from "./native.ts";
 
+import { serializedSqlResultBytes, serializedTransactionBytes } from "./result-size.ts";
+
 type Bound = null | number | string | Buffer;
-const encoder = new TextEncoder();
-const bytes = (value: string) => encoder.encode(value).length;
+const bytes = (value: string) => Buffer.byteLength(value, "utf8");
 const fail = (name: string, message: string): Error => Object.assign(new Error(message), { name });
 const validText = (value: string) => value.isWellFormed();
 const systemTable = (name: string) => {
@@ -176,10 +177,6 @@ function normalizeError(value: unknown): Error {
   return fail("invalid_sql", message);
 }
 
-function encodeResult(value: unknown): number {
-  return bytes(JSON.stringify(value));
-}
-
 export class ActorSqliteStore {
   private readonly db: DatabaseSync;
   readonly file: string;
@@ -319,7 +316,11 @@ export class ActorSqliteStore {
       this.internalTx = false;
     }
   }
-  private run(sql: string, params: EdgeSqlValue[] | undefined, readonlyMode: boolean): SqlResult {
+  private run(
+    sql: string,
+    params: EdgeSqlValue[] | undefined,
+    readonlyMode: boolean,
+  ): { result: SqlResult; resultBytes: number } {
     const metadata = inspect(sql);
     if (
       [
@@ -359,21 +360,27 @@ export class ActorSqliteStore {
       )
         throw fail("invalid_sql", "invalid result columns");
       const rows: Row[] = [];
+      let rowsBytes = 0;
       if (names.length) {
         for (const raw of statement.iterate(...bound)) {
           if (rows.length >= 10_000) throw fail("result_too_large", "too many rows");
           const row: Row = Object.create(null);
           for (const name of names) row[name] = toValue(raw[name]);
-          if (encodeResult(row) > 2_000_000) throw fail("result_too_large", "row too large");
+          const rowBytes = bytes(JSON.stringify(row));
+          if (rowBytes > 2_000_000) throw fail("result_too_large", "row too large");
           rows.push(row);
-          if (encodeResult({ rows, rowsWritten: 0 }) > 8_388_608)
+          rowsBytes += rowBytes + (rows.length > 1 ? 1 : 0);
+          if (serializedSqlResultBytes(rowsBytes, 0) > 8_388_608)
             throw fail("result_too_large", "result too large");
         }
       } else statement.run(...bound);
       const rowsWritten = this.wrote
         ? Number((this.db.prepare("SELECT changes() AS n").get() as { n: number }).n)
         : 0;
-      return { rows, rowsWritten };
+      return {
+        result: { rows, rowsWritten },
+        resultBytes: serializedSqlResultBytes(rowsBytes, rowsWritten),
+      };
     } finally {
       this.deferAllowed = false;
       this.schemaDdl = false;
@@ -384,8 +391,8 @@ export class ActorSqliteStore {
   async execute(sql: string, params?: EdgeSqlValue[]): Promise<SqlResult> {
     try {
       this.tx("BEGIN IMMEDIATE");
-      const result = this.run(sql, params, false);
-      if (encodeResult(result) > 8_388_608) throw fail("result_too_large", "result too large");
+      const { result, resultBytes } = this.run(sql, params, false);
+      if (resultBytes > 8_388_608) throw fail("result_too_large", "result too large");
       this.tx("COMMIT");
       return result;
     } catch (error) {
@@ -396,9 +403,9 @@ export class ActorSqliteStore {
   async query(sql: string, params?: EdgeSqlValue[]): Promise<SqlResult & { rowsWritten: 0 }> {
     try {
       this.tx("BEGIN IMMEDIATE");
-      const result = this.run(sql, params, true);
+      const { result, resultBytes } = this.run(sql, params, true);
       const output = { rows: result.rows, rowsWritten: 0 as const };
-      if (encodeResult(output) > 8_388_608) throw fail("result_too_large", "result too large");
+      if (resultBytes > 8_388_608) throw fail("result_too_large", "result too large");
       this.tx("ROLLBACK");
       return output;
     } catch (error) {
@@ -422,9 +429,12 @@ export class ActorSqliteStore {
       });
       this.tx("BEGIN IMMEDIATE");
       const results: SqlResult[] = [];
+      let resultsBytes = 0;
       for (const statement of inputs) {
-        results.push(this.run(statement.sql, statement.params, false));
-        if (encodeResult({ results }) > 8_388_608)
+        const { result, resultBytes } = this.run(statement.sql, statement.params, false);
+        results.push(result);
+        resultsBytes += resultBytes + (results.length > 1 ? 1 : 0);
+        if (serializedTransactionBytes(resultsBytes) > 8_388_608)
           throw fail("result_too_large", "result too large");
       }
       this.tx("COMMIT");

@@ -24,6 +24,7 @@ import {
 import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
 import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
 import { relocateSqlite } from "../src/sqlite/relocation.ts";
+import { localSqliteAdmission } from "../src/sqlite/admission.ts";
 import { LocalSqliteTarget } from "../src/sqlite/target.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -556,5 +557,91 @@ test("a committed WAL survives process loss and moves with the fenced snapshot",
     );
   } finally {
     moved.close();
+  }
+});
+
+test("SQLite calls capture SQL, parameters and BLOBs before awaiting admission", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const set = await f.store(verified(initial));
+  await f.install(APPLICATION, specFor(uid, set));
+  const binding = f.target.binding(organization, uid, () => true);
+  const values = [2];
+  const blob = { encoding: "base64" as const, data: "AP8=" };
+  const statement = { sql: "UPDATE counter SET n=n+?", params: [3] };
+  const statements = [statement];
+  const first = binding.execute("UPDATE counter SET n=n+?", values);
+  const second = binding.transaction(statements);
+  const third = binding.query("SELECT n, hex(?) AS payload FROM counter", [blob]);
+  values[0] = 100;
+  statement.sql = "DELETE FROM counter";
+  statement.params[0] = 200;
+  statements.length = 0;
+  blob.data = "AA==";
+  const [a, b, c] = await Promise.all([first, second, third]);
+  assert.equal(a.rowsWritten, 1);
+  assert.equal(b.results[0]?.rowsWritten, 1);
+  assert.deepEqual({ ...c.rows[0] }, { n: 6, payload: "00FF" });
+  await assert.rejects(binding.query("SELECT * FROM missing"), { name: "sql_error" });
+  await assert.rejects(binding.query("SELECT 9007199254740992 AS big"), {
+    name: "numeric_out_of_range",
+  });
+  await assert.rejects(
+    Reflect.apply(binding.transaction, binding, [[{ sql: "SELECT 1" }], "extra"]),
+    TypeError,
+  );
+});
+
+test("revocation, shutdown and deletion fence previously queued work", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const set = await f.store(verified(initial));
+  const app = await f.install(APPLICATION, specFor(uid, set));
+  let active = true;
+  const binding = f.target.binding(organization, uid, () => active);
+  const rejected = { name: "backend_unavailable" };
+  const revoked = binding.execute("UPDATE counter SET n=2");
+  active = false;
+  await assert.rejects(revoked, rejected);
+  active = true;
+  const beforeRestart = binding.transaction([{ sql: "UPDATE counter SET n=3" }]);
+  f.restart();
+  await assert.rejects(beforeRestart, rejected);
+  const next = f.target.binding(organization, uid, () => true);
+  assert.equal((await next.query("SELECT n FROM counter")).rows[0]?.n, 1);
+  await f.remove(app);
+  await f.remove(set);
+  const blocked = Promise.withResolvers<void>();
+  const holding = localSqliteAdmission.submit(organization, "held", () => blocked.promise);
+  const late = assert.rejects(next.execute("UPDATE counter SET n=4"), rejected);
+  try {
+    await f.remove(uid);
+  } finally {
+    blocked.resolve();
+    await holding;
+  }
+  await late;
+  assert.equal(existsSync(dbFile(f.root, uid)), false);
+});
+
+test("local admission bounds one database and still dispatches its neighbor", async (t) => {
+  const f = await fixture(t);
+  const [a, b] = [await f.install(DATABASE), await f.install(DATABASE)];
+  const hot = f.target.binding(organization, a, () => true);
+  const warm = f.target.binding(organization, b, () => true);
+  const uids: string[] = [];
+  const unsubscribe = localSqliteAdmission.observe((timing) => uids.push(timing.uid));
+  try {
+    const backlog = Array.from({ length: 64 }, () => hot.query("SELECT 1"));
+    const neighbor = warm.query("SELECT 2 AS n");
+    await assert.rejects(hot.query("SELECT 3"), { name: "backend_unavailable" });
+    await assert.rejects(hot.query("SELECT ?", new Array(1)), TypeError);
+    assert.equal((await neighbor).rows[0]?.n, 2);
+    assert.deepEqual(uids.slice(0, 2), [a, b]);
+    await Promise.all(backlog);
+    assert.equal(uids.length, 65);
+    assert.equal((await hot.query("SELECT 4 AS n")).rows[0]?.n, 4);
+  } finally {
+    unsubscribe();
   }
 });
