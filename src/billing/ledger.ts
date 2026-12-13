@@ -512,18 +512,44 @@ export class BillingLedger {
     organization: string,
     input: ReservationRequest,
   ): Transaction<Reservation> {
+    return yield* this.reserveAt(principal, organization, input, input.at);
+  }
+
+  /** Internal allocator only. Budget belongs to the covered period, while the
+   * cancellation clock advances at actual admission. The paired Settlement
+   * hold still requires a final reading or a proven pre-start release. */
+  *reserveMeteredWindow(
+    principal: Principal,
+    organization: string,
+    input: ReservationRequest,
+    fundedAt: string,
+  ): Transaction<Reservation> {
+    if (input.service !== "runtime" || input.meter !== "resource" || !input.id.startsWith("meter_"))
+      invalid();
+    return yield* this.reserveAt(principal, organization, input, fundedAt);
+  }
+
+  private *reserveAt(
+    principal: Principal,
+    organization: string,
+    input: ReservationRequest,
+    admittedAt: string,
+  ): Transaction<Reservation> {
     yield* auth(this.authorize, principal, organization, false);
     requiredId(input.id);
     requiredId(input.priceVersion);
     ensureService(input.service);
     ensureMeter(input.service, input.meter, input.appId);
     instant(input.at);
+    instant(admittedAt);
+    if (admittedAt > input.at) invalid();
+    const fingerprint = canonical(admittedAt === input.at ? input : { input, admittedAt });
     micros(input.amountMicros, true);
     const a = yield* account();
     const existing = yield* get<Reservation>(RESERVATION, input.id);
     if (existing) {
       const original = yield* get<string>(IDEM, `request.${input.id}`);
-      if (original !== canonical(input)) conflict();
+      if (original !== fingerprint) conflict();
       return existing;
     }
     const currentInterval = a.intervals[input.service].at(-1);
@@ -531,7 +557,7 @@ export class BillingLedger {
       input.priceVersion !== a.consent.priceVersion ||
       !currentInterval ||
       currentInterval.stop !== null ||
-      input.at < currentInterval.start
+      admittedAt < currentInterval.start
     )
       conflict();
     if (yield* blocked()) throw new Problem(409, "payment-delinquent");
@@ -561,8 +587,8 @@ export class BillingLedger {
     p.reservedMicros = add(p.reservedMicros, input.amountMicros);
     bumpBreakdown(p, input.service, input.appId, "reservedMicros", input.amountMicros);
     const latest = a.latestReservation[input.service];
-    if (latest === null || input.at > latest) a.latestReservation[input.service] = input.at;
-    yield* put(IDEM, `request.${input.id}`, canonical(input));
+    if (latest === null || admittedAt > latest) a.latestReservation[input.service] = admittedAt;
+    yield* put(IDEM, `request.${input.id}`, fingerprint);
     yield* put(RESERVATION, input.id, reservation);
     yield* put(PERIOD, p.start, p);
     yield* put(ACCOUNT, "current", a);

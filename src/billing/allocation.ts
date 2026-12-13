@@ -135,15 +135,20 @@ export class RuntimeMeterAllocator {
     const previous = yield* get<RuntimeGrant>(ALLOCATION, request.id);
     if (previous && canonical(previous) !== canonical(grant))
       throw new Problem(409, "idempotency-conflict");
-    const reservation = yield* this.ledger.reserveTransaction(principal, organization, {
-      id: billingId(request.id),
-      service: "runtime",
-      meter: "resource",
-      appId,
-      at: request.periodStart,
-      priceVersion: this.priceVersion,
-      amountMicros: reservedMicros,
-    });
+    const reservation = yield* this.ledger.reserveMeteredWindow(
+      principal,
+      organization,
+      {
+        id: billingId(request.id),
+        service: "runtime",
+        meter: "resource",
+        appId,
+        at: request.periodStart,
+        priceVersion: this.priceVersion,
+        amountMicros: reservedMicros,
+      },
+      request.reservedAt,
+    );
     const period = yield* get<Period>("billing-period", reservation.periodStart);
     if (!period || request.periodEnd > period.end) invalidSpec(); // Meter must split at the exact monthly boundary.
     yield* this.settlement.reserveMeteredHold(

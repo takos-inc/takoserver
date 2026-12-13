@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { RuntimeMeterAllocator, type RuntimeGrantRequest } from "../src/billing/allocation.ts";
-import { BillingLedger } from "../src/billing/ledger.ts";
+import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import { Settlement, type MeterReading } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
@@ -485,4 +485,38 @@ test("a stop after interval start requires a final reading and never releases un
   );
   expect(result.usage.quantity).toBe("1");
   expect((await f.balance()).chargedAmount).toBe("0.000001");
+});
+
+test("future metering does not defer checkout cancellation or move charges to the funding month", async () => {
+  for (const cutoff of ["2026-02-28T12:29:30.000Z", "2026-02-28T12:30:00.000Z"]) {
+    const f = await fixture();
+    const future = request("next", {
+      reservedAt: "2026-02-28T12:29:00.000Z",
+      periodStart: "2026-02-28T12:30:00.000Z",
+      periodEnd: "2026-02-28T12:31:00.000Z",
+    });
+    const funded = await f.allocator.reserve(principal, "org", future);
+    expect(funded.periodStart).toBe(future.periodStart);
+    expect((await f.ledger.view(principal, "org", future.reservedAt)).period?.reservedMicros).toBe(
+      0,
+    );
+    const cancel = (at: string) =>
+      f.store.transact("org", function* () {
+        yield* cancelCheckout("runtime", at);
+        yield* f.settlement.close(true, "cancel_future_123456", "digest", "alw_1", at);
+      });
+    await expect(cancel("2026-02-28T12:28:59.000Z")).rejects.toMatchObject({
+      code: "billing-conflict",
+    });
+    await cancel(cutoff);
+    expect((await f.ledger.view(principal, "org", cutoff)).active.runtime).toBe(false);
+    expect((await f.ledger.view(principal, "org", future.periodStart)).period?.reservedMicros).toBe(
+      1,
+    );
+    await f.store.transact("org", () => f.allocator.releaseUnstartedTransaction("next", cutoff));
+    expect((await f.ledger.view(principal, "org", future.periodStart)).period?.reservedMicros).toBe(
+      0,
+    );
+    expect((await f.balance()).heldAmount).toBe("0");
+  }
 });
