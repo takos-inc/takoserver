@@ -1,9 +1,10 @@
+import { requireRuntimeRate } from "./approved-rates.ts";
 import type { Principal } from "../core/access.ts";
 import { canonical, identifier } from "../core/json.ts";
 import type { Resource } from "../core/model.ts";
 import type { RecordState } from "../core/records.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
-import type { MeterReading, Settlement } from "../settlement/domain.ts";
+import type { MeterReading, Settlement, StoredMeteredHold } from "../settlement/domain.ts";
 import { amount, ceilCharge, decimal } from "../settlement/money.ts";
 import type { OfferingRef, UsageRecord } from "../settlement/model.ts";
 import { get, put, scan, type Store, type Transaction } from "../storage/transaction.ts";
@@ -55,6 +56,45 @@ function billingId(id: string): string {
   if (!identifier(value)) invalid();
   return value;
 }
+// Early funded windows already stored the trusted price on the billing
+// allocation. Recover that evidence only when every part of the original
+// Settlement hold matches. Never infer a missing price from the new catalog.
+function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
+  const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
+  if (hold?.status !== "held") return;
+  const { request, meter, unitQuantity, unitPrice, precision, reservedMicros } = grant;
+  const rate = {
+    componentId: request.componentId,
+    meter,
+    unitQuantity,
+    unitPrice,
+    billingPrecision: precision,
+  };
+  if (hold.heldRate !== undefined) {
+    if (canonical(hold.heldRate) !== canonical(rate)) throw new Error("Metered rate mismatch");
+    return;
+  }
+  if (
+    hold.id !== id ||
+    request.id !== id ||
+    hold.resourceUid !== request.resourceUid ||
+    hold.allowanceId !== request.allowanceId ||
+    hold.componentId !== request.componentId ||
+    canonical(hold.offering) !== canonical(request.offering) ||
+    hold.periodStart !== request.periodStart ||
+    hold.periodEnd !== request.periodEnd ||
+    hold.reservedAt !== request.reservedAt ||
+    hold.reading !== null ||
+    hold.record !== null ||
+    !meter ||
+    precision !== 6 ||
+    amount(hold.amount) !== BigInt(reservedMicros) * 100n ||
+    ceilCharge(request.maxQuantity, unitPrice, unitQuantity, precision) !== amount(hold.amount)
+  )
+    throw new Error("Legacy metered hold does not match allocation");
+  yield* put("settlement_meter_hold", id, { ...hold, heldRate: rate } satisfies StoredMeteredHold);
+}
+
 function rangePrefix(request: RuntimeGrantRequest): string {
   const startMs = Date.parse(request.periodStart);
   if (!Number.isFinite(startMs)) invalid();
@@ -135,6 +175,8 @@ export class RuntimeMeterAllocator {
     const previous = yield* get<RuntimeGrant>(ALLOCATION, request.id);
     if (previous && canonical(previous) !== canonical(grant))
       throw new Problem(409, "idempotency-conflict");
+    if (!previous)
+      yield* requireRuntimeRate(organization, this.priceVersion, request.allowanceId, offering);
     const reservation = yield* this.ledger.reserveMeteredWindow(
       principal,
       organization,
@@ -237,6 +279,7 @@ export class RuntimeMeterAllocator {
       trustedReading.periodEnd > grant.request.periodEnd
     )
       invalidSpec();
+    yield* ensureHeldRate(id, grant);
     const usage = yield* this.settlement.recordMeteredAgainstHold(id, trustedReading, now);
     if (
       !usage ||
@@ -264,7 +307,8 @@ export class RuntimeMeterAllocator {
       grant.unitQuantity,
       grant.precision,
     );
-    if (measured < charge) throw new Error("Metered charge invariant");
+    const cap = BigInt(grant.reservedMicros) * 100n;
+    if (charge !== (measured < cap ? measured : cap)) throw new Error("Metered charge invariant");
     return { usage, reservation, absorbedAmount: decimal(measured - charge) };
   }
 }

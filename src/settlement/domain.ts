@@ -62,6 +62,26 @@ export type MeteredHold = {
   reading: MeterReading | null;
   record: UsageRecord | null;
 };
+type HeldMeterRate = {
+  componentId: string;
+  meter: string;
+  unitPrice: string;
+  unitQuantity: string;
+  billingPrecision: number;
+};
+export type StoredMeteredHold = MeteredHold & { heldRate?: HeldMeterRate };
+type StoredActionHold = OperationSettlement & {
+  uid: string;
+  offering: OfferingRef;
+  action: "create" | "update";
+  expiresAt: string;
+  at: string;
+  heldComponentId?: string;
+};
+function publicMeteredHold(hold: StoredMeteredHold): MeteredHold {
+  const { heldRate: _heldRate, ...publicHold } = hold;
+  return publicHold;
+}
 
 function problem(status: number, code: string): never {
   throw new Problem(status, code);
@@ -338,12 +358,18 @@ export class Settlement {
       periodEnd,
       reservedAt: now,
     };
-    const prior = yield* get<MeteredHold>("settlement_meter_hold", id);
+    const prior = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (prior) {
       if (prior.status === "released") problem(409, "idempotency-conflict");
-      const { status: _status, reading: _reading, record: _record, ...original } = prior;
+      const {
+        status: _status,
+        reading: _reading,
+        record: _record,
+        heldRate: _heldRate,
+        ...original
+      } = prior;
       if (canonical(original) !== canonical(requested)) problem(409, "idempotency-conflict");
-      return prior;
+      return publicMeteredHold(prior);
     }
     const cost = validAmount(holdAmount);
     if (cost <= 0n || cost % 100n !== 0n) invalidSpec();
@@ -372,13 +398,22 @@ export class Settlement {
     )
       invalidSpec();
     const published = this.offering(offering);
+    const component = published.components.find(
+      (c) => c.kind === "metered" && c.id === componentId,
+    );
     if (
       published.pricing !== "metered" ||
-      !published.components.some(
-        (c) => c.kind === "metered" && c.id === componentId && amount(c.unitPrice) > 0n,
-      )
+      component?.kind !== "metered" ||
+      amount(component.unitPrice) <= 0n
     )
       invalidSpec();
+    const heldRate: HeldMeterRate = {
+      componentId: component.id,
+      meter: component.meter,
+      unitPrice: component.unitPrice,
+      unitQuantity: component.unitQuantity,
+      billingPrecision: published.billingPrecision,
+    };
     const a = fromRow(yield* get<Allowance>("allowance", allowanceId));
     if (
       a.status !== "active" ||
@@ -409,10 +444,16 @@ export class Settlement {
     }
     a.heldAmount = decimal(amount(a.heldAmount) + cost);
     updateBalance(a);
-    const hold: MeteredHold = { ...requested, status: "held", reading: null, record: null };
+    const hold: StoredMeteredHold = {
+      ...requested,
+      status: "held",
+      reading: null,
+      record: null,
+      heldRate,
+    };
     yield* put("allowance", a.id, a);
     yield* put("settlement_meter_hold", id, hold);
-    return hold;
+    return publicMeteredHold(hold);
   }
   /** Private executor proof only. A grant stopped before its first instant
    * cannot emit even a zero reading inside the stopped period. Keep its ID
@@ -420,7 +461,7 @@ export class Settlement {
   *releaseUnstartedMeteredHold(id: string, stoppedAt: string): Transaction<void> {
     if (!identifier(id)) invalid();
     timestamp(stoppedAt);
-    const hold = yield* get<MeteredHold>("settlement_meter_hold", id);
+    const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
     if (hold.status === "released") {
       if (hold.releasedAt !== stoppedAt) problem(409, "idempotency-conflict");
@@ -443,7 +484,7 @@ export class Settlement {
       ...hold,
       status: "released",
       releasedAt: stoppedAt,
-    } satisfies MeteredHold);
+    } satisfies StoredMeteredHold);
   }
 
   /** A trusted final reading consumes the grant once. Unknown execution leaves it held. */
@@ -453,7 +494,7 @@ export class Settlement {
     now: string,
   ): Transaction<UsageRecord | null> {
     if (!identifier(id)) invalid();
-    const hold = yield* get<MeteredHold>("settlement_meter_hold", id);
+    const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
     if (hold.status === "released") problem(409, "idempotency-conflict");
     if (hold.status === "settled") {
@@ -468,6 +509,7 @@ export class Settlement {
       reading.recordedAt < reading.periodEnd
     )
       invalidSpec();
+    if (!hold.heldRate) throw new Error("Legacy metered hold lacks pinned rate");
     if (yield* get("settlement_measurement", reading.measurementId))
       problem(409, "idempotency-conflict");
     const a = fromRow(yield* get<Allowance>("allowance", hold.allowanceId));
@@ -514,6 +556,11 @@ export class Settlement {
       holdAmount,
       status: "held",
     };
+    const o = this.offering(settlement.offering);
+    const component = o.components.find(
+      (c) => c.kind === "action" && c.action === action && amount(c.price) === amount(holdAmount),
+    );
+    if (component?.kind !== "action") throw new Error("Held action component missing");
     const expiresAt = addSeconds(now, this.config.reconcileLimitSeconds);
     yield* put("settlement_due", expiresAt + ":" + operationId, operationId);
     yield* put("settlement_hold", operationId, {
@@ -523,7 +570,8 @@ export class Settlement {
       offering: settlement.offering,
       action,
       at: now,
-    });
+      heldComponentId: component.id,
+    } satisfies StoredActionHold);
     return hold;
   }
   *readBinding(uid: string): Transaction<ResourceSettlement | null> {
@@ -677,15 +725,7 @@ export class Settlement {
     if (succeeded && operation && operation.action !== "delete")
       yield* this.confirmBinding(resourceUid, now);
     if (operation && operation.action !== "delete") yield* this.releaseBlock(resourceUid, now);
-    const hold = yield* get<
-      OperationSettlement & {
-        uid: string;
-        offering: OfferingRef;
-        action: "create" | "update";
-        expiresAt: string;
-        at: string;
-      }
-    >("settlement_hold", operationId);
+    const hold = yield* get<StoredActionHold>("settlement_hold", operationId);
     if (!hold) return null;
     if (hold.status !== "held")
       return { allowanceId: hold.allowanceId, holdAmount: hold.holdAmount, status: hold.status };
@@ -694,14 +734,17 @@ export class Settlement {
     a.heldAmount = decimal(amount(a.heldAmount) - amount(hold.holdAmount));
     if (succeeded && now <= hold.expiresAt) {
       a.chargedAmount = decimal(amount(a.chargedAmount) + amount(hold.holdAmount));
-      const o = this.offering(hold.offering);
-      const component = o.components.find(
-        (c) =>
-          c.kind === "action" &&
-          c.action === hold.action &&
-          amount(c.price) === amount(hold.holdAmount),
-      );
-      if (component?.kind !== "action") throw new Error("Held action component missing");
+      // Old holds need their original catalogue entry; new holds carry the
+      // trusted component selected in the acceptance transaction.
+      const componentId =
+        hold.heldComponentId ??
+        this.offering(hold.offering).components.find(
+          (c) =>
+            c.kind === "action" &&
+            c.action === hold.action &&
+            amount(c.price) === amount(hold.holdAmount),
+        )?.id;
+      if (!componentId) throw new Error("Held action component missing");
       const record: UsageRecord = {
         id: `usg_${operationId}`,
         allowanceId: a.id,
@@ -709,7 +752,7 @@ export class Settlement {
         operationId,
         offering: hold.offering,
         kind: "action",
-        componentId: component.id,
+        componentId,
         meter: null,
         quantity: null,
         periodStart: null,
@@ -799,7 +842,7 @@ export class Settlement {
   private *recordMeteredInternal(
     reading: MeterReading,
     now: string,
-    grant?: MeteredHold,
+    grant?: StoredMeteredHold,
   ): Transaction<UsageRecord | null> {
     const capAmount = grant && amount(grant.amount);
     timestamp(reading.periodStart);
@@ -860,13 +903,34 @@ export class Settlement {
         (!s.end || (reading.periodStart < s.end && reading.periodEnd <= s.end)),
     );
     if (!segment) invalidSpec(); // Meter provider must supply exact boundary-partitioned quantities.
+    if (
+      grant &&
+      (segment.allowanceId !== grant.allowanceId ||
+        canonical(segment.offering) !== canonical(grant.offering))
+    )
+      invalidSpec();
     if (segment.allowanceId === null) {
       yield* put("settlement_measurement", reading.measurementId, { kind: "single", reading });
       return null;
     }
-    const o = this.offering(segment.offering);
-    const c = o.components.find((c) => c.kind === "metered" && c.id === reading.componentId);
-    if (c?.kind !== "metered") invalidSpec();
+    if (grant && !grant.heldRate) throw new Error("Legacy metered hold lacks pinned rate");
+    const published = grant ? null : this.offering(segment.offering);
+    const component = published?.components.find(
+      (c) => c.kind === "metered" && c.id === reading.componentId,
+    );
+    if (component && component.kind !== "metered") invalidSpec();
+    const rate: HeldMeterRate | null =
+      grant?.heldRate ??
+      (component && published
+        ? {
+            componentId: component.id,
+            meter: component.meter,
+            unitPrice: component.unitPrice,
+            unitQuantity: component.unitQuantity,
+            billingPrecision: published.billingPrecision,
+          }
+        : null);
+    if (!rate || rate.componentId !== reading.componentId) invalidSpec();
     const a = fromRow(yield* get<Allowance>("allowance", segment.allowanceId));
     if (
       a.status === "closed" ||
@@ -906,7 +970,12 @@ export class Settlement {
       if (stops.length < 256) break;
       stopAfter = stops.at(-1)?.key ?? null;
     }
-    const precap = ceilCharge(reading.quantity, c.unitPrice, c.unitQuantity, o.billingPrecision);
+    const precap = ceilCharge(
+      reading.quantity,
+      rate.unitPrice,
+      rate.unitQuantity,
+      rate.billingPrecision,
+    );
     const available = amount(a.availableAmount);
     // A grant issued before the stop owns its held slice. The stop snapshot tracks
     // only unheld headroom and must not take that slice or receive it back.
@@ -927,8 +996,8 @@ export class Settlement {
       operationId: null,
       offering: segment.offering,
       kind: "metered",
-      componentId: c.id,
-      meter: c.meter,
+      componentId: rate.componentId,
+      meter: rate.meter,
       quantity: reading.quantity,
       periodStart: reading.periodStart,
       periodEnd: reading.periodEnd,

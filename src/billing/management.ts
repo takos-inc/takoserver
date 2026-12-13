@@ -1,3 +1,4 @@
+import { requireManagementRates } from "./approved-rates.ts";
 import type { Principal } from "../core/access.ts";
 import { canonical, identifier, object } from "../core/json.ts";
 import { Problem } from "../core/problem.ts";
@@ -18,6 +19,8 @@ export type MachineIdentity = {
 };
 export type ManagementPriceCatalog = {
   priceVersion: string;
+  runnerUnit: string;
+  stateUnit: string;
   runnerUnitMicros: number;
   stateUnitMicros: number;
 };
@@ -174,6 +177,7 @@ function* quote(
     (yield* blocked())
   )
     fail(409, "billing-conflict");
+  yield* requireManagementRates(identity.principal.organization, catalog);
   const maximumMicros = multiply(input.maxUnits, unitMicros);
   const ttl = options.quoteTtlSeconds ?? 300;
   if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl > 3600) throw new Error("Invalid quote TTL");
@@ -226,6 +230,7 @@ function* reserve(
     priceFor(catalog, q.meter) !== q.unitMicros
   )
     fail(409, "billing-conflict");
+  yield* requireManagementRates(identity.principal.organization, catalog);
   const r = yield* options.ledger.reserveTransaction(
     identity.principal,
     identity.principal.organization,

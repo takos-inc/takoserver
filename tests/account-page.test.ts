@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { type AccountPageSession, createAccountPage } from "../src/billing/account-page.ts";
-import { type CheckoutTerms, SubscriptionCheckout } from "../src/billing/checkout.ts";
+import {
+  type CheckoutCatalog,
+  type CheckoutTerms,
+  SubscriptionCheckout,
+} from "../src/billing/checkout.ts";
 import { type AccountAuthentication, createAccountApi } from "../src/billing/http.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
 import type { Authorize, Grants, Principal } from "../src/core/access.ts";
@@ -13,16 +17,12 @@ const apiBaseUrl = "https://host.example/api/v1";
 const csrfToken = "server-session-csrf-token-0123456789";
 const start = "2026-12-12T10:00:00.000Z";
 const principal: Principal = { organization: "acme", actor: "owner", sessionId: null };
-const terms: CheckoutTerms = {
+const terms: CheckoutCatalog = {
   currency: "USD",
   taxMode: "inclusive",
   minimumMicros: 2_000_000,
   priceVersion: "mock-1",
   billingPeriod: "utc-monthly-anniversary",
-  prices: {
-    management: { unit: "Runner", unitMicros: 10_000 },
-    runtime: { unit: "Resource", unitMicros: 20_000 },
-  },
 };
 const authorize: Authorize = function* (p) {
   const rights = yield* get<Grants>("test-grants", p.actor);
@@ -44,6 +44,13 @@ async function fixture() {
     paymentMethod: { id: "mock-pm", label: "カード **** 4242 <安全>" },
   };
   const checkout = new SubscriptionCheckout(store, authorize, {
+    management: () => ({
+      priceVersion: terms.priceVersion,
+      runnerUnit: "Runner-minute",
+      runnerUnitMicros: 10_000,
+      stateUnit: "MiB-hour",
+      stateUnitMicros: 20_000,
+    }),
     terms: () => terms,
     paymentMethodUsable: function* (_p, _org, id) {
       yield* get("test-payment", id);
@@ -54,7 +61,7 @@ async function fixture() {
   });
   const ledger = new BillingLedger(store, authorize);
   const seen: string[] = [];
-  let decorateOrder = false;
+  let decorateOrder: "allowance" | "runtime" | "legacy" | "tampered" | null = null;
   let decorateUsage = false;
   const api = createAccountApi({
     baseUrl: apiBaseUrl,
@@ -98,12 +105,66 @@ async function fixture() {
         new URL(request.url).pathname.includes("/orders/") &&
         result.ok
       ) {
-        const value = (await result.json()) as { order: { terms: CheckoutTerms } };
-        value.order.terms.runtimeAllowance = {
-          method: "https://method.example/postpaid?x=<tag>",
-          asset: "USD",
-          maximumAmount: "10.00000000",
+        const value = (await result.json()) as {
+          order: { terms: CheckoutTerms };
+          state: "pending" | "expired" | "approved";
         };
+        if (decorateOrder === "allowance") {
+          value.order.terms.runtimeAllowance = {
+            method: "https://method.example/postpaid?x=<tag>",
+            asset: "USD",
+            maximumAmount: "10.00000000",
+          };
+        } else if (decorateOrder === "legacy") {
+          const { rates: _rates, ...base } = value.order.terms as CheckoutTerms & {
+            rates: unknown;
+          };
+          value.order.terms = {
+            ...base,
+            prices: {
+              management: { unit: "Runner", unitMicros: 10_000 },
+              runtime: { unit: "Resource", unitMicros: 20_000 },
+            },
+          } as CheckoutTerms;
+          if (value.state === "pending") value.state = "expired";
+        } else if (decorateOrder === "runtime" && "rates" in value.order.terms) {
+          value.order.terms.rates.runtime = [
+            {
+              id: "runtime-offer",
+              revision: "revision-2",
+              form: "Form <img>",
+              billingPrecision: 6,
+              components: [
+                {
+                  id: "cpu",
+                  kind: "metered",
+                  meter: "CPU <tag>",
+                  unitQuantity: "3",
+                  unitPrice: "0.12345678",
+                },
+                { id: "create", kind: "action", action: "create", price: "2.12345678" },
+              ],
+            },
+          ];
+        } else if (decorateOrder === "tampered" && "rates" in value.order.terms) {
+          value.order.terms.rates.runtime = [
+            {
+              id: "runtime-offer",
+              revision: "revision-2",
+              form: "Form",
+              billingPrecision: 6,
+              components: [
+                {
+                  id: "cpu",
+                  kind: "metered",
+                  meter: "CPU",
+                  unitQuantity: "0",
+                  unitPrice: "0.12345678",
+                },
+              ],
+            },
+          ];
+        }
         return Response.json(value);
       }
       return result;
@@ -134,7 +195,7 @@ async function fixture() {
     setSession,
     setNow,
     seen,
-    setDecorateOrder: (value: boolean) => {
+    setDecorateOrder: (value: "allowance" | "runtime" | "legacy" | "tampered" | null) => {
       decorateOrder = value;
     },
     setDecorateUsage: (value: boolean) => {
@@ -234,13 +295,67 @@ describe("server-rendered account page", () => {
   test("runtime allowance cap and method appear inside the total before approval", async () => {
     const f = await fixture();
     const quoted = await quote(f);
-    f.setDecorateOrder(true);
+    f.setDecorateOrder("allowance");
     const html = await (await f.get(quoted.url)).text();
     expect(html).toContain("実行サービスの利用枠");
     expect(html).toContain("USD 10.00000000");
     expect(html).toContain("https://method.example/postpaid?x=&lt;tag&gt;");
     expect(html).toContain("別の料金は加算されません");
     expect(html).not.toContain("/runtime-authorization");
+  });
+
+  test("v2 quote shows every selected management and runtime rate without losing decimal digits", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("runtime");
+    const html = await (await f.get(quoted.url)).text();
+    expect(html).toContain("Runner の実行 · 1 Runner-minuteあたり");
+    expect(html).toContain("管理データの保存 · 1 MiB-hourあたり");
+    expect(html).toContain("<strong>runtime-offer</strong>");
+    expect(html).toContain("リビジョン revision-2");
+    expect(html).toContain("Form &lt;img&gt;");
+    expect(html).not.toContain("Form <img>");
+    expect(html).toContain("USD 2.12345678");
+    expect(html).toContain("計測項目 CPU &lt;tag&gt;");
+    expect(html).not.toContain("CPU <tag>");
+    expect(html).toContain("3単位ごと");
+    expect(html).toContain("USD 0.12345678");
+    expect(html).toContain("小数点以下6桁に切り上げ");
+    expect(html).toContain("選んだサービスを有効にする");
+  });
+
+  test("tampered v2 rates are rejected before the account screen renders", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("tampered");
+    const response = await f.get(quoted.url);
+    expect(response.status).toBe(503);
+    expect(await response.text()).toContain("現在の利用状況を確認できません");
+  });
+
+  test("legacy pending quote remains visible but requires a fresh quote", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("legacy");
+    const html = await (await f.get(quoted.url)).text();
+    expect(html).toContain("$0.01");
+    expect(html).toContain("この旧見積もりは承認できません");
+    expect(html).toContain("新しい見積もりを作成してください");
+    expect(html).not.toContain('name="action" value="approve"');
+  });
+
+  test("legacy approved quote keeps its history and does not offer a second approval", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    const approved = await approve(f, quoted.url);
+    expect(approved.response.status).toBe(303);
+    const orderUrl = approved.response.headers.get("location") ?? "";
+    f.setDecorateOrder("legacy");
+    const html = await (await f.get(orderUrl)).text();
+    expect(html).toContain("この注文は承認済みです。");
+    expect(html).toContain("$0.01");
+    expect(html).not.toContain('name="action" value="approve"');
+    expect((await f.post(approved.fields)).status).toBe(303);
   });
 
   test("usage breakdown and per-service cancellation warn and replay without stopping the other", async () => {

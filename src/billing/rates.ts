@@ -1,0 +1,191 @@
+import { identifier, object } from "../core/json.ts";
+import { invalid } from "../core/problem.ts";
+import type { Component, Offering } from "../settlement/model.ts";
+import type { Service } from "./ledger.ts";
+import type { ManagementPriceCatalog } from "./management.ts";
+
+export type CheckoutCatalog = {
+  currency: "USD";
+  taxMode: "inclusive";
+  minimumMicros: number;
+  priceVersion: string;
+  billingPeriod: "utc-monthly-anniversary";
+};
+type UnitPrice = { unit: string; unitMicros: number };
+export type ManagementRates = { runner: UnitPrice; state: UnitPrice };
+export type RuntimeRate = {
+  id: string;
+  revision: string;
+  form: string;
+  billingPrecision: 6;
+  components: Component[];
+};
+export type CheckoutRates = { management?: ManagementRates; runtime?: RuntimeRate[] };
+export type CheckoutTerms = CheckoutCatalog & {
+  runtimeAllowance?: { method: string; asset: "USD"; maximumAmount: string };
+} & ({ rates: CheckoutRates } | { prices: Record<Service, UnitPrice> });
+
+const common = ["currency", "taxMode", "minimumMicros", "priceVersion", "billingPeriod"];
+const exact = (v: Record<string, unknown>, keys: readonly string[]) =>
+  Object.keys(v).length === keys.length && keys.every((k) => Object.hasOwn(v, k));
+const positive = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const decimal = (v: unknown): v is string =>
+  typeof v === "string" && /^(?:0|[1-9][0-9]{0,25})(?:\.[0-9]{1,8})?$/.test(v);
+
+function unitPrice(value: unknown, legacy = false): value is UnitPrice {
+  return (
+    object(value) &&
+    exact(value, ["unit", "unitMicros"]) &&
+    typeof value.unit === "string" &&
+    value.unit.length <= 128 &&
+    !!value.unit.trim() &&
+    (positive(value.unitMicros) || (legacy && value.unitMicros === 0))
+  );
+}
+function management(value: unknown): value is ManagementRates {
+  return (
+    object(value) &&
+    exact(value, ["runner", "state"]) &&
+    unitPrice(value.runner) &&
+    unitPrice(value.state)
+  );
+}
+function component(value: unknown): value is Component {
+  if (!object(value) || !identifier(value.id)) return false;
+  if (value.kind === "action")
+    return (
+      exact(value, ["id", "kind", "action", "price"]) &&
+      (value.action === "create" || value.action === "update") &&
+      decimal(value.price)
+    );
+  return (
+    value.kind === "metered" &&
+    exact(value, ["id", "kind", "meter", "unitQuantity", "unitPrice"]) &&
+    typeof value.meter === "string" &&
+    value.meter.length <= 2048 &&
+    !!value.meter.trim() &&
+    typeof value.unitQuantity === "string" &&
+    /^[1-9][0-9]{0,17}$/.test(value.unitQuantity) &&
+    decimal(value.unitPrice)
+  );
+}
+function sorted<T extends { id: string }>(
+  value: unknown,
+  validate: (x: unknown) => x is T,
+): value is T[] {
+  if (!Array.isArray(value)) return false;
+  let previous = "";
+  for (const item of value) {
+    if (!validate(item) || item.id <= previous) return false;
+    previous = item.id;
+  }
+  return true;
+}
+function offer(value: unknown): value is RuntimeRate {
+  if (
+    !object(value) ||
+    !exact(value, ["id", "revision", "form", "billingPrecision", "components"]) ||
+    !identifier(value.id) ||
+    !identifier(value.revision) ||
+    typeof value.form !== "string" ||
+    !value.form.trim() ||
+    value.form.length > 2048 ||
+    value.billingPrecision !== 6 ||
+    !sorted(value.components, component) ||
+    value.components.length === 0
+  )
+    return false;
+  const distinct = new Set(
+    value.components.map((c) => (c.kind === "action" ? `action.${c.action}` : `meter.${c.meter}`)),
+  );
+  return distinct.size === value.components.length;
+}
+
+export function validCheckoutTerms(
+  value: unknown,
+  services: readonly string[],
+): value is CheckoutTerms {
+  if (
+    !object(value) ||
+    services.length === 0 ||
+    new Set(services).size !== services.length ||
+    services.some((s) => s !== "management" && s !== "runtime")
+  )
+    return false;
+  const legacy = Object.hasOwn(value, "prices");
+  const hasAllowance = Object.hasOwn(value, "runtimeAllowance");
+  if (
+    !exact(value, [
+      ...common,
+      legacy ? "prices" : "rates",
+      ...(hasAllowance ? ["runtimeAllowance"] : []),
+    ]) ||
+    value.currency !== "USD" ||
+    value.taxMode !== "inclusive" ||
+    value.billingPeriod !== "utc-monthly-anniversary" ||
+    !positive(value.minimumMicros) ||
+    !identifier(value.priceVersion)
+  )
+    return false;
+  if (hasAllowance) {
+    const a = value.runtimeAllowance;
+    if (
+      !services.includes("runtime") ||
+      !object(a) ||
+      !exact(a, ["method", "asset", "maximumAmount"]) ||
+      typeof a.method !== "string" ||
+      !a.method.length ||
+      a.method.length > 2048 ||
+      a.asset !== "USD" ||
+      !decimal(a.maximumAmount)
+    )
+      return false;
+  }
+  if (legacy) {
+    const prices = value.prices;
+    return (
+      object(prices) &&
+      exact(prices, ["management", "runtime"]) &&
+      unitPrice(prices.management, true) &&
+      unitPrice(prices.runtime, true)
+    );
+  }
+  const rates = value.rates;
+  return (
+    object(rates) &&
+    exact(rates, services) &&
+    (!services.includes("management") || management(rates.management)) &&
+    (!services.includes("runtime") || sorted(rates.runtime, offer))
+  );
+}
+
+export function managementRates(catalog: ManagementPriceCatalog): ManagementRates {
+  const rates = {
+    runner: { unit: catalog.runnerUnit, unitMicros: catalog.runnerUnitMicros },
+    state: { unit: catalog.stateUnit, unitMicros: catalog.stateUnitMicros },
+  };
+  if (!management(rates)) invalid();
+  return rates;
+}
+
+export function runtimeRate(offering: Offering): RuntimeRate {
+  if (
+    offering.pricing !== "metered" ||
+    offering.asset !== "USD" ||
+    offering.taxMode !== "inclusive" ||
+    offering.billingPrecision !== 6
+  )
+    invalid();
+  const rate = {
+    id: offering.id,
+    revision: offering.revision,
+    form: offering.form,
+    billingPrecision: 6 as const,
+    components: structuredClone(offering.components).sort((a, b) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    ),
+  };
+  if (!offer(rate)) invalid();
+  return rate;
+}

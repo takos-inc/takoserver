@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { type CheckoutTerms, SubscriptionCheckout } from "../src/billing/checkout.ts";
+import {
+  type CheckoutTerms,
+  type CheckoutCatalog,
+  SubscriptionCheckout,
+} from "../src/billing/checkout.ts";
 import { type AccountAuthentication, createAccountApi } from "../src/billing/http.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
 import type { Authorize, Grants, Principal } from "../src/core/access.ts";
@@ -12,16 +16,12 @@ const webOrigin = "https://hosted.example";
 const at = "2026-12-12T10:00:00.000Z";
 const csrf = "server-session-csrf-token-0123456789";
 const bearer = `Bearer ${"a".repeat(43)}`;
-const terms: CheckoutTerms = {
+const terms: CheckoutCatalog = {
   currency: "USD",
   taxMode: "inclusive",
   minimumMicros: 2_000_000,
   priceVersion: "mock-1",
   billingPeriod: "utc-monthly-anniversary",
-  prices: {
-    management: { unit: "runner-unit", unitMicros: 10_000 },
-    runtime: { unit: "resource-unit", unitMicros: 20_000 },
-  },
 };
 const quote = {
   services: ["management", "runtime"],
@@ -45,6 +45,13 @@ function fixture() {
   let time = at;
   let nextId = 0;
   const checkout = new SubscriptionCheckout(store, grant, {
+    management: () => ({
+      priceVersion: terms.priceVersion,
+      runnerUnit: "runner-minute",
+      stateUnit: "MiB-hour",
+      runnerUnitMicros: 10_000,
+      stateUnitMicros: 41,
+    }),
     terms: () => terms,
     paymentMethodUsable: function* (_principal, _organization, id) {
       yield* get("test-payment", id);
@@ -374,6 +381,15 @@ describe("public account checkout HTTP", () => {
         await f.request(`/orders/${order.id}/approve`, "POST", {
           ...approval,
           services: ["runtime"],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await f.request(`/orders/${order.id}/approve`, "POST", {
+          ...approval,
+          services: ["runtime"],
+          terms: { ...order.terms, rates: { runtime: [] } },
         })
       ).status,
     ).toBe(409);

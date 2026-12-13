@@ -194,7 +194,15 @@ export function* accept(a: Admission): Transaction<Result> {
   if (yield* get("operation", id)) throw new Error("Operation identifier collision");
   const admit = forms.get(r.form)?.admit;
   if (admit) yield* admit(r, m.action);
-  yield* bindAction(a.profile, a.principal.organization, a.grants, r, m, op);
+  yield* bindAction(
+    a.profile,
+    a.principal.organization,
+    a.grants,
+    r,
+    m,
+    op,
+    a.accounting?.priceVersion,
+  );
   if (a.accounting) yield* reserveAction(a.accounting, a.principal, r, op);
   yield* saveResource(uid, before, state);
   yield* put("operation", id, op);

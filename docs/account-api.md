@@ -18,7 +18,7 @@ Web mutations require an exact `Origin` in `webOrigins` (or the API origin) and 
 
 ## Routes
 
-Every response is JSON. JSON writes require `Content-Type: application/json`, a single object body, exact documented members, and at most 16 KiB by default. Unknown members are rejected. Monetary values are nonnegative integer micro-USD; a maximum must be positive. `Idempotency-Key` is 16–128 identifier characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `-`) and is scoped to the authenticated organization.
+Every response is JSON. JSON writes require `Content-Type: application/json`, a single object body, exact documented members, and at most 16 KiB by default. The exact approval echo may use up to 64 KiB. An explicit `maxRequestBytes` overrides both limits. If the approval would exceed its bound, quoting fails before creating an order. Unknown members are rejected. Monthly amounts are nonnegative integer micro-USD. A maximum must be positive. `Idempotency-Key` is 16–128 identifier characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `-`) and is scoped to the authenticated organization.
 
 | Method and path | Request | Result |
 | --- | --- | --- |
@@ -31,6 +31,39 @@ Every response is JSON. JSON writes require `Content-Type: application/json`, a 
 | `POST /account/cancellations` | `Idempotency-Key`; `{ "service": "management" }` or `{ "service": "runtime" }` | `200` with the stopped service and time. Only that service stops; data deletion and connection removal are separate actions. Exact replay returns the same result; reusing the key for the other service conflicts. |
 
 The account UI should show both services, the shared minimum and maximum, and the remaining service before asking the user to approve or cancel. The approved purchase is the only action here that starts a service. A quote, login, account read, or mobile read never creates a paid contract. Both services in one organization share one minimum and one limit. An existing service is not silently repurchased when adding the other.
+
+## Which prices the customer approves
+
+`CheckoutOptions.terms(organization)` supplies `currency`, `taxMode`, `minimumMicros`, `priceVersion` and `billingPeriod`. The operator provides the same local management catalog to `CheckoutOptions.management` and [management metering](management.md). Runtime rates come directly from the configured Settlement domain for the selected payment method. The buyer cannot supply either catalog.
+
+Each new order stores a `terms.rates` object with exactly the selected service keys. An example for a combined order follows. All values are synthetic.
+
+```json
+{
+  "management": {
+    "runner": { "unit": "minute", "unitMicros": 500 },
+    "state": { "unit": "MiB-hour", "unitMicros": 50 }
+  },
+  "runtime": [
+    {
+      "id": "worker",
+      "revision": "r1",
+      "form": "https://edge.forms.takoform.com/forms/ModuleWorker/1.0.0/",
+      "billingPrecision": 6,
+      "components": [
+        { "kind": "action", "id": "create", "action": "create", "price": "0.75" },
+        { "kind": "metered", "id": "requests", "meter": "https://edge.forms.takoform.com/meters/worker-requests/1.0.0", "unitQuantity": "100000", "unitPrice": "0.00000017" }
+      ]
+    }
+  ]
+}
+```
+
+Management units have positive integer micro-USD prices. The runtime list contains active metered Offerings that accept the selected method, ordered by ID. Components are also ordered by ID. An empty list means no usage-based runtime rates are offered. Preserve `price`, `unitPrice` and `unitQuantity` as their original strings. Meter amounts round up to six decimal places per interval. A small quoted unit price can therefore have more digits than the amount on the invoice. The optional runtime Allowance remains inside the organization's monthly cap.
+
+Both the review and the approval use the immutable order. Pending orders become ineligible when the account revision or selected terms change. An exact replay of a previously approved order returns its history and current service status, even after cancellation. A replay never starts another service or opens another Allowance. Legacy orders have `terms.prices` in place of `terms.rates`. Retain their original bytes and approval history. A pending legacy order reports `expired`, cannot be approved, and requires a new quote key. A retry with its old key still identifies the original order.
+
+A newly activated service interval links to the approved order. A new management reservation checks both prices and units. Runtime admission, a change in the paid Offering, and each new metering window check the specific Offering revision, components and Allowance. Open obligations retain their original amounts and rate evidence. A legacy funded meter hold can recover its price from a matching persisted allocation in the same transaction. If the original evidence is missing or inconsistent, leave it for reconciliation. Never grant new billable work based on a legacy interval that lacks a complete rate table. The separate direct-ledger API records its own activation explicitly.
 
 ## Boundaries
 

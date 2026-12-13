@@ -4,6 +4,22 @@ import type { Pending, RecordState } from "../core/records.ts";
 import type { Job, Operation } from "../core/model.ts";
 import { Problem, invalid, notFound } from "../core/problem.ts";
 import type { Settlement } from "../settlement/domain.ts";
+import type { ManagementPriceCatalog } from "./management.ts";
+import {
+  managementRates,
+  runtimeRate,
+  validCheckoutTerms,
+  type CheckoutCatalog,
+  type CheckoutTerms,
+  type CheckoutRates,
+} from "./rates.ts";
+export type {
+  CheckoutCatalog,
+  CheckoutRates,
+  CheckoutTerms,
+  ManagementRates,
+  RuntimeRate,
+} from "./rates.ts";
 import { amount, decimal } from "../settlement/money.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
 import {
@@ -28,9 +44,8 @@ import {
   type ServingStop,
 } from "./serving.ts";
 
-const BINDING = "billing-runtime-grant";
+import { BINDING, ORDER, type Grant } from "./approved-rates.ts";
 const ORIGIN = "billing-runtime-origin";
-const ORDER = "billing-checkout-order";
 const REQUEST = "billing-checkout-request";
 const CANCELLATION = "billing-checkout-cancellation";
 const SERVICES: Service[] = ["management", "runtime"];
@@ -41,16 +56,6 @@ export type RuntimeAuthorization = RuntimeTerms & {
   hostOrigin: string;
   principal: string;
   chargeAllowed: true;
-};
-type Grant = { orderId: string; allowanceId: string };
-export type CheckoutTerms = {
-  runtimeAllowance?: RuntimeTerms;
-  currency: "USD";
-  taxMode: "inclusive";
-  minimumMicros: number;
-  priceVersion: string;
-  billingPeriod: "utc-monthly-anniversary";
-  prices: Record<Service, { unit: string; unitMicros: number }>;
 };
 export type QuoteRequest = {
   services: Service[];
@@ -89,7 +94,8 @@ export type CheckoutCurrent = {
 };
 export type CheckoutOptions = {
   // These callbacks are trusted, synchronous/local inputs. They must not perform I/O.
-  terms: (organization: string) => CheckoutTerms;
+  terms: (organization: string) => CheckoutCatalog;
+  management?: (organization: string) => ManagementPriceCatalog;
   paymentMethodUsable: (
     principal: Principal,
     organization: string,
@@ -133,32 +139,31 @@ function selected(services: Service[]): Service[] {
     invalid();
   return SERVICES.filter((service) => services.includes(service));
 }
-function validateTerms(terms: CheckoutTerms): CheckoutTerms {
-  if (
-    terms.currency !== "USD" ||
-    terms.taxMode !== "inclusive" ||
-    terms.billingPeriod !== "utc-monthly-anniversary"
-  )
-    invalid();
-  validId(terms.priceVersion);
-  validMoney(terms.minimumMicros, true);
-  for (const service of SERVICES) {
-    const price = terms.prices?.[service];
-    if (!price || typeof price.unit !== "string" || !price.unit.trim()) invalid();
-    validMoney(price.unitMicros);
-  }
-  return terms;
-}
 function purchaseTerms(
   options: CheckoutOptions,
   organization: string,
   services: Service[],
   maximumMicros: number,
 ): CheckoutTerms {
-  const base = validateTerms(options.terms(organization));
-  if (base.runtimeAllowance !== undefined) invalid();
+  const base = options.terms(organization);
+  const rates: CheckoutRates = {};
+  if (services.includes("management")) {
+    const catalog = options.management?.(organization);
+    if (!catalog || catalog.priceVersion !== base.priceVersion) invalid();
+    rates.management = managementRates(catalog);
+  }
   const runtime = options.runtime;
-  if (!runtime || !services.includes("runtime")) return base;
+  if (services.includes("runtime")) {
+    rates.runtime = runtime
+      ? runtime.domain
+          .listing({ pricing: "metered", asset: "USD" })
+          .filter((o) => o.acceptedMethods.includes(runtime.method))
+          .map(runtimeRate)
+      : [];
+  }
+  const terms: CheckoutTerms = { ...base, rates };
+  if (!validCheckoutTerms(terms, services) || terms.runtimeAllowance !== undefined) invalid();
+  if (!runtime || !services.includes("runtime")) return terms;
   const origin = new URL(runtime.hostOrigin);
   const method = new URL(runtime.method);
   if (
@@ -186,7 +191,7 @@ function purchaseTerms(
   )
     invalid();
   return {
-    ...base,
+    ...terms,
     runtimeAllowance: { method: runtime.method, asset: "USD", maximumAmount: decimal(cap) },
   };
 }
@@ -203,7 +208,8 @@ function* authorize(
   if (!rights.billing || (write && !rights.write)) throw new Problem(403, "forbidden");
 }
 function stateOf(order: CheckoutOrder, now: string): CheckoutStatus["state"] {
-  return order.status === "approved" ? "approved" : now >= order.expiresAt ? "expired" : "pending";
+  if (order.status === "approved") return "approved";
+  return !("rates" in order.terms) || now >= order.expiresAt ? "expired" : "pending";
 }
 
 function* runtimeGrant(
@@ -278,7 +284,9 @@ export class SubscriptionCheckout {
     organization: string,
     request: QuoteRequest,
     requestId?: string,
+    approvalLimit = 65_536,
   ): Promise<CheckoutOrder> {
+    request = structuredClone(request);
     const services = selected(request.services);
     validId(request.paymentMethodId);
     validMoney(request.maximumMicros, true);
@@ -335,6 +343,15 @@ export class SubscriptionCheckout {
         approvedAt: null,
         approval: null,
       };
+      // Reject incomplete sales before writing an order that the Account API
+      // could not accept for exact approval. Never truncate a rate table.
+      const approval = { orderId: id, accepted: true, services, terms, consent };
+      if (
+        !Number.isSafeInteger(approvalLimit) ||
+        approvalLimit < 1 ||
+        new TextEncoder().encode(canonical(approval)).length > Math.min(approvalLimit, 65_536)
+      )
+        throw new Problem(422, "invalid-spec");
       if (terms.runtimeAllowance) yield* put(ORIGIN, id, options.runtime?.hostOrigin);
       yield* put(ORDER, id, order);
       if (requestId !== undefined)
@@ -348,6 +365,7 @@ export class SubscriptionCheckout {
     organization: string,
     approval: CheckoutApproval,
   ): Promise<CheckoutStatus> {
+    approval = structuredClone(approval);
     validId(approval.orderId);
     const allowanceId = crypto.randomUUID(),
       openKey = crypto.randomUUID();
@@ -376,7 +394,7 @@ export class SubscriptionCheckout {
         if (order.approval !== encoded) conflict();
         return { order, state: "approved", active: (yield* checkoutState(now)).active };
       }
-      if (now < order.createdAt || now >= order.expiresAt) conflict();
+      if (now < order.createdAt || stateOf(order, now) !== "pending") conflict();
       if (
         canonical(
           purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
@@ -391,7 +409,7 @@ export class SubscriptionCheckout {
         ))
       )
         throw new Problem(403, "payment-method-forbidden");
-      yield* activateCheckout(order.consent, order.services, now, order.accountRevision);
+      yield* activateCheckout(order.consent, order.services, now, order.accountRevision, order.id);
       const terms = order.terms.runtimeAllowance;
       if (terms) {
         const config = options.runtime;
@@ -524,13 +542,24 @@ export class SubscriptionCheckout {
   ): Promise<CheckoutStatus> {
     validId(orderId);
     const now = this.now(),
-      grant = this.grant;
+      grant = this.grant,
+      options = this.options;
     if (!isInstant(now)) invalid();
     return this.store.transact(organization, function* () {
       yield* authorize(grant, principal, organization, false);
       const order = yield* get<CheckoutOrder>(ORDER, orderId);
       if (!order || order.organization !== organization) notFound();
-      return { order, state: stateOf(order, now), active: (yield* checkoutState(now)).active };
+      const { active, revision } = yield* checkoutState(now);
+      let state = stateOf(order, now);
+      if (
+        state === "pending" &&
+        (revision !== order.accountRevision ||
+          canonical(
+            purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
+          ) !== canonical(order.terms))
+      )
+        state = "expired";
+      return { order, state, active };
     });
   }
 
@@ -550,6 +579,7 @@ export class SubscriptionCheckout {
     organization: string,
     request: { operationId: string; service: Service },
   ): Promise<{ service: Service; stoppedAt: string }> {
+    request = structuredClone(request);
     validId(request.operationId);
     const closeKey = crypto.randomUUID(),
       config = this.options.runtime;

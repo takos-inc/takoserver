@@ -1,3 +1,4 @@
+import { requireRuntimeRate } from "../billing/approved-rates.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import type { OfferingRef } from "../settlement/model.ts";
 import { get, put, type Transaction } from "../storage/transaction.ts";
@@ -29,6 +30,7 @@ export function* bindAction(
   r: Resource,
   m: Mutation,
   op: Operation,
+  priceVersion?: string,
 ): Transaction<void> {
   if (!profile) {
     if (m.action === "create" && m.body.settlement !== undefined) invalid();
@@ -56,6 +58,13 @@ export function* bindAction(
     r.confirmed !== null,
     op.createdAt,
   );
+  if (priceVersion !== undefined && settlement.allowanceId)
+    yield* requireRuntimeRate(
+      organization,
+      priceVersion,
+      settlement.allowanceId,
+      profile.offering(settlement.offering),
+    );
   r.settlement = settlement;
   const hold = yield* profile.acceptBinding(
     r.uid,
@@ -87,6 +96,7 @@ export function* switchResource(
   key: string,
   digest: string,
   at: string,
+  priceVersion?: string,
 ): Transaction<Resource> {
   const state = yield* resource(uid);
   const r = state.resource;
@@ -109,6 +119,13 @@ export function* switchResource(
   );
   if (next.allowanceId && !grants.billing) throw new Problem(403, "forbidden");
   r.settlement = yield* profile.switchBinding(organization, uid, r.form, next, at);
+  if (priceVersion !== undefined && r.settlement.allowanceId)
+    yield* requireRuntimeRate(
+      organization,
+      priceVersion,
+      r.settlement.allowanceId,
+      profile.offering(r.settlement.offering),
+    );
   r.generation++;
   yield* put("resource", uid, state);
   yield* put("replay", key, { digest, profile: "settlement", kind: "switch", id: uid });

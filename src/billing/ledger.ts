@@ -14,7 +14,9 @@ export type Consent = {
   priceVersion: string;
   paymentMethodId: string;
 };
-type Interval = { start: string; stop: string | null };
+// Missing orderId denotes an existing interval from before full-price
+// orders. null is explicitly reserved for the independent direct-ledger API.
+type Interval = { start: string; stop: string | null; orderId?: string | null };
 type Account = {
   consent: Consent;
   revision?: number;
@@ -318,12 +320,21 @@ export function* runtimeAvailable(at: string, version: string): Transaction<bool
   return !period.closed && add(period.usageMicros, period.reservedMicros) < a.consent.maximumMicros;
 }
 
+export function* activeOrderId(service: Service): Transaction<string | null> {
+  const a = yield* account();
+  const interval = a.intervals[service].at(-1);
+  if (!interval || interval.stop !== null || interval.orderId === undefined) conflict();
+  return interval.orderId;
+}
+
 export function* activateCheckout(
   consent: Consent,
   services: Service[],
   at: string,
   expectedRevision: number,
+  orderId: string,
 ): Transaction<void> {
+  requiredId(orderId);
   instant(at);
   if (!services.length || new Set(services).size !== services.length) invalid();
   for (const service of services) ensureService(service);
@@ -361,7 +372,7 @@ export function* activateCheckout(
     )
       conflict();
   }
-  for (const service of services) a.intervals[service].push({ start: at, stop: null });
+  for (const service of services) a.intervals[service].push({ start: at, stop: null, orderId });
   a.revision = expectedRevision + 1;
   yield* put(ACCOUNT, "current", a);
 }
@@ -460,7 +471,7 @@ export class BillingLedger {
       if (at < a.anchor) conflict();
       const p = yield* loadPeriod(a, at);
       if (p.closed) conflict();
-      a.intervals[service].push({ start: at, stop: null });
+      a.intervals[service].push({ start: at, stop: null, orderId: null });
       a.revision = (a.revision ?? 0) + 1;
       yield* put(ACCOUNT, "current", a);
     });

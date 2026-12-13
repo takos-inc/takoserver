@@ -56,6 +56,8 @@ async function fixture(runtime = false) {
     },
     priceCatalog: (): ManagementPriceCatalog => ({
       priceVersion: version,
+      runnerUnit: "minute",
+      stateUnit: "MiB-hour",
       runnerUnitMicros,
       stateUnitMicros: 50_000,
     }),

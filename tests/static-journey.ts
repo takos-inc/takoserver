@@ -89,17 +89,29 @@ export async function staticJourney(backend: Store, restart: () => Promise<Store
     });
     const checkout = new SubscriptionCheckout(backend, authorize, {
       now: () => now,
+      management: () => ({
+        priceVersion: "test-prices",
+        runnerUnit: "run",
+        stateUnit: "MiB-hour",
+        runnerUnitMicros: 500000,
+        stateUnitMicros: 25,
+      }),
       terms: () => ({
         currency: "USD",
         taxMode: "inclusive",
         minimumMicros: 2_000_000,
         priceVersion: "test-prices",
         billingPeriod: "utc-monthly-anniversary",
-        prices: {
-          management: { unit: "run", unitMicros: 500000 },
-          runtime: { unit: "deployment update", unitMicros: 1000000 },
-        },
       }),
+      runtime: {
+        domain: profile,
+        method: method.method,
+        hostOrigin: "https://host.example",
+        backingConfirmed: function* () {
+          yield* get("test", "payment");
+          return true;
+        },
+      },
       paymentMethodUsable: function* () {
         yield* get("test", "payment");
         return true;
@@ -119,17 +131,8 @@ export async function staticJourney(backend: Store, restart: () => Promise<Store
     };
     await checkout.approve(p, organization, approval);
     await checkout.approve(p, organization, approval);
-    const allowance = await backend.transact(organization, () =>
-      profile.open(
-        true,
-        key("site-allowance"),
-        "digest",
-        "site-standing",
-        { method: method.method, asset: "USD", maxAmount: "10" },
-        now,
-        true,
-      ),
-    );
+    const allowance = await checkout.runtimeAuthorization(p, organization);
+    assert.equal(allowance.maximumAmount, "3");
     const sourceData = new Map<string, string>();
     let fetches = 0;
     function bundle(version: string, corrupt = false) {

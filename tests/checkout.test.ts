@@ -3,7 +3,7 @@ import {
   SubscriptionCheckout,
   type CheckoutApproval,
   type CheckoutOptions,
-  type CheckoutTerms,
+  type CheckoutCatalog,
 } from "../src/billing/checkout.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
@@ -12,16 +12,12 @@ import { memoryStore } from "./memory.ts";
 
 const owner: Principal = { organization: "org", actor: "owner", sessionId: "session-a" };
 const other: Principal = { organization: "other", actor: "owner", sessionId: "session-b" };
-const terms: CheckoutTerms = {
+const terms: CheckoutCatalog = {
   currency: "USD",
   taxMode: "inclusive",
   minimumMicros: 2_000_000,
   priceVersion: "test-revision-1",
   billingPeriod: "utc-monthly-anniversary",
-  prices: {
-    management: { unit: "runner-minute", unitMicros: 300 },
-    runtime: { unit: "worker-request", unitMicros: 5 },
-  },
 };
 const authorize: Authorize = function* (principal) {
   return (
@@ -40,6 +36,13 @@ function fixture() {
     now: () => now,
     newOrderId: () => `order-${++id}`,
     ttlSeconds: 60,
+    management: () => ({
+      priceVersion: currentTerms.priceVersion,
+      runnerUnit: "runner-minute",
+      stateUnit: "MiB-hour",
+      runnerUnitMicros: 300,
+      stateUnitMicros: 8,
+    }),
     terms: () => currentTerms,
     paymentMethodUsable: function* (_principal, _organization, method) {
       return (yield* get<boolean>("test-payment-method", method)) ?? false;
@@ -53,7 +56,7 @@ function fixture() {
     setTime: (value: string) => {
       now = value;
     },
-    setTerms: (value: CheckoutTerms) => {
+    setTerms: (value: CheckoutCatalog) => {
       currentTerms = value;
     },
   };
@@ -170,7 +173,7 @@ test("stale prices, revoked payment method and lost billing membership reject ap
   });
   f.setTerms({
     ...terms,
-    prices: { ...terms.prices, runtime: { ...terms.prices.runtime, unitMicros: 6 } },
+    priceVersion: "test-revision-2",
   });
   await expect(f.checkout.approve(owner, "org", approval(order))).rejects.toMatchObject({
     code: "billing-conflict",

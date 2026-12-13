@@ -59,16 +59,19 @@ async function fixture() {
   };
   const options: CheckoutOptions = {
     now: () => now,
+    management: () => ({
+      priceVersion: "price-1",
+      runnerUnit: "minute",
+      stateUnit: "MiB-hour",
+      runnerUnitMicros: 1,
+      stateUnitMicros: 2,
+    }),
     terms: () => ({
       currency: "USD",
       taxMode: "inclusive",
       minimumMicros: 2_000_000,
       priceVersion: "price-1",
       billingPeriod: "utc-monthly-anniversary",
-      prices: {
-        management: { unit: "minute", unitMicros: 1 },
-        runtime: { unit: "request", unitMicros: 1 },
-      },
     }),
     paymentMethodUsable: function* () {
       const blocked = yield* get<boolean>("test", "payment-blocked");

@@ -1,12 +1,8 @@
 import type { Principal } from "../core/access.ts";
 import { identifier, object } from "../core/json.ts";
 import { Problem } from "../core/problem.ts";
-import type {
-  CheckoutApproval,
-  CheckoutTerms,
-  QuoteRequest,
-  SubscriptionCheckout,
-} from "./checkout.ts";
+import type { CheckoutApproval, QuoteRequest, SubscriptionCheckout } from "./checkout.ts";
+import { validCheckoutTerms } from "./rates.ts";
 import type { BillingLedger, Consent, Service } from "./ledger.ts";
 
 export type AccountAuthentication =
@@ -25,7 +21,6 @@ export type AccountApiOptions = {
 };
 
 const idempotency = /^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$/;
-const services = ["management", "runtime"] as const;
 function fail(status: number, code: string): never {
   throw new Problem(status, code);
 }
@@ -48,56 +43,6 @@ function serviceList(value: unknown): value is Service[] {
     value.every(service) &&
     new Set(value).size === value.length
   );
-}
-function terms(value: unknown): value is CheckoutTerms {
-  if (
-    !object(value) ||
-    !exact(value, [
-      "currency",
-      "taxMode",
-      "minimumMicros",
-      "priceVersion",
-      "billingPeriod",
-      "prices",
-      ...(Object.hasOwn(value, "runtimeAllowance") ? ["runtimeAllowance"] : []),
-    ])
-  )
-    return false;
-  if (
-    value.currency !== "USD" ||
-    value.taxMode !== "inclusive" ||
-    value.billingPeriod !== "utc-monthly-anniversary" ||
-    !money(value.minimumMicros, true) ||
-    !identifier(value.priceVersion) ||
-    !object(value.prices) ||
-    !exact(value.prices, [...services])
-  )
-    return false;
-  if (Object.hasOwn(value, "runtimeAllowance")) {
-    const entry = value.runtimeAllowance;
-    if (
-      !object(entry) ||
-      !exact(entry, ["method", "asset", "maximumAmount"]) ||
-      typeof entry.method !== "string" ||
-      entry.method.length > 2048 ||
-      entry.asset !== "USD" ||
-      typeof entry.maximumAmount !== "string" ||
-      !/^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$/.test(entry.maximumAmount)
-    )
-      return false;
-  }
-  const prices = value.prices;
-  return services.every((name) => {
-    const price = prices[name];
-    return (
-      object(price) &&
-      exact(price, ["unit", "unitMicros"]) &&
-      typeof price.unit === "string" &&
-      price.unit.length > 0 &&
-      price.unit.length <= 128 &&
-      money(price.unitMicros)
-    );
-  });
 }
 function consent(value: unknown): value is Consent {
   return (
@@ -140,7 +85,7 @@ function approvalBody(value: unknown, id: string): CheckoutApproval {
     value.orderId !== id ||
     value.accepted !== true ||
     !serviceList(value.services) ||
-    !terms(value.terms) ||
+    !validCheckoutTerms(value.terms, value.services) ||
     !consent(value.consent)
   )
     return fail(400, "invalid-request");
@@ -278,6 +223,7 @@ export function createAccountApi(
       throw new TypeError("Invalid web origin");
   }
   const maxBytes = options.maxRequestBytes ?? 16_384;
+  const approvalBytes = options.maxRequestBytes ?? 65_536;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 256 || maxBytes > 65_536)
     throw new TypeError("Invalid account request limit");
   const clock = options.now ?? (() => new Date().toISOString());
@@ -420,11 +366,17 @@ export function createAccountApi(
           origin,
           allowed,
         );
-      const value = await body(request, maxBytes);
+      const value = await body(request, route === "approve" ? approvalBytes : maxBytes);
       if (route === "quote")
         return respond(
           201,
-          await options.checkout.quote(principal, organization, quoteBody(value), key(request)),
+          await options.checkout.quote(
+            principal,
+            organization,
+            quoteBody(value),
+            key(request),
+            approvalBytes,
+          ),
           origin,
           allowed,
         );

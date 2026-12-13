@@ -79,6 +79,7 @@ export async function billingContract(store: Store, organization: string) {
     reconcileLimitSeconds: 60,
     usageDelayLimitSeconds: 60,
   });
+  let stateUnitMicros = 20;
   const checkout = new SubscriptionCheckout(store, authorize, {
     runtime: {
       domain: profile,
@@ -94,16 +95,19 @@ export async function billingContract(store: Store, organization: string) {
       },
     },
     now: () => now,
+    management: () => ({
+      priceVersion: consent.priceVersion,
+      runnerUnit: "runner",
+      stateUnit: "MiB-hour",
+      runnerUnitMicros: 500000,
+      stateUnitMicros,
+    }),
     terms: () => ({
       currency: "USD",
       taxMode: "inclusive",
       minimumMicros: consent.minimumMicros,
       priceVersion: consent.priceVersion,
       billingPeriod: "utc-monthly-anniversary",
-      prices: {
-        management: { unit: "runner", unitMicros: 500000 },
-        runtime: { unit: "update", unitMicros: 1000000 },
-      },
     }),
     paymentMethodUsable: function* (_p, _org, id) {
       return id === consent.paymentMethodId && !(yield* get("test", "disabled"));
@@ -157,6 +161,31 @@ export async function billingContract(store: Store, organization: string) {
       order.terms.runtimeAllowance.method === method.method,
     "review includes exact standing terms",
   );
+  check("rates" in order.terms, "checkout supplies a full rate table");
+  const rates = order.terms.rates;
+  check(
+    rates.management?.runner.unitMicros === 500_000 &&
+      rates.management.state.unitMicros === stateUnitMicros &&
+      rates.management.state.unit === "MiB-hour",
+    "both management rates are pinned",
+  );
+  check(
+    rates.runtime?.length === 1 &&
+      rates.runtime[0]?.id === offering.id &&
+      rates.runtime[0].revision === offering.revision &&
+      rates.runtime[0].components.length === 2 &&
+      rates.runtime[0].components.every(
+        (part, index) => part.kind === "action" && part.price === (index === 0 ? "0.75" : "1"),
+      ),
+    "selected Offering and both action prices are pinned",
+  );
+  stateUnitMicros++;
+  check((await approve()).status === 409, "stale state price is refused before funding");
+  check(
+    (await checkout.status(p, organization, order.id)).state === "expired",
+    "stale pending order requires a fresh quote",
+  );
+  stateUnitMicros--;
   check((await request("runtime-authorization")).status === 404, "quotes grant no spending power");
   check((await approve()).status === 402, "backing is required");
   check(
@@ -182,6 +211,16 @@ export async function billingContract(store: Store, organization: string) {
     (await Promise.all([approve(), approve()])).every((r) => r.status === 200),
     "one atomic two-service activation",
   );
+  stateUnitMicros++;
+  check((await approve()).status === 200, "a different catalog cannot block an approved replay");
+  const history = await checkout.status(p, organization, order.id);
+  check(
+    history.state === "approved" &&
+      "rates" in history.order.terms &&
+      history.order.terms.rates.management?.state.unitMicros === 20,
+    "approved order retains its original rate",
+  );
+  stateUnitMicros--;
   const authorization = await request("runtime-authorization");
   check(authorization.status === 200, "service reads grant only after approval");
   const a = (await authorization.json()) as Awaited<

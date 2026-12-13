@@ -26,7 +26,11 @@ export { collectPostpaidInvoice, type PaymentRail } from "./billing/payment.ts";
 export * as reservations from "./core/reservations.ts";
 export {
   SubscriptionCheckout,
+  type CheckoutCatalog,
+  type CheckoutRates,
   type CheckoutTerms,
+  type ManagementRates,
+  type RuntimeRate,
   type RuntimeAuthorization,
   type CheckoutOptions,
   type CheckoutApproval,

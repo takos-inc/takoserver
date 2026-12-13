@@ -604,3 +604,50 @@ for (const reason of ["delete", "switch"] as const) {
     },
   );
 }
+
+test("legacy funded windows recover exact prices from the allocation after catalog withdrawal", async () => {
+  const f = await fixture();
+  await f.allocator.reserve(principal, "org", request("legacy", { maxQuantity: "10" }));
+  await f.store.transact("org", function* () {
+    const hold = yield* get<Record<string, unknown>>("settlement_meter_hold", "legacy");
+    if (!hold) throw new Error("missing old hold");
+    delete hold.heldRate;
+    yield* put("settlement_meter_hold", "legacy", hold);
+  });
+  const withdrawn = new Settlement({
+    offerings: [],
+    active: [],
+    methods: [payment],
+    taxMode: "inclusive",
+    reconcileLimitSeconds: 60,
+    usageDelayLimitSeconds: 60,
+  });
+  const reopened = new RuntimeMeterAllocator(
+    f.store,
+    f.ledger,
+    withdrawn,
+    "other-version",
+    () => "other",
+  );
+  const complete = () =>
+    reopened.record("org", "legacy", reading("legacy-reading", "3"), "2026-01-31T12:32:01.000Z");
+  const original = await f.store.transact("org", () =>
+    get<Record<string, unknown>>("billing-meter-allocation", "legacy"),
+  );
+  if (!original) throw new Error("missing old allocation");
+  await f.store.transact("org", () =>
+    put("billing-meter-allocation", "legacy", { ...original, unitPrice: "0.25" }),
+  );
+  await expect(complete()).rejects.toThrow("does not match allocation");
+  expect((await f.balance()).heldAmount).toBe("0.00001");
+  await f.store.transact("org", () => put("billing-meter-allocation", "legacy", original));
+  const result = await complete();
+  expect(result.usage).toMatchObject({ meter, amount: "0.000003" });
+  expect(result.reservation).toMatchObject({
+    appId: "app_1",
+    priceVersion: "mock_1",
+    settledMicros: 3,
+  });
+  expect(await complete()).toEqual(result);
+  expect(await f.balance()).toMatchObject({ heldAmount: "0", chargedAmount: "0.000003" });
+});

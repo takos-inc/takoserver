@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import postgres from "postgres";
 import { withPostgres } from "../scripts/postgres-test.ts";
-import type { CheckoutTerms } from "../src/billing/checkout.ts";
+import type { CheckoutCatalog } from "../src/billing/checkout.ts";
 import { HostKeys } from "../src/index.ts";
 import { createSelfHost, type SelfHostOptions } from "../src/selfhost.ts";
 import { get, put } from "../src/storage/transaction.ts";
@@ -18,16 +18,12 @@ await withPostgres(async (_store, restart, connection) => {
     crypto.getRandomValues(new Uint8Array(32)),
     crypto.getRandomValues(new Uint8Array(32)),
   );
-  const terms: CheckoutTerms = {
+  const terms: CheckoutCatalog = {
     currency: "USD",
     taxMode: "inclusive",
     minimumMicros: 2_000_000,
     priceVersion: "disposable-test-1",
     billingPeriod: "utc-monthly-anniversary",
-    prices: {
-      management: { unit: "test-runner", unitMicros: 1_000 },
-      runtime: { unit: "test-resource", unitMicros: 2_000 },
-    },
   };
   const csrfToken = "local-session-csrf-0123456789abcdef";
   const webSessions = new Map([
@@ -38,6 +34,13 @@ await withPostgres(async (_store, restart, connection) => {
   let activeIdentity: Awaited<ReturnType<typeof createSelfHost>>["identity"] | undefined;
   const account: NonNullable<SelfHostOptions["account"]> = {
     checkout: {
+      management: () => ({
+        priceVersion: terms.priceVersion,
+        runnerUnit: "test-runner",
+        stateUnit: "MiB-hour",
+        runnerUnitMicros: 1_000,
+        stateUnitMicros: 19,
+      }),
       terms: () => terms,
       paymentMethodUsable: function* (_principal, _organization, id) {
         return (yield* get<boolean>("test-payment-method", id)) ?? false;

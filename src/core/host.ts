@@ -260,6 +260,7 @@ export class Host {
         key,
         digest,
         new Date(this.time()).toISOString(),
+        this.options.accounting?.priceVersion,
       ),
     );
   }
