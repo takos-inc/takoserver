@@ -150,7 +150,7 @@ try {
   assert.equal(seeded.status, 200);
   assertCheckpoint(seeded.body, hash(artifact));
   assert.deepEqual(calls, {
-    operationApply: 0,
+    operationApply: 1,
     operationLookup: 0,
     paymentCollect: 0,
     paymentLookup: 0,
@@ -173,11 +173,21 @@ try {
     pendingId: seeded.body.pendingOperationId,
   });
   assert.equal(later.status, 200);
-  assert.equal(later.body.pendingStatus, "succeeded");
-  assert.equal(later.body.invoicePayment, "paid");
+  assert.equal(later.body.pendingStatus, "pending");
+  assert.equal(later.body.pendingReconciling, true);
+  assert.equal(later.body.pendingEffect, "unknown");
+  assert.equal(later.body.invoicePayment, "pending");
   assert.equal(later.body.laterMarker, "source-only");
-  assert.equal(calls.operationApply, 1);
-  assert.equal(calls.paymentCollect, 1);
+  assert.equal(
+    calls.operationApply,
+    1,
+    "external operation effect happened once before the checkpoint",
+  );
+  assert.equal(
+    calls.paymentCollect,
+    1,
+    "external payment effect happened before its reply was lost",
+  );
   await mf.dispose();
   mf = undefined;
   const laterAt = new Date().toISOString();
@@ -213,7 +223,12 @@ try {
   assert.equal(refused.body.reason, "reconciliation-required");
   assert.deepEqual(calls, beforeCalls, "readback and resume refusal cause no external replay");
 
-  const reconciled = await request<Snapshot>(mf, "reconcile", {
+  const reconciled = await request<
+    Snapshot & {
+      postRestoreOperationId: string;
+      replayedOperationId: string;
+    }
+  >(mf, "reconcile", {
     pendingId: seeded.body.pendingOperationId,
   });
   assert.equal(reconciled.status, 200);
@@ -221,10 +236,16 @@ try {
   assert.equal(reconciled.body.invoicePayment, "paid");
   assert.deepEqual(reconciled.body.outbox, []);
   assert.equal(reconciled.body.laterMarker, null);
-  assert.equal(calls.operationApply, 1);
-  assert.equal(calls.paymentCollect, 1);
+  assert.equal(calls.operationApply, 1, "post-restore reconciliation must not repeat the effect");
+  assert.equal(calls.paymentCollect, 1, "post-restore reconciliation must not collect twice");
   assert.ok(calls.operationLookup > beforeCalls.operationLookup);
   assert.ok(calls.paymentLookup > beforeCalls.paymentLookup);
+  assert.ok(reconciled.body.postRestoreOperationId);
+  assert.equal(
+    reconciled.body.replayedOperationId,
+    reconciled.body.postRestoreOperationId,
+    "post-restore write replay remains idempotent",
+  );
   const allowed = await request<{ allowed: boolean }>(mf, "resume");
   assert.equal(allowed.status, 200);
   assert.equal(allowed.body.allowed, true);
@@ -238,7 +259,10 @@ try {
       recoveredOperation: seeded.body.pendingOperationId,
       recoveredPaymentIntent: recovered.body.invoiceIntent,
       externalOperationEffects: calls.operationApply,
-      externalPaymentEffects: calls.paymentCollect,
+      externalPaymentCollections: calls.paymentCollect,
+      operationLookups: calls.operationLookup,
+      paymentLookups: calls.paymentLookup,
+      postRestoreIdempotentOperation: reconciled.body.postRestoreOperationId,
     }),
   );
 } finally {

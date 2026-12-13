@@ -16,8 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
-import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
+import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import type { Evidence, Target } from "../src/core/model.ts";
 import { postgresStore } from "../src/storage/postgres.ts";

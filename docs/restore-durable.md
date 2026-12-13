@@ -13,15 +13,20 @@ unset NODE_ENV
 bun run test:restore-durable
 ```
 
-The test creates a unique directory under the system temporary directory (set `TMPDIR` to choose a local disk) and removes it on
-exit. It seeds one completed Host operation and one operation whose outcome is
-unknown, plus a pending postpaid invoice, an active Settlement allowance,
+The test creates a unique directory under the configured temporary directory
+(set `TMPDIR` to choose a local disk) and removes it on exit. It seeds one
+completed Host operation and one operation whose outcome is unknown, plus a
+pending postpaid invoice, an active Settlement allowance,
 ciphertext sealed with generated Host keys, and an artifact digest. After
 disposing Miniflare, it copies the SQLite persistence directory and copies the
-key and artifact files separately into a local checkpoint. The source then
-advances: the operation and payment each take effect once in an in-memory
-synthetic witness, and a source-only marker is written. Source key and artifact
-files are changed to confirm that the checkpoint copies are independent.
+key and artifact files separately into a local checkpoint. The seeded Host
+dispatch records one synthetic operation effect and loses its reply before the
+checkpoint is copied, leaving the original operation pending and marked
+uncertain in the checkpoint. After the checkpoint, the source records one
+synthetic payment and loses its reply, leaving the invoice intent pending, then
+writes a source-only marker.
+Source key and artifact files are changed to confirm that the checkpoint copies
+are independent.
 
 The copied SQLite state is opened in a new Miniflare instance with the copied
 key and artifact files. Assertions check the restored Host generation and
@@ -30,12 +35,24 @@ allowance, decryption of the sealed key proof, and matching artifact digest.
 The later source marker is absent. Resume returns `409` while the operation and
 payment still need reconciliation, without making an external call. Reconcile
 uses synthetic lookup responses for both effects; it does not execute the
-operation or collect payment again. The final assertions require one operation
-effect and one payment effect total, an empty outbox, and successful resume.
+operation or collect payment again. After reconciliation, the test accepts and
+dispatches a new Host write, then replays the same idempotency key and requires
+the same operation ID. The final assertions require exactly one operation
+effect and one payment collection total, lookup evidence for both witnesses, an
+empty outbox, and successful resume. The output reports those effect and lookup
+counts and the post-restore idempotent operation ID.
 
-This proves the fixture's checkpoint-copy and reconciliation behavior only.
+This proves the fixture's checkpoint-copy, response-loss recovery, and
+post-reconciliation idempotency behavior only.
 The synthetic effect witness is process-local, keys and artifact are generated
 fixture files, and the marker timestamps are not an RPO measurement. It makes
 no claim about provider backup guarantees, production recovery-point or
 recovery-time objectives, live external-system reconciliation, or recovery
 from a deployed Worker environment.
+
+On 2026-12-13, the focused local rehearsal passed: the operation effect and
+payment collection each occurred once, restored reconciliation performed one
+operation lookup and two payment lookups, and the post-restore idempotent write
+replay returned the original operation ID. The run completed at
+`2026-12-13T02:26:07.267Z`; this fixture timing is not a recovery-time
+guarantee.

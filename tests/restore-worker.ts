@@ -99,6 +99,13 @@ export class RestoreHarness extends DurableObject<Env> {
       reconcile: (job) =>
         external("operation/lookup", { operationId: job.operationId }) as Promise<Evidence>,
     };
+    const uncertainTarget: Target = {
+      ...reconciliation,
+      async execute(job) {
+        await external("operation/apply", { operationId: job.operationId });
+        throw new Error("Synthetic response loss after external operation effect");
+      },
+    };
     const rail = {
       lookup: (externalKey: string) =>
         external("payment/lookup", { externalKey }) as Promise<PaymentReceipt | null>,
@@ -157,12 +164,7 @@ export class RestoreHarness extends DurableObject<Env> {
       const pending = operation(
         await host.mutate(principal, key("checkpoint-pending"), create("checkpoint-pending")),
       );
-      await host.dispatch(organization, pending.id, {
-        ...target,
-        async execute() {
-          return { status: "unknown" };
-        },
-      });
+      await host.dispatch(organization, pending.id, uncertainTarget);
       await ledger.consent(principal, organization, "checkpoint-consent", {
         currency: "USD",
         taxMode: "inclusive",
@@ -199,9 +201,25 @@ export class RestoreHarness extends DurableObject<Env> {
     }
     if (action === "source-later") {
       if (!pendingId) throw new Error("Missing pending operation ID");
-      await external("operation/apply", { operationId: pendingId });
-      await host.dispatch(organization, pendingId, reconciliation);
-      await collectPostpaidInvoice(ledger, principal, organization, period, intent, rail);
+      const uncertain = await host.operation(principal, pendingId);
+      if (
+        uncertain.status !== "pending" ||
+        !uncertain.reconciling ||
+        uncertain.effect !== "unknown"
+      ) {
+        throw new Error("Lost operation reply must remain pending and uncertain");
+      }
+      await collectPostpaidInvoice(ledger, principal, organization, period, intent, {
+        ...rail,
+        async collect(invoice, externalKey) {
+          await rail.collect(invoice, externalKey);
+          throw new Error("Synthetic response loss after external payment effect");
+        },
+      });
+      const uncertainInvoice = await ledger.invoice(principal, organization, period);
+      if (uncertainInvoice.payment !== "pending") {
+        throw new Error("Lost payment reply must leave the invoice pending");
+      }
       await store.transact(organization, () => put("restore-test", "later", "source-only"));
       return snapshot();
     }
@@ -222,7 +240,26 @@ export class RestoreHarness extends DurableObject<Env> {
           throw new Error("Reconciliation must not collect an unseen payment");
         },
       });
-      return snapshot();
+      const resumed = operation(
+        await host.mutate(
+          principal,
+          key("restore-after-reconcile"),
+          create("restore-after-reconcile"),
+        ),
+      );
+      await host.dispatch(organization, resumed.id, target);
+      const replayed = operation(
+        await host.mutate(
+          principal,
+          key("restore-after-reconcile"),
+          create("restore-after-reconcile"),
+        ),
+      );
+      return {
+        ...(await snapshot()),
+        postRestoreOperationId: resumed.id,
+        replayedOperationId: replayed.id,
+      };
     }
     throw new Error("Unknown restore action");
   }
