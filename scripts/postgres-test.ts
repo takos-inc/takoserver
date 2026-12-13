@@ -1,8 +1,9 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import postgres from "postgres";
 import type { Store } from "../src/storage/transaction";
 import { postgresStore } from "../src/storage/postgres";
+import { releasePostgresFixture } from "./postgres-cleanup.ts";
 
 function docker(args: string[], timeout = 15_000, env = process.env): string {
   return execFileSync("docker", args, {
@@ -23,31 +24,39 @@ export async function withPostgres<T>(
   let sql: ReturnType<typeof postgres> | undefined;
   const owner = randomUUID();
   let testUrl = "";
+  let launchUncertain = false;
 
   try {
-    docker(
-      [
-        "run",
-        "--pull=never",
-        "--detach",
-        "--rm",
-        "--label",
-        `org.takoserver.test=${owner}`,
-        "--name",
-        name,
-        "--env",
-        "POSTGRES_PASSWORD",
-        "--env",
-        `POSTGRES_USER=${user}`,
-        "--env",
-        `POSTGRES_DB=${database}`,
-        "--publish",
-        "127.0.0.1::5432",
-        "postgres:17-alpine",
-      ],
-      60000,
-      { ...process.env, POSTGRES_PASSWORD: password },
-    );
+    try {
+      docker(
+        [
+          "run",
+          "--pull=never",
+          "--detach",
+          "--rm",
+          "--label",
+          `org.takoserver.test=${owner}`,
+          "--name",
+          name,
+          "--env",
+          "POSTGRES_PASSWORD",
+          "--env",
+          `POSTGRES_USER=${user}`,
+          "--env",
+          `POSTGRES_DB=${database}`,
+          "--publish",
+          "127.0.0.1::5432",
+          "postgres:17-alpine",
+        ],
+        60000,
+        { ...process.env, POSTGRES_PASSWORD: password },
+      );
+    } catch (error) {
+      // The daemon may still create the container after the CLI timed out.
+      const failure = error as NodeJS.ErrnoException & { signal?: string | null };
+      launchUncertain = failure.code === "ETIMEDOUT" || Boolean(failure.signal);
+      throw error;
+    }
     const connect = async (): Promise<Store> => {
       // During initdb the mapped port can reset connections while the
       // postmaster only accepts local sockets. Wait for the final TCP
@@ -93,27 +102,11 @@ export async function withPostgres<T>(
     return await fn(store, restart, () => testUrl);
   } finally {
     await sql?.end({ timeout: 5 }).catch(() => {});
-    const owned = spawnSync(
-      "docker",
-      ["ps", "-aq", "--no-trunc", "--filter", `label=org.takoserver.test=${owner}`],
-      { encoding: "utf8", timeout: 15000 },
-    );
-    if (owned.status !== 0) {
-      console.error("Test instance cleanup could not be verified", name);
+    try {
+      await releasePostgresFixture({ owner, name, launchUncertain }, docker);
+    } catch (error) {
+      console.error("Test instance cleanup could not be verified", name, error);
       process.exitCode = 1;
-    }
-    for (const id of (owned.stdout ?? "")
-      .trim()
-      .split("\n")
-      .filter((id) => /^[a-f0-9]{64}$/.test(id))) {
-      const result = spawnSync("docker", ["rm", "--force", id], {
-        timeout: 15_000,
-        stdio: "ignore",
-      });
-      if (result.error || result.status !== 0) {
-        console.error("Failed to remove disposable PostgreSQL instance", name);
-        process.exitCode = 1;
-      }
     }
   }
 }
