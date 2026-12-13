@@ -70,6 +70,13 @@ identity and a selection bound to the deployment generation. The selector
 distinguishes a service invocation from public HTTP without reading request
 headers. Keep the selection and execution receipts inside the operator.
 
+A direct handler may return its HTTP `Response`. An adapter that can reject a
+request before invocation must return a `FetchOutcome` with `origin: "operator"`
+for its own replies and `origin: "worker"` for the handler's replies. Preserve
+the result through middleware. Only a handler's 404 can fall back to an asset
+or the SPA shell. No status, header or response body identifies the origin.
+Each service call resolves this independently before returning HTTP to its caller.
+
 Both ingresses accept an optional asset dispatcher. It wraps a matched
 asset before opening storage. A Worker-first 404 that falls back to an
 asset already passed through executable dispatch and counts as one request.

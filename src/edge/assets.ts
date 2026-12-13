@@ -436,10 +436,23 @@ export async function stageBundle<T extends { files: DeclaredFile[]; entrypoint?
 }
 
 export type NotFoundHandling = "none" | "single_page_application";
+/** Only a completed handler invocation may trigger Worker-first asset fallback.
+ * The operator carries this result outside the HTTP response. */
+export type FetchOutcome = Readonly<{
+  origin: "worker" | "operator";
+  response: Response;
+}>;
+export function fetchOutcome(result: Response | FetchOutcome): FetchOutcome {
+  if (result instanceof Response) return { origin: "worker", response: result };
+  const { origin, response } = result;
+  if ((origin !== "worker" && origin !== "operator") || !(response instanceof Response))
+    throw new TypeError("Invalid dispatch result");
+  return { origin, response };
+}
 export type AssetDispatchOptions = {
   runWorkerFirst: boolean;
   notFoundHandling: NotFoundHandling;
-  fetchHandler?: (request: Request) => Promise<Response> | Response;
+  fetchHandler?: (request: Request) => Promise<Response | FetchOutcome> | Response | FetchOutcome;
   /** Wrap one selected asset only when no Worker was already invoked. */
   deliverAsset?: (serve: () => Promise<Response>) => Promise<Response>;
 };
@@ -556,11 +569,13 @@ export async function dispatchAssetRequest(
     !manifest.files.some((item) => item.path === "index.html")
   )
     throw new TypeError("SPA asset bundle requires index.html");
+  const run = async () => (fetchHandler ? fetchOutcome(await fetchHandler(request)) : null);
+  const miss = () => new Response(null, { status: 404 });
   if (request.method !== "GET" && request.method !== "HEAD")
-    return fetchHandler ? fetchHandler(request) : new Response(null, { status: 404 });
-  const workerResponse =
-    options.runWorkerFirst && fetchHandler ? await fetchHandler(request) : null;
-  if (workerResponse && workerResponse.status !== 404) return workerResponse;
+    return (await run())?.response ?? miss();
+  const first = options.runWorkerFirst ? await run() : null;
+  if (first && (first.origin !== "worker" || first.response.status !== 404)) return first.response;
+  const workerResponse = first?.response;
   const key = lookupPath(rawPathname(request.url));
   // A Worker-first 404 and its asset fallback are a single accepted HTTP
   // request, and the Worker dispatch already owns that request's measurement.
@@ -576,7 +591,5 @@ export async function dispatchAssetRequest(
     if (workerResponse?.body) void workerResponse.body.cancel().catch(() => {});
     return response;
   }
-  if (workerResponse) return workerResponse;
-  if (fetchHandler) return fetchHandler(request);
-  return new Response(null, { status: 404 });
+  return workerResponse ?? (await run())?.response ?? miss();
 }

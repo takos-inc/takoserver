@@ -15,7 +15,12 @@ export {
   type OfflineReclamation,
 } from "./bundle-releases.ts";
 export { R2AssetStorage, type R2AssetOptions, type R2BucketLike } from "./r2.ts";
-export type { AssetBundleStorage, AssetSource, VerifiedAssetManifest } from "./assets.ts";
+export type {
+  AssetBundleStorage,
+  AssetSource,
+  VerifiedAssetManifest,
+  FetchOutcome,
+} from "./assets.ts";
 export { serveStaticAsset, type StaticSelection } from "./assets.ts";
 export {
   WORKER_BUNDLE_FORM,

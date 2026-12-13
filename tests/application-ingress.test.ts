@@ -393,3 +393,72 @@ test("static-only ingress can reserve HEAD and GET without a user script or a se
   expect(await (await serve(new Request(url + "nested"))).text()).toBe("app-shell");
   expect(calls).toBe(2);
 });
+
+test("only a handler 404 allows Worker-first fallback for each HTTP or service invocation", async () => {
+  const f = await applicationFixture();
+  const entry = await f.newWorker();
+  const backend = await f.newWorker();
+  const assets = {
+    bundle: ref(f.assets),
+    runWorkerFirst: true,
+    notFoundHandling: "single_page_application",
+  };
+  const callee = await f.version(backend, { assets });
+  const caller = await f.version(entry, { assets, serviceBindings: [binding("BACKEND", backend)] });
+  await f.grant(backend, await f.deploy(backend, callee));
+  await f.grant(entry, await f.deploy(entry, caller));
+  const url = await f.endpoint(entry);
+  let opened = 0;
+  const open = f.plane.storage.openBlob.bind(f.plane.storage);
+  f.plane.storage.openBlob = async (...args) => {
+    opened++;
+    return open(...args);
+  };
+  let billedAssets = 0;
+  const serve = applicationIngress(
+    f.plane,
+    async (identity, request, _current, services) => {
+      const path = new URL(request.url).pathname;
+      if (identity.workerUid === entry && path.startsWith("/nested/")) {
+        const nested = await services.BACKEND!.fetch("https://service.invalid" + path);
+        return new Response(await nested.text(), { status: 200 });
+      }
+      // Identical wire responses cannot select whether the host may serve a file.
+      const response = new Response("not found", {
+        status: 404,
+        headers: { "cache-control": "no-store" },
+      });
+      return { origin: path.endsWith("/invoke") ? "worker" : "operator", response };
+    },
+    async (_selection, _current, fetch) => {
+      billedAssets++;
+      return fetch();
+    },
+  );
+  for (const method of ["GET", "HEAD", "POST"]) {
+    for (const path of ["", "spa"]) {
+      const refusal = await serve(new Request(url + path, { method }));
+      expect(refusal.status).toBe(404);
+      expect(refusal.headers.get("cache-control")).toBe("no-store");
+      expect(await refusal.text()).toBe("not found");
+    }
+  }
+  expect(opened).toBe(0);
+  for (const bad of [
+    { origin: "unknown", response: new Response(null, { status: 404 }) },
+    { origin: "worker", response: { status: 404 } },
+    null,
+  ]) {
+    const invalid = applicationIngress(f.plane, async () => bad as never);
+    expect((await invalid(new Request(url))).status).toBe(500);
+  }
+  expect(opened).toBe(0);
+  const replies = await Promise.all(
+    ["invoke", "nested/deny", "nested/invoke", "deny"].map(async (path) =>
+      (await serve(new Request(url + path))).text(),
+    ),
+  );
+  expect(replies).toEqual(["app-shell", "not found", "app-shell", "not found"]);
+  expect(opened).toBe(2);
+  expect(billedAssets).toBe(0);
+});

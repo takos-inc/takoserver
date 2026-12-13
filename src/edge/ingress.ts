@@ -3,9 +3,11 @@ import { normalizeHostname } from "../core/reservations.ts";
 import { get, type Transaction } from "../storage/transaction.ts";
 import {
   dispatchAssetRequest,
+  fetchOutcome,
   lookupAsset,
   rawPathname,
   serveStaticAsset,
+  type FetchOutcome,
   type StaticSelection,
   type VerifiedAssetManifest,
   type NotFoundHandling,
@@ -83,13 +85,15 @@ function ingressIdentity(selected: Selection, source: IngressIdentity["source"])
     source,
   });
 }
+/** A direct handler returns a Response. Dispatchers that can refuse an
+ * invocation must preserve the origin of the result through every wrapper. */
 export type FetchDispatch = (
   identity: FetchIdentity,
   request: Request,
   isCurrent: () => Promise<boolean>,
   services: ServiceBindings,
   selection: IngressIdentity,
-) => Promise<Response>;
+) => Promise<Response | FetchOutcome>;
 
 function randomSlot(): number {
   const bytes = new Uint16Array(1);
@@ -394,7 +398,7 @@ async function deliver(
   const chain = [...ancestors, workerUid];
   const identity = ingressIdentity(selection, ancestors.length ? "service" : "http");
   const isCurrent = async () => (await authorized()) && (await picked.isCurrent());
-  const run = async (req: Request) => {
+  const run = async (req: Request): Promise<FetchOutcome> => {
     const executable = version.executable;
     if (!executable) throw denied();
     // Capabilities are created from this sealed caller only. Neither the URL
@@ -435,18 +439,17 @@ async function deliver(
       });
     }
     try {
-      const response = await dispatch(
+      const result = await dispatch(
         Object.freeze({ ...executable }),
         req,
         isCurrent,
         Object.freeze(services),
         identity,
       );
-      if (!(response instanceof Response)) throw new TypeError("Missing Worker response");
-      return response;
+      return fetchOutcome(result);
     } catch (error) {
       if (error instanceof Error && error.name === "backend_unavailable") throw denied();
-      return new Response(null, { status: 500 });
+      return { origin: "operator", response: new Response(null, { status: 500 }) };
     }
   };
   if (ancestors.length && !(await authorized())) throw denied();
@@ -465,7 +468,7 @@ async function deliver(
         : undefined,
     });
   }
-  return hasFetch ? run(request) : missing();
+  return hasFetch ? (await run(request)).response : missing();
 }
 export function applicationIngress(
   plane: StaticPlane,
