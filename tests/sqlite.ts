@@ -157,10 +157,50 @@ test("runtime SQL boundaries and strict parameter shape", async () => {
     );
     await assert.rejects(f.db.query("SELECT ? AS x", [Number.MAX_SAFE_INTEGER + 1]), TypeError);
     await assert.rejects(f.db.query("SELECT ? AS x", []), { name: "sql_error" });
+    const sparse = new Array(1);
+    await assert.rejects(f.db.execute("SELECT ? AS x", sparse), TypeError);
+    await assert.rejects(f.db.query("SELECT ? AS x", sparse), TypeError);
+    await assert.rejects(
+      f.db.transaction([
+        { sql: "INSERT INTO item(text) VALUES ('must not run')" },
+        { sql: "SELECT ? AS x", params: sparse },
+      ]),
+      TypeError,
+    );
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 0);
     await assert.rejects(
       (f.db.execute as (...args: unknown[]) => Promise<unknown>)("SELECT 1", [], 3),
       TypeError,
     );
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("native SQLite errors distinguish backend capacity from caller SQL", async () => {
+  const f = fixture();
+  try {
+    await assert.rejects(f.db.execute("SELECT SQLITE_BUSY"), { name: "sql_error" });
+    await f.db.execute("INSERT INTO item(id, text) VALUES (1, 'first')");
+    await assert.rejects(f.db.execute("INSERT INTO item(id, text) VALUES (1, 'duplicate')"), {
+      name: "sql_error",
+    });
+
+    const internals = f.db as unknown as { db: DatabaseSync; maintenance: boolean };
+    internals.maintenance = true;
+    try {
+      const { page_count } = internals.db.prepare("PRAGMA page_count").get() as {
+        page_count: number;
+      };
+      internals.db.exec(`PRAGMA max_page_count = ${page_count}`);
+    } finally {
+      internals.maintenance = false;
+    }
+    await assert.rejects(
+      f.db.execute("INSERT INTO item(text) VALUES (?1)", ["x".repeat(1_000_000)]),
+      { name: "backend_unavailable" },
+    );
+    assert.equal((await f.db.query("SELECT count(*) AS n FROM item")).rows[0]?.n, 1);
   } finally {
     f.cleanup();
   }

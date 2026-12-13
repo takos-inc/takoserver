@@ -68,7 +68,13 @@ function input(sql: unknown, params: unknown): { sql: string; params: Bound[] } 
     throw new TypeError("invalid SQL string");
   if (params !== undefined && (!Array.isArray(params) || params.length > 100))
     throw new TypeError("invalid SQL parameters");
-  return { sql, params: (params ?? []).map(bound) };
+  const supplied = params === undefined ? [] : (params as unknown[]);
+  const values: Bound[] = [];
+  for (let index = 0; index < supplied.length; index++) {
+    if (!Object.hasOwn(supplied, index)) throw new TypeError("sparse SQL parameters");
+    values.push(bound(supplied[index]));
+  }
+  return { sql, params: values };
 }
 
 // prepare() silently ignores text after the first SQL statement. Parse boundaries
@@ -221,17 +227,39 @@ function value(v: unknown): EdgeSqlValue {
   throw error("sql_error", "unsupported result");
 }
 
+// SQLite primary result codes for backend permission, capacity, storage,
+// database-file, or protocol failures rather than caller SQL.
+const backendSqliteErrors = new Set([
+  3, // SQLITE_PERM
+  7, // SQLITE_NOMEM
+  8, // SQLITE_READONLY
+  10, // SQLITE_IOERR
+  11, // SQLITE_CORRUPT
+  13, // SQLITE_FULL
+  14, // SQLITE_CANTOPEN
+  15, // SQLITE_PROTOCOL
+  26, // SQLITE_NOTADB
+]);
+
 function mapped(e: unknown): Error {
   if (
     e instanceof Error &&
     ["sql_error", "numeric_out_of_range", "busy", "backend_unavailable"].includes(e.name)
   )
     return e;
-  if (
-    e instanceof Error &&
-    /SQLITE_(BUSY|LOCKED)|database is locked|database is busy/i.test(e.message)
-  )
-    return error("busy", e.message);
+  if (e instanceof Error) {
+    const native = e as Error & { code?: unknown; errcode?: unknown };
+    if (
+      native.code === "ERR_SQLITE_ERROR" &&
+      typeof native.errcode === "number" &&
+      Number.isSafeInteger(native.errcode) &&
+      native.errcode >= 0
+    ) {
+      const primaryCode = native.errcode & 0xff;
+      if (primaryCode === 5 || primaryCode === 6) return error("busy", e.message);
+      if (backendSqliteErrors.has(primaryCode)) return error("backend_unavailable", e.message);
+    }
+  }
   return error("sql_error", e instanceof Error ? e.message : String(e));
 }
 
