@@ -487,3 +487,4 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
 console.log(
   "PostgreSQL two-period standing metered payment crash recovery passed (refundPolicy: none)",
 );
+console.log('QUALIFICATION_PASS {"id":"SETT-ALW-05","source":"tests/payment-crash.ts"}');

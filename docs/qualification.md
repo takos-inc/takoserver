@@ -17,7 +17,23 @@ bun run test:probe <takoform-path> postgres core
 bun run test:probe <takoform-path> postgres settlement
 bun run test:edge-probe <takoform-path> core
 bun run test:edge-probe <takoform-path> settlement
+bun scripts/qualify.ts <takoform-path> <takoform-forms-path> postgres
+bun scripts/qualify.ts <takoform-path> <takoform-forms-path> durable
 ```
+
+The local qualification runner verifies the exact frozen Git objects first, runs the Core and
+Settlement probes serially, then runs only the selected adapter suite (`test:postgres` or
+`test:durable`). It emits one JSON report with a result, source and reason for every frozen ID.
+The probe's intentional incomplete exit is accepted only with its exact 28 Core / 13 Settlement
+executed IDs, no failed, skipped, partial or cleanup cases, and the six known local-only IDs still
+untested. The adapter suite must exit successfully and emit the seven exact evidence markers for
+six local-only IDs. `SETT-ALW-05` reports both source files and requires its supplemental billing
+contract plus `tests/payment-crash.ts` for PostgreSQL or `tests/durable-crash.ts` for Durable.
+
+The 41 probe IDs and six local-only IDs are supplemental local evidence for one adapter. This
+runner does not claim full conformance, a complete Next implementation, operator integration,
+release readiness, deployed Edge behavior, or production behavior. Payment crash evidence remains
+limited to the synthetic `refundPolicy: none` fixture; no refund behavior is covered.
 
 Both probe runners propagate incomplete coverage. Inspect the reported failed, partial and untested IDs separately. On both local adapters the pinned Core suite passed 14 checks covering 28 IDs. The Settlement suite passed seven checks covering 13 IDs, including the conditional next action using a disposable, non-autonomous fixture. The runners still return incomplete. Core omits CORE-OP-03, CORE-PRIV-02 and CORE-RES-07. Settlement omits SETT-ALW-05, SETT-EXIT-01 and SETT-LEDGER-02. The [register](../tests/requirements.json) maps each ID to a local check. A result stays pending for release until the relevant configurations and faults are covered.
 

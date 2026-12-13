@@ -121,8 +121,15 @@ await withPostgres(async (store, restart) => {
 
   await hostContract(currentStore, "org-main");
   await faultContract(currentStore, "faults");
+  console.log('QUALIFICATION_PASS {"id":"CORE-RES-07","source":"tests/fault-contract.ts"}');
+  console.log('QUALIFICATION_PASS {"id":"CORE-PRIV-02","source":"tests/fault-contract.ts"}');
   await billingContract(currentStore, "billing");
   await supplementalContract(currentStore, "supplemental");
+  console.log('QUALIFICATION_PASS {"id":"SETT-ALW-05","source":"tests/supplemental-contract.ts"}');
+  console.log(
+    'QUALIFICATION_PASS {"id":"SETT-LEDGER-02","source":"tests/supplemental-contract.ts"}',
+  );
+  console.log('QUALIFICATION_PASS {"id":"SETT-EXIT-01","source":"tests/supplemental-contract.ts"}');
   const recoveryOrganization = "org-restart";
   const operationId = await seedRecovery(currentStore, recoveryOrganization);
   currentStore = await restart();

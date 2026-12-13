@@ -319,3 +319,4 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
 });
 
 console.log("PostgreSQL abrupt-termination recovery tests passed");
+console.log('QUALIFICATION_PASS {"id":"CORE-OP-03","source":"tests/crashes.ts"}');

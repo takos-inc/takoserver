@@ -292,7 +292,7 @@
       "id": "SETT-ALW-05",
       "class": "settlement",
       "section": "settlement.md#43-payment-redirects-ongoing-billing-and-crash-safety",
-      "target": "tests/billing-contract.ts :: SETT-ALW-05 standing postpaid cycle and receipt reconciliation",
+      "target": "tests/supplemental-contract.ts :: SETT-ALW-05 standing postpaid cycle and receipt reconciliation",
       "result": "pending"
     },
     {
@@ -334,14 +334,14 @@
       "id": "SETT-LEDGER-02",
       "class": "settlement",
       "section": "settlement.md#6-usage-ledger",
-      "target": "tests/settlement.test.ts :: SETT-LEDGER-02 meter partitioning and stop history",
+      "target": "tests/supplemental-contract.ts :: SETT-LEDGER-02 meter partitioning and stop history",
       "result": "pending"
     },
     {
       "id": "SETT-EXIT-01",
       "class": "settlement",
       "section": "settlement.md#7-exit-protection",
-      "target": "tests/settlement.test.ts :: SETT-EXIT-01 exit grace and blocking",
+      "target": "tests/supplemental-contract.ts :: SETT-EXIT-01 exit grace and blocking",
       "result": "pending"
     }
   ],

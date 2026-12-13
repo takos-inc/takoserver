@@ -268,6 +268,8 @@ try {
   console.log(
     "CORE-OP-03 local workerd SIGKILL recovered accepted, in-flight, applied, and lost-effect operations; repeated unknown lookup fenced once",
   );
+  console.log('QUALIFICATION_PASS {"id":"CORE-OP-03","source":"tests/durable-crash.ts"}');
+  console.log('QUALIFICATION_PASS {"id":"SETT-ALW-05","source":"tests/durable-crash.ts"}');
 } finally {
   events.unsubscribe(onChild);
   if (timer) clearTimeout(timer);
