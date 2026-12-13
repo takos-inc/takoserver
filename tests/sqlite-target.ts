@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
   HostKeys,
@@ -644,4 +645,242 @@ test("local admission bounds one database and still dispatches its neighbor", as
   } finally {
     unsubscribe();
   }
+});
+
+test("managed relocation routes app work across two moves and retires old bindings", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const firstSet = await f.store(verified(initial));
+  const firstApp = await f.install(APPLICATION, specFor(uid, firstSet));
+  const old = f.target.binding(organization, uid, () => true);
+  const paused = Promise.withResolvers<void>();
+  const holding = localSqliteAdmission.submit(organization, uid, () => paused.promise);
+  const queued = assert.rejects(old.execute("UPDATE counter SET n=999"), {
+    name: "backend_unavailable",
+  });
+  try {
+    assert.deepEqual(f.target.placement(organization, uid), {
+      placementId: "initial",
+      generation: 1,
+    });
+    const first = f.target.relocate(organization, uid, "node-b", 1);
+    assert.equal(first.generation, 2);
+    assert.deepEqual(f.target.relocate(organization, uid, "node-b", 1), first);
+    assert.throws(() => f.target.relocate(organization, uid, "node-c", 1));
+    assert.deepEqual(f.target.placement(organization, uid), {
+      placementId: "node-b",
+      generation: 2,
+    });
+  } finally {
+    paused.resolve();
+    await holding;
+  }
+  await queued;
+  await assert.rejects(old.query("SELECT n FROM counter"), { name: "backend_unavailable" });
+  const middle = f.target.binding(organization, uid, () => true);
+  assert.equal((await middle.query("SELECT n FROM counter")).rows[0]?.n, 1);
+  await middle.execute("UPDATE counter SET n=2");
+  const secondSet = await f.store(verified(initial, "ALTER TABLE counter ADD COLUMN tag TEXT"));
+  const secondApp = await f.install(APPLICATION, specFor(uid, secondSet));
+  assert.equal(((await f.read(secondApp)).observed.appliedEntries as unknown[]).length, 2);
+  const second = f.target.relocate(organization, uid, "node-c", 2);
+  assert.equal(second.generation, 3);
+  assert.deepEqual(f.target.relocate(organization, uid, "node-b", 1).generation, 2);
+  assert.throws(() => f.target.relocate(organization, uid, "node-d", 2));
+  await assert.rejects(middle.execute("UPDATE counter SET n=3"), { name: "backend_unavailable" });
+  f.restart();
+  assert.deepEqual(f.target.placement(organization, uid), {
+    placementId: "node-c",
+    generation: 3,
+  });
+  const current = f.target.binding(organization, uid, () => true);
+  assert.equal((await current.query("SELECT n FROM counter")).rows[0]?.n, 2);
+  assert.equal(((await f.read(secondApp)).observed.appliedEntries as unknown[]).length, 2);
+  await f.remove(secondApp);
+  await f.remove(firstApp);
+  await f.remove(secondSet);
+  await f.remove(firstSet);
+  await f.remove(uid);
+  const currentRoot = join(f.root, digest(organization), "placements", digest("node-c"));
+  assert.equal(existsSync(NativeSqliteDatabase.path(currentRoot, uid)), false);
+  assert.equal(existsSync(`${dbFile(f.root, uid)}.fence`), true);
+});
+
+test("managed relocation resumes at each local interruption boundary", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const root = join(f.root, digest(organization));
+  const destination = (id: string) =>
+    NativeSqliteDatabase.path(join(root, "placements", digest(id)), uid);
+  const before = f.target.binding(organization, uid, () => true);
+  const fence = NativeSqliteDatabase.prototype.fenceForRelocation;
+  const fenceSpy = t.mock.method(
+    NativeSqliteDatabase.prototype,
+    "fenceForRelocation",
+    function (this: NativeSqliteDatabase, ...args: Parameters<typeof fence>) {
+      fence.apply(this, args);
+      throw new Error("stop after source fence");
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() => f.target.relocate(organization, uid, "node-b", 1));
+  } finally {
+    fenceSpy.mock.restore();
+  }
+  await assert.rejects(before.query("SELECT 1"), { name: "backend_unavailable" });
+  assert.throws(() => f.target.binding(organization, uid, () => true));
+  assert.throws(() => f.target.placement(organization, uid));
+  assert.equal(existsSync(`${dbFile(f.root, uid)}.fence`), true);
+  f.restart();
+  f.target.relocate(organization, uid, "node-b", 1);
+
+  const restore = NativeSqliteDatabase.restore;
+  const snapshotSpy = t.mock.method(
+    NativeSqliteDatabase,
+    "restore",
+    () => {
+      throw new Error("stop after source snapshot");
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() => f.target.relocate(organization, uid, "node-c", 2));
+  } finally {
+    snapshotSpy.mock.restore();
+  }
+  assert.equal(existsSync(`${destination("node-b")}.relocation-3.snapshot`), true);
+  f.restart();
+  f.target.relocate(organization, uid, "node-c", 2);
+
+  const installedSpy = t.mock.method(
+    NativeSqliteDatabase,
+    "restore",
+    (...args: Parameters<typeof restore>) => {
+      restore(...args).close();
+      throw new Error("stop after destination install");
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() => f.target.relocate(organization, uid, "node-d", 3));
+  } finally {
+    installedSpy.mock.restore();
+  }
+  assert.equal(existsSync(destination("node-d")), true);
+  assert.equal(existsSync(`${destination("node-d")}.relocation-receipt`), false);
+  f.restart();
+  f.target.relocate(organization, uid, "node-d", 3);
+
+  let journalLock: DatabaseSync | undefined;
+  const receiptSpy = t.mock.method(
+    NativeSqliteDatabase,
+    "restore",
+    (...args: Parameters<typeof restore>) => {
+      const db = restore(...args);
+      journalLock = new DatabaseSync(join(root, "journal.sqlite"));
+      journalLock.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+      return db;
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() => f.target.relocate(organization, uid, "node-e", 4));
+  } finally {
+    receiptSpy.mock.restore();
+    if (journalLock?.isTransaction) journalLock.exec("ROLLBACK");
+    journalLock?.close();
+  }
+  assert.equal(existsSync(`${destination("node-e")}.relocation-receipt`), true);
+  f.restart();
+  const receipt = f.target.relocate(organization, uid, "node-e", 4);
+  assert.equal(receipt.generation, 5);
+  assert.deepEqual(f.target.placement(organization, uid), {
+    placementId: "node-e",
+    generation: 5,
+  });
+  assert.equal(
+    (await f.target.binding(organization, uid, () => true).query("SELECT 1 AS n")).rows[0]?.n,
+    1,
+  );
+});
+
+test("managed relocation rejects an occupied destination without fencing the active writer", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  assert.throws(() => f.target.relocate("other-organization", uid, "node-b", 1));
+  assert.throws(() => f.target.relocate(organization, "other-uid", "node-b", 1));
+  const occupied = join(f.root, digest(organization), "placements", digest("occupied"));
+  NativeSqliteDatabase.create(occupied, uid).close();
+  assert.throws(() => f.target.relocate(organization, uid, "occupied", 1));
+  assert.equal(existsSync(`${dbFile(f.root, uid)}.fence`), false);
+  assert.equal(
+    (await f.target.binding(organization, uid, () => true).query("SELECT 1 AS n")).rows[0]?.n,
+    1,
+  );
+});
+
+for (const action of ["delete", "update"] as const)
+  test(`an undelivered create can be resolved by ${action} without a target restart`, async (t) => {
+    const f = await fixture(t);
+    const job: Job = {
+      organization,
+      form: DATABASE,
+      action: "create",
+      spec: {},
+      operationId: "create-expired",
+      generation: 1,
+      resourceUid: "db-unstarted",
+    };
+    assert.equal((await f.target.fence(job)).status, "failed");
+    const retry = { ...job, action, generation: 2, operationId: "fix-1" };
+    const receipt = await f.target.execute(retry, {});
+    assert.equal(receipt.status, "succeeded");
+    assert.deepEqual(await f.target.reconcile(retry), receipt);
+    const bind = () => f.target.binding(organization, job.resourceUid, () => true);
+    if (action === "delete") {
+      assert.throws(bind);
+      assert(!existsSync(dbFile(f.root, job.resourceUid)));
+    } else {
+      assert.equal((await bind().query("SELECT 1 AS live")).rows[0]?.live, 1);
+      assert.equal(f.target.placement(organization, job.resourceUid).generation, 1);
+    }
+    f.restart();
+    assert.deepEqual(await f.target.reconcile(retry), receipt);
+  });
+
+test("opening a current journal never recreates a missing placement from a file", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const root = join(f.root, digest(organization));
+  f.target.close();
+  const journal = new DatabaseSync(join(root, "journal.sqlite"));
+  try {
+    journal.prepare("DELETE FROM placement WHERE uid=?").run(uid);
+  } finally {
+    journal.close();
+  }
+  f.restart();
+  assert.throws(() => f.target.binding(organization, uid, () => true));
+  assert.throws(() => f.target.placement(organization, uid));
+  assert(existsSync(dbFile(f.root, uid)));
+});
+
+test("a pre-placement journal adopts its confirmed original file once", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  f.target.close();
+  const journal = new DatabaseSync(join(f.root, digest(organization), "journal.sqlite"));
+  try {
+    journal.exec("DROP TABLE placement_history; DROP TABLE placement");
+  } finally {
+    journal.close();
+  }
+  f.restart();
+  assert.deepEqual(f.target.placement(organization, uid), {
+    placementId: "initial",
+    generation: 1,
+  });
+  const binding = f.target.binding(organization, uid, () => true);
+  assert.equal((await binding.query("SELECT 1 AS live")).rows[0]?.live, 1);
 });

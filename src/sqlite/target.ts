@@ -13,6 +13,7 @@ import {
 import { localSqliteAdmission } from "./admission.ts";
 import { captureStatement, captureTransaction } from "./input.ts";
 import { NativeSqliteDatabase } from "./native.ts";
+import { relocateSqlite, type RelocationReceipt } from "./relocation.ts";
 import { ValidatedMigrationSet } from "./migration-set.ts";
 
 export type LocalSqliteOptions = {
@@ -32,6 +33,20 @@ type Origin = {
   spec: string;
   generation: number;
   state: "reserved" | "live" | "retired";
+};
+type Placement = {
+  uid: string;
+  owner: string;
+  placement_id: string;
+  generation: number;
+  pending_id: string | null;
+  pending_from: number | null;
+};
+type PlacementHistory = {
+  source_id: string;
+  destination_id: string;
+  from_generation: number;
+  receipt: string;
 };
 type Failure = Extract<Evidence, { status: "failed" }>;
 const failed = (code: Failure["code"], effect: Failure["effect"] = "none"): Failure => ({
@@ -100,12 +115,38 @@ export class LocalSqliteTarget implements Target {
       this.#lease.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
       this.#journal = new DatabaseSync(join(this.#root, "journal.sqlite"));
       try {
-        this.#journal.exec(
-          "PRAGMA synchronous=FULL; PRAGMA busy_timeout=0; " +
+        this.#journal.exec("PRAGMA synchronous=FULL; PRAGMA busy_timeout=0");
+        this.#tx(() => {
+          const existing = this.#journal
+            .prepare(
+              "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('placement','placement_history')",
+            )
+            .all();
+          if (existing.length === 1) throw new Error("Incomplete SQLite placement journal");
+          this.#journal.exec(
             "CREATE TABLE IF NOT EXISTS origin(uid TEXT PRIMARY KEY,form TEXT NOT NULL,spec TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL);" +
-            "CREATE TABLE IF NOT EXISTS attempt(op TEXT PRIMARY KEY, uid TEXT NOT NULL,request TEXT NOT NULL, result TEXT,baseline INTEGER);" +
-            "CREATE UNIQUE INDEX IF NOT EXISTS pending ON attempt(uid) WHERE result IS NULL",
-        );
+              "CREATE TABLE IF NOT EXISTS attempt(op TEXT PRIMARY KEY, uid TEXT NOT NULL,request TEXT NOT NULL, result TEXT,baseline INTEGER);" +
+              "CREATE UNIQUE INDEX IF NOT EXISTS pending ON attempt(uid) WHERE result IS NULL;" +
+              "CREATE TABLE IF NOT EXISTS placement(uid TEXT PRIMARY KEY,owner TEXT NOT NULL,placement_id TEXT NOT NULL,generation INTEGER NOT NULL,pending_id TEXT,pending_from INTEGER);" +
+              "CREATE TABLE IF NOT EXISTS placement_history(uid TEXT NOT NULL,source_id TEXT NOT NULL,destination_id TEXT NOT NULL,from_generation INTEGER NOT NULL,receipt TEXT NOT NULL,PRIMARY KEY(uid,from_generation));" +
+              "CREATE UNIQUE INDEX IF NOT EXISTS placement_destination ON placement_history(uid,destination_id)",
+          );
+
+          // Only a pre-placement journal may adopt confirmed original files.
+          // A missing row after that upgrade needs operator reconciliation.
+          if (existing.length !== 0) return;
+          const older = this.#journal
+            .prepare("SELECT uid FROM origin WHERE form=? AND state='live'")
+            .all(DATABASE) as { uid: string }[];
+          for (const { uid } of older) {
+            const path = NativeSqliteDatabase.path(this.#root, uid);
+            if (!present(path) || present(`${path}.fence`) || present(`${path}.relocation-receipt`))
+              continue;
+            this.#journal
+              .prepare("INSERT INTO placement(uid,owner,placement_id,generation) VALUES(?,?,?,1)")
+              .run(uid, options.organization, "initial");
+          }
+        });
       } catch (error) {
         this.#journal.close();
         throw error;
@@ -176,8 +217,9 @@ export class LocalSqliteTarget implements Target {
     }
     // A miss never forces a checkpoint on a different UID.
     if (this.#keepers.size >= MAX_WAL_KEEPERS) return;
-    if (present(`${NativeSqliteDatabase.path(this.#root, uid)}.fence`)) return;
-    this.#keepers.set(uid, { db: NativeSqliteDatabase.open(this.#root, uid), usedAt: now });
+    const root = this.#activeRoot(uid);
+    if (present(`${NativeSqliteDatabase.path(root, uid)}.fence`)) return;
+    this.#keepers.set(uid, { db: NativeSqliteDatabase.open(root, uid), usedAt: now });
     this.#scheduleTrim();
   }
   #check(org: string) {
@@ -198,6 +240,127 @@ export class LocalSqliteTarget implements Target {
   #origin(uid: string) {
     return this.#journal.prepare("SELECT * FROM origin WHERE uid=?").get(uid) as Origin | undefined;
   }
+  #directory(id: string) {
+    return id === "initial"
+      ? this.#root
+      : join(this.#root, "placements", createHash("sha256").update(id).digest("hex"));
+  }
+  #placement(uid: string): Placement {
+    const value = this.#journal.prepare("SELECT * FROM placement WHERE uid=?").get(uid) as
+      | Placement
+      | undefined;
+    if (!value || value.owner !== this.#options.organization)
+      throw new Error("Unknown SQLite placement");
+    return value;
+  }
+  #activeRoot(uid: string) {
+    const placement = this.#placement(uid);
+    if (placement.pending_id !== null) throw new Error("Unresolved SQLite relocation");
+    return this.#directory(placement.placement_id);
+  }
+  /** Local administrative read; no path or selector is exposed to a guest binding. */
+  placement(organization: string, uid: string): { placementId: string; generation: number } {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    const row = this.#placement(uid);
+    if (row.pending_id !== null) throw new Error("Unresolved SQLite relocation");
+    return { placementId: row.placement_id, generation: row.generation };
+  }
+  /** Move a managed UID within this operator's private organization directory. */
+  relocate(
+    organization: string,
+    uid: string,
+    placementId: string,
+    expectedGeneration: number,
+  ): RelocationReceipt {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    if (
+      !identifier(placementId) ||
+      placementId === "initial" ||
+      !Number.isSafeInteger(expectedGeneration) ||
+      expectedGeneration < 1 ||
+      expectedGeneration >= Number.MAX_SAFE_INTEGER
+    )
+      throw new TypeError("Invalid SQLite relocation");
+    const history = this.#journal
+      .prepare("SELECT * FROM placement_history WHERE uid=? AND from_generation=?")
+      .get(uid, expectedGeneration) as PlacementHistory | undefined;
+    if (history) {
+      if (history.destination_id !== placementId) throw new Error("Conflicting SQLite relocation");
+      return JSON.parse(history.receipt) as RelocationReceipt;
+    }
+    let placement = this.#placement(uid);
+    if (
+      placement.generation !== expectedGeneration ||
+      placement.placement_id === placementId ||
+      (placement.pending_id !== null &&
+        (placement.pending_id !== placementId || placement.pending_from !== expectedGeneration)) ||
+      this.#journal
+        .prepare("SELECT 1 FROM placement_history WHERE uid=? AND destination_id=?")
+        .get(uid, placementId)
+    )
+      throw new Error("Conflicting SQLite relocation");
+    const source = this.#directory(placement.placement_id);
+    const destination = this.#directory(placementId);
+    const sourceFile = NativeSqliteDatabase.path(source, uid);
+    const destinationFile = NativeSqliteDatabase.path(destination, uid);
+    if (!present(sourceFile)) throw new Error("Active SQLite database is absent");
+    if (placement.pending_id === null) {
+      if (
+        present(destinationFile) ||
+        present(`${destinationFile}.fence`) ||
+        present(`${destinationFile}.relocation-receipt`)
+      )
+        throw new Error("Destination contains unmanaged SQLite data");
+      // An unresolved management operation may have partially changed the
+      // database. Resolve it before taking the frozen snapshot.
+      const unresolved = this.#journal
+        .prepare("SELECT uid,request FROM attempt WHERE result IS NULL")
+        .all() as { uid: string; request: string }[];
+      if (
+        unresolved.some((row) => {
+          if (row.uid === uid) return true;
+          const job = JSON.parse(row.request) as Job;
+          return job.form === APPLICATION && refs(job.spec).databaseUid === uid;
+        })
+      )
+        throw new Error("Unresolved SQLite operation");
+      this.#tx(() =>
+        this.#journal
+          .prepare(
+            "UPDATE placement SET pending_id=?,pending_from=? WHERE uid=? AND pending_id IS NULL",
+          )
+          .run(placementId, expectedGeneration, uid),
+      );
+      placement = this.#placement(uid);
+    }
+    // A pending intent fences all binding dispatch. Release the WAL keeper
+    // before the native exclusive source fence and consistent snapshot.
+    this.#release(uid);
+    const receipt = relocateSqlite(source, destination, uid, expectedGeneration + 1);
+    this.#tx(() => {
+      const changed = this.#journal
+        .prepare(
+          "UPDATE placement SET placement_id=?,generation=?,pending_id=NULL,pending_from=NULL WHERE uid=? AND generation=? AND pending_id=? AND pending_from=?",
+        )
+        .run(
+          placementId,
+          expectedGeneration + 1,
+          uid,
+          expectedGeneration,
+          placementId,
+          expectedGeneration,
+        );
+      if (changed.changes !== 1) throw new Error("Stale SQLite relocation");
+      this.#journal
+        .prepare(
+          "INSERT INTO placement_history(uid,source_id,destination_id,from_generation,receipt) VALUES(?,?,?,?,?)",
+        )
+        .run(uid, placement.placement_id, placementId, expectedGeneration, JSON.stringify(receipt));
+    });
+    return receipt;
+  }
   #live(uid: string, form: string) {
     const value = this.#origin(uid);
     if (!value || value.form !== form || value.state !== "live")
@@ -213,7 +376,7 @@ export class LocalSqliteTarget implements Target {
   }
   #db(uid: string) {
     this.#live(uid, DATABASE);
-    return NativeSqliteDatabase.open(this.#root, uid);
+    return NativeSqliteDatabase.open(this.#activeRoot(uid), uid);
   }
   #set(uid: string) {
     const origin = this.#live(uid, SET);
@@ -221,8 +384,9 @@ export class LocalSqliteTarget implements Target {
   }
   #observe(form: string, uid: string, spec: Document): Document {
     if (form === DATABASE) {
-      if (!present(NativeSqliteDatabase.path(this.#root, uid))) return { databaseExists: false };
-      const db = NativeSqliteDatabase.open(this.#root, uid);
+      const root = this.#origin(uid)?.state === "reserved" ? this.#root : this.#activeRoot(uid);
+      if (!present(NativeSqliteDatabase.path(root, uid))) return { databaseExists: false };
+      const db = NativeSqliteDatabase.open(root, uid);
       try {
         db.migrationEntries();
         return { databaseExists: true };
@@ -271,8 +435,17 @@ export class LocalSqliteTarget implements Target {
       | undefined;
     if (row) {
       if (row.request !== request) throw new Error("Conflicting SQLite receipt");
-      return row;
+      if (row.result !== null) return row;
     }
+    const databaseUid =
+      form === APPLICATION ? refs(spec).databaseUid : form === DATABASE ? uid : null;
+    if (databaseUid) {
+      const placement = this.#journal
+        .prepare("SELECT pending_id FROM placement WHERE uid=?")
+        .get(databaseUid) as { pending_id: string | null } | undefined;
+      if (placement?.pending_id) throw new Error("Unresolved SQLite relocation");
+    }
+    if (row) return row;
     const previous = this.#origin(uid);
     if (
       previous &&
@@ -300,7 +473,13 @@ export class LocalSqliteTarget implements Target {
     // Never adopt a file without a matching durable reservation, even on delete.
     const foreign =
       !previous &&
-      ((form === DATABASE && present(NativeSqliteDatabase.path(this.#root, uid))) ||
+      ((form === DATABASE &&
+        (present(NativeSqliteDatabase.path(this.#root, uid)) ||
+          present(`${NativeSqliteDatabase.path(this.#root, uid)}.fence`) ||
+          present(`${NativeSqliteDatabase.path(this.#root, uid)}.relocation-receipt`) ||
+          this.#journal.prepare("SELECT 1 FROM placement WHERE uid=?").get(uid) !== undefined ||
+          this.#journal.prepare("SELECT 1 FROM placement_history WHERE uid=?").get(uid) !==
+            undefined)) ||
         (form === SET && present(ValidatedMigrationSet.storagePath(this.#root, uid))));
     const result =
       !start || foreign || (!previous && action === "update" && form === DATABASE)
@@ -321,10 +500,19 @@ export class LocalSqliteTarget implements Target {
   }
   #finish(job: Job, evidence: Evidence) {
     return this.#tx(() => {
-      if (evidence.status === "succeeded")
+      if (evidence.status === "succeeded") {
+        const initial =
+          job.form === DATABASE &&
+          job.action !== "delete" &&
+          this.#origin(job.resourceUid)?.state === "reserved";
         this.#journal
           .prepare("UPDATE origin SET state=? WHERE uid=?")
           .run(job.action === "delete" ? "retired" : "live", job.resourceUid);
+        if (initial)
+          this.#journal
+            .prepare("INSERT INTO placement(uid,owner,placement_id,generation) VALUES(?,?,?,1)")
+            .run(job.resourceUid, this.#options.organization, "initial");
+      }
       const result = this.#journal
         .prepare("UPDATE attempt SET result=? WHERE op=? AND result IS NULL")
         .run(JSON.stringify(evidence), job.operationId);
@@ -414,8 +602,10 @@ export class LocalSqliteTarget implements Target {
     if (action === "delete") {
       if (form === DATABASE) {
         this.#release(uid);
-        const path = NativeSqliteDatabase.path(this.#root, uid);
+        const root = this.#origin(uid)?.state === "reserved" ? this.#root : this.#activeRoot(uid);
+        const path = NativeSqliteDatabase.path(root, uid);
         for (const suffix of ["-journal", "-shm", "-wal", ""]) unlink(path + suffix);
+        sync(root);
       }
       if (form === SET) unlink(ValidatedMigrationSet.storagePath(this.#root, uid));
       sync(this.#root);
@@ -424,8 +614,8 @@ export class LocalSqliteTarget implements Target {
     if (form === APPLICATION) return this.#migrate(job, row);
     if (form === DATABASE) {
       if (this.#origin(uid)?.state === "reserved") this.#createDatabase(uid);
-      if (!present(NativeSqliteDatabase.path(this.#root, uid)))
-        return failed("backend_unavailable");
+      const root = this.#origin(uid)?.state === "reserved" ? this.#root : this.#activeRoot(uid);
+      if (!present(NativeSqliteDatabase.path(root, uid))) return failed("backend_unavailable");
     }
     if (form === SET && !present(ValidatedMigrationSet.storagePath(this.#root, uid))) {
       if (this.#origin(uid)?.state === "live") return failed("backend_unavailable");
@@ -464,12 +654,21 @@ export class LocalSqliteTarget implements Target {
   binding(organization: string, uid: string, authorized: () => boolean): SqliteBinding {
     this.#check(organization);
     this.#live(uid, DATABASE);
+    const placement = this.#placement(uid);
+    if (placement.pending_id !== null) throw new Error("Unresolved SQLite relocation");
+    const generation = placement.generation;
     const unavailable = () =>
       Object.assign(new Error("Inactive SQLite binding"), { name: "backend_unavailable" });
     const check = () => {
       try {
         this.#check(organization);
-        if (authorized() === true) return;
+        const placement = this.#placement(uid);
+        if (
+          placement.generation === generation &&
+          placement.pending_id === null &&
+          authorized() === true
+        )
+          return;
       } catch {
         // Never expose placement errors or operator grant details to a guest.
       }

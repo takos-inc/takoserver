@@ -133,3 +133,46 @@ test("a live writer blocks the fence; recovery from a fence-only crash moves onc
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("replaying A to B after B to C leaves the newer B fence intact", async () => {
+  const root = mkdtempSync(join(tmpdir(), "takos-sqlite-chain-"));
+  const a = join(root, "a");
+  const b = join(root, "b");
+  const c = join(root, "c");
+  try {
+    NativeSqliteDatabase.create(a, "uid").close();
+    const first = relocateSqlite(a, b, "uid", 2);
+    relocateSqlite(b, c, "uid", 3);
+    const fence = `${NativeSqliteDatabase.path(b, "uid")}.fence`;
+    assert.equal(existsSync(fence), true);
+    assert.deepEqual(relocateSqlite(a, b, "uid", 2), first);
+    assert.equal(existsSync(fence), true);
+    const old = NativeSqliteDatabase.open(b, "uid");
+    try {
+      await assert.rejects(old.execute("SELECT 1"), { name: "backend_unavailable" });
+    } finally {
+      old.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an unfenced existing destination is never adopted even if bytes match", async () => {
+  const root = mkdtempSync(join(tmpdir(), "takos-sqlite-existing-"));
+  const source = join(root, "source");
+  const destination = join(root, "destination");
+  try {
+    const original = NativeSqliteDatabase.create(source, "uid");
+    const image = original.exportSnapshot();
+    original.close();
+    NativeSqliteDatabase.restore(destination, "uid", image.bytes, image.sha256).close();
+    assert.throws(() => relocateSqlite(source, destination, "uid", 2), {
+      message: "unfenced destination database",
+    });
+    assert.equal(existsSync(`${NativeSqliteDatabase.path(source, "uid")}.fence`), true);
+    assert.equal(existsSync(`${NativeSqliteDatabase.path(destination, "uid")}.fence`), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

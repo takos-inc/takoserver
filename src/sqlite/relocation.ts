@@ -89,8 +89,12 @@ export function relocateSqlite(
   } else {
     // The destination cannot serve requests during restore, including a
     // restart between the no-replace publish and the receipt write.
-    if (!existsSync(destinationFence)) install(destinationFence, Buffer.from(intent));
-    else if (readFileSync(destinationFence, "utf8") !== intent)
+    if (!existsSync(destinationFence)) {
+      // A preexisting unfenced image has no proof that this handoff installed
+      // it, even when its bytes happen to match the frozen snapshot.
+      if (existsSync(destination)) throw new Error("unfenced destination database");
+      install(destinationFence, Buffer.from(intent));
+    } else if (readFileSync(destinationFence, "utf8") !== intent)
       throw new Error("conflicting destination fence");
     if (!existsSync(destination)) {
       const restored = NativeSqliteDatabase.restore(
@@ -106,8 +110,26 @@ export function relocateSqlite(
     install(receiptFile, Buffer.from(encoded));
   }
   if (existsSync(destinationFence)) {
-    unlinkSync(destinationFence);
-    sync(resolve(destinationRoot));
+    const fence = readFileSync(destinationFence, "utf8");
+    if (fence === intent) {
+      unlinkSync(destinationFence);
+      sync(resolve(destinationRoot));
+    } else {
+      // A completed old move may be replayed after this destination has
+      // itself moved on. Never open a later writer by removing its fence.
+      let later: { destination?: unknown; generation?: unknown };
+      try {
+        later = JSON.parse(fence);
+      } catch {
+        throw new Error("conflicting destination fence");
+      }
+      if (
+        typeof later.destination !== "string" ||
+        !Number.isSafeInteger(later.generation) ||
+        (later.generation as number) <= generation
+      )
+        throw new Error("conflicting destination fence");
+    }
   }
   return receipt;
 }
