@@ -115,6 +115,7 @@ function fixture() {
   return {
     open,
     native,
+    port,
     setHealthy: (v: boolean) => {
       healthy = v;
     },
@@ -266,4 +267,336 @@ test("expired temporary private inputs fail with the Core code and no serving ex
     code: "private_inputs_expired",
   });
   expect(f.native.serving).toBeNull();
+});
+
+test("a typed loss after a switch cannot retire the new serving generation", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const update = job("update", 2, "second", "b");
+  const switchOnce = f.port.switch;
+  let calls = 0;
+  f.port.switch = async (plan) => {
+    calls++;
+    await switchOnce(plan);
+    throw Object.assign(new Error("lost published reply"), { code: "health_failed" });
+  };
+  expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+  expect(f.native.executions.get(2)).toBe(true);
+  expect(f.native.retirements).toEqual([]);
+  expect(f.native.releases).toEqual([]);
+  expect(await f.open().reconcile(update)).toMatchObject({
+    status: "succeeded",
+    observation: { observed: { servingGeneration: 2 } },
+  });
+  expect(calls).toBe(1);
+  expect(f.native.releases).toEqual([1]);
+});
+
+test("a failed probe stays rejected across interrupted cleanup and a later healthy probe", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const update = job("update", 2, "bad", "b");
+  f.setHealthy(false);
+  f.setRetire(false);
+  expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+  expect(f.native.serving?.generation).toBe(1);
+  f.advance(912);
+  f.setRetire(true);
+  f.setHealthy(true);
+  const rejected = await f.open().reconcile(update);
+  expect(rejected).toMatchObject({
+    status: "failed",
+    effect: "none",
+    code: "health_failed",
+    observation: { observed: { servingGeneration: 1 } },
+  });
+  expect(await f.open().reconcile(update)).toEqual(rejected);
+  expect(f.native.starts).toEqual([1, 2]);
+  expect(f.native.retirements).toEqual([
+    { generation: 2, deadline: 31_000 },
+    { generation: 2, deadline: 31_000 },
+  ]);
+  expect(f.native.releases).toEqual([2]);
+  expect(f.native.serving?.generation).toBe(1);
+});
+
+test("a stale failing probe after another delivery has published must leave the published guest intact", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const update = job("update", 2, "second", "b");
+  const entered = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<boolean>();
+  let calls = 0;
+  f.port.probe = async () => {
+    if (++calls > 1) return true;
+    entered.resolve();
+    return reply.promise;
+  };
+  const first = f.open().execute(update, {});
+  await entered.promise;
+  const published = await f.open().reconcile(update);
+  expect(published.status).toBe("succeeded");
+  reply.resolve(false);
+  await first;
+  expect(f.native.executions.get(2)).toBe(true);
+  expect(f.native.releases).toEqual([1]);
+  expect(await f.open().reconcile(update)).toEqual(published);
+});
+
+test("meter interruption on rejected cleanup cannot restart a rejected generation", async () => {
+  const f = fixture();
+  const create = job("create", 1);
+  f.setHealthy(false);
+  f.setMeter(false);
+  expect(await f.open().execute(create, {})).toEqual({ status: "unknown" });
+  f.setMeter(true);
+  f.setHealthy(true);
+  f.advance(31_000);
+  const outcome = await f.open().reconcile(create);
+  expect(outcome).toMatchObject({ status: "failed", code: "health_failed", effect: "none" });
+  expect(f.native.starts).toEqual([1]);
+  expect(f.native.serving).toBeNull();
+  expect(f.native.retirements).toEqual([{ generation: 1, deadline: 31_000 }]);
+  expect(f.native.releases).toEqual([1]);
+});
+
+test("fencing never reuses the receipt or backend of a different job", async () => {
+  const f = fixture();
+  const create = job("create", 1);
+  expect((await f.open().execute(create, {})).status).toBe("succeeded");
+  let fences = 0;
+  f.port.fence = async () => {
+    fences++;
+    return true;
+  };
+  for (const other of [
+    { ...create, resourceUid: "other" },
+    { ...create, organization: "elsewhere", operationId: "different" },
+    { ...create, operationId: "different", form: "foreign" },
+    { ...create, generation: 4 },
+  ]) {
+    await expect(f.open().fence?.(other)).rejects.toThrow();
+  }
+  expect(fences).toBe(0);
+});
+
+test("fencing an undelivered request never starts, publishes or closes a route", async () => {
+  const f = fixture();
+  const create = job("create", 1);
+  expect(await f.open().fence?.(create)).toMatchObject({
+    status: "failed",
+    effect: "none",
+    code: "execution_failed",
+  });
+  expect(f.native.starts).toEqual([]);
+  expect(f.native.serving).toBeNull();
+  expect(await f.open().execute(create, {})).toMatchObject({ status: "failed" });
+  const live = fixture();
+  await live.open().execute(create, {});
+  const removal = job("delete", 2);
+  expect(await live.open().fence?.(removal)).toMatchObject({
+    status: "failed",
+    effect: "none",
+    code: "execution_failed",
+  });
+  expect(live.native.serving?.generation).toBe(1);
+  expect(live.native.route).toBe("open");
+  expect(live.native.retirements).toEqual([]);
+});
+
+test("a lost fence response leaves only cleanup available after an unacknowledged start", async () => {
+  const f = fixture();
+  const create = job("create", 1);
+  const start = f.port.start;
+  f.port.start = async (plan) => {
+    await start(plan);
+    throw new Error("lost start ACK");
+  };
+  expect(await f.open().execute(create, {})).toEqual({ status: "unknown" });
+  f.port.start = start;
+  f.port.fence = async () => false;
+  expect(await f.open().fence?.(create)).toEqual({ status: "unknown" });
+  expect(await f.open().reconcile(create)).toEqual({ status: "unknown" });
+  expect(f.native.releases).toEqual([]);
+  f.port.fence = async () => true;
+  expect(await f.open().reconcile(create)).toMatchObject({
+    status: "failed",
+    code: "execution_failed",
+    effect: "none",
+  });
+  expect(f.native.starts).toEqual([1]);
+  expect(f.native.serving).toBeNull();
+  expect(f.native.releases).toEqual([1]);
+});
+
+test("a fence reads back an uncertain switch and never creates a fresh switch", async () => {
+  for (const applied of [true, false]) {
+    const f = fixture();
+    await f.open().execute(job("create", 1), {});
+    const update = job("update", 2, "second", "b");
+    let calls = 0;
+    const switchTo = f.port.switch;
+    f.port.switch = async (plan) => {
+      calls++;
+      if (applied) await switchTo(plan);
+      throw new Error("unacknowledged");
+    };
+    expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+    const result = await f.open().fence?.(update);
+    expect(result?.status).toBe(applied ? "succeeded" : "failed");
+    expect(calls).toBe(1);
+    expect(f.native.serving?.generation).toBe(applied ? 2 : 1);
+    expect(f.native.releases).toEqual([applied ? 1 : 2]);
+  }
+});
+
+test("after cutover a missing old meter preserves its original stop proof across restart", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const update = job("update", 2, "second", "b");
+  f.setMeter(false);
+  expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+  expect(f.native.releases).toEqual([]);
+  f.setMeter(true);
+  f.advance(31_000);
+  expect(await f.open().reconcile(update)).toMatchObject({ status: "succeeded" });
+  expect(f.native.retirements).toEqual([{ generation: 1, deadline: 31_000 }]);
+  expect(f.native.releases).toEqual([1]);
+});
+
+test("losing release acknowledgement never measures again after the original stop", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const deletion = job("delete", 2);
+  const meter = f.port.meter;
+  const release = f.port.release;
+  let samples = 0;
+  f.port.meter = async (uid, generation) => {
+    if (++samples !== 1) throw new Error("no live counter after release");
+    return meter(uid, generation);
+  };
+  f.port.release = async (uid, generation) => {
+    if (f.native.releases.includes(generation)) return true;
+    await release(uid, generation);
+    throw new Error("lost release ACK");
+  };
+  expect(await f.open().execute(deletion, {})).toEqual({ status: "unknown" });
+  f.advance(90_000);
+  expect(await f.open().reconcile(deletion)).toMatchObject({ status: "succeeded" });
+  expect(samples).toBe(1);
+  expect(f.native.releases).toEqual([1]);
+});
+
+test("an active serving generation is not a missed cleanup when only measurement is pending", async () => {
+  const f = fixture();
+  f.setMeter(false);
+  const create = job("create", 1);
+  expect(await f.open().execute(create, {})).toEqual({ status: "unknown" });
+  f.advance(31_000);
+  expect(await f.open().fence?.(create)).toEqual({ status: "unknown" });
+  f.setMeter(true);
+  expect((await f.open().reconcile(create)).status).toBe("succeeded");
+  expect(f.native.retirements).toEqual([]);
+});
+
+test("a failed candidate still running at its cleanup deadline stays attributed for a repair", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  f.setHealthy(false);
+  f.setRetire(false);
+  const update = job("update", 2, "denied", "b");
+  expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+  f.advance(30_001);
+  expect(await f.open().fence?.(update)).toMatchObject({
+    status: "failed",
+    effect: "partial",
+    code: "cleanup_failed",
+  });
+  expect(f.native.serving?.generation).toBe(1);
+  expect(f.native.releases).toEqual([]);
+  f.setRetire(true);
+  f.setHealthy(true);
+  expect(await f.open().execute(job("update", 3, "repair", "c"), {})).toMatchObject({
+    status: "succeeded",
+  });
+  expect([...f.native.releases].sort()).toEqual([1, 2]);
+  expect(f.native.starts).toEqual([1, 2, 3]);
+});
+
+test("a physically verified stop after the deadline fails the original switch and can be repaired", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const update = job("update", 2, "second", "b");
+  f.setRetire(false);
+  expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+  f.advance(30_001);
+  f.setRetire(true);
+  const failure = await f.open().fence?.(update);
+  if (!failure) throw new Error("Missing fencing result");
+  expect(failure).toMatchObject({
+    status: "failed",
+    fenced: true,
+    effect: "partial",
+    code: "cleanup_failed",
+  });
+  expect(f.native.serving?.generation).toBe(2);
+  expect(f.native.releases).toEqual([]);
+  expect((await f.open().execute(job("delete", 3), {})).status).toBe("succeeded");
+  expect(f.native.releases).toEqual([1, 2]);
+  expect(await f.open().reconcile(update)).toEqual(failure);
+  expect(f.native.retirements.filter((v) => v.generation === 1).map((v) => v.deadline)).toEqual([
+    31_000, 31_000,
+  ]);
+});
+
+test("late metering and DELETE replay do not release a previous generation twice", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const update = job("update", 2, "updated", "b");
+  const meter = f.port.meter;
+  f.port.meter = async (uid, generation) => {
+    if (generation === 2) throw new Error("delayed evidence");
+    return meter(uid, generation);
+  };
+  expect(await f.open().execute(update, {})).toEqual({ status: "unknown" });
+  expect(f.native.releases).toEqual([1]);
+  f.advance(30_001);
+  f.port.meter = meter;
+  expect((await f.open().reconcile(update)).status).toBe("succeeded");
+  expect((await f.open().execute(job("delete", 3), {})).status).toBe("succeeded");
+  expect(f.native.releases).toEqual([1, 2]);
+  expect(f.native.retirements.map((v) => v.generation)).toEqual([1, 2]);
+});
+
+test("retirement never releases an execution still observed as present", async () => {
+  const f = fixture();
+  await f.open().execute(job("create", 1), {});
+  const stop = f.port.retire;
+  f.port.retire = async () => 1000;
+  const deletion = job("delete", 2);
+  expect(await f.open().execute(deletion, {})).toEqual({ status: "unknown" });
+  expect(f.native.releases).toEqual([]);
+  f.port.retire = stop;
+  expect((await f.open().reconcile(deletion)).status).toBe("succeeded");
+});
+
+test("a close that lost its acknowledgement is only inspected after fencing", async () => {
+  for (const applied of [false, true]) {
+    const f = fixture();
+    await f.open().execute(job("create", 1), {});
+    const original = f.port.close;
+    let closes = 0;
+    f.port.close = async (j) => {
+      closes++;
+      if (applied) await original(j);
+      throw new Error("lost close reply");
+    };
+    const deletion = job("delete", 2);
+    expect(await f.open().execute(deletion, {})).toEqual({ status: "unknown" });
+    const result = await f.open().fence?.(deletion);
+    expect(result?.status).toBe(applied ? "succeeded" : "failed");
+    expect(closes).toBe(1);
+    expect(f.native.route).toBe(applied ? "closed" : "open");
+    expect(f.native.releases).toEqual(applied ? [1] : []);
+  }
 });

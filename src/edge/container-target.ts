@@ -1,6 +1,7 @@
 import { canonical, identifier, type Document } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
 import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
+import { containerRetirement, readContainerMeter, timelyStop } from "./container-retirement.ts";
 import { CONTAINER_FORM, normalizeContainerSpec, type ContainerSpec } from "./container-form.ts";
 
 export type ContainerNativeFailure =
@@ -93,7 +94,8 @@ type Stage =
   | "switching"
   | "retiring"
   | "closing"
-  | "cleanup";
+  | "cleanup"
+  | "discarding";
 const stageOrder: Record<Stage, number> = {
   intent: 0,
   resolved: 1,
@@ -104,6 +106,7 @@ const stageOrder: Record<Stage, number> = {
   retiring: 6,
   closing: 1,
   cleanup: 2,
+  discarding: 7,
 };
 type Pending = {
   job: Job;
@@ -116,6 +119,8 @@ type Pending = {
   started: boolean;
   acceptedAtMillis: number;
   deadlineMillis?: number;
+  failureCode?: ContainerNativeFailure | "execution_failed";
+  fencing?: true;
 };
 type State = {
   generation: number;
@@ -131,8 +136,6 @@ const iso = (now: () => number) => new Date(now()).toISOString();
 const unknown = (): Evidence => ({ status: "unknown" });
 const validDigest = (value: unknown): value is string =>
   typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value);
-const retiredBy = (at: number | null, deadline: number): boolean =>
-  at !== null && Number.isSafeInteger(at) && at >= 0 && at <= deadline;
 const nativeError = (error: unknown): ContainerNativeFailure | null => {
   if (!error || typeof error !== "object") return null;
   const code = (error as { code?: unknown }).code;
@@ -224,44 +227,32 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
     throw new TypeError("Invalid Container target options");
   const read = (uid: string) => store.transact(organization, () => get<State>(STATE, uid));
   const receipt = (id: string) => store.transact(organization, () => get<Receipt>(RECEIPT, id));
-  async function meter(uid: string, generation: number): Promise<void> {
-    const reading = await port.meter(uid, generation);
-    if (
-      !reading ||
-      [reading.runningMillis, reading.ingressBytes, reading.egressBytes].some(
-        (amount) => !Number.isSafeInteger(amount) || amount < 0,
-      )
-    )
-      throw new Error("Container native meter unavailable");
-  }
-  async function currentPending(uid: string, operationId: string): Promise<Pending> {
-    const pending = (await read(uid))?.pending;
-    if (!pending || pending.job.operationId !== operationId)
-      throw new Error("Container intent unavailable");
-    return pending;
-  }
+  const retire = containerRetirement({ store, organization, port, now, inspect: verified });
+  // Each transition consumes the exact checkpoint that authorized it. A
+  // duplicate delivery can observe a later stage after any native await.
   async function mutate(
-    uid: string,
-    op: string,
+    expected: Pending,
     change: (state: State, pending: Pending) => void,
-  ): Promise<State | null> {
-    return store.transact(organization, function* (): Transaction<State | null> {
+  ): Promise<Pending> {
+    const uid = expected.job.resourceUid;
+    return store.transact(organization, function* (): Transaction<Pending> {
       const state = yield* get<State>(STATE, uid);
-      if (!state || state.pending?.job.operationId !== op) return null;
-      const before = state.pending.stage;
+      if (!state?.pending || canonical(state.pending) !== canonical(expected))
+        throw new Error("Stale Container checkpoint");
       change(state, state.pending);
-      if (stageOrder[state.pending.stage] < stageOrder[before])
+      if (stageOrder[state.pending.stage] < stageOrder[expected.stage])
         throw new Error("Container stage regression");
       yield* put(STATE, uid, state);
-      return state;
+      return state.pending;
     });
   }
   async function finish(
     job: Job,
-    fingerprint: string,
+    expected: Pending,
     evidence: Evidence,
     serving?: Serving | null,
   ): Promise<Evidence> {
+    const { fingerprint } = expected;
     return store.transact(organization, function* (): Transaction<Evidence> {
       const oldReceipt = yield* get<Receipt>(RECEIPT, job.operationId);
       if (oldReceipt) {
@@ -270,7 +261,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         return oldReceipt.evidence;
       }
       const state = yield* get<State>(STATE, job.resourceUid);
-      if (!state || state.pending?.fingerprint !== fingerprint) return unknown();
+      if (!state?.pending || canonical(state.pending) !== canonical(expected)) return unknown();
       if (serving !== undefined) state.serving = serving;
       state.pending = null;
       if (evidence.status === "succeeded") state.unresolved = [];
@@ -280,7 +271,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
       return evidence;
     });
   }
-  async function claim(job: Job): Promise<Pending | null> {
+  async function claim(job: Job, stop: boolean): Promise<Pending | null> {
     const fingerprint = canonical(job);
     const acceptedAtMillis = now();
     return store.transact(organization, function* (): Transaction<Pending | null> {
@@ -290,8 +281,14 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         return null;
       }
       const current = yield* get<State>(STATE, job.resourceUid);
-      if (current?.pending)
-        return current.pending.fingerprint === fingerprint ? current.pending : null;
+      if (current?.pending) {
+        if (current.pending.fingerprint !== fingerprint) return null;
+        if (stop && !current.pending.fencing) {
+          current.pending.fencing = true;
+          yield* put(STATE, job.resourceUid, current);
+        }
+        return current.pending;
+      }
       if (
         current?.retired ||
         (current && job.generation <= current.generation) ||
@@ -306,6 +303,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         old: current?.serving ?? null,
         started: false,
         acceptedAtMillis,
+        ...(stop ? { fencing: true as const } : {}),
       };
       const state: State = {
         generation: job.generation,
@@ -321,51 +319,99 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
   async function verified(uid: string): Promise<ContainerNativeState> {
     const native = await port.inspect(uid);
     validateNative(native);
+    const at = now();
+    if (
+      (native.serving && native.serving.switchedAtMillis > at) ||
+      (native.closedAtMillis !== null && native.closedAtMillis > at)
+    )
+      throw new Error("Future Container observation");
     return native;
   }
-  async function failure(
-    job: Job,
-    code: ContainerNativeFailure,
-    pending: Pending,
-  ): Promise<Evidence> {
+  // Once a failure is durable, a retry may finish the original cleanup
+  // but may never start or publish the declined candidate again.
+  async function discard(pending: Pending): Promise<Evidence> {
+    const { job, failureCode, deadlineMillis } = pending;
+    if (pending.stage !== "discarding" || !failureCode || deadlineMillis === undefined)
+      return unknown();
     const uid = job.resourceUid;
-    // A failed candidate may have native effects even before start acknowledged.
-    // Fence and physically retire it before declaring a terminal failed operation.
-    if (!(await port.fence(job))) return unknown();
+    const priorServing = (state: ContainerNativeState) =>
+      pending.old
+        ? state.serving?.generation === pending.old.generation &&
+          state.serving.executableDigest === pending.old.executableDigest
+        : state.serving === null;
+    if (!priorServing(await verified(uid)) || !(await port.fence(job))) return unknown();
     if (pending.candidate) {
-      const deadline = now() + 30_000;
-      if (!retiredBy(await port.retire(uid, job.generation, deadline), deadline)) return unknown();
-      await meter(uid, job.generation);
+      if (!(await retire(uid, job.generation, deadlineMillis))) return unknown();
+    } else if (job.action !== "delete" && !(await port.release(uid, job.generation))) {
+      // Resolution might have staged image bytes before losing the reply.
+      // No start is possible until the candidate is durably recorded.
+      return unknown();
     }
-    if (!(await port.release(uid, job.generation))) return unknown();
     const native = await verified(uid);
-    const old = pending.old;
     if (
-      old &&
-      (native.serving?.generation !== old.generation ||
-        native.serving.executableDigest !== old.executableDigest)
+      !priorServing(native) ||
+      native.executions.some((row) => row.generation === job.generation && row.physicallyPresent)
     )
       return unknown();
-    if (!old && native.serving !== null) return unknown();
-    const result: Evidence = {
+    return finish(job, pending, {
       status: "failed",
       effect: "none",
       fenced: true,
-      code,
+      code: failureCode,
       observation: observation(native.serving, now),
-    };
-    return finish(job, pending.fingerprint, result);
+    });
   }
-  async function run(job: Job, inputs: Readonly<Record<string, string>> | null): Promise<Evidence> {
+  async function failure(
+    code: ContainerNativeFailure | "execution_failed",
+    pending: Pending,
+  ): Promise<Evidence> {
+    if (
+      code !== "execution_failed" &&
+      !["intent", "resolved", "secrets", "starting"].includes(pending.stage)
+    )
+      return unknown();
+    try {
+      const deadline = now() + 30_000;
+      if (!Number.isSafeInteger(deadline) || deadline < 30_000) return unknown();
+      const rejecting = await mutate(pending, (_state, p) => {
+        p.stage = "discarding";
+        p.failureCode = code;
+        p.deadlineMillis = deadline;
+      });
+      return await discard(rejecting);
+    } catch {
+      return unknown();
+    }
+  }
+  function selected(pending: Pending, native: ContainerNativeState) {
+    const active = native.serving;
+    return (
+      native.route === "open" &&
+      active !== null &&
+      active.healthy &&
+      active.generation === pending.job.generation &&
+      active.executableDigest === pending.candidate?.executableDigest &&
+      active.switchedAtMillis + 30_000 === pending.deadlineMillis
+    );
+  }
+  function validateJob(job: Job) {
     if (
       job.organization !== organization ||
       job.form !== CONTAINER_FORM ||
+      !["create", "update", "delete"].includes(job.action) ||
       !identifier(job.resourceUid) ||
       !identifier(job.operationId) ||
       !Number.isSafeInteger(job.generation) ||
       job.generation < 1
     )
       throw new TypeError("Invalid Container job scope");
+  }
+  async function run(
+    job: Job,
+    inputs: Readonly<Record<string, string>> | null,
+    stop = false,
+  ): Promise<Evidence> {
+    validateJob(job);
     const priorReceipt = await receipt(job.operationId);
     const fingerprint = canonical(job);
     if (priorReceipt) {
@@ -373,28 +419,39 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         throw new Error("Conflicting Container receipt");
       return priorReceipt.evidence;
     }
-    let pending = await claim(job);
+    let pending = await claim(job, stop);
     if (!pending) return unknown();
     const uid = job.resourceUid;
     try {
+      // A timeout closes the operation to new effects permanently. Persist
+      // this even if the native fence itself loses its acknowledgement.
+      if (pending.stage === "discarding") return await discard(pending);
+      if (pending.fencing) {
+        if (!(await port.fence(job))) return unknown();
+        if (pending.stage !== "retiring" && pending.stage !== "cleanup") {
+          const native = await verified(uid);
+          const published =
+            pending.stage === "switching" && native.serving?.generation === job.generation;
+          const closed = pending.stage === "closing" && native.route === "closed";
+          if (!published && !closed) return failure("execution_failed", pending);
+        }
+      }
       if (job.action === "delete") {
         if (pending.stage === "intent") {
-          if (!(await port.noReferences(uid))) return failure(job, "dependency_conflict", pending);
-          await mutate(uid, job.operationId, (_s, p) => {
+          if (!(await port.noReferences(uid))) return failure("dependency_conflict", pending);
+          pending = await mutate(pending, (_s, p) => {
             p.stage = "closing";
           });
-          pending.stage = "closing";
         }
         if (pending.stage === "closing") {
-          await port.close(job);
+          if (!pending.fencing) await port.close(job);
           const closed = await verified(uid);
           if (closed.route !== "closed" || closed.closedAtMillis === null) return unknown();
-          await mutate(uid, job.operationId, (_s, p) => {
+          pending = await mutate(pending, (_s, p) => {
             p.stage = "cleanup";
             p.deadlineMillis =
               Math.max(closed.closedAtMillis as number, p.acceptedAtMillis) + 30_000;
           });
-          pending = (await read(uid))?.pending ?? pending;
         }
         const native = await verified(uid);
         if (native.route !== "closed") return unknown();
@@ -402,23 +459,18 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         if (pending.old) generations.add(pending.old.generation);
         for (const generation of (await read(uid))?.unresolved ?? []) generations.add(generation);
         for (const generation of generations) {
-          const deadline = pending.deadlineMillis ?? (native.closedAtMillis as number) + 30_000;
           if (
-            native.executions.some(
-              (execution) => execution.generation === generation && execution.physicallyPresent,
-            ) &&
-            !retiredBy(await port.retire(uid, generation, deadline), deadline)
+            pending.deadlineMillis === undefined ||
+            !(await retire(uid, generation, pending.deadlineMillis))
           )
             return unknown();
-          await meter(uid, generation);
-          if (!(await port.release(uid, generation))) return unknown();
         }
         const done = await verified(uid);
         if (done.route !== "closed" || done.executions.some((row) => row.physicallyPresent))
           return unknown();
         return finish(
           job,
-          fingerprint,
+          pending,
           { status: "succeeded", observation: observation(null, now) },
           null,
         );
@@ -428,14 +480,13 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         const resolved = await port.resolveImage(job, spec);
         if (!validDigest(resolved.executableDigest) || !identifier(resolved.imageRef))
           return unknown();
-        await mutate(uid, job.operationId, (_s, p) => {
+        pending = await mutate(pending, (_s, p) => {
           p.candidate = {
             executableDigest: resolved.executableDigest,
             imageRef: resolved.imageRef,
           };
           p.stage = "resolved";
         });
-        pending = await currentPending(uid, job.operationId);
       }
       if (pending.stage === "resolved") {
         const ref = await port.stageSecrets(
@@ -445,12 +496,11 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
           pending.old?.secretRef ?? null,
         );
         if (!identifier(ref)) return unknown();
-        await mutate(uid, job.operationId, (_s, p) => {
+        pending = await mutate(pending, (_s, p) => {
           if (!p.candidate) throw new Error("Container image intent unavailable");
           p.candidate.secretRef = ref;
           p.stage = "secrets";
         });
-        pending = await currentPending(uid, job.operationId);
       }
       const c = pending.candidate;
       if (!c?.secretRef || !validDigest(c.executableDigest) || !identifier(c.imageRef))
@@ -463,23 +513,25 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         secretRef: c.secretRef,
       };
       if (pending.stage === "secrets" || pending.stage === "starting") {
-        await mutate(uid, job.operationId, (_s, p) => {
+        pending = await mutate(pending, (_s, p) => {
           p.stage = "starting";
           p.started = true;
         });
         await port.start(plan);
-        if (!(await port.probe(plan))) return failure(job, "health_failed", pending);
-        await mutate(uid, job.operationId, (_s, p) => {
+        if (!(await port.probe(plan))) return failure("health_failed", pending);
+        pending = await mutate(pending, (_s, p) => {
           p.stage = "healthy";
         });
-        pending = await currentPending(uid, job.operationId);
       }
       if (pending.stage === "healthy" || pending.stage === "switching") {
-        await mutate(uid, job.operationId, (_s, p) => {
+        pending = await mutate(pending, (_s, p) => {
           p.stage = "switching";
         });
         const before = await verified(uid);
-        if (before.serving?.generation !== job.generation) await port.switch(plan);
+        if (before.serving?.generation !== job.generation) {
+          if (pending.fencing) return unknown();
+          await port.switch(plan);
+        }
         const native = await verified(uid);
         if (
           native.route !== "open" ||
@@ -490,7 +542,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
           return unknown();
         const active = native.serving;
         const secretRef = c.secretRef;
-        await mutate(uid, job.operationId, (s, p) => {
+        pending = await mutate(pending, (s, p) => {
           s.serving = {
             generation: job.generation,
             executableDigest: c.executableDigest,
@@ -501,86 +553,92 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
           p.deadlineMillis = active.switchedAtMillis + 30_000;
           p.stage = "retiring";
         });
-        pending = await currentPending(uid, job.operationId);
       }
-      if (pending.stage !== "retiring") return unknown();
+      if (pending.stage !== "retiring" || !selected(pending, await verified(uid))) return unknown();
       const retiring = new Set((await read(uid))?.unresolved ?? []);
       if (pending.old) retiring.add(pending.old.generation);
       for (const generation of retiring) {
-        const deadline =
-          generation === pending.old?.generation
-            ? (pending.deadlineMillis ?? now() + 30_000)
-            : now() + 30_000;
-        if (!retiredBy(await port.retire(uid, generation, deadline), deadline)) return unknown();
-        await meter(uid, generation);
-        if (!(await port.release(uid, generation))) return unknown();
+        if (
+          pending.deadlineMillis === undefined ||
+          !(await retire(uid, generation, pending.deadlineMillis))
+        )
+          return unknown();
       }
       const native = await verified(uid);
       if (
-        native.route !== "open" ||
-        native.serving?.generation !== job.generation ||
-        !native.serving.healthy ||
+        !selected(pending, native) ||
         native.executions.some((row) => row.generation !== job.generation && row.physicallyPresent)
       )
         return unknown();
-      await meter(uid, job.generation);
-      return finish(job, fingerprint, {
+      await readContainerMeter(port, uid, job.generation);
+      return finish(job, pending, {
         status: "succeeded",
         observation: observation(native.serving, now),
       });
     } catch (error) {
       const code = nativeError(error);
-      if (
-        code &&
-        pending.stage !== "switching" &&
-        pending.stage !== "retiring" &&
-        pending.stage !== "closing" &&
-        pending.stage !== "cleanup"
-      ) {
-        try {
-          return await failure(job, code, pending);
-        } catch {
-          return unknown();
-        }
-      }
-      return unknown();
+      return code && !pending.fencing ? failure(code, pending) : unknown();
     }
   }
   return {
     execute: (job, inputs) => run(job, inputs),
     reconcile: (job) => run(job, null),
     fence: async (job) => {
-      const seen = await receipt(job.operationId);
-      if (seen) return seen.evidence;
+      const result = await run(job, null, true);
       try {
-        if (!(await port.fence(job))) return unknown();
-        const result = await run(job, null);
         if (result.status !== "unknown") return result;
         const state = await read(job.resourceUid);
         const pending = state?.pending;
         if (
           !pending ||
           pending.fingerprint !== canonical(job) ||
-          (pending.stage !== "retiring" && pending.stage !== "cleanup") ||
+          (pending.stage !== "retiring" &&
+            pending.stage !== "cleanup" &&
+            pending.stage !== "discarding") ||
           pending.deadlineMillis === undefined ||
           now() < pending.deadlineMillis
         )
           return unknown();
         const native = await verified(job.resourceUid);
-        if (
-          pending.stage === "retiring" &&
-          (native.route !== "open" || native.serving?.generation !== job.generation)
-        )
-          return unknown();
+        if (pending.stage === "retiring" && !selected(pending, native)) return unknown();
         if (pending.stage === "cleanup" && native.route !== "closed") return unknown();
         const unresolved = native.executions
-          .filter((row) => row.physicallyPresent)
+          .filter(
+            (row) =>
+              row.physicallyPresent &&
+              row.generation !== native.serving?.generation &&
+              (pending.stage !== "discarding" || row.generation === job.generation),
+          )
           .map((row) => row.generation);
-        if (!unresolved.length) return unknown();
-        await mutate(job.resourceUid, job.operationId, (s) => {
+        // A stopped process can disappear from the native inventory before
+        // the terminal response arrives. Its disappearance does not establish
+        // a timely retirement. Preserve ownership for a later repair. In
+        // contrast, a missing meter alone must never be a cleanup failure.
+        const expected =
+          pending.stage === "discarding"
+            ? pending.candidate
+              ? [job.generation]
+              : []
+            : [...state.unresolved, ...(pending.old ? [pending.old.generation] : [])];
+        for (const generation of new Set(expected)) {
+          if (
+            native.serving?.generation !== generation &&
+            !unresolved.includes(generation) &&
+            !(await timelyStop(
+              store,
+              organization,
+              job.resourceUid,
+              generation,
+              pending.deadlineMillis,
+            ))
+          )
+            unresolved.push(generation);
+        }
+        if (!unresolved.length || !pending.fencing || !(await port.fence(job))) return unknown();
+        await mutate(pending, (s) => {
           s.unresolved = [...new Set([...s.unresolved, ...unresolved])];
         });
-        return finish(job, pending.fingerprint, {
+        return finish(job, pending, {
           status: "failed",
           effect: "partial",
           fenced: true,

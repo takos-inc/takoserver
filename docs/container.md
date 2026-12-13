@@ -33,6 +33,24 @@ The target verifies a nonnegative cumulative native meter before completing
 an operation; the private owner must retain and settle these readings without
 double counting. Native `switchedAtMillis`, `closedAtMillis`, retirement proof,
 and the target clock must use the same timebase.
+
+Every asynchronous result is checked against the exact saved operation and
+stage before it can advance the journal. A failed candidate enters a durable
+discard stage. Late health results cannot undo a published generation.
+Fencing permanently closes the operation to new launches, switches and
+route closures. Inspection can still recognize effects completed before
+the fence. The native port must also reject any outstanding calls arriving
+after the fence, including a delayed upload or switch.
+
+[Retirement](../src/edge/container-retirement.ts) records the observed stop
+time, final cumulative running and transfer counters, and acknowledged
+release separately per organization, UID and generation. A lost release
+response can be retried without another measurement. The physical deadline
+does not restart on replay. A missing meter after a confirmed timely stop
+keeps the operation unresolved. An absent process alone supplies neither a
+stop time nor a final reading. These records are internal evidence and do
+not create charges.
+
 After a proven missed retirement deadline, fencing can produce
 `cleanup_failed` with partial effect. The same UID can then be repaired by a
 new PUT or DELETE. A DELETE must recheck live and pending WorkerVersion
