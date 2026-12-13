@@ -330,6 +330,15 @@ function* install(
 function digestString(data: Uint8Array): string {
   return Array.from(data, (b) => b.toString(16).padStart(2, "0")).join("");
 }
+/** Internal route identity shared by the issuing target and its directory.
+ * A generated hostname is an address only; activation requires an exact
+ * successful endpoint receipt. Deletion can recompute it after output loss.
+ */
+export function staticEndpointHostname(organization: string, uid: string, suffix: string): string {
+  const key = sha256(new TextEncoder().encode(canonical([organization, uid])));
+  return normalizeHostname(`app-${digestString(key).slice(0, 40)}.${normalizeHostname(suffix)}`);
+}
+
 async function intact(manifest: VerifiedAssetManifest, storage: AssetBundleStorage) {
   for (const digest of [manifest.manifestSha256, ...manifest.files.map((file) => file.sha256)]) {
     const stream = await storage.openBlob(digest, manifest.manifestSha256);
@@ -475,10 +484,6 @@ export function createSelectorTarget(
     if (!proven) return { status: "unknown" };
     return run(job.organization, () => install(job, at()));
   }
-  const endpoint = (uid: string) =>
-    normalizeHostname(
-      `app-${digestString(sha256(new TextEncoder().encode(canonical([organization, uid])))).slice(0, 40)}.${suffix}`,
-    );
   return {
     async execute(job, inputs) {
       if (job.form === WORKER_VERSION_FORM && job.action !== "delete")
@@ -577,7 +582,7 @@ export function createSelectorTarget(
         }
       }
       if (job.action !== "delete" && job.form === WORKER_ENDPOINT_FORM) {
-        hostname = endpoint(job.resourceUid);
+        hostname = staticEndpointHostname(organization, job.resourceUid, suffix);
         if (!(await options.ready(hostname)))
           return run(job.organization, () => record(job, denied));
       }

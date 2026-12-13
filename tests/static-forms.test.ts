@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { staticEndpointHostname } from "../src/edge/static-runtime.ts";
 import type { Document } from "../src/core/json.ts";
 import type { Form, Resource } from "../src/core/model.ts";
 import { Problem } from "../src/core/problem.ts";
@@ -377,4 +378,19 @@ describe("static-only Forms", () => {
     const endpoint = validate(WORKER_ENDPOINT_FORM, { worker: { resourceUid: "worker-1" } });
     expect(endpoint.references[0]?.ready?.(readyWorker)).toBe(true);
   });
+});
+
+test("endpoint publication and withdrawal use the same host address even when the output is gone", () => {
+  const host = staticEndpointHostname("org-alpha", "res_endpoint_1", "Apps.Example.TEST.");
+  expect(host).toBe("app-7a3376a85386010ba9561f4fe462d44a6d687558.apps.example.test");
+  expect(staticEndpointHostname("org-alpha", "res_endpoint_1", "apps.example.test")).toBe(host);
+  expect(staticEndpointHostname("org-beta", "res_endpoint_1", "apps.example.test")).not.toBe(host);
+  expect(staticEndpointHostname("org-alpha", "res_endpoint_2", "apps.example.test")).not.toBe(host);
+  for (const invalid of [
+    "localhost",
+    "user@apps.example.test",
+    "bad..example.test",
+    "apps.example.test:443",
+  ])
+    expect(() => staticEndpointHostname("org-alpha", "res_endpoint_1", invalid)).toThrow();
 });
