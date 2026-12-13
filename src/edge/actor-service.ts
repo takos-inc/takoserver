@@ -5,6 +5,8 @@ import { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor
 import {
   LocalActorRuntime,
   type ActorConstructor,
+  type ActorExecution,
+  type RecoverActorExecution,
   type ActorSocketBroker,
 } from "./actor-runtime.ts";
 import { createActorTarget } from "./actor-target.ts";
@@ -21,11 +23,14 @@ export type ActorExecutionPort = {
     selection: HandlerSelection,
     className: string,
     actorId: string,
+    execution: ActorExecution,
   ): Promise<{
     constructor: ActorConstructor;
     env: Record<string, unknown>;
+    cpuExhausted?: AbortSignal;
     terminate: () => Promise<void>;
   }>;
+  recover?: RecoverActorExecution;
 };
 export type ActorCaller = Readonly<{
   identity: FetchIdentity;
@@ -57,17 +62,26 @@ export function createActorService(options: ActorServiceOptions) {
     authorize: async (namespaceUid, _actorId, expectedEpoch) => {
       await target.assertActive(namespaceUid, expectedEpoch);
     },
-    select: async (namespaceUid, actorId) => {
-      const namespace = await target.assertActive(namespaceUid);
-      const need = { kind: "actor" as const, className: namespace.className };
-      if (
-        (await checkHandlerVersions(plane, organization, namespace.workerUid, need, true)) !==
-        "ready"
-      )
-        return null;
-      const selected = await selectHandler(plane, organization, namespace.workerUid, need);
-      if (!selected || !(await selected.isCurrent())) return null;
-      const opened = await execution.open(selected, namespace.className, actorId);
+    ...(execution.recover ? { recover: execution.recover.bind(execution) } : {}),
+    select: async (namespaceUid, actorId, ticket) => {
+      const choose = async () => {
+        const namespace = await target.assertActive(namespaceUid);
+        const need = { kind: "actor" as const, className: namespace.className };
+        if (
+          (await checkHandlerVersions(plane, organization, namespace.workerUid, need, true)) !==
+          "ready"
+        )
+          return null;
+        const selected = await selectHandler(plane, organization, namespace.workerUid, need);
+        if (!selected || !(await selected.isCurrent())) return null;
+        return { namespace, selected };
+      };
+      // No context has been opened during selection. Once open starts an
+      // uncertain outcome must retain ownership for physical inspection.
+      const chosen = await choose().catch(() => null);
+      if (!chosen) return null;
+      const { namespace, selected } = chosen;
+      const opened = await execution.open(selected, namespace.className, actorId, ticket);
       try {
         await target.assertActive(namespaceUid, namespace.epoch);
         if (!(await selected.isCurrent())) throw unavailable();
@@ -84,9 +98,9 @@ export function createActorService(options: ActorServiceOptions) {
             }
           },
         };
-      } catch (error) {
+      } catch {
         await opened.terminate();
-        throw error;
+        return null;
       }
     },
   });

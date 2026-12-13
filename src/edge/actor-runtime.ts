@@ -1,4 +1,11 @@
 import { createHash } from "node:crypto";
+import {
+  ACTOR_START_MS,
+  ACTOR_CALLBACK_MS,
+  ActorDeadline,
+  watchActorTurn,
+  runActorPhase,
+} from "./actor-limits.ts";
 import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,12 +15,21 @@ import { ActorSqliteStore } from "../sqlite/actor-storage.ts";
 import type { EdgeSqlValue, SqlResult, Statement } from "../sqlite/native.ts";
 import { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
 import {
-  beginActorTurn,
-  endActorTurn,
-  readActorMeter,
-  type ActorMeasurement,
-  type ActorMeterKind,
-} from "./actor-meter.ts";
+  claimActorExecution,
+  observedActorCount,
+  stageActorCompletion,
+  recordActorStop,
+  drainActorExecutions,
+  noActorSelected,
+  type ActorExecution,
+  type RecoverActorExecution,
+} from "./actor-execution.ts";
+export type {
+  ActorExecution,
+  ActorTerminationProof,
+  RecoverActorExecution,
+} from "./actor-execution.ts";
+import { readActorMeter, type ActorMeasurement, type ActorMeterKind } from "./actor-meter.ts";
 
 export type ActorTurn = Readonly<{ signal: AbortSignal }>;
 export interface ActorSocket {
@@ -76,6 +92,8 @@ export type ActorSelection = Readonly<{
   namespaceEpoch: number;
   // Recheck immediately before first callback; never replace this selected Version mid-turn.
   isCurrent: () => Promise<boolean>;
+  // Only the executor can signal the 30 s active CPU limit.
+  cpuExhausted?: AbortSignal;
   // Physical isolate/process retirement proof. Abort alone is not proof.
   terminate: () => Promise<void>;
 }>;
@@ -100,7 +118,12 @@ export type ActorRuntimeOptions = {
   root: string;
   store: Store;
   // Trusted integration ports must validate authorization, epoch and active Deployment.
-  select: (namespaceUid: string, actorId: string) => Promise<ActorSelection | null>;
+  select: (
+    namespaceUid: string,
+    actorId: string,
+    execution: ActorExecution,
+  ) => Promise<ActorSelection | null>;
+  recover?: RecoverActorExecution;
   authorize: (namespaceUid: string, actorId: string, expectedEpoch?: number) => Promise<void>;
   broker: ActorSocketBroker;
   now?: () => number;
@@ -112,7 +135,12 @@ export type ActorRuntimeObservation = {
 };
 
 type AlarmState = { next: number | null; delivering: number | null };
-type TurnState = { controller: AbortController; selection: ActorSelection; done: Promise<void> };
+type TurnState = {
+  ticket: ActorExecution;
+  controller: AbortController;
+  terminate: () => Promise<number>;
+  done: Promise<void>;
+};
 const alarmBucket = "actor-alarm-v1";
 const err = (name: string) => Object.assign(new Error(name), { name });
 const keyOf = (namespaceUid: string, actorId: string) => `${namespaceUid}:${actorId}`;
@@ -383,39 +411,85 @@ export class LocalActorRuntime {
     ) => Promise<T>,
     upgradeRequest?: Request,
     eventKind?: ActorMeterKind,
+    caller?: { signal: AbortSignal; timeout: () => void },
   ): Promise<T> {
+    if (caller?.signal.aborted) throw err("request_aborted");
     if (this.retiring.has(namespaceUid)) throw err("backend_unavailable");
-    let selection: ActorSelection | null;
-    let sockets: ActorSocket[];
+    const { store, organization, recover } = this.options;
+    const key = keyOf(namespaceUid, actorId);
+    let selection: ActorSelection;
+    let ticket: ActorExecution;
     try {
       await this.options.authorize(namespaceUid, actorId);
-      selection = await this.options.select(namespaceUid, actorId);
-      sockets = (await this.options.broker.list(namespaceUid, actorId)).map(socketFacade);
+      ticket = await claimActorExecution(
+        store,
+        organization,
+        namespaceUid,
+        actorId,
+        this.now,
+        recover,
+      );
+      // A null result proves no context exists. A thrown open can have a
+      // physical effect, so only a matching operator proof can clear it.
+      try {
+        await this.options.authorize(namespaceUid, actorId);
+        if (this.retiring.has(namespaceUid) || caller?.signal.aborted)
+          throw err("backend_unavailable");
+      } catch {
+        await noActorSelected(store, ticket, this.now());
+        throw err("backend_unavailable");
+      }
+      const candidate = await this.options.select(namespaceUid, actorId, ticket);
+      if (!candidate) {
+        await noActorSelected(store, ticket, this.now());
+        throw err("backend_unavailable");
+      }
+      selection = candidate;
     } catch {
       throw err("backend_unavailable");
     }
-    if (
-      !selection ||
-      !validActorAbi(selection.constructor) ||
-      !Number.isSafeInteger(selection.namespaceEpoch) ||
-      selection.namespaceEpoch < 1 ||
-      !(await selection.isCurrent())
-    )
-      throw err("backend_unavailable");
-    await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
     const controller = new AbortController();
+    const unwatch = watchActorTurn(
+      controller,
+      caller?.signal,
+      selection.cpuExhausted,
+      caller?.timeout,
+    );
     const reservation = { response: null as Response | null };
-    const key = keyOf(namespaceUid, actorId);
-    let resolveDone!: () => void;
-    const done = new Promise<void>((resolve) => {
-      resolveDone = resolve;
-    });
-    this.turns.set(key, { controller, selection, done });
+    const { promise: done, resolve: resolveDone } = Promise.withResolvers<void>();
+    let stop: Promise<number> | undefined;
+    const terminate = () =>
+      (stop ??= Promise.resolve().then(async () => {
+        await selection.terminate();
+        return this.now();
+      }));
+    // Cancellation must reach the physical owner even when the subsequent
+    // journal write is slow. The same promise is awaited before release.
+    const stopOnAbort = () => {
+      void terminate().catch(() => undefined);
+    };
+    controller.signal.addEventListener("abort", stopOnAbort, { once: true });
+    if (controller.signal.aborted) stopOnAbort();
+    this.turns.set(key, { ticket, controller, terminate, done });
     let close: (() => void) | undefined;
-    let meterId: string | undefined;
     let measurement: ActorMeasurement | null = null;
     try {
-      if (this.retiring.has(namespaceUid)) throw err("backend_unavailable");
+      let sockets: ActorSocket[];
+      try {
+        if (
+          !validActorAbi(selection.constructor) ||
+          !Number.isSafeInteger(selection.namespaceEpoch) ||
+          selection.namespaceEpoch < 1 ||
+          !(await selection.isCurrent())
+        )
+          throw err("backend_unavailable");
+        await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
+        sockets = (await this.options.broker.list(namespaceUid, actorId)).map(socketFacade);
+      } catch {
+        throw err("backend_unavailable");
+      }
+      if (controller.signal.aborted || this.retiring.has(namespaceUid))
+        throw err("backend_unavailable");
       const opened = await this.context(
         namespaceUid,
         actorId,
@@ -433,24 +507,17 @@ export class LocalActorRuntime {
       )
         throw err("backend_unavailable");
       await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
-      meterId = await beginActorTurn(
-        this.options.store,
-        this.options.organization,
-        namespaceUid,
-        this.now(),
-      );
-      // Meter admission may have waited for I/O. Recheck placement and
-      // authorization before the first instruction of application code.
-      if (!(await selection.isCurrent())) throw err("backend_unavailable");
-      await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
       if (controller.signal.aborted || this.retiring.has(namespaceUid))
         throw err("backend_unavailable");
       const events: ActorMeasurement["events"] = [];
       measurement = { startedAt: this.now(), events };
       const context = opened.context;
-      const instance = new selection.constructor(context, structuredClone(selection.env));
       const turn: ActorTurn = Object.freeze({ signal: controller.signal });
-      if (instance.start) await instance.start(turn);
+      const instance = await runActorPhase(controller, ACTOR_START_MS, async () => {
+        const actor = new selection.constructor(context, structuredClone(selection.env));
+        if (actor.start) await actor.start(turn);
+        return actor;
+      });
       if (controller.signal.aborted) throw err("request_aborted");
       if (!(await selection.isCurrent())) throw err("backend_unavailable");
       await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
@@ -461,26 +528,40 @@ export class LocalActorRuntime {
       const record = (kind: ActorMeterKind) => {
         events.push({ kind, at: this.now() });
       };
-      if (eventKind) record(eventKind);
-      return await event(instance, turn, reservation, record);
+      return await runActorPhase(
+        controller,
+        eventKind === "fetch" ? null : ACTOR_CALLBACK_MS,
+        async () => {
+          if (eventKind) record(eventKind);
+          return event(instance, turn, reservation, record);
+        },
+      );
     } finally {
-      if (reservation.response)
-        await this.options.broker.discard(reservation.response).catch(() => undefined);
+      unwatch();
+      controller.signal.removeEventListener("abort", stopOnAbort);
+      controller.abort();
       try {
-        await selection.terminate();
-        if (meterId)
-          await endActorTurn(
-            this.options.store,
-            this.options.organization,
-            namespaceUid,
-            meterId,
-            this.now(),
-            measurement,
-          );
+        // Persist the facts before relinquishing the execution. A failure
+        // to save them still has to terminate the child. Neither failure
+        // releases the durable reservation for the next owner.
+        let stoppedAt: number;
+        try {
+          await stageActorCompletion(store, ticket, measurement);
+        } finally {
+          try {
+            if (reservation.response) await this.options.broker.discard(reservation.response);
+          } finally {
+            stoppedAt = await terminate();
+          }
+        }
+        await recordActorStop(store, ticket, stoppedAt, this.now());
       } finally {
-        close?.();
-        this.turns.delete(key);
-        resolveDone();
+        try {
+          close?.();
+        } finally {
+          this.turns.delete(key);
+          resolveDone();
+        }
       }
     }
   }
@@ -496,6 +577,9 @@ export class LocalActorRuntime {
       resolveResponse = resolve;
       rejectResponse = reject;
     });
+    const onCancel = () => rejectResponse(err("request_aborted"));
+    if (request.signal.aborted) throw err("request_aborted");
+    request.signal.addEventListener("abort", onCancel, { once: true });
     void this.serialized(namespaceUid, actorId, async () => {
       try {
         await this.withInstance(
@@ -505,16 +589,19 @@ export class LocalActorRuntime {
             let response: Response;
             try {
               response = await instance.fetch(request, turn);
+              turn.signal.throwIfAborted();
               if (!(response instanceof Response))
                 throw new TypeError("Actor fetch did not return Response");
               if (reservation.response) {
                 if (!this.options.broker.isReserved(response, namespaceUid, actorId))
                   throw new TypeError("invalid upgrade response");
                 await this.options.broker.commit(response);
+                turn.signal.throwIfAborted();
                 reservation.response = null;
                 record("connection");
               }
             } catch {
+              turn.signal.throwIfAborted();
               if (request.signal.aborted) throw err("request_aborted");
               response = new Response("Internal Server Error", { status: 500 });
             }
@@ -534,14 +621,20 @@ export class LocalActorRuntime {
                 finished();
               }
             };
+            let stream!: ReadableStreamDefaultController<Uint8Array>;
             const abort = () => {
+              if (complete) return;
+              const failure = err(request.signal.aborted ? "request_aborted" : "response_aborted");
+              stream.error(failure);
               void reader
-                .cancel(err("request_aborted"))
+                .cancel(failure)
                 .catch(() => undefined)
                 .finally(finish);
             };
-            request.signal.addEventListener("abort", abort, { once: true });
             const body = new ReadableStream<Uint8Array>({
+              start(controller) {
+                stream = controller;
+              },
               async pull(controller) {
                 try {
                   const chunk = await reader.read();
@@ -549,8 +642,10 @@ export class LocalActorRuntime {
                     controller.close();
                     finish();
                   } else controller.enqueue(chunk.value);
-                } catch (error) {
-                  controller.error(error);
+                } catch {
+                  controller.error(
+                    err(request.signal.aborted ? "request_aborted" : "response_aborted"),
+                  );
                   finish();
                 }
               },
@@ -562,6 +657,7 @@ export class LocalActorRuntime {
                 }
               },
             });
+            turn.signal.addEventListener("abort", abort, { once: true });
             resolveResponse(
               new Response(body, {
                 status: response.status,
@@ -572,20 +668,30 @@ export class LocalActorRuntime {
             try {
               await settled;
             } finally {
-              request.signal.removeEventListener("abort", abort);
+              turn.signal.removeEventListener("abort", abort);
             }
           },
           allowUpgrade ? request : undefined,
           "fetch",
+          {
+            signal: request.signal,
+            timeout: () => resolveResponse(new Response("Gateway Timeout", { status: 504 })),
+          },
         );
       } catch (error) {
-        if (request.signal.aborted) rejectResponse(err("request_aborted"));
+        if (request.signal.aborted) onCancel();
+        else if (error instanceof ActorDeadline)
+          resolveResponse(new Response("Gateway Timeout", { status: 504 }));
         else if (error instanceof Error && error.name === "backend_unavailable")
           rejectResponse(error);
         else resolveResponse(new Response("Internal Server Error", { status: 500 }));
       }
-    });
-    return responseReady;
+    }).catch(() => rejectResponse(err("backend_unavailable")));
+    try {
+      return await responseReady;
+    } finally {
+      request.signal.removeEventListener("abort", onCancel);
+    }
   }
   async socketMessage(
     namespaceUid: string,
@@ -702,9 +808,15 @@ export class LocalActorRuntime {
     });
   }
   async observe(namespaceUid: string): Promise<ActorRuntimeObservation> {
-    const pendingAlarmCount = await this.options.store.transact(
+    const local = new Set(
+      [...this.turns.values()]
+        .filter(({ ticket }) => ticket.namespaceUid === namespaceUid)
+        .map(({ ticket }) => ticket.executionId),
+    );
+    const { activeActorCount, pendingAlarmCount } = await this.options.store.transact(
       this.options.organization,
-      function* (): Transaction<number> {
+      function* (): Transaction<{ activeActorCount: number; pendingAlarmCount: number }> {
+        const activeActorCount = yield* observedActorCount(namespaceUid, local);
         let after: string | null = null,
           count = 0;
         for (;;) {
@@ -716,14 +828,13 @@ export class LocalActorRuntime {
           );
           for (const item of page)
             if (item.value.next !== null || item.value.delivering !== null) count++;
-          if (page.length < 256) return count;
+          if (page.length < 256) return { activeActorCount, pendingAlarmCount: count };
           after = page[page.length - 1]?.key ?? null;
         }
       },
     );
     return {
-      activeActorCount: [...this.turns.keys()].filter((key) => key.startsWith(`${namespaceUid}:`))
-        .length,
+      activeActorCount,
       pendingAlarmCount,
       openSocketCount: await this.options.broker.count(namespaceUid),
     };
@@ -744,7 +855,7 @@ export class LocalActorRuntime {
         await Promise.race([
           Promise.all(
             turns.map(async (turn) => {
-              await turn.selection.terminate();
+              await turn.terminate();
               await turn.done;
             }),
           ),
@@ -766,6 +877,13 @@ export class LocalActorRuntime {
       const unlocks: (() => void)[] = [];
       try {
         for (const file of files) unlocks.push(await this.fileLease(file));
+        await drainActorExecutions(
+          this.options.store,
+          this.options.organization,
+          namespaceUid,
+          this.now,
+          this.options.recover,
+        );
         await this.options.broker.closeNamespace(namespaceUid, 1001);
         ActorSqliteStore.deleteNamespace(this.options.root, this.storageScope(namespaceUid));
         await this.options.store.transact(

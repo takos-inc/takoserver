@@ -5,12 +5,19 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { ACTOR_NAMESPACE_FORM } from "../src/edge/actor-form.ts";
-import { beginActorTurn, endActorTurn, readActorMeter } from "../src/edge/actor-meter.ts";
+import { readActorMeter } from "../src/edge/actor-meter.ts";
+import {
+  claimActorExecution,
+  stageActorCompletion,
+  recordActorStop,
+} from "../src/edge/actor-execution.ts";
 import { createActorTarget } from "../src/edge/actor-target.ts";
 import type { Store, Transaction } from "../src/storage/transaction.ts";
 import {
   LocalActorRuntime,
   type ActorContext,
+  type ActorExecution,
+  type RecoverActorExecution,
   type ActorSocketBroker,
   type ActorTurn,
 } from "../src/edge/actor-runtime.ts";
@@ -492,6 +499,7 @@ test("Actor meter persists completed stream duration across minute, restart and 
       "u_meter",
       new Request("https://example.test/"),
     );
+    assert.equal((await runtime.observe("namespace-a")).activeActorCount, 1);
     await assert.rejects(runtime.meter("namespace-a", 0, 60_000), /unresolved turn/);
     const restarted = new LocalActorRuntime(options);
     await assert.rejects(restarted.meter("namespace-a", 0, 60_000), /unresolved turn/);
@@ -506,6 +514,9 @@ test("Actor meter persists completed stream duration across minute, restart and 
     );
     assert.equal(failed.status, 500);
     await failed.text();
+    // Reading the final HTTP byte precedes physical termination. Wait for
+    // the same ID lease with a non-due alarm, which opens no new context.
+    assert.equal(await runtime.deliverAlarm("namespace-a", "u_meter"), false);
     assert.deepEqual(await restarted.meter("namespace-a", 0, 60_000), {
       requests: "1",
       durationMs: "10",
@@ -669,15 +680,22 @@ test("Actor meter minute indexing is atomic and reads no completed history from 
       });
     },
   };
-  const id = await beginActorTurn(store, "org-a", "namespace-a", 59_990);
+  const ticket = await claimActorExecution(
+    store,
+    "org-a",
+    "namespace-a",
+    "synthetic",
+    () => 59_990,
+  );
   const usage = { startedAt: 59_990, events: [{ kind: "fetch" as const, at: 59_990 }] };
+  await stageActorCompletion(store, ticket, usage);
   await assert.rejects(
-    endActorTurn(store, "org-a", "namespace-a", id, 60_010, usage),
+    recordActorStop(store, ticket, 60_010, 60_010),
     /injected Store write failure/,
   );
   await assert.rejects(readActorMeter(store, "org-a", "namespace-a", 0, 60_000), /unresolved turn/);
   failFinalization = false;
-  await endActorTurn(store, "org-a", "namespace-a", id, 60_010, usage);
+  await recordActorStop(store, ticket, 60_010, 60_010);
   scans.length = 0;
   assert.deepEqual(await readActorMeter(store, "org-a", "namespace-a", 60_000, 120_000), {
     requests: "0",
@@ -803,4 +821,412 @@ test("Actor admission revocation during meter reservation never enters guest cod
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+for (const problem of ["broker", "selection", "epoch", "grants"] as const) {
+  test(`Actor selection is physically released on preflight ${problem} refusal`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "actor-early-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    let opened = 0,
+      retired = 0,
+      constructions = 0;
+    class Synthetic extends Counter {
+      constructor(context: ActorContext) {
+        super(context);
+        constructions++;
+      }
+    }
+    const runtime = new LocalActorRuntime({
+      organization: "org-a",
+      root,
+      store: memoryStore(),
+      broker: {
+        ...broker,
+        async list() {
+          if (problem === "broker") throw new Error("Broker unavailable");
+          return [];
+        },
+      },
+      async select() {
+        opened++;
+        return {
+          constructor: Synthetic as never,
+          env: {},
+          versionUid: "a",
+          namespaceEpoch: problem === "epoch" ? 0 : 1,
+          isCurrent: async () => problem !== "selection",
+          async terminate() {
+            retired++;
+          },
+        };
+      },
+      async authorize(_ns, _id, epoch) {
+        if (problem === "grants" && epoch)
+          throw Object.assign(new Error("Access changed"), { name: "backend_unavailable" });
+      },
+    });
+    await assert.rejects(runtime.fetch("ns", "actor", new Request("https://example.test")), {
+      name: "backend_unavailable",
+    });
+    assert.equal(retired, opened);
+    assert.equal(constructions, 0);
+  });
+}
+
+test("an uncertain physical stop fences the same actor and namespace deletion across restart", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "actor-lost-stop-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = memoryStore();
+  let starts = 0,
+    stops = 0;
+  class Serving extends Counter {
+    override async start() {}
+    override async fetch() {
+      return new Response("ok");
+    }
+  }
+  const make = () =>
+    new LocalActorRuntime({
+      organization: "org-a",
+      root,
+      store,
+      broker,
+      async select() {
+        starts++;
+        return {
+          constructor: Serving as never,
+          env: {},
+          versionUid: "a",
+          namespaceEpoch: 1,
+          isCurrent: async () => true,
+          async terminate() {
+            if (++stops === 1) throw new Error("Unknown child state");
+          },
+        };
+      },
+      async authorize() {},
+    });
+  const invoke = async (runtime: LocalActorRuntime, id: string) =>
+    (await runtime.fetch("ns", id, new Request("https://example.test/"))).text();
+  const runtime = make();
+  assert.equal(await invoke(runtime, "same"), "ok");
+  const reopened = make();
+  await assert.rejects(invoke(reopened, "same"), { name: "backend_unavailable" });
+  assert.equal(starts, 1);
+  await assert.rejects(reopened.observe("ns"), { name: "backend_unavailable" });
+  assert.equal(await invoke(reopened, "other"), "ok");
+  assert.equal(starts, 2);
+  assert.equal(await reopened.retire("ns"), false);
+  assert.equal(await make().retire("ns"), false);
+});
+
+test("Actor only accepts the exact termination proof and preserves the original meter times", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "actor-proof-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = memoryStore();
+  let at = 59_990,
+    opened = 0,
+    stopped = 0;
+  const selected: ActorExecution[] = [];
+  class App extends Counter {
+    override async start() {}
+    override async fetch() {
+      return new Response("ok");
+    }
+  }
+  const make = (recover?: RecoverActorExecution) =>
+    new LocalActorRuntime({
+      organization: "org-a",
+      root,
+      store,
+      broker,
+      now: () => at,
+      ...(recover ? { recover } : {}),
+      async select(_uid, _actor, ticket) {
+        opened++;
+        selected.push(ticket);
+        return {
+          constructor: App as never,
+          env: {},
+          versionUid: "one",
+          namespaceEpoch: 1,
+          isCurrent: async () => true,
+          async terminate() {
+            at += 20;
+            if (++stopped === 1) throw new Error("lost termination response");
+          },
+        };
+      },
+      async authorize() {},
+    });
+  const request = async (runtime: LocalActorRuntime) =>
+    (await runtime.fetch("ns", "id", new Request("https://example.test"))).text();
+  const first = make();
+  assert.equal(await request(first), "ok");
+  const proof = (ticket: ActorExecution) => ({
+    execution: ticket,
+    kind: "recorded" as const,
+    stoppedAt: 60_010,
+    contextClosed: true as const,
+    streamsClosed: true as const,
+    upgradeReservationsClosed: true as const,
+  });
+  for (const corrupt of [
+    (ticket: ActorExecution) => proof({ ...ticket, executionId: "other" }),
+    (ticket: ActorExecution) => proof({ ...ticket, actorKey: "other" }),
+    (ticket: ActorExecution) => proof({ ...ticket, namespaceUid: "foreign" }),
+    (ticket: ActorExecution) => proof({ ...ticket, organization: "foreign" }),
+    (ticket: ActorExecution) => ({ ...proof(ticket), stoppedAt: 1_000_000 }),
+    (ticket: ActorExecution) => ({ ...proof(ticket), stoppedAt: 59_000 }),
+    (ticket: ActorExecution) => ({ ...proof(ticket), kind: "never-entered" as const }),
+  ]) {
+    await assert.rejects(request(make(async (ticket) => corrupt(ticket))), {
+      name: "backend_unavailable",
+    });
+    assert.equal(opened, 1);
+  }
+  await assert.rejects(first.meter("ns", 0, 60_000), /unresolved/);
+  at = 180_000;
+  const recovered = make(async (ticket) => {
+    assert.deepEqual(ticket, selected[0]);
+    return proof(ticket);
+  });
+  assert.equal(await request(recovered), "ok");
+  assert.equal(await recovered.deliverAlarm("ns", "id"), false);
+  assert.equal(opened, 2);
+  assert.equal(stopped, 2);
+  assert.notEqual(selected[0]?.executionId, selected[1]?.executionId);
+  assert.deepEqual(await recovered.meter("ns", 0, 60_000), { requests: "1", durationMs: "10" });
+  assert.deepEqual(await recovered.meter("ns", 60_000, 120_000), {
+    requests: "0",
+    durationMs: "10",
+  });
+  assert.deepEqual(await recovered.meter("ns", 180_000, 240_000), {
+    requests: "1",
+    durationMs: "20",
+  });
+  assert.equal(await recovered.retire("ns"), true);
+});
+
+test("Actor uncertain open protects even an empty namespace until independent proof", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "actor-unknown-open-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = memoryStore();
+  let opened = 0;
+  const make = (recover?: RecoverActorExecution) =>
+    new LocalActorRuntime({
+      organization: "org-a",
+      root,
+      store,
+      broker,
+      now: () => 123,
+      ...(recover ? { recover } : {}),
+      async select() {
+        opened++;
+        throw new Error("lost startup reply");
+      },
+      async authorize() {},
+    });
+  const invoke = (runtime: LocalActorRuntime) =>
+    runtime.fetch("ns", "pending", new Request("https://example.test"));
+  await assert.rejects(invoke(make()), { name: "backend_unavailable" });
+  await assert.rejects(invoke(make()), { name: "backend_unavailable" });
+  assert.equal(opened, 1);
+  assert.equal(await make().retire("ns"), false);
+  const runtime = make(async (execution) => ({
+    kind: "never-entered",
+    execution,
+    stoppedAt: 123,
+    contextClosed: true,
+    streamsClosed: true,
+    upgradeReservationsClosed: true,
+  }));
+  assert.equal(await runtime.retire("ns"), true);
+  assert.deepEqual(await runtime.meter("ns", 0, 60_000), { requests: "0", durationMs: "0" });
+});
+
+test("Actor startup timeout returns 504 and waits for physical retirement before the next turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = mkdtempSync(join(tmpdir(), "actor-start-limit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = memoryStore();
+  const entered = Promise.withResolvers<void>();
+  const physical = Promise.withResolvers<void>();
+  let initialized = 0,
+    opened = 0,
+    calls = 0;
+  class SlowStart extends Counter {
+    override async start() {
+      if (++initialized === 1) {
+        entered.resolve();
+        await new Promise<void>(() => {});
+      }
+    }
+    override async fetch() {
+      calls++;
+      return new Response("ok");
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    async authorize() {},
+    async select() {
+      opened++;
+      return {
+        constructor: SlowStart as never,
+        env: {},
+        namespaceEpoch: 1,
+        versionUid: "v1",
+        isCurrent: async () => true,
+        async terminate() {
+          await physical.promise;
+        },
+      };
+    },
+  });
+  const submit = () => runtime.fetch("ns", "slow", new Request("https://example.test/"));
+  const pending = submit();
+  await entered.promise;
+  t.mock.timers.tick(29_999);
+  assert.equal(calls, 0);
+  t.mock.timers.tick(1);
+  assert.equal((await pending).status, 504);
+  const retry = submit();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(opened, 1);
+  physical.resolve();
+  assert.equal(await (await retry).text(), "ok");
+  assert.equal(await runtime.deliverAlarm("ns", "slow"), false);
+  assert.equal(calls, 1);
+  assert.equal(opened, 2);
+});
+
+test("the Actor callback wall bound keeps a timed out alarm pending without a fetch wall timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = mkdtempSync(join(tmpdir(), "actor-event-limit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = memoryStore();
+  const inside = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>(),
+    fired = Promise.withResolvers<void>();
+  let alarmRuns = 0,
+    terminated = 0;
+  class Bounded extends Counter {
+    override async start() {}
+    override async fetch() {
+      await this.context.alarm.set(1);
+      inside.resolve();
+      await release.promise;
+      return new Response("connected");
+    }
+    override async alarm() {
+      if (++alarmRuns === 1) {
+        fired.resolve();
+        await new Promise<void>(() => {});
+      }
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    async authorize() {},
+    select: async () => ({
+      constructor: Bounded as never,
+      env: {},
+      versionUid: "v",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {
+        terminated++;
+      },
+    }),
+  });
+  const response = runtime.fetch("ns", "id", new Request("https://example.test/"));
+  await inside.promise;
+  t.mock.timers.tick(1_000_000);
+  release.resolve();
+  assert.equal(await (await response).text(), "connected");
+  const delivery = runtime.deliverAlarm("ns", "id");
+  await fired.promise;
+  t.mock.timers.tick(899_999);
+  assert.equal(terminated, 1);
+  t.mock.timers.tick(1);
+  assert.equal(await delivery, false);
+  assert.equal((await runtime.observe("ns")).pendingAlarmCount, 1);
+  assert.equal(await runtime.deliverAlarm("ns", "id"), true);
+  assert.equal(alarmRuns, 2);
+  assert.equal(terminated, 3);
+});
+
+test("trusted CPU exhaustion, caller cancellation and a broken stream keep distinct outcomes", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "actor-stream-limit-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = memoryStore();
+  let start = Promise.withResolvers<void>(),
+    cpu = new AbortController(),
+    physical = 0;
+  class Budgeted extends Counter {
+    override async start() {}
+    override async fetch(request: Request) {
+      const path = new URL(request.url).pathname;
+      start.resolve();
+      if (path === "/hold") await new Promise<void>(() => {});
+      return new Response(
+        new ReadableStream({
+          pull(controller) {
+            if (path === "/error") controller.error(new Error("application failure"));
+            return new Promise<void>(() => {});
+          },
+        }),
+      );
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    async authorize() {},
+    select: async () => ({
+      constructor: Budgeted as never,
+      env: {},
+      versionUid: "v",
+      namespaceEpoch: 1,
+      cpuExhausted: cpu.signal,
+      isCurrent: async () => true,
+      async terminate() {
+        physical++;
+      },
+    }),
+  });
+  const send = (path: string, signal?: AbortSignal) =>
+    runtime.fetch(
+      "ns",
+      "id",
+      new Request(`https://example.test${path}`, { ...(signal ? { signal } : {}) }),
+    );
+  const held = send("/hold");
+  await start.promise;
+  cpu.abort();
+  assert.equal((await held).status, 504);
+  cpu = new AbortController();
+  start = Promise.withResolvers<void>();
+  const cancel = new AbortController();
+  const pending = send("/hold", cancel.signal);
+  await start.promise;
+  cancel.abort();
+  await assert.rejects(pending, { name: "request_aborted" });
+  const active = await send("/body");
+  const read = active.text();
+  cpu.abort();
+  await assert.rejects(read, { name: "response_aborted" });
+  cpu = new AbortController();
+  await assert.rejects((await send("/error")).text(), { name: "response_aborted" });
+  assert.equal(await runtime.deliverAlarm("ns", "id"), false);
+  assert.equal(physical, 4);
 });

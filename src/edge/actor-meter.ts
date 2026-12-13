@@ -1,4 +1,4 @@
-import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import { put, scan, type Store, type Transaction } from "../storage/transaction.ts";
 
 export const ACTOR_REQUESTS_METER = "https://edge.forms.takoform.com/meters/actor-requests/1.0.0";
 export const ACTOR_DURATION_METER =
@@ -12,7 +12,7 @@ export type ActorMeasurement = {
 type OpenTurn = { startedAt: number };
 type CompletedTurn = ActorMeasurement & { endedAt: number };
 export type ActorMeterUsage = { requests: string; durationMs: string };
-const openBucket = (uid: string) => `actor-meter-open-v1:${uid}`;
+export const openBucket = (uid: string) => `actor-meter-open-v1:${uid}`;
 const minuteBucket = (uid: string, minute: number) => `actor-meter-minute-v1:${uid}:${minute}`;
 const minuteOf = (at: number) => Math.floor(at / 60_000);
 const validTime = (at: number) =>
@@ -25,52 +25,39 @@ function checkedTime(at: number): number {
   return at;
 }
 
-/** Open turns stay separate from completed per-minute rows until atomic finalization. */
-export async function beginActorTurn(store: Store, organization: string, uid: string, at: number) {
-  checkedTime(at);
-  const id = crypto.randomUUID();
-  await store.transact(organization, function* (): Transaction<void> {
-    yield* put(openBucket(uid), id, { startedAt: at } satisfies OpenTurn);
-  });
-  return id;
-}
-
-export async function endActorTurn(
-  store: Store,
-  organization: string,
+/** Publish evidence in the transaction that removes the exact execution owner. */
+export function* completeActorMeasurement(
   uid: string,
   id: string,
-  at: number,
-  usage: ActorMeasurement | null,
-) {
-  checkedTime(at);
-  const completed = usage && { ...structuredClone(usage), endedAt: at };
-  await store.transact(organization, function* (): Transaction<void> {
-    const turn = yield* get<OpenTurn>(openBucket(uid), id);
-    if (!turn || at < turn.startedAt) throw new Error("Invalid Actor meter end");
-    // A denied selection never entered application code. Only the still
-    // live owner can attest this after successfully terminating its context.
-    if (completed) {
-      const { startedAt, events } = completed;
-      if (checkedTime(startedAt) < turn.startedAt || startedAt > at)
-        throw new Error("Invalid Actor meter duration");
-      let previous = startedAt;
-      for (const event of events) {
-        if (checkedTime(event.at) < previous || event.at > at)
-          throw new Error("Invalid Actor meter event");
-        previous = event.at;
-      }
-      const first = minuteOf(startedAt);
-      const last = minuteOf(at);
-      if (last - first + 1 > maxIndexedMinutes)
-        throw new Error("Actor meter turn exceeds index limit");
-      // Never expose an event or duration separately from the physical
-      // completion evidence. A crash leaves the original open row visible.
-      for (let minute = first; minute <= last; minute++)
-        yield* put(minuteBucket(uid, minute), id, completed);
-    }
-    yield* remove(openBucket(uid), id);
+  reservedAt: number,
+  stoppedAt: number,
+  measurement: ActorMeasurement | null,
+): Transaction<void> {
+  if (checkedTime(stoppedAt) < checkedTime(reservedAt)) throw new Error("Invalid Actor meter end");
+  if (measurement === null) return;
+  const { startedAt, events } = measurement;
+  if (checkedTime(startedAt) < reservedAt || startedAt > stoppedAt)
+    throw new Error("Invalid Actor meter duration");
+  if (!Array.isArray(events) || events.length > 2) throw new Error("Invalid Actor meter events");
+  let previous = startedAt;
+  const checked = events.map(({ kind, at }, i) => {
+    if (
+      checkedTime(at) < previous ||
+      at > stoppedAt ||
+      (i === 0
+        ? !["fetch", "frame", "alarm"].includes(kind)
+        : kind !== "connection" || events[0]?.kind !== "fetch")
+    )
+      throw new Error("Invalid Actor meter event");
+    previous = at;
+    return { kind, at };
   });
+  const completed: CompletedTurn = { startedAt, endedAt: stoppedAt, events: checked };
+  const first = minuteOf(startedAt);
+  const last = minuteOf(stoppedAt);
+  if (last - first + 1 > maxIndexedMinutes) throw new Error("Actor meter turn exceeds index limit");
+  for (let minute = first; minute <= last; minute++)
+    yield* put(minuteBucket(uid, minute), id, completed);
 }
 
 /** Exact half-open interval read. The caller supplies a UTC minute or a boundary-split subinterval. */

@@ -6,7 +6,7 @@
 
 `src/edge/actor-form.ts` validates the exact two-field namespace spec, the immutable `worker` and `className`, and the pinned ModuleWorker reference. The Form is `listed: false`. The hidden application catalog claims each `(worker UID, className)` in the Host transaction and checks class proofs across current and pending weighted Versions. The reference index prevents deleting a referenced Worker or a namespace bound by a caller Version. A completed delete or proven no-effect failure on first creation releases the class claim.
 
-`createActorTarget` accepts the organization store, a local runtime and a trusted `prepare(workerUid, className)` port. `prepare` must check the active Deployment and every accepted pending allocation. It returns `ready`, `no-deployment`, `class-abi-mismatch`, or `unavailable`. Management receipts and namespace state are persisted under the organization. Deletion writes a fence before invoking runtime retirement; a failed retirement stays unresolved for reconciliation. `assertActive` returns the namespace's worker, class, generation and epoch and rejects stale epochs. The Host must also check current authorization and Deployment before each data-plane invocation and after any asynchronous gap.
+`createActorTarget` accepts the organization store, a local runtime and a trusted `prepare(workerUid, className)` port. `prepare` must check the active Deployment and every accepted pending allocation. It returns `ready`, `no-deployment`, `class-abi-mismatch`, or `unavailable`. Management receipts and namespace state are persisted under the organization. Deletion writes a fence before invoking runtime retirement; a failed retirement stays unresolved for reconciliation. `assertActive` returns the namespace's worker, class, generation and epoch and rejects stale epochs. The Host must check current authorization and Deployment before each data-plane invocation. The selected context stays fixed for that event. Preflight checks run again after asynchronous admission.
 
 `createActorService` is the Node adapter for the current selector and local runtime. Its trusted execution port loads a class from the selected immutable executable. It checks the installed caller's declared Actor Binding, current paid serving access, selected Version and namespace epoch before dispatch. The adapter does not advertise the Form or supply an executable loader or socket broker.
 
@@ -16,15 +16,49 @@
 
 The local runtime records `actor-requests/1.0.0` and `actor-duration-ms/1.0.0` in the organization Store under the namespace UID. These are separate from ModuleWorker `worker-requests`: a Caller Binding dispatch does not add an Actor event to that Worker meter. After selection, epoch and serving authorization, each turn gets a durable meter row before constructing the instance. A `fetch` callback, delivered socket message frame, or alarm callback adds one request event before invocation, including callbacks that return 500 or fail. A committed socket upgrade adds a separate connection event. Terminal socket close/error callbacks occupy measured instance time but add no frame request. Missing sockets and rejected authorization add no event. Each dispatch and alarm retry is a distinct attempt. A reserved turn rechecks placement and authorization before constructing the instance. A refusal at that point retires its context without counting a request or duration. The per-ID lease orders both callback and meter writes across local runtimes sharing the root.
 
-Duration starts just before construction and ends after the selected execution context's `terminate()` proof, including `start`, callbacks and response-stream lifetime. It excludes queued lease wait and broker-held idle sockets after the turn. The row remains open during a stream and across an uncertain termination or store failure. Event timestamps are captured synchronously with invocation, with no storage delay between the final grant and the callback. Finalization atomically indexes all events and the completed turn under each UTC minute it touches and removes the open row. `runtime.meter(namespaceUid, from, to)` (also reachable through `createActorService(...).runtime`) is an internal, organization-scoped read for one UTC minute or a boundary-split subinterval `[from, to)` in Unix milliseconds. It scans only that minute's completed turns and the namespace's open turns, returns canonical decimal `requests` and `durationMs` quantities, allocates completed turn duration by exact overlap, and rejects a range touched by any unresolved turn. Restart and namespace retirement retain completed meter rows. A process crash can leave an open row: the runtime does not infer a stop time or present that interval as settled usage. An operator needs independent termination evidence and an explicit reconciliation path before such usage could be reported. A single turn spanning over 1,440 UTC minutes cannot be finalized by this local index and remains unresolved rather than being partially counted.
+Duration starts just before construction and ends after the selected execution context's `terminate()` proof, including `start`, callbacks and response-stream lifetime. It excludes queued lease wait and broker-held idle sockets after the turn. The row remains open during a stream and across an uncertain termination or store failure. Event timestamps are captured synchronously with invocation, with no storage delay between the final grant and the callback. Finalization atomically indexes all events and the completed turn under each UTC minute it touches and removes the open row. `runtime.meter(namespaceUid, from, to)` (also reachable through `createActorService(...).runtime`) is an internal, organization-scoped read for one UTC minute or a boundary-split subinterval `[from, to)` in Unix milliseconds. It scans only that minute's completed turns and the namespace's open turns, returns canonical decimal `requests` and `durationMs` quantities, allocates completed turn duration by exact overlap, and rejects a range touched by any unresolved turn. Restart and namespace retirement retain completed meter rows. A process crash can leave an open row: the runtime does not infer a stop time or present that interval as settled usage. Use the trusted recovery callback below with independent termination evidence before reporting such usage. A single turn spanning over 1,440 UTC minutes cannot be finalized by this local index and remains unresolved rather than being partially counted.
 
 The caller of this trusted read must split at each 60-second UTC boundary and at billing, `stoppedAt`, and DELETE cutoffs before settlement, and must avoid assigning post-cutoff usage to an Allowance. This local candidate has no settlement writer or public usage API. `actor-storage-byte-seconds/1.0.0` is unsupported: SQLite file sizes or snapshots do not prove the exact time integral of durable bytes, so no value is estimated or emitted. The frozen Edge Meters 1.0.0 reference is Takoform Forms commit `fda21a944123654a533a15865d69a72231ec7298`, `spec/meters/1.0.0/index.md`.
 
 The socket broker is a required trusted port. It owns handshake reservation and branded 101 responses, socket identity, attachment persistence, transport queues, close codes and hibernation. The runtime loads the broker's live socket list before `start`, forwards socket callbacks serially, validates portable frame/attachment/close bounds at its facade, and settles terminal callbacks once. The broker must ensure only a direct client upgrade reaches `runtime.fetch(..., allowUpgrade: true)`; Caller Binding calls use `false`.
 
+## Execution ownership and deadlines
+
+Under the per-ID lease the Host reserves a random execution ID in the Store
+before asking the executor to open a context. The operator receives a ticket
+scoped to its organization, namespace, hashed Actor ID and execution ID.
+Keep it with the execution owner. Never expose it to application code.
+An explicit null selection proves no launch. A failed open with an uncertain
+effect keeps the reservation. Rejected preflight checks still terminate a
+context returned by the executor.
+
+The Host stages callback timestamps, discards unused upgrade reservations,
+terminates the selected execution and releases the owner in the same
+transaction that publishes its final meter rows. If the process is lost,
+the next turn for this ID and DELETE cannot start a replacement or remove
+state on the strength of the file lock alone. A fresh observation also
+refuses to claim zero activity for an unknown owner. Other IDs can run.
+
+The optional trusted `recover` callback must inspect the exact ticket and
+confirm context, stream and pending upgrade closure. Supply the actual
+stop time and use `recorded` for a staged result. If the owner disappeared
+before staging, the operator needs independent proof of no application
+entry or the exact measured callback history. A stale ticket, absent proof,
+future timestamp or incompatible result keeps the operation unresolved.
+The journal cannot manufacture facts missing from the underlying executor.
+
+Startup has a 30-second wall deadline covering construction and `start`.
+Alarm and socket callbacks have 900 seconds. An HTTP response has no
+independent wall deadline. A trusted executor can signal active CPU
+exhaustion through `cpuExhausted`. The Host returns 504 before response
+headers and reports an interrupted response body as `response_aborted`.
+Caller cancellation uses `request_aborted`. A timeout does not itself
+release the Actor ID. A blocked synchronous callback still needs physical
+interruption by the execution substrate.
+
 ## Remaining conformance work
 
-This local candidate must remain hidden. SQLite leases only coordinate runtimes sharing one root and filesystem; distributed placement still needs a durable lease or single-owner placement with fencing across every capability and measured child retirement. The injected executable loader and socket broker have no production implementation here, so actual process isolation, durable hibernation, one-use 101 aliases, and transport backpressure are unproven. The runtime does not yet enforce the 30-second constructor/start and active CPU limits or 15-minute callback limit. SQL supports safe single statements, private DDL, transactions, bounded values and rollback, but the full Actor PRAGMA/introspection grammar and result/error matrix still need conformance tests. The preparation port still needs a qualified compiler and deployment backend under failure injection. No separate-process, provider or deployment evidence exists.
+This local candidate must remain hidden. SQLite leases only coordinate runtimes sharing one root and filesystem; distributed placement still needs a durable lease or single-owner placement with fencing across every capability and measured child retirement. The injected executable loader and socket broker have no production implementation here, so actual process isolation, durable hibernation, one-use 101 aliases, and transport backpressure are unproven. The local runtime enforces asynchronous startup and callback deadlines. Reliable cancellation of synchronous guest code and the 30-second active CPU limit require the execution port to interrupt the actual isolate and report exhaustion. SQL supports safe single statements, private DDL, transactions, bounded values and rollback, but the full Actor PRAGMA/introspection grammar and result/error matrix still need conformance tests. The preparation port still needs a qualified compiler and deployment backend under failure injection. No separate-process, provider or deployment evidence exists.
 
 Do not add this Form to advertised `GET /forms` until those gaps and the frozen ActorNamespace 1.0.0 suite pass end to end. The frozen reference is Takoform Forms commit `fda21a944123654a533a15865d69a72231ec7298`, `spec/forms/ActorNamespace/1.0.0/index.md`.
 
