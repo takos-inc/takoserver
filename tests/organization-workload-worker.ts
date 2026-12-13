@@ -1,29 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
-import type { Mutation } from "../src/core/model.ts";
 import { Problem } from "../src/core/problem.ts";
 import { durableStore } from "../src/storage/durable.ts";
 import type { Store } from "../src/storage/transaction.ts";
-import { create, fixture, key, operation, target } from "./host-contract.ts";
+import { fixture } from "./host-contract.ts";
+import {
+  measureUpdate,
+  seedResource,
+  type UpdateResult,
+  type WorkItem,
+} from "./organization-workload-operations.ts";
 
 interface Env {
   ORGANIZATIONS: DurableObjectNamespace<OrganizationWorkloadObject>;
 }
-
-type WorkItem = { organization: string; ordinal: number; resourceUid: string };
-type Result = {
-  organization: string;
-  ordinal: number;
-  acceptedMs: number;
-  dispatchMs: number;
-  totalMs: number;
-  queueWaitMs: number;
-  queuedBeforeDispatch: number;
-  operationId: string;
-  resourceUid: string;
-  generation: number;
-  confirmedRead: boolean;
-  error?: string;
-};
 
 export class OrganizationWorkloadObject extends DurableObject<Env> {
   private readonly store: Store;
@@ -34,49 +23,16 @@ export class OrganizationWorkloadObject extends DurableObject<Env> {
   }
 
   async setup(organization: string) {
-    const { host, principal } = await fixture(this.store, organization, 1);
-    const accepted = operation(
-      await host.mutate(principal, key(`${organization}-seed`), create("seed")),
-    );
-    await host.dispatch(organization, accepted.id, target);
-    return accepted.resourceUid;
+    return seedResource(this.store, organization);
   }
 
-  async update(organization: string, resourceUid: string, ordinal: number): Promise<Result> {
-    const { host, principal } = await fixture(this.store, organization, 1);
-    const mutation: Mutation = {
-      action: "update",
-      uid: resourceUid,
-      generation: ordinal,
-      body: { spec: { value: `revision-${ordinal + 1}` } },
-    };
-    const started = performance.now();
-    const accepted = operation(
-      await host.mutate(principal, key(`${organization}-update-${ordinal}`), mutation),
-    );
-    const acceptedAt = performance.now();
-    const queuedBeforeDispatch = (await host.pending(organization)).length;
-    const dispatchStarted = performance.now();
-    const result = await host.dispatch(organization, accepted.id, target);
-    const finished = performance.now();
-    if (result?.status !== "succeeded") throw new Error(`update did not succeed: ${accepted.id}`);
-    const current = await host.read(principal, resourceUid);
-    if (current.confirmed?.generation !== ordinal + 1) {
-      throw new Error(`wrong generation for ${organization}: ${current.confirmed?.generation}`);
-    }
-    return {
-      organization,
-      ordinal,
-      acceptedMs: acceptedAt - started,
-      dispatchMs: finished - dispatchStarted,
-      totalMs: finished - started,
-      queueWaitMs: dispatchStarted - acceptedAt,
-      queuedBeforeDispatch,
-      operationId: accepted.id,
-      resourceUid,
-      generation: current.confirmed.generation,
-      confirmedRead: true,
-    };
+  async update(
+    organization: string,
+    resourceUid: string,
+    ordinal: number,
+    measurePendingOutbox = true,
+  ): Promise<UpdateResult> {
+    return measureUpdate(this.store, { organization, resourceUid, ordinal }, measurePendingOutbox);
   }
 
   async verifyIsolation(organization: string, foreignResourceUid: string): Promise<boolean> {
@@ -99,6 +55,7 @@ interface RequestBody {
     [{ organization: string; resourceUid: string }, { organization: string; resourceUid: string }]
   >;
   concurrency?: number;
+  measurePendingOutbox?: boolean;
 }
 
 export default {
@@ -146,6 +103,7 @@ export default {
         item.organization,
         item.resourceUid,
         item.ordinal,
+        body.measurePendingOutbox ?? true,
       );
       return Response.json({ result });
     } catch (error) {

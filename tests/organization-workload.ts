@@ -6,28 +6,18 @@ import { performance } from "node:perf_hooks";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { withPostgres } from "../scripts/postgres-test.ts";
-import type { Mutation } from "../src/core/model.ts";
 import { Problem } from "../src/core/problem.ts";
 import type { Store } from "../src/storage/transaction.ts";
-import { create, fixture, key, operation, target } from "./host-contract.ts";
+import { fixture } from "./host-contract.ts";
+import {
+  measureUpdate,
+  seedResource,
+  type UpdateResult,
+  type WorkItem,
+} from "./organization-workload-operations.ts";
 
 type Profile = "equal-total" | "per-organization";
-type WorkItem = { organization: string; ordinal: number; resourceUid: string };
-type Sample = {
-  organization: string;
-  ordinal: number;
-  acceptedMs: number;
-  dispatchMs: number;
-  totalMs: number;
-  queueWaitMs: number;
-  queuedBeforeDispatch: number;
-  operationId: string;
-  resourceUid: string;
-  generation: number;
-  confirmedRead: boolean;
-  callerObservedMs: number;
-  error?: string;
-};
+type Sample = UpdateResult & { callerObservedMs: number };
 
 function argumentsFrom(argv: string[]) {
   const values = new Map<string, string>();
@@ -37,13 +27,20 @@ function argumentsFrom(argv: string[]) {
     "--per-organization",
     "--concurrency",
     "--profile",
+    "--diagnostic-no-pending-scan",
   ]);
+  let diagnosticNoPendingScan = false;
   for (let index = 0; index < argv.length; index++) {
     const name = argv[index];
     if (name === undefined) throw new Error("Missing option name");
     if (!name.startsWith("--")) throw new Error(`Unexpected argument: ${name}`);
     if (!supported.has(name)) throw new Error(`Unknown option: ${name}`);
     if (values.has(name)) throw new Error(`Duplicate option: ${name}`);
+    if (name === "--diagnostic-no-pending-scan") {
+      diagnosticNoPendingScan = true;
+      values.set(name, "true");
+      continue;
+    }
     const value = argv[++index];
     if (!value || value.startsWith("--")) throw new Error(`Missing value for ${name}`);
     values.set(name, value);
@@ -101,16 +98,14 @@ function argumentsFrom(argv: string[]) {
     perOrganization,
     concurrency,
     profile: profile as "both" | Profile,
+    diagnosticNoPendingScan,
   };
 }
 
-function percentile(values: number[], fraction: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const nearestRank = Math.ceil(fraction * sorted.length) - 1;
-  const value = sorted[nearestRank];
-  if (value === undefined) throw new RangeError(`No sample at percentile rank ${nearestRank}`);
-  return value;
+function distribution(values: number[]) {
+  const sorted = values.sort((a, b) => a - b);
+  const percentile = (fraction: number) => sorted[Math.ceil(fraction * sorted.length) - 1] ?? null;
+  return { p95: percentile(0.95), p99: percentile(0.99) };
 }
 
 function profileItems(
@@ -166,9 +161,13 @@ function failedSample(item: WorkItem, callerObservedMs: number, error: unknown):
     ...item,
     acceptedMs: 0,
     dispatchMs: 0,
+    pendingDiagnosticMs: null,
+    confirmedReadbackMs: 0,
+    runtimeEndToEndMs: 0,
+    runtimeUnattributedMs: 0,
     totalMs: 0,
-    queueWaitMs: 0,
-    queuedBeforeDispatch: 0,
+    queueWaitMs: null,
+    queuedBeforeDispatch: null,
     operationId: "",
     generation: -1,
     confirmedRead: false,
@@ -223,6 +222,7 @@ async function runPostgres(
   organizations: string[],
   items: Array<{ organization: string; ordinal: number }>,
   concurrency: number,
+  measurePendingOutbox = true,
 ) {
   const resources = new Map<string, string>();
   const setupState = { active: 0, peak: 0 };
@@ -232,12 +232,7 @@ async function runPostgres(
       withLimit(
         concurrency,
         async () => {
-          const { host, principal } = await fixture(store, organization, 1);
-          const accepted = operation(
-            await host.mutate(principal, key(`${organization}-seed`), create("seed")),
-          );
-          await host.dispatch(organization, accepted.id, target);
-          resources.set(organization, accepted.resourceUid);
+          resources.set(organization, await seedResource(store, organization));
         },
         setupState,
         setupWaiters,
@@ -250,40 +245,9 @@ async function runPostgres(
     if (!resourceUid) throw new Error(`missing fixture resource for ${item.organization}`);
     return { ...item, resourceUid };
   });
-  const scheduled = await runScheduled(scheduledItems, concurrency, async (item) => {
-    const { host, principal } = await fixture(store, item.organization, 1);
-    const mutation: Mutation = {
-      action: "update",
-      uid: item.resourceUid,
-      generation: item.ordinal,
-      body: { spec: { value: `revision-${item.ordinal + 1}` } },
-    };
-    const started = performance.now();
-    const accepted = operation(
-      await host.mutate(principal, key(`${item.organization}-update-${item.ordinal}`), mutation),
-    );
-    const acceptedAt = performance.now();
-    const queuedBeforeDispatch = (await host.pending(item.organization)).length;
-    const dispatchStarted = performance.now();
-    const result = await host.dispatch(item.organization, accepted.id, target);
-    const finished = performance.now();
-    if (result?.status !== "succeeded")
-      throw new Error(`update did not succeed for ${item.organization}/${item.ordinal}`);
-    const current = await host.read(principal, item.resourceUid);
-    if (current.confirmed?.generation !== item.ordinal + 1)
-      throw new Error(`update readback failed for ${item.organization}/${item.ordinal}`);
-    return {
-      ...item,
-      acceptedMs: acceptedAt - started,
-      dispatchMs: finished - dispatchStarted,
-      totalMs: finished - started,
-      queueWaitMs: dispatchStarted - acceptedAt,
-      queuedBeforeDispatch,
-      operationId: accepted.id,
-      generation: current.confirmed.generation,
-      confirmedRead: true,
-    };
-  });
+  const scheduled = await runScheduled(scheduledItems, concurrency, (item) =>
+    measureUpdate(store, item, measurePendingOutbox),
+  );
   const isolationChecks = await verifyPostgresIsolation(store, organizations, resources);
   return {
     ...scheduled,
@@ -334,7 +298,11 @@ function summary(
   isolationPassed: boolean,
 ) {
   const successful = samples.filter((sample) => !sample.error);
-  const durations = (select: (sample: Sample) => number) => successful.map(select);
+  const values = (select: (sample: Sample) => number | null) =>
+    successful.map(select).filter((value): value is number => value !== null);
+  const timings = (select: (sample: Sample) => number | null) => distribution(values(select));
+  const depths = values((sample) => sample.queuedBeforeDispatch);
+  const measured = successful.length > 0 && depths.length === successful.length;
   return {
     profile,
     organizations: organizationCount,
@@ -348,69 +316,24 @@ function summary(
     callerWallElapsedMs: wallElapsedMs,
     throughputPerSecond: wallElapsedMs > 0 ? successful.length / (wallElapsedMs / 1000) : 0,
     peakInFlight,
-    callerObservedOperationMs: {
-      p95: percentile(
-        durations((sample) => sample.callerObservedMs),
-        0.95,
-      ),
-      p99: percentile(
-        durations((sample) => sample.callerObservedMs),
-        0.99,
-      ),
-    },
+    callerObservedOperationMs: timings((s) => s.callerObservedMs),
     runtimeClockPhaseSamplesMs: {
-      acceptance: {
-        p95: percentile(
-          durations((sample) => sample.acceptedMs),
-          0.95,
-        ),
-        p99: percentile(
-          durations((sample) => sample.acceptedMs),
-          0.99,
-        ),
-      },
-      dispatch: {
-        p95: percentile(
-          durations((sample) => sample.dispatchMs),
-          0.95,
-        ),
-        p99: percentile(
-          durations((sample) => sample.dispatchMs),
-          0.99,
-        ),
-      },
-      total: {
-        p95: percentile(
-          durations((sample) => sample.totalMs),
-          0.95,
-        ),
-        p99: percentile(
-          durations((sample) => sample.totalMs),
-          0.99,
-        ),
-      },
-      queueWait: {
-        p95: percentile(
-          durations((sample) => sample.queueWaitMs),
-          0.95,
-        ),
-        p99: percentile(
-          durations((sample) => sample.queueWaitMs),
-          0.99,
-        ),
-      },
+      clock: "adapter runtime performance.now()",
+      acceptance: timings((s) => s.acceptedMs),
+      dispatch: timings((s) => s.dispatchMs),
+      pendingDiagnosticScan: { measured, ...timings((s) => s.pendingDiagnosticMs) },
+      confirmedReadback: timings((s) => s.confirmedReadbackMs),
+      runtimeEndToEnd: timings((s) => s.runtimeEndToEndMs),
+      runtimeUnattributed: timings((s) => s.runtimeUnattributedMs),
+      total: timings((s) => s.totalMs),
+      queueWait: { measured, ...timings((s) => s.queueWaitMs) },
     },
     queuedWork: {
-      samplesWithPendingOutbox: successful.filter((sample) => sample.queuedBeforeDispatch > 0)
-        .length,
-      maxPendingOutboxBeforeDispatch: Math.max(
-        0,
-        ...successful.map((sample) => sample.queuedBeforeDispatch),
-      ),
-      totalObservedPendingOutbox: successful.reduce(
-        (sum, sample) => sum + sample.queuedBeforeDispatch,
-        0,
-      ),
+      measurement: measured ? "measured" : "unmeasured",
+      samplesWithPendingOutbox: measured ? depths.filter((depth) => depth > 0).length : null,
+      maxPendingOutboxBeforeDispatch: measured ? Math.max(...depths) : null,
+      totalObservedPendingOutbox: measured ? depths.reduce((sum, depth) => sum + depth, 0) : null,
+      batchCounts: { measurement: "unmeasured", count: null },
     },
     invariants: {
       uniqueOperationIds:
@@ -456,6 +379,7 @@ async function main() {
             organizations,
             items,
             options.concurrency,
+            !options.diagnosticNoPendingScan,
           );
           reports.push({
             adapter: "postgresql-17",
@@ -550,6 +474,7 @@ async function main() {
             const response = await invoke<{ result: Omit<Sample, "callerObservedMs"> }>({
               action: "update",
               item,
+              measurePendingOutbox: !options.diagnosticNoPendingScan,
             });
             return response.result;
           },
@@ -614,7 +539,9 @@ async function main() {
           "Local synthetic workload only; no cloud capacity, placement, service-level, demand, or cost claim.",
           "Miniflare runs SQLite-backed Durable Objects in one local runtime; PostgreSQL is a disposable local PostgreSQL 17 Docker container.",
           "Per-organization updates are sequenced; concurrency applies across independent organizations.",
-          "Queue wait is measured between Host acceptance and the benchmark dispatch call and includes the pending-outbox inspection; queued work counts Host outbox entries at that point.",
+          options.diagnosticNoPendingScan
+            ? "The pending-outbox scan is disabled. Neither queue depth nor queue wait was measured."
+            : "Queue wait covers Host acceptance through dispatch start, including the pending-outbox inspection. Queue depth counts Host outbox entries at that point.",
           "Initial resource setup is excluded from update latency. Host target execution is an in-process synthetic fixture.",
           "Caller-observed operation samples use the Bun caller's monotonic clock around the complete update request and readback; runtimeClockPhaseSamplesMs are adapter-internal phase timings and are not caller-visible latency.",
         ],
