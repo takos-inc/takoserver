@@ -651,3 +651,72 @@ test("legacy funded windows recover exact prices from the allocation after catal
   expect(await complete()).toEqual(result);
   expect(await f.balance()).toMatchObject({ heldAmount: "0", chargedAmount: "0.000003" });
 });
+
+test("a lost allocation response replays the same funded window after withdrawal or repricing", async () => {
+  const f = await fixture();
+  const input = request("restart", { maxQuantity: "3" });
+  const original = await f.allocator.reserve(principal, "org", input);
+  const changed = {
+    ...offering,
+    components: [
+      { id: "cpu", kind: "metered" as const, meter, unitQuantity: "1", unitPrice: "0.1" },
+    ],
+  };
+  for (const offers of [[], [changed]]) {
+    const reopened = new Settlement({
+      offerings: offers,
+      active: offers.length ? [ref] : [],
+      methods: [payment],
+      taxMode: "inclusive",
+      reconcileLimitSeconds: 60,
+      usageDelayLimitSeconds: 60,
+    });
+    const replay = (owner: string) =>
+      new RuntimeMeterAllocator(f.store, f.ledger, reopened, "later", () => owner);
+    expect(await replay("app_1").reserve(principal, "org", input)).toEqual(original);
+    await expect(replay("other").reserve(principal, "org", input)).rejects.toMatchObject({
+      code: "idempotency-conflict",
+    });
+    await expect(
+      replay("app_1").reserve(principal, "org", { ...input, maxQuantity: "4" }),
+    ).rejects.toMatchObject({ code: "idempotency-conflict" });
+    const denied = new RuntimeMeterAllocator(
+      f.store,
+      new BillingLedger(f.store, noApproval),
+      reopened,
+      "later",
+      () => "app_1",
+    );
+    await expect(denied.reserve(principal, "org", input)).rejects.toMatchObject({
+      code: "forbidden",
+    });
+    expect((await f.balance()).heldAmount).toBe("0.000003");
+    expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3);
+  }
+});
+
+test("a replay with a missing original hold does not create a new charge", async () => {
+  const f = await fixture();
+  const input = request();
+  await f.allocator.reserve(principal, "org", input);
+  await f.store.transact("org", () => remove("settlement_meter_hold", input.id));
+  await expect(f.allocator.reserve(principal, "org", input)).rejects.toThrow(
+    "Incomplete metered allocation",
+  );
+  expect(await f.store.transact("org", () => get("settlement_meter_hold", input.id))).toBeNull();
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(1);
+});
+
+test("a surviving reservation and hold cannot be adopted by a replacement allocation", async () => {
+  const f = await fixture();
+  const input = request();
+  await f.allocator.reserve(principal, "org", input);
+  await f.store.transact("org", () => remove("billing-meter-allocation", input.id));
+  await expect(f.allocator.reserve(principal, "org", input)).rejects.toThrow(
+    "Incomplete metered allocation",
+  );
+  expect(await f.store.transact("org", () => get("billing-meter-allocation", input.id))).toBeNull();
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(1);
+});

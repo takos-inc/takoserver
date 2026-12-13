@@ -65,6 +65,8 @@ Both the review and the approval use the immutable order. Pending orders become 
 
 A newly activated service interval links to the approved order. A new management reservation checks both prices and units. Runtime admission, a change in the paid Offering, and each new metering window check the specific Offering revision, components and Allowance. Open obligations retain their original amounts and rate evidence. A legacy funded meter hold can recover its price from a matching persisted allocation in the same transaction. If the original evidence is missing or inconsistent, leave it for reconciliation. Never grant new billable work based on a legacy interval that lacks a complete rate table. The separate direct-ledger API records its own activation explicitly.
 
+After a lost metering acknowledgment the issuer can read back the same funded window without consulting a replacement rate table. The caller must retain access to the original app, and the exact request, reservation, hold, attribution and interval must still agree. A missing record requires reconciliation. A replay cannot recreate the absent record or increase either budget.
+
 ## Boundaries
 
 The handler only calls `SubscriptionCheckout` and the ledger's read-only `usageBreakdown`; it has no payment rail, measurement, reservation, invoice close, or operator mutation route. Authorization is checked again by those domain methods in the organization's Store transaction. An authenticated member in another organization cannot see or approve this organization's order. The checkout order and cancellation IDs are durable replay keys. HTTP, local test, and static bundle checks do not establish payment-provider custody, real pricing, mobile store approval, or production readiness.

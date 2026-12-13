@@ -56,12 +56,7 @@ function billingId(id: string): string {
   if (!identifier(value)) invalid();
   return value;
 }
-// Early funded windows already stored the trusted price on the billing
-// allocation. Recover that evidence only when every part of the original
-// Settlement hold matches. Never infer a missing price from the new catalog.
-function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
-  const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
-  if (hold?.status !== "held") return;
+function originalRate(id: string, grant: RuntimeGrant, hold: StoredMeteredHold) {
   const { request, meter, unitQuantity, unitPrice, precision, reservedMicros } = grant;
   const rate = {
     componentId: request.componentId,
@@ -70,10 +65,8 @@ function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
     unitPrice,
     billingPrecision: precision,
   };
-  if (hold.heldRate !== undefined) {
-    if (canonical(hold.heldRate) !== canonical(rate)) throw new Error("Metered rate mismatch");
-    return;
-  }
+  if (hold.heldRate !== undefined && canonical(hold.heldRate) !== canonical(rate))
+    throw new Error("Metered rate mismatch");
   if (
     hold.id !== id ||
     request.id !== id ||
@@ -84,15 +77,67 @@ function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
     hold.periodStart !== request.periodStart ||
     hold.periodEnd !== request.periodEnd ||
     hold.reservedAt !== request.reservedAt ||
-    hold.reading !== null ||
-    hold.record !== null ||
+    (hold.status === "held" && (hold.reading !== null || hold.record !== null)) ||
     !meter ||
     precision !== 6 ||
     amount(hold.amount) !== BigInt(reservedMicros) * 100n ||
     ceilCharge(request.maxQuantity, unitPrice, unitQuantity, precision) !== amount(hold.amount)
   )
     throw new Error("Legacy metered hold does not match allocation");
-  yield* put("settlement_meter_hold", id, { ...hold, heldRate: rate } satisfies StoredMeteredHold);
+  return rate;
+}
+
+// Early funded windows already stored the trusted price on the allocation.
+// Restore it only after matching the original hold and its full money trail.
+function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
+  const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
+  if (hold?.status !== "held") return;
+  const heldRate = originalRate(id, grant, hold);
+  if (!hold.heldRate)
+    yield* put("settlement_meter_hold", id, { ...hold, heldRate } satisfies StoredMeteredHold);
+}
+
+// A prior allocation is a readback. Never recreate a missing half of the
+// reservation pair or evaluate a later price catalog to replay its receipt.
+function* replayAllocation(grant: RuntimeGrant): Transaction<Reservation> {
+  const { request, appId, reservedMicros, priceVersion } = grant;
+  const id = billingId(request.id);
+  const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", request.id);
+  const reservation = yield* get<Reservation>("billing-reservation", id);
+  const attribution = yield* get<Attribution>(ATTRIBUTION, id);
+  if (hold?.status === "released" || reservation?.status === "released")
+    throw new Problem(409, "idempotency-conflict");
+  if (
+    !hold ||
+    !reservation ||
+    !attribution ||
+    reservation.id !== id ||
+    reservation.service !== "runtime" ||
+    reservation.meter !== "resource" ||
+    reservation.appId !== appId ||
+    reservation.priceVersion !== priceVersion ||
+    reservation.reservedAt !== request.periodStart ||
+    reservation.reservedMicros !== reservedMicros ||
+    attribution.allowanceId !== request.allowanceId ||
+    attribution.uid !== request.resourceUid ||
+    !(
+      (hold.status === "held" && reservation.status === "reserved") ||
+      (hold.status === "settled" && reservation.status === "settled")
+    )
+  )
+    throw new Error("Incomplete metered allocation");
+  originalRate(request.id, grant, hold);
+  const period = yield* get<Period>("billing-period", reservation.periodStart);
+  const range = yield* get<RuntimeGrantRequest>(RANGE, rangeKey(request));
+  if (
+    !period ||
+    request.periodStart < period.start ||
+    request.periodEnd > period.end ||
+    !range ||
+    (hold.status === "held" && canonical(range) !== canonical(request))
+  )
+    throw new Error("Incomplete metered allocation");
+  return reservation;
 }
 
 function rangePrefix(request: RuntimeGrantRequest): string {
@@ -120,8 +165,9 @@ export class RuntimeMeterAllocator {
     organization: string,
     request: RuntimeGrantRequest,
   ): Promise<Reservation> {
+    const captured = structuredClone(request);
     return this.store.transact(organization, () =>
-      this.reserveTransaction(principal, organization, request),
+      this.reserveTransaction(principal, organization, captured),
     );
   }
 
@@ -139,6 +185,27 @@ export class RuntimeMeterAllocator {
       !identifier(this.priceVersion)
     )
       invalid();
+    const previous = yield* get<RuntimeGrant>(ALLOCATION, request.id);
+    if (previous && canonical(previous.request) !== canonical(request))
+      throw new Problem(409, "idempotency-conflict");
+    const state = yield* get<RecordState>("resource", request.resourceUid);
+    if (!state?.resource.confirmed) invalidSpec();
+    const appId = this.appFor(organization, state.resource);
+    if (!identifier(appId)) invalid();
+    if (previous) {
+      if (previous.appId !== appId) throw new Problem(409, "idempotency-conflict");
+      return yield* replayAllocation(previous);
+    }
+    // These records are created together. A partial restore must not turn
+    // a replay into a new allocation at a potentially different price.
+    const reservationId = billingId(request.id);
+    if (
+      (yield* get("billing-reservation", reservationId)) ||
+      (yield* get("settlement_meter_hold", request.id)) ||
+      (yield* get(ATTRIBUTION, reservationId)) ||
+      (yield* get(RANGE, rangeKey(request)))
+    )
+      throw new Error("Incomplete metered allocation");
     const offering = this.settlement.offering(request.offering);
     if (
       offering.pricing !== "metered" ||
@@ -158,10 +225,6 @@ export class RuntimeMeterAllocator {
         offering.billingPrecision,
       ),
     );
-    const state = yield* get<RecordState>("resource", request.resourceUid);
-    if (!state?.resource.confirmed) invalidSpec();
-    const appId = this.appFor(organization, state.resource);
-    if (!identifier(appId)) invalid();
     const grant: RuntimeGrant = {
       request,
       appId,
@@ -172,16 +235,12 @@ export class RuntimeMeterAllocator {
       priceVersion: this.priceVersion,
       reservedMicros,
     };
-    const previous = yield* get<RuntimeGrant>(ALLOCATION, request.id);
-    if (previous && canonical(previous) !== canonical(grant))
-      throw new Problem(409, "idempotency-conflict");
-    if (!previous)
-      yield* requireRuntimeRate(organization, this.priceVersion, request.allowanceId, offering);
+    yield* requireRuntimeRate(organization, this.priceVersion, request.allowanceId, offering);
     const reservation = yield* this.ledger.reserveMeteredWindow(
       principal,
       organization,
       {
-        id: billingId(request.id),
+        id: reservationId,
         service: "runtime",
         meter: "resource",
         appId,
@@ -231,14 +290,9 @@ export class RuntimeMeterAllocator {
       allowanceId: request.allowanceId,
       uid: request.resourceUid,
     } satisfies Attribution;
-    const priorAttribution = yield* get<Attribution>(ATTRIBUTION, billingId(request.id));
-    if (priorAttribution && canonical(priorAttribution) !== canonical(attribution))
-      throw new Problem(409, "idempotency-conflict");
-    if (!priorAttribution) yield* put(ATTRIBUTION, billingId(request.id), attribution);
-    if (!previous) {
-      yield* put(ALLOCATION, request.id, grant);
-      yield* put(RANGE, rangeKey(request), request);
-    }
+    yield* put(ATTRIBUTION, reservationId, attribution);
+    yield* put(ALLOCATION, request.id, grant);
+    yield* put(RANGE, rangeKey(request), request);
     return reservation;
   }
 
