@@ -729,18 +729,33 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       return true;
     });
     if (!claimed) return false;
-    let context: WorkflowContext;
-    try {
-      context = selection.open();
-    } catch {
-      await transact(function* () {
-        const current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
-        if (current?.epoch !== epoch || current.status !== "running") return;
+    const releaseClaim = () =>
+      transact(function* () {
+        const currentState = yield* get<State>(STATE, uid),
+          current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
+        if (
+          currentState?.phase !== "ready" ||
+          current?.epoch !== epoch ||
+          current.status !== "running" ||
+          current.stopRequested
+        )
+          return;
         current.epoch++;
         current.status = "queued";
         delete current.versionUid;
         yield* put(INSTANCE(uid), instanceKey(id), current);
       });
+    // Selection can become stale after its pre-claim check while the durable
+    // execution claim is being written. Recheck before opening application code.
+    if (!(await currentSelection(selection))) {
+      await releaseClaim();
+      return false;
+    }
+    let context: WorkflowContext;
+    try {
+      context = selection.open();
+    } catch {
+      await releaseClaim();
       return false;
     }
     const owned = () =>

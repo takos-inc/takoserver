@@ -470,3 +470,86 @@ test("stale selection and failed open cannot accept or retain an execution claim
   expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
   expect(h.opens).toBe(1);
 });
+
+test("post-claim stale or thrown freshness checks release only their claim for a fresh retry", async () => {
+  let freshnessChecks = 0,
+    runs = 0;
+  const h = harness(
+    async () => {
+      runs++;
+      return { ok: true };
+    },
+    {
+      current: async (request) => {
+        if (request.instanceId !== "fresh-retry") return true;
+        const check = ++freshnessChecks;
+        if (check === 3) return false;
+        if (check === 5) throw new Error("selection changed during check");
+        return true;
+      },
+    },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  const instance = await binding.create({ id: "fresh-retry" });
+
+  // Check 2 validates the selection before claim; check 3 observes a cutover
+  // after claim and must release it without opening or running the context.
+  expect(await a.advance(organization, uid, "fresh-retry")).toBe(false);
+  expect(await instance.status()).toEqual({ status: "queued" });
+  expect(h.opens).toBe(0);
+  expect(runs).toBe(0);
+  expect("versionUid" in (await a.exportInstance(organization, uid, "fresh-retry", () => {}))).toBe(
+    false,
+  );
+
+  // A thrown post-claim freshness check has the same fail-closed release path.
+  expect(await a.advance(organization, uid, "fresh-retry")).toBe(false);
+  expect(await instance.status()).toEqual({ status: "queued" });
+  expect(h.opens).toBe(0);
+  expect(runs).toBe(0);
+
+  // A new selection can claim and execute once after both failed checks.
+  expect(await a.advance(organization, uid, "fresh-retry")).toBe(true);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(h.selections.filter((request) => request.instanceId === "fresh-retry")).toHaveLength(4);
+  expect(h.opens).toBe(1);
+  expect(runs).toBe(1);
+});
+
+test("late selection failure leaves the new owner's completion intact", async () => {
+  const checking = Promise.withResolvers<void>();
+  const result = Promise.withResolvers<boolean>();
+  let checks = 0,
+    runs = 0,
+    retired = 0;
+  const h = harness(async () => ({ run: ++runs }), {
+    async current(request) {
+      if (request.instanceId === "handoff" && ++checks === 3) {
+        checking.resolve();
+        return result.promise;
+      }
+      return true;
+    },
+    async retireOwner() {
+      retired++;
+      return true;
+    },
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "handoff" });
+  const original = a.advance(organization, uid, "handoff");
+  await checking.promise;
+  try {
+    const b = h.make();
+    expect(await b.advance(organization, uid, "handoff")).toBe(true);
+    expect(await instance.status()).toEqual({ status: "complete", output: { run: 1 } });
+  } finally {
+    result.resolve(false);
+  }
+  expect(await original).toBe(false);
+  expect(await instance.status()).toEqual({ status: "complete", output: { run: 1 } });
+  expect({ runs, retired, opens: h.opens }).toEqual({ runs: 1, retired: 1, opens: 1 });
+});

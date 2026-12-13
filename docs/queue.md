@@ -20,7 +20,7 @@ After a lost completion or process restart, `recover(consumerUid)` considers exp
 
 ## Scheduler and qualification boundary
 
-The Host scheduler must call `dispatch` again when due messages become visible or a batch timeout elapses, call `recover` after lease expiry and after process restart, and call `collect` for retention even without a Consumer. A `waiting`, `busy`, or `unavailable` result is not a delivery receipt. This source lane has focused synthetic tests only; it does not establish a durable production scheduler, a real worker execution fence, provider capacity, live delivery latency, or public Form support.
+The [event runtime](../src/edge/event-runtime.ts) registers queues and consumers in the durable scheduler. A tick calls `collect` even without a Consumer and runs `recover` before `dispatch` for a consumer. The caller must keep ticking when delayed messages become visible, leases expire or a process restarts. The local execution path uses the current weighted Deployment and checks the selected handler before invocation. A `waiting`, `busy`, or `unavailable` result is not a delivery receipt. This source lane has focused synthetic tests only; it does not establish a durable production scheduler, a real worker execution fence, provider capacity, live delivery latency, or public Form support.
 
 ## Repair and deletion
 

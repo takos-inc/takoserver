@@ -10,14 +10,25 @@ const coverage = [
     url: "https://edge.forms.takoform.com/forms/ActorNamespace/1.0.0/",
     application: true,
     source: "src/edge/actor-form.ts",
-    tests: ["tests/actor-form.test.ts", "tests/actor-binding.test.ts", "tests/actor-runtime.ts"],
+    tests: [
+      "tests/actor-form.test.ts",
+      "tests/actor-binding.test.ts",
+      "tests/actor-admission.test.ts",
+      "tests/actor-runtime.ts",
+      "tests/actor-service.ts",
+    ],
     docs: ["docs/actor.md"],
   },
   {
     url: "https://edge.forms.takoform.com/forms/AtLeastOnceQueue/1.0.0/",
     application: true,
     source: "src/edge/queue-forms.ts",
-    tests: ["tests/queue-forms.test.ts", "tests/queue-target.test.ts"],
+    tests: [
+      "tests/queue-forms.test.ts",
+      "tests/queue-target.test.ts",
+      "tests/event-runtime.test.ts",
+      "tests/event-scheduler.test.ts",
+    ],
     docs: ["docs/queue.md"],
   },
   {
@@ -35,7 +46,11 @@ const coverage = [
     url: "https://edge.forms.takoform.com/forms/DurableWorkflow/1.0.0/",
     application: true,
     source: "src/edge/workflow-forms.ts",
-    tests: ["tests/workflow-target.test.ts"],
+    tests: [
+      "tests/workflow-target.test.ts",
+      "tests/event-runtime.test.ts",
+      "tests/event-scheduler.test.ts",
+    ],
     docs: ["docs/workflow.md"],
   },
   {
@@ -67,7 +82,12 @@ const coverage = [
     url: "https://edge.forms.takoform.com/forms/QueueConsumer/1.0.0/",
     application: true,
     source: "src/edge/queue-forms.ts",
-    tests: ["tests/queue-forms.test.ts", "tests/queue-target.test.ts"],
+    tests: [
+      "tests/queue-forms.test.ts",
+      "tests/queue-target.test.ts",
+      "tests/event-runtime.test.ts",
+      "tests/event-scheduler.test.ts",
+    ],
     docs: ["docs/queue.md"],
   },
   {
@@ -109,7 +129,12 @@ const coverage = [
     url: "https://edge.forms.takoform.com/forms/WorkerCronTrigger/1.0.0/",
     application: true,
     source: "src/edge/cron-runtime.ts",
-    tests: ["tests/cron-runtime.test.ts", "tests/cron-schedule.test.ts"],
+    tests: [
+      "tests/cron-runtime.test.ts",
+      "tests/cron-schedule.test.ts",
+      "tests/event-runtime.test.ts",
+      "tests/event-scheduler.test.ts",
+    ],
     docs: ["docs/cron.md"],
   },
   {

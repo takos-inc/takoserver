@@ -12,7 +12,9 @@ organization, Workflow UID, Worker UID, class name, and instance ID. The
 callback returns a pinned version UID and a context factory. A new context is
 selected for each retry or wake. The module does not load or evaluate Worker
 source. Optional `selection.isCurrent()` rechecks the authorized allocation
-before instance acceptance and before an execution claim. `open()` runs only
+before instance acceptance and on both sides of a durable execution claim.
+A failed post-claim check returns only the same running epoch to the queue.
+A concurrent replacement, stop or completion wins. `open()` runs only
 after the durable claim and must be all or nothing without application side
 effects before `run()`. A failed `open()` releases its claim with a higher
 owner epoch. `WorkflowContext.retire()` must prove physical termination or an
@@ -34,7 +36,13 @@ Unicode value. Terminal instance data is retained indefinitely
 until explicit Workflow deletion, exceeding the 30 day minimum. The authorized
 `exportInstance` hook provides the retained history for exit handling.
 
-The current tests use only synthetic contexts and an in-memory Store. No live
+The [event runtime](../src/edge/event-runtime.ts) supplies the selector's weighted
+Version, class check and freshness callback. Its scheduler wakes bounded pages
+of instances. The [runtime tests](../tests/event-runtime.test.ts) exercise a
+new selection on wake. The [target tests](../tests/workflow-target.test.ts)
+include a stale selection, an unavailable selector and a replacement owner
+finishing while the first check is in flight. These checks use synthetic
+contexts and an in-memory Store. No live
 Worker source, provider, deployment, payment system, or production data is
 used. A real executor still needs to enforce the selection callback's weighted
 Deployment and class ABI decisions, external-effect fencing, scheduling, and
