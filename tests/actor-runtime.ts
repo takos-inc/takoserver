@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { ACTOR_NAMESPACE_FORM } from "../src/edge/actor-form.ts";
+import { beginActorTurn, endActorTurn, readActorMeter } from "../src/edge/actor-meter.ts";
 import { createActorTarget } from "../src/edge/actor-target.ts";
+import type { Store, Transaction } from "../src/storage/transaction.ts";
 import {
   LocalActorRuntime,
   type ActorContext,
@@ -280,16 +282,17 @@ test("Actor alarm keeps failed delivery separate from a newly scheduled alarm", 
   const store = memoryStore();
   let target!: ReturnType<typeof createActorTarget>;
   let failures = 1;
+  const now = () => 123_456;
   class AlarmActor extends Counter {
     override async fetch(request: Request) {
       if (new URL(request.url).pathname === "/set") {
-        await this.context.alarm.set(Date.now() - 1);
+        await this.context.alarm.set(now() - 1);
         return new Response("set");
       }
       return super.fetch(request, {} as ActorTurn);
     }
     override async alarm() {
-      await this.context.alarm.set(Date.now() + 60_000);
+      await this.context.alarm.set(now() + 60_000);
       if (failures-- > 0) throw new Error("injected alarm failure");
     }
   }
@@ -298,6 +301,7 @@ test("Actor alarm keeps failed delivery separate from a newly scheduled alarm", 
     root,
     store,
     broker,
+    now,
     select: async () => ({
       constructor: AlarmActor as never,
       env: {},
@@ -325,6 +329,8 @@ test("Actor alarm keeps failed delivery separate from a newly scheduled alarm", 
     assert.equal((await runtime.observe("namespace-a")).pendingAlarmCount, 1);
     assert.equal(await runtime.deliverAlarm("namespace-a", id), true);
     assert.equal((await runtime.observe("namespace-a")).pendingAlarmCount, 1);
+    const minute = 120_000;
+    assert.equal((await runtime.meter("namespace-a", minute, minute + 60_000)).requests, "3");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -387,6 +393,7 @@ test("Actor socket callbacks cold wake with attachment and settle terminal once"
     root,
     store,
     broker: socketBroker,
+    now: () => 123_456,
     select: async () => ({
       constructor: SocketActor as never,
       env: {},
@@ -419,9 +426,271 @@ test("Actor socket callbacks cold wake with attachment and settle terminal once"
     assert.equal(closeCount, 1);
     assert.equal(starts, 2);
     assert.equal((await runtime.observe("namespace-a")).openSocketCount, 0);
+    const minute = 120_000;
+    assert.equal((await runtime.meter("namespace-a", minute, minute + 60_000)).requests, "1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Actor meter persists completed stream duration across minute, restart and deletion", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-meter-"));
+  const store = memoryStore();
+  let target!: ReturnType<typeof createActorTarget>;
+  let now = 59_990;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  class Metered extends Counter {
+    override async start() {}
+    override async fetch(request: Request) {
+      if (new URL(request.url).pathname === "/fail") {
+        now += 5;
+        throw new Error("Actor callback failure");
+      }
+      return new Response(
+        new ReadableStream({
+          async pull(controller) {
+            await gate;
+            controller.enqueue(new TextEncoder().encode("ok"));
+            controller.close();
+          },
+        }),
+      );
+    }
+  }
+  const options = {
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    now: () => now,
+    select: async () => ({
+      constructor: Metered as never,
+      env: {},
+      versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {},
+    }),
+    authorize: async (uid: string, _id: string, epoch?: number) => {
+      await target.assertActive(uid, epoch);
+    },
+  };
+  const runtime = new LocalActorRuntime(options);
+  target = createActorTarget({
+    organization: "org-a",
+    store,
+    runtime,
+    prepare: async () => "ready",
+  });
+  try {
+    await target.execute(job("create", 1), {});
+    const response = await runtime.fetch(
+      "namespace-a",
+      "u_meter",
+      new Request("https://example.test/"),
+    );
+    await assert.rejects(runtime.meter("namespace-a", 0, 60_000), /unresolved turn/);
+    const restarted = new LocalActorRuntime(options);
+    await assert.rejects(restarted.meter("namespace-a", 0, 60_000), /unresolved turn/);
+    now = 60_010;
+    release();
+    assert.equal(await response.text(), "ok");
+    // A subsequent same-ID turn can begin only after the prior meter end is durable.
+    const failed = await runtime.fetch(
+      "namespace-a",
+      "u_meter",
+      new Request("https://example.test/fail"),
+    );
+    assert.equal(failed.status, 500);
+    await failed.text();
+    assert.deepEqual(await restarted.meter("namespace-a", 0, 60_000), {
+      requests: "1",
+      durationMs: "10",
+    });
+    assert.deepEqual(await restarted.meter("namespace-a", 60_000, 120_000), {
+      requests: "1",
+      durationMs: "15",
+    });
+    assert.deepEqual(await restarted.meter("namespace-a", 60_000, 60_012), {
+      requests: "1",
+      durationMs: "12",
+    });
+    assert.deepEqual(await restarted.meter("namespace-a", 60_012, 60_020), {
+      requests: "0",
+      durationMs: "3",
+    });
+    await assert.rejects(
+      restarted.meter("namespace-a", 59_990, 60_010),
+      /Invalid Actor meter range/,
+    );
+    assert.equal((await target.execute(job("delete", 2), {})).status, "succeeded");
+    assert.deepEqual(await restarted.meter("namespace-a", 0, 60_000), {
+      requests: "1",
+      durationMs: "10",
+    });
+    await assert.rejects(
+      restarted.fetch("namespace-a", "u_meter", new Request("https://example.test/")),
+      {
+        name: "backend_unavailable",
+      },
+    );
+    assert.equal((await restarted.meter("namespace-a", 60_000, 120_000)).requests, "1");
+  } finally {
+    release();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor meter counts a broker-committed connection separately from its fetch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-upgrade-meter-"));
+  const store = memoryStore();
+  let target!: ReturnType<typeof createActorTarget>;
+  let committed = 0;
+  let reserved: Response | null = null;
+  const socketBroker: ActorSocketBroker = {
+    ...broker,
+    reserve() {
+      reserved = new Response(null);
+      return {
+        response: reserved,
+        socket: {
+          id: "socket-a",
+          send() {},
+          close() {},
+          getAttachment() {
+            return null;
+          },
+          setAttachment() {},
+        },
+      };
+    },
+    isReserved(response) {
+      return response === reserved;
+    },
+    async commit() {
+      committed++;
+    },
+  };
+  class Upgrading extends Counter {
+    override async start() {}
+    override async fetch(request: Request) {
+      if (new URL(request.url).pathname === "/upgrade")
+        return this.context.sockets.accept(request).response;
+      return new Response("ok");
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker: socketBroker,
+    now: () => 123_456,
+    select: async () => ({
+      constructor: Upgrading as never,
+      env: {},
+      versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {},
+    }),
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
+  });
+  target = createActorTarget({
+    organization: "org-a",
+    store,
+    runtime,
+    prepare: async () => "ready",
+  });
+  try {
+    await target.execute(job("create", 1), {});
+    assert.equal(
+      (
+        await runtime.fetch(
+          "namespace-a",
+          "u_test",
+          new Request("https://example.test/upgrade", {
+            headers: { upgrade: "websocket" },
+          }),
+          true,
+        )
+      ).status,
+      200,
+    );
+    assert.equal(
+      await (
+        await runtime.fetch("namespace-a", "u_test", new Request("https://example.test/other"))
+      ).text(),
+      "ok",
+    );
+    assert.equal(committed, 1);
+    const minute = 120_000;
+    let requests: string | undefined;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        requests = (await runtime.meter("namespace-a", minute, minute + 60_000)).requests;
+        break;
+      } catch (error) {
+        if (!(error instanceof Error) || !/unresolved turn/.test(error.message)) throw error;
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    assert.equal(requests, "3");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor meter minute indexing is atomic and reads no completed history from other minutes", async () => {
+  const backing = memoryStore();
+  const scans: string[] = [];
+  let failFinalization = true;
+  const store: Store = {
+    transact<T>(organization: string, run: () => Transaction<T>): Promise<T> {
+      return backing.transact(organization, function* (): Transaction<T> {
+        const transaction = run();
+        let step = transaction.next();
+        while (!step.done) {
+          const query = step.value;
+          if (query.op === "scan") scans.push(query.bucket);
+          if (
+            failFinalization &&
+            query.op === "put" &&
+            query.bucket === "actor-meter-minute-v1:namespace-a:1"
+          )
+            throw new Error("injected Store write failure");
+          step = transaction.next(yield query);
+        }
+        return step.value;
+      });
+    },
+  };
+  const id = await beginActorTurn(store, "org-a", "namespace-a", 59_990);
+  const usage = { startedAt: 59_990, events: [{ kind: "fetch" as const, at: 59_990 }] };
+  await assert.rejects(
+    endActorTurn(store, "org-a", "namespace-a", id, 60_010, usage),
+    /injected Store write failure/,
+  );
+  await assert.rejects(readActorMeter(store, "org-a", "namespace-a", 0, 60_000), /unresolved turn/);
+  failFinalization = false;
+  await endActorTurn(store, "org-a", "namespace-a", id, 60_010, usage);
+  scans.length = 0;
+  assert.deepEqual(await readActorMeter(store, "org-a", "namespace-a", 60_000, 120_000), {
+    requests: "0",
+    durationMs: "10",
+  });
+  assert.deepEqual(scans, [
+    "actor-meter-open-v1:namespace-a",
+    "actor-meter-minute-v1:namespace-a:1",
+  ]);
+  assert.deepEqual(await readActorMeter(store, "org-a", "namespace-a", 0, 60_000), {
+    requests: "1",
+    durationMs: "10",
+  });
 });
 
 test("Actor target stays unready without Deployment and reports later ABI mismatch", async () => {
@@ -465,6 +734,72 @@ test("Actor target stays unready without Deployment and reports later ABI mismat
     const recovered = await target.execute(job("update", 3), {});
     assert.equal(recovered.status, "succeeded");
     if (recovered.status === "succeeded") assert.equal(recovered.observation.observed.ready, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor admission revocation during meter reservation never enters guest code", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-meter-guard-"));
+  const backing = memoryStore();
+  let permitted = true;
+  let activeTime = 1_000;
+  let entered = 0;
+  const store: Store = {
+    async transact<T>(organization: string, run: () => Transaction<T>): Promise<T> {
+      let opening = false;
+      const out = await backing.transact(organization, function* (): Transaction<T> {
+        const transaction = run();
+        let step = transaction.next();
+        while (!step.done) {
+          const query = step.value;
+          if (query.op === "put" && query.bucket === "actor-meter-open-v1:namespace-a")
+            opening = true;
+          step = transaction.next(yield query);
+        }
+        return step.value;
+      });
+      if (opening) {
+        permitted = false;
+        activeTime += 5;
+      }
+      return out;
+    },
+  };
+  class Revoked extends Counter {
+    constructor(context: ActorContext) {
+      super(context);
+      entered++;
+    }
+    override async start() {}
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    now: () => activeTime,
+    select: async () => ({
+      constructor: Revoked as never,
+      env: {},
+      versionUid: "version-a",
+      namespaceEpoch: 1,
+      isCurrent: async () => permitted,
+      async terminate() {},
+    }),
+    authorize: async () => {},
+  });
+  try {
+    await assert.rejects(
+      runtime.fetch("namespace-a", "u_test", new Request("https://example.test/")),
+      { name: "backend_unavailable" },
+    );
+    assert.equal(permitted, false);
+    assert.equal(entered, 0);
+    assert.deepEqual(await runtime.meter("namespace-a", 0, 60_000), {
+      requests: "0",
+      durationMs: "0",
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

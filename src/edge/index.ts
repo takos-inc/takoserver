@@ -90,6 +90,7 @@ export {
   type WorkflowTargetOptions,
 } from "./workflow-target.ts";
 export { WORKFLOW_STEPS_METER, type WorkflowMeterEvent } from "./workflow-meter.ts";
+export { ACTOR_REQUESTS_METER, ACTOR_DURATION_METER, type ActorMeterUsage } from "./actor-meter.ts";
 export { createActorTarget, type ActorTargetOptions } from "./actor-target.ts";
 export { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
 export {

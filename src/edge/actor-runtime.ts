@@ -7,6 +7,13 @@ import { get, put, remove, scan, type Transaction } from "../storage/transaction
 import { ActorSqliteStore } from "../sqlite/actor-storage.ts";
 import type { EdgeSqlValue, SqlResult, Statement } from "../sqlite/native.ts";
 import { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
+import {
+  beginActorTurn,
+  endActorTurn,
+  readActorMeter,
+  type ActorMeasurement,
+  type ActorMeterKind,
+} from "./actor-meter.ts";
 
 export type ActorTurn = Readonly<{ signal: AbortSignal }>;
 export interface ActorSocket {
@@ -372,8 +379,10 @@ export class LocalActorRuntime {
       instance: ActorInstance,
       turn: ActorTurn,
       reservation: { response: Response | null },
+      record: (kind: ActorMeterKind) => void,
     ) => Promise<T>,
     upgradeRequest?: Request,
+    eventKind?: ActorMeterKind,
   ): Promise<T> {
     if (this.retiring.has(namespaceUid)) throw err("backend_unavailable");
     let selection: ActorSelection | null;
@@ -403,6 +412,8 @@ export class LocalActorRuntime {
     });
     this.turns.set(key, { controller, selection, done });
     let close: (() => void) | undefined;
+    let meterId: string | undefined;
+    let measurement: ActorMeasurement | null = null;
     try {
       if (this.retiring.has(namespaceUid)) throw err("backend_unavailable");
       const opened = await this.context(
@@ -422,6 +433,20 @@ export class LocalActorRuntime {
       )
         throw err("backend_unavailable");
       await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
+      meterId = await beginActorTurn(
+        this.options.store,
+        this.options.organization,
+        namespaceUid,
+        this.now(),
+      );
+      // Meter admission may have waited for I/O. Recheck placement and
+      // authorization before the first instruction of application code.
+      if (!(await selection.isCurrent())) throw err("backend_unavailable");
+      await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
+      if (controller.signal.aborted || this.retiring.has(namespaceUid))
+        throw err("backend_unavailable");
+      const events: ActorMeasurement["events"] = [];
+      measurement = { startedAt: this.now(), events };
       const context = opened.context;
       const instance = new selection.constructor(context, structuredClone(selection.env));
       const turn: ActorTurn = Object.freeze({ signal: controller.signal });
@@ -429,12 +454,29 @@ export class LocalActorRuntime {
       if (controller.signal.aborted) throw err("request_aborted");
       if (!(await selection.isCurrent())) throw err("backend_unavailable");
       await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
-      return await event(instance, turn, reservation);
+      if (controller.signal.aborted || this.retiring.has(namespaceUid))
+        throw err("backend_unavailable");
+      // No storage await between the final grant and invocation. Retain the
+      // exact event times and publish them with the completed duration.
+      const record = (kind: ActorMeterKind) => {
+        events.push({ kind, at: this.now() });
+      };
+      if (eventKind) record(eventKind);
+      return await event(instance, turn, reservation, record);
     } finally {
       if (reservation.response)
         await this.options.broker.discard(reservation.response).catch(() => undefined);
       try {
         await selection.terminate();
+        if (meterId)
+          await endActorTurn(
+            this.options.store,
+            this.options.organization,
+            namespaceUid,
+            meterId,
+            this.now(),
+            measurement,
+          );
       } finally {
         close?.();
         this.turns.delete(key);
@@ -459,7 +501,7 @@ export class LocalActorRuntime {
         await this.withInstance(
           namespaceUid,
           actorId,
-          async (instance, turn, reservation) => {
+          async (instance, turn, reservation, record) => {
             let response: Response;
             try {
               response = await instance.fetch(request, turn);
@@ -470,6 +512,7 @@ export class LocalActorRuntime {
                   throw new TypeError("invalid upgrade response");
                 await this.options.broker.commit(response);
                 reservation.response = null;
+                record("connection");
               }
             } catch {
               if (request.signal.aborted) throw err("request_aborted");
@@ -533,6 +576,7 @@ export class LocalActorRuntime {
             }
           },
           allowUpgrade ? request : undefined,
+          "fetch",
         );
       } catch (error) {
         if (request.signal.aborted) rejectResponse(err("request_aborted"));
@@ -558,13 +602,19 @@ export class LocalActorRuntime {
         return;
       }
       try {
-        await this.withInstance(namespaceUid, actorId, async (instance, turn) => {
-          await instance.socketMessage(
-            socketFacade(socket),
-            data instanceof Uint8Array ? data.slice() : data,
-            turn,
-          );
-        });
+        await this.withInstance(
+          namespaceUid,
+          actorId,
+          async (instance, turn) => {
+            await instance.socketMessage(
+              socketFacade(socket),
+              data instanceof Uint8Array ? data.slice() : data,
+              turn,
+            );
+          },
+          undefined,
+          "frame",
+        );
       } catch {
         socket.close(1011, "");
       }
@@ -629,9 +679,15 @@ export class LocalActorRuntime {
       );
       if (!due) return false;
       try {
-        await this.withInstance(namespaceUid, actorId, async (instance, turn) => {
-          await instance.alarm(turn);
-        });
+        await this.withInstance(
+          namespaceUid,
+          actorId,
+          async (instance, turn) => {
+            await instance.alarm(turn);
+          },
+          undefined,
+          "alarm",
+        );
         await this.options.store.transact(
           this.options.organization,
           function* (): Transaction<void> {
@@ -671,6 +727,10 @@ export class LocalActorRuntime {
       pendingAlarmCount,
       openSocketCount: await this.options.broker.count(namespaceUid),
     };
+  }
+  /** Trusted meter read, scoped to this runtime's organization and one namespace. */
+  meter(namespaceUid: string, from: number, to: number) {
+    return readActorMeter(this.options.store, this.options.organization, namespaceUid, from, to);
   }
   async retire(namespaceUid: string): Promise<boolean> {
     this.retiring.add(namespaceUid);
