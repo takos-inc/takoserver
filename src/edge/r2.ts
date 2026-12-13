@@ -58,6 +58,18 @@ export type R2RecoveryResult = {
   orphanBlobsDeleted: number;
 };
 
+export type R2ReleasedManifest = {
+  manifestSha256: string;
+  /** Sorted, unique file digests; the raw manifest digest is separate. */
+  fileSha256: readonly string[];
+};
+
+export type R2ReclaimResult = {
+  deletedManifests: number;
+  deletedBlobs: number;
+  sharedBlobs: number;
+};
+
 type StagedBlob = { digest: string; byteSize: number; chunkCount: number; prefix: string };
 
 function failClosed(): never {
@@ -406,6 +418,152 @@ export class R2AssetStorage implements AssetBundleStorage {
     };
   }
 
+  /** Explicit, offline reclamation for one quiescent and exclusive prefix. */
+  async reclaimReleased(input: {
+    prefix: string;
+    released: readonly R2ReleasedManifest[];
+    retained: readonly string[];
+  }): Promise<R2ReclaimResult> {
+    // Freeze a validated snapshot before the first await.
+    if (
+      !input ||
+      typeof input !== "object" ||
+      input.prefix !== this.prefix ||
+      !Array.isArray(input.released) ||
+      !Array.isArray(input.retained)
+    ) {
+      throw new TypeError("invalid R2 release input or prefix");
+    }
+    const released = new Map<string, readonly string[]>();
+    for (const receipt of input.released) {
+      if (
+        !receipt ||
+        typeof receipt !== "object" ||
+        !validDigest(receipt.manifestSha256) ||
+        !Array.isArray(receipt.fileSha256) ||
+        receipt.fileSha256.length < 1 ||
+        receipt.fileSha256.length > FILE_COUNT_LIMIT
+      ) {
+        throw new TypeError("invalid R2 release receipt");
+      }
+      const files: string[] = [];
+      for (let index = 0; index < receipt.fileSha256.length; index++) {
+        if (!(index in receipt.fileSha256)) throw new TypeError("sparse R2 release receipt");
+        const digest: unknown = receipt.fileSha256[index];
+        const previous = files[index - 1];
+        if (!validDigest(digest) || (previous !== undefined && digest <= previous))
+          throw new TypeError("invalid R2 release receipt");
+        files.push(digest);
+      }
+      if (files.includes(receipt.manifestSha256))
+        throw new TypeError("raw manifest digest in R2 file receipt");
+      Object.freeze(files);
+      const prior = released.get(receipt.manifestSha256);
+      if (
+        prior &&
+        (prior.length !== files.length || prior.some((digest, index) => digest !== files[index]))
+      )
+        throw new TypeError("inconsistent R2 release receipts");
+      released.set(receipt.manifestSha256, files);
+    }
+    const retained = new Set<string>();
+    for (const digest of input.retained) {
+      if (!validDigest(digest)) throw new TypeError("invalid retained R2 manifest digest");
+      retained.add(digest);
+    }
+    const candidates = new Map([...released].filter(([digest]) => !retained.has(digest)));
+    const markerPrefix = `${this.prefix}/manifests/`;
+    const inventory = async (): Promise<Set<string>> => {
+      const keys = await this.listKeysStrict(markerPrefix);
+      const digests = new Set<string>();
+      for (const key of keys) {
+        const name = key.slice(markerPrefix.length);
+        const digest = name.endsWith(".json") ? name.slice(0, -5) : "";
+        if (!validDigest(digest)) return failClosed();
+        digests.add(digest);
+      }
+      return digests;
+    };
+
+    const before = await inventory();
+    for (const digest of retained) {
+      if (!before.has(digest)) return failClosed();
+    }
+    for (const digest of candidates.keys()) {
+      // A known marker omitted by listing makes the inventory unusable.
+      if (!before.has(digest) && (await this.readManifest(digest))) return failClosed();
+    }
+    const referenced = new Set<string>();
+    for (const digest of before) {
+      const manifest = await this.readManifest(digest);
+      if (!manifest) return failClosed();
+      if (candidates.has(digest)) await this.verifyManifestBytes(manifest);
+      const files = [...new Set(manifest.files.map((file) => file.sha256))].sort();
+      const receipt = released.get(digest);
+      if (
+        receipt &&
+        (files.length !== receipt.length || files.some((file, index) => file !== receipt[index]))
+      )
+        return failClosed();
+      if (!candidates.has(digest)) {
+        await this.verifyBundle(manifest);
+        referenced.add(digest);
+        for (const file of files) referenced.add(file);
+      }
+    }
+    const blobs = new Set<string>();
+    for (const [digest, files] of candidates) {
+      blobs.add(digest);
+      for (const file of files) blobs.add(file);
+    }
+    const deletable = [...blobs].filter((digest) => !referenced.has(digest)).sort();
+    // A previous attempt may already have removed candidate blobs.
+    const present = new Set<string>();
+    await inBatches(deletable, 4, async (digest) => {
+      const object = await this.retry(() => this.bucket.get(this.blobKey(digest)));
+      if (!object) return;
+      await this.verifyBody(object, digest);
+      present.add(digest);
+    });
+
+    let deletedManifests = 0;
+    for (const digest of candidates.keys()) {
+      if (!before.has(digest)) continue;
+      const key = this.manifestKey(digest);
+      await this.retry(() => this.bucket.delete(key));
+      if (await this.readObjectBytes(key, METADATA_LIMIT)) return failClosed();
+      deletedManifests++;
+    }
+    const after = await inventory();
+    for (const digest of before) {
+      if (candidates.has(digest)) {
+        if (after.has(digest)) return failClosed();
+      } else if (!after.has(digest)) return failClosed();
+    }
+    if (after.size !== before.size - deletedManifests) return failClosed();
+    for (const digest of after) {
+      const manifest = await this.readManifest(digest);
+      if (!manifest) return failClosed();
+      await this.verifyBundle(manifest);
+    }
+    let deletedBlobs = 0;
+    const keys = deletable
+      .filter((digest) => present.has(digest))
+      .map((digest) => this.blobKey(digest));
+    for (const group of batches(keys, 256)) {
+      await this.retry(() => this.bucket.delete(group));
+      await inBatches(group, 4, async (key) => {
+        const stale = await this.retry(() => this.bucket.get(key));
+        if (stale) {
+          await stale.body.cancel().catch(() => undefined);
+          failClosed();
+        }
+      });
+      deletedBlobs += group.length;
+    }
+    return { deletedManifests, deletedBlobs, sharedBlobs: blobs.size - deletable.length };
+  }
+
   private async publishBlob(blob: StagedBlob): Promise<void> {
     const key = this.blobKey(blob.digest);
     const exists = await this.retry(async () => {
@@ -620,6 +778,43 @@ export class R2AssetStorage implements AssetBundleStorage {
       .filter((name) => name.endsWith(".json"))
       .map((name) => name.slice(0, -5))
       .filter(validDigest);
+  }
+
+  private async listKeysStrict(prefix: string): Promise<string[]> {
+    const keys: string[] = [];
+    const seenKeys = new Set<string>();
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.retry(() => this.bucket.list({ prefix, cursor, limit: 1_000 }));
+      if (
+        !page ||
+        !Array.isArray(page.objects) ||
+        typeof page.truncated !== "boolean" ||
+        page.objects.length > 1_000 ||
+        (page.truncated &&
+          (page.objects.length === 0 ||
+            typeof page.cursor !== "string" ||
+            !page.cursor ||
+            seenCursors.has(page.cursor))) ||
+        (!page.truncated && page.cursor !== undefined)
+      )
+        return failClosed();
+      for (const object of page.objects) {
+        if (
+          !object ||
+          typeof object.key !== "string" ||
+          !object.key.startsWith(prefix) ||
+          seenKeys.has(object.key)
+        )
+          return failClosed();
+        seenKeys.add(object.key);
+        keys.push(object.key);
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+      if (cursor) seenCursors.add(cursor);
+    } while (cursor);
+    return keys;
   }
 
   private async listKeys(prefix: string): Promise<string[]> {

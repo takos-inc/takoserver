@@ -154,7 +154,7 @@ type CloudflareBucketIsStructurallyCompatible = R2Bucket extends R2BucketLike ? 
 const cloudflareBucketTypeCheck: CloudflareBucketIsStructurallyCompatible = true;
 void cloudflareBucketTypeCheck;
 
-function bundle(label: string) {
+function bundle(label: string, manifestLabel = label) {
   const asset = new TextEncoder().encode(`<h1>${label}</h1>`);
   const assetSha = digest(asset);
   const rawManifest = new TextEncoder().encode(
@@ -162,7 +162,7 @@ function bundle(label: string) {
       files: [
         {
           path: "index.html",
-          url: `https://assets.example/${label}.html`,
+          url: `https://assets.example/${manifestLabel}.html`,
           sha256: assetSha,
           mediaType: "text/html",
         },
@@ -197,13 +197,20 @@ async function writeBlob(
   await sink.commit(sha);
 }
 
-async function commit(storage: R2AssetStorage, label: string) {
-  const parts = bundle(label);
+async function commit(storage: R2AssetStorage, label: string, manifestLabel = label) {
+  const parts = bundle(label, manifestLabel);
   const transaction = await storage.beginBundle();
   await writeBlob(transaction, parts.rawManifest, parts.manifest.manifestSha256);
   await writeBlob(transaction, parts.asset, onlyFile(parts.manifest).sha256);
   await transaction.commit(parts.manifest);
   return parts;
+}
+
+function receipt(parts: ReturnType<typeof bundle>) {
+  return {
+    manifestSha256: parts.manifest.manifestSha256,
+    fileSha256: [onlyFile(parts.manifest).sha256],
+  };
 }
 
 async function readStream(stream: ReadableStream<Uint8Array> | null): Promise<Uint8Array | null> {
@@ -310,6 +317,244 @@ test("interrupted staging and unreferenced blobs recover without hiding committe
     objects: [],
     truncated: false,
   });
+});
+
+test("released R2 reclamation honors retained receipts and duplicate releases", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "offline/reclaim";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const parts = await commit(storage, "same");
+  const other = new R2AssetStorage(bucket, { prefix: "offline/other", retryDelayMs: 0 });
+  await commit(other, "other");
+  await bucket.put(`${prefix}/staging/untouched/lease`, "private");
+  const released = [receipt(parts), receipt(parts)];
+  const retained = [parts.manifest.manifestSha256];
+  expect(await storage.reclaimReleased({ prefix, released, retained })).toEqual({
+    deletedManifests: 0,
+    deletedBlobs: 0,
+    sharedBlobs: 0,
+  });
+  expect(await storage.openManifest(parts.manifest.manifestSha256)).toEqual(parts.manifest);
+  expect(await storage.reclaimReleased({ prefix, released, retained: [] })).toEqual({
+    deletedManifests: 1,
+    deletedBlobs: 2,
+    sharedBlobs: 0,
+  });
+  expect(await storage.reclaimReleased({ prefix, released, retained: [] })).toEqual({
+    deletedManifests: 0,
+    deletedBlobs: 0,
+    sharedBlobs: 0,
+  });
+  expect(bucket.objects.has(`${prefix}/staging/untouched/lease`)).toBe(true);
+  expect([...bucket.objects.keys()].some((key) => key.startsWith("offline/other/"))).toBe(true);
+});
+
+test("released R2 reclamation preserves blobs shared by different manifests", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "offline/shared";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const old = await commit(storage, "same-asset", "old");
+  const live = await commit(storage, "same-asset", "live");
+  expect(old.manifest.manifestSha256).not.toBe(live.manifest.manifestSha256);
+  const result = await storage.reclaimReleased({
+    prefix,
+    released: [receipt(old)],
+    retained: [], // The unrelated surviving marker must still protect its shared blob.
+  });
+  expect(result).toEqual({ deletedManifests: 1, deletedBlobs: 1, sharedBlobs: 1 });
+  expect(await storage.openManifest(live.manifest.manifestSha256)).toEqual(live.manifest);
+  expect(bucket.objects.has(`${prefix}/blobs/${onlyFile(live.manifest).sha256}`)).toBe(true);
+});
+
+test("released R2 reclamation rejects malformed receipts and incomplete marker inventory before deletion", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "offline/strict";
+  const storage = new R2AssetStorage(bucket, { prefix, attempts: 1 });
+  const old = await commit(storage, "old");
+  const live = await commit(storage, "live");
+  const request = { prefix, released: [receipt(old)], retained: [live.manifest.manifestSha256] };
+  await expect(storage.reclaimReleased({ ...request, prefix: "offline/wrong" })).rejects.toThrow(
+    TypeError,
+  );
+  await expect(
+    storage.reclaimReleased({
+      ...request,
+      released: [receipt(old), { ...receipt(old), fileSha256: ["f".repeat(64)] }],
+    }),
+  ).rejects.toThrow(TypeError);
+  await expect(
+    storage.reclaimReleased({
+      ...request,
+      released: [{ ...receipt(old), fileSha256: ["f".repeat(64), "e".repeat(64)] }],
+    }),
+  ).rejects.toThrow(TypeError);
+  await expect(
+    storage.reclaimReleased({ ...request, released: [{ ...receipt(old), fileSha256: [] }] }),
+  ).rejects.toThrow(TypeError);
+  await expect(
+    storage.reclaimReleased({
+      ...request,
+      released: [{ ...receipt(old), fileSha256: [old.manifest.manifestSha256] }],
+    }),
+  ).rejects.toThrow(TypeError);
+  const sparse = [onlyFile(old.manifest).sha256, onlyFile(old.manifest).sha256];
+  delete sparse[1];
+  await expect(
+    storage.reclaimReleased({ ...request, released: [{ ...receipt(old), fileSha256: sparse }] }),
+  ).rejects.toThrow(TypeError);
+  const list = bucket.list.bind(bucket);
+  bucket.list = async (options) => {
+    const page = await list(options);
+    if (options?.prefix === `${prefix}/manifests/`)
+      return {
+        ...page,
+        objects: page.objects.filter((o) => !o.key.includes(live.manifest.manifestSha256)),
+      };
+    return page;
+  };
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  bucket.list = async (options) =>
+    options?.prefix === `${prefix}/manifests/`
+      ? {
+          objects: [{ key: `${prefix}/manifests/${old.manifest.manifestSha256}.json` }],
+          truncated: true,
+          cursor: "loop",
+        }
+      : list(options);
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  bucket.list = async (options) =>
+    options?.prefix === `${prefix}/manifests/`
+      ? { objects: [{ key: `${prefix}/manifests/bad.json` }], truncated: true, cursor: "loop" }
+      : list(options);
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  expect(
+    bucket.deletes.filter((keys) =>
+      keys.some(
+        (key) => key.startsWith(`${prefix}/manifests/`) || key.startsWith(`${prefix}/blobs/`),
+      ),
+    ),
+  ).toEqual([]);
+});
+
+test("released R2 reclamation rejects descriptor, receipt, and blob corruption before mutation", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "offline/corrupt";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const parts = await commit(storage, "corrupt");
+  const request = { prefix, released: [receipt(parts)], retained: [] };
+  const markerKey = `${prefix}/manifests/${parts.manifest.manifestSha256}.json`;
+  const marker = bucket.objects.get(markerKey);
+  if (!marker) throw new Error("missing test marker");
+  await bucket.put(markerKey, "not-json");
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  bucket.objects.set(markerKey, marker);
+  await expect(
+    storage.reclaimReleased({
+      ...request,
+      released: [{ ...receipt(parts), fileSha256: ["f".repeat(64)] }],
+    }),
+  ).rejects.toMatchObject({ code: "backend_unavailable" });
+  const blobKey = `${prefix}/blobs/${onlyFile(parts.manifest).sha256}`;
+  const blob = bucket.objects.get(blobKey);
+  if (!blob) throw new Error("missing test blob");
+  await bucket.put(blobKey, "wrong");
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  bucket.objects.set(blobKey, blob);
+  expect(
+    bucket.deletes.filter((keys) =>
+      keys.some(
+        (key) => key.startsWith(`${prefix}/manifests/`) || key.startsWith(`${prefix}/blobs/`),
+      ),
+    ),
+  ).toEqual([]);
+});
+
+test("released R2 reclamation resumes after marker and blob delete acknowledgments are lost", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "offline/retry";
+  const storage = new R2AssetStorage(bucket, { prefix, attempts: 1 });
+  const parts = await commit(storage, "retry");
+  const request = { prefix, released: [receipt(parts)], retained: [] };
+  const remove = bucket.delete.bind(bucket);
+  const markerKey = `${prefix}/manifests/${parts.manifest.manifestSha256}.json`;
+  let failedMarker = false;
+  bucket.delete = async (keys) => {
+    await remove(keys);
+    if (keys === markerKey && !failedMarker) {
+      failedMarker = true;
+      throw new Error("lost marker ACK");
+    }
+  };
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  expect(bucket.objects.has(markerKey)).toBe(false);
+  let failedBlob = false;
+  bucket.delete = async (keys) => {
+    if (Array.isArray(keys) && keys.length === 2 && !failedBlob) {
+      failedBlob = true;
+      // The service finished only part of the requested deletion.
+      await remove(keys.slice(0, 1));
+      throw new Error("lost blob ACK");
+    }
+    await remove(keys);
+  };
+  await expect(storage.reclaimReleased(request)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  bucket.delete = remove;
+  expect(await storage.reclaimReleased(request)).toEqual({
+    deletedManifests: 0,
+    deletedBlobs: 1,
+    sharedBlobs: 0,
+  });
+});
+
+test("released R2 reclamation snapshots receipts before a suspended listing", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "offline/snapshot";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const old = await commit(storage, "old");
+  const live = await commit(storage, "live");
+  const files = [onlyFile(old.manifest).sha256];
+  const released = [{ manifestSha256: old.manifest.manifestSha256, fileSha256: files }];
+  const retained = [live.manifest.manifestSha256];
+  const list = bucket.list.bind(bucket);
+  let resume!: () => void;
+  const suspended = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  let reached!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  bucket.list = async (options) => {
+    if (options?.prefix === `${prefix}/manifests/`) {
+      reached();
+      await suspended;
+    }
+    return list(options);
+  };
+  const pending = storage.reclaimReleased({ prefix, released, retained });
+  await entered;
+  files[0] = "f".repeat(64);
+  retained.length = 0;
+  const firstReceipt = released[0];
+  if (!firstReceipt) throw new Error("missing test receipt");
+  firstReceipt.manifestSha256 = "e".repeat(64);
+  resume();
+  expect(await pending).toEqual({ deletedManifests: 1, deletedBlobs: 2, sharedBlobs: 0 });
+  expect(await storage.openManifest(live.manifest.manifestSha256)).toEqual(live.manifest);
 });
 
 test("invalid digest, mismatched manifest, and corrupted object fail closed", async () => {
