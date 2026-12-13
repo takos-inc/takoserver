@@ -3,6 +3,7 @@ import {
   applicationCatalog,
   edgeCatalog,
   applicationIngress,
+  staticIngress,
   selectHandler,
   type ServiceBindings,
 } from "../src/edge/index.ts";
@@ -260,4 +261,135 @@ test("immutable preparation rejects unproved handler, class and closure drift wi
   await f.stop(worker);
   expect(await pinned?.isCurrent()).toBe(false);
   expect(await select()).toBeNull();
+});
+
+test("static, Worker-first fallback and service deliveries expose exactly one trusted identity per target", async () => {
+  const f = await applicationFixture();
+  const entry = await f.newWorker(),
+    backend = await f.newWorker();
+  const assets = {
+    bundle: ref(f.assets),
+    runWorkerFirst: false,
+    notFoundHandling: "single_page_application",
+  };
+  const caller = await f.version(entry, { serviceBindings: [binding("BACKEND", backend)], assets });
+  const callee = await f.version(backend, { assets });
+  const da = await f.deploy(entry, caller),
+    db = await f.deploy(backend, callee);
+  const url = await f.endpoint(entry);
+  await f.grant(entry, da);
+  await f.grant(backend, db);
+  const events: string[] = [];
+  const serve = applicationIngress(
+    f.plane,
+    async (identity, req, current, services, selected) => {
+      expect(await current()).toBe(true);
+      expect(Object.isFrozen(selected)).toBe(true);
+      expect(selected.versionUid).toBe(identity.versionUid);
+      events.push([selected.source, "script", selected.workerUid, selected.generation].join("/"));
+      if (new URL(req.url).pathname === "/call")
+        return services.BACKEND!.fetch("https://ignored.invalid/");
+      return new Response(null, { status: 404 });
+    },
+    async (selected, current, open) => {
+      expect(await current()).toBe(true);
+      expect(Object.isFrozen(selected)).toBe(true);
+      expect(selected.organization).toBe(organization);
+      expect(selected.versionUid).toBe(selected.workerUid === entry ? caller : callee);
+      expect(selected.deploymentUid).toBe(selected.workerUid === entry ? da : db);
+      events.push([selected.source, "asset", selected.workerUid, selected.generation].join("/"));
+      return open();
+    },
+  );
+  expect(await (await serve(new Request(url + "spa"))).text()).toBe("app-shell");
+  expect(await (await serve(new Request(url + "call", { method: "POST" }))).text()).toBe(
+    "app-shell",
+  );
+  const second = await f.version(entry, { assets: { ...assets, runWorkerFirst: true } });
+  await f.settle(await f.revise(da, distribution(entry, [second])));
+  await f.grant(entry, da, 2);
+  expect(await (await serve(new Request(url))).text()).toBe("app-shell");
+  expect(events).toEqual([
+    "http/asset/" + entry + "/1",
+    "http/script/" + entry + "/1",
+    "service/asset/" + backend + "/1",
+    "http/script/" + entry + "/2",
+  ]);
+  await f.stop(entry);
+  expect((await serve(new Request(url))).status).toBe(404);
+  expect(events).toHaveLength(4);
+});
+
+test("an asset hook can deny a matched file before storage and never runs for an unresolved path", async () => {
+  const f = await applicationFixture();
+  const worker = await f.newWorker();
+  const version = await f.version(worker, {
+    handlers: [],
+    assets: { bundle: ref(f.assets), runWorkerFirst: false, notFoundHandling: "none" },
+  });
+  const deployment = await f.deploy(worker, version),
+    url = await f.endpoint(worker);
+  await f.grant(worker, deployment);
+  let calls = 0;
+  const serve = applicationIngress(
+    f.plane,
+    async () => {
+      throw new Error("must not run");
+    },
+    async (scope, current) => {
+      calls++;
+      expect(scope).toEqual({
+        organization,
+        workerUid: worker,
+        versionUid: version,
+        deploymentUid: deployment,
+        generation: 1,
+        source: "http",
+      });
+      await f.stop(worker);
+      expect(await current()).toBe(false);
+      throw new Error("no allocation");
+    },
+  );
+  expect((await serve(new Request(url + "missing"))).status).toBe(404);
+  expect(calls).toBe(0);
+  expect((await serve(new Request(url))).status).toBe(503);
+  expect(calls).toBe(1);
+});
+
+test("static-only ingress can reserve HEAD and GET without a user script or a second draw", async () => {
+  const f = await applicationFixture();
+  const worker = await f.newWorker();
+  const version = await f.install(WORKER_VERSION_FORM, {
+    worker: ref(worker),
+    handlers: [],
+    assets: {
+      bundle: ref(f.assets),
+      runWorkerFirst: false,
+      notFoundHandling: "single_page_application",
+    },
+  });
+  const deployment = await f.deploy(worker, version),
+    url = await f.endpoint(worker);
+  let calls = 0;
+  const serve = staticIngress(f.plane, async (scope, current, open) => {
+    calls++;
+    expect(scope).toEqual({
+      organization,
+      workerUid: worker,
+      versionUid: version,
+      deploymentUid: deployment,
+      generation: 1,
+      source: "http",
+    });
+    expect(await current()).toBe(true);
+    return open();
+  });
+  expect((await serve(new Request(url))).status).toBe(404);
+  await f.grant(worker, deployment);
+  expect((await serve(new Request(url, { method: "POST" }))).status).toBe(404);
+  expect(calls).toBe(0);
+  expect((await serve(new Request(url, { method: "HEAD" }))).body).toBeNull();
+  expect(await (await serve(new Request(url + "nested"))).text()).toBe("app-shell");
+  expect(calls).toBe(2);
 });

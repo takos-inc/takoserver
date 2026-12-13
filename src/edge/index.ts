@@ -53,6 +53,9 @@ export {
   type HandlerRequirement,
   type HandlerSelection,
   type FetchDispatch,
+  type IngressIdentity,
+  type AssetDispatch,
+  selectStaticDelivery,
   type WorkerService,
   type ServiceBindings,
 } from "./ingress.ts";

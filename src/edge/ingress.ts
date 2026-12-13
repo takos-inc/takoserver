@@ -58,11 +58,37 @@ export interface WorkerService {
   fetch(url: string, init?: RequestInit): Promise<Response>;
 }
 export type ServiceBindings = Readonly<Record<string, WorkerService>>;
+/** Operator-local metadata. Public requests and tenant headers never supply it. */
+export type IngressIdentity = Readonly<{
+  organization: string;
+  workerUid: string;
+  versionUid: string;
+  deploymentUid: string;
+  generation: number;
+  source: "http" | "service";
+}>;
+export type AssetDispatch = (
+  identity: IngressIdentity,
+  isCurrent: () => Promise<boolean>,
+  serve: () => Promise<Response>,
+) => Promise<Response>;
+
+function ingressIdentity(selected: Selection, source: IngressIdentity["source"]): IngressIdentity {
+  return Object.freeze({
+    organization: selected.version.organization,
+    workerUid: selected.workerUid,
+    versionUid: selected.version.uid,
+    deploymentUid: selected.deploymentUid,
+    generation: selected.generation,
+    source,
+  });
+}
 export type FetchDispatch = (
   identity: FetchIdentity,
   request: Request,
   isCurrent: () => Promise<boolean>,
   services: ServiceBindings,
+  selection: IngressIdentity,
 ) => Promise<Response>;
 
 function randomSlot(): number {
@@ -266,11 +292,7 @@ export async function selectHandler(
   };
 }
 
-export async function selectStaticAsset(
-  plane: Plane,
-  hostname: string,
-  pathname: string,
-): Promise<StaticSelection | null> {
+export async function selectStaticDelivery(plane: Plane, hostname: string, pathname: string) {
   if (
     normalizeHostname(hostname) !== hostname ||
     !pathname.startsWith("/") ||
@@ -288,7 +310,20 @@ export async function selectStaticAsset(
     (config.notFoundHandling === "single_page_application"
       ? manifest.files.find((entry) => entry.path === "index.html")
       : null);
-  return file ? { manifestSha256: manifest.manifestSha256, file } : null;
+  if (!file) return null;
+  return {
+    asset: { manifestSha256: manifest.manifestSha256, file } satisfies StaticSelection,
+    identity: ingressIdentity(result.selection, "http"),
+    isCurrent: result.isCurrent,
+  };
+}
+
+export async function selectStaticAsset(
+  plane: Plane,
+  hostname: string,
+  pathname: string,
+): Promise<StaticSelection | null> {
+  return (await selectStaticDelivery(plane, hostname, pathname))?.asset ?? null;
 }
 const missing = () => new Response(null, { status: 404 });
 const denied = () =>
@@ -304,15 +339,18 @@ function external(request: Request) {
     ? url.hostname
     : null;
 }
-export function staticIngress(plane: StaticPlane) {
+export function staticIngress(plane: StaticPlane, dispatchAsset?: AssetDispatch) {
   return async (request: Request): Promise<Response> => {
     try {
       const hostname = external(request);
       if (!hostname || !["GET", "HEAD"].includes(request.method)) return missing();
-      const selected = await selectStaticAsset(plane, hostname, rawPathname(request.url));
-      return selected
-        ? await serveStaticAsset(selected, plane.storage, request.method === "HEAD")
-        : missing();
+      const selected = await selectStaticDelivery(plane, hostname, rawPathname(request.url));
+      if (!selected) return missing();
+      const serve = () =>
+        serveStaticAsset(selected.asset, plane.storage, request.method === "HEAD");
+      return dispatchAsset
+        ? await dispatchAsset(selected.identity, selected.isCurrent, serve)
+        : await serve();
     } catch {
       return new Response(null, { status: 503 });
     }
@@ -344,6 +382,7 @@ async function deliver(
   destination: Destination,
   ancestors: readonly string[],
   authorized: () => Promise<boolean>,
+  dispatchAsset?: AssetDispatch,
 ): Promise<Response> {
   const picked = await draw(plane, destination, true);
   if (!picked) {
@@ -353,6 +392,7 @@ async function deliver(
   const { selection } = picked;
   const { version, manifest, workerUid } = selection;
   const chain = [...ancestors, workerUid];
+  const identity = ingressIdentity(selection, ancestors.length ? "service" : "http");
   const isCurrent = async () => (await authorized()) && (await picked.isCurrent());
   const run = async (req: Request) => {
     const executable = version.executable;
@@ -381,6 +421,7 @@ async function deliver(
               { organization: version.organization, workerUid: uid },
               chain,
               isCurrent,
+              dispatchAsset,
             );
             if (response.status === 101 || response.headers.has("Upgrade")) {
               void response.body?.cancel().catch(() => {});
@@ -399,6 +440,7 @@ async function deliver(
         req,
         isCurrent,
         Object.freeze(services),
+        identity,
       );
       if (!(response instanceof Response)) throw new TypeError("Missing Worker response");
       return response;
@@ -418,16 +460,31 @@ async function deliver(
       runWorkerFirst: config.runWorkerFirst,
       notFoundHandling: config.notFoundHandling,
       ...(hasFetch ? { fetchHandler: run } : {}),
+      deliverAsset: dispatchAsset
+        ? (serve) => dispatchAsset(identity, isCurrent, serve)
+        : undefined,
     });
   }
   return hasFetch ? run(request) : missing();
 }
-export function applicationIngress(plane: StaticPlane, dispatch: FetchDispatch) {
+export function applicationIngress(
+  plane: StaticPlane,
+  dispatch: FetchDispatch,
+  dispatchAsset?: AssetDispatch,
+) {
   return async (request: Request): Promise<Response> => {
     try {
       const hostname = external(request);
       if (!hostname) return missing();
-      return await deliver(plane, dispatch, request, { hostname }, [], async () => true);
+      return await deliver(
+        plane,
+        dispatch,
+        request,
+        { hostname },
+        [],
+        async () => true,
+        dispatchAsset,
+      );
     } catch {
       return new Response(null, { status: 503 });
     }

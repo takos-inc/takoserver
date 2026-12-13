@@ -437,6 +437,8 @@ export type AssetDispatchOptions = {
   runWorkerFirst: boolean;
   notFoundHandling: NotFoundHandling;
   fetchHandler?: (request: Request) => Promise<Response> | Response;
+  /** Wrap one selected asset only when no Worker was already invoked. */
+  deliverAsset?: (serve: () => Promise<Response>) => Promise<Response>;
 };
 
 function lookupPath(pathname: string): { path: string; valid: boolean } {
@@ -509,10 +511,13 @@ async function findAsset(
   manifest: VerifiedAssetManifest,
   storage: AssetBundleStorage,
   head: boolean,
+  deliver?: AssetDispatchOptions["deliverAsset"],
 ): Promise<Response | null> {
   const file = manifest.files.find((item) => item.path === path);
   if (!file) return null;
-  return serveStaticAsset({ file, manifestSha256: manifest.manifestSha256 }, storage, head);
+  const serve = () =>
+    serveStaticAsset({ file, manifestSha256: manifest.manifestSha256 }, storage, head);
+  return deliver ? deliver(serve) : serve();
 }
 
 /** Private routing result for one request. No bundle inventory or body crosses the selector. */
@@ -554,11 +559,14 @@ export async function dispatchAssetRequest(
     options.runWorkerFirst && fetchHandler ? await fetchHandler(request) : null;
   if (workerResponse && workerResponse.status !== 404) return workerResponse;
   const key = lookupPath(rawPathname(request.url));
+  // A Worker-first 404 and its asset fallback are a single accepted HTTP
+  // request, and the Worker dispatch already owns that request's measurement.
+  const deliver = workerResponse ? undefined : options.deliverAsset;
   let response = key.valid
-    ? await findAsset(key.path, manifest, storage, request.method === "HEAD")
+    ? await findAsset(key.path, manifest, storage, request.method === "HEAD", deliver)
     : null;
   if (!response && key.valid && options.notFoundHandling === "single_page_application")
-    response = await findAsset("index.html", manifest, storage, request.method === "HEAD");
+    response = await findAsset("index.html", manifest, storage, request.method === "HEAD", deliver);
   if (response) {
     // An unused streaming 404 must not keep its execution context alive.
     // A cancellation handshake with a remote Worker must not block the asset.

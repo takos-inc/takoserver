@@ -64,8 +64,18 @@ selector, checks the lease, and pins the generation through dispatch.
 Mixed static and dynamic Versions use the same lookup and 404 rules for
 standard URLs, custom domains and internal services. A service call uses
 only its sealed destination UID. It cannot use DNS or the caller's URL to
-choose another Worker. The private dispatcher receives only this caller's
-service capabilities, an identity, the request and a freshness callback.
+choose another Worker. The private dispatcher receives the caller's service
+capabilities, the request, a freshness callback, the immutable executable
+identity and a selection bound to the deployment generation. The selector
+distinguishes a service invocation from public HTTP without reading request
+headers. Keep the selection and execution receipts inside the operator.
+
+Both ingresses accept an optional asset dispatcher. It wraps a matched
+asset before opening storage. A Worker-first 404 that falls back to an
+asset already passed through executable dispatch and counts as one request.
+A service call creates a separate selection for the callee. A metered
+operator must cover both dispatch paths, check freshness again after
+reservation, and account for scheduled and queue deliveries as well.
 The operator must enforce allocation and retirement throughout execution.
 
 [The event adapter](../src/edge/event-runtime.ts) supplies the same
