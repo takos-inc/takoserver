@@ -12,18 +12,17 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { constants, DatabaseSync } from "node:sqlite";
-import { ValidatedMigrationSet } from "./migration-set.ts";
-
-import { serializedSqlResultBytes, serializedTransactionBytes } from "./result-size.ts";
 import {
+  type CapturedStatement,
   captureStatement,
   captureTransaction,
-  utf8,
-  size,
   type EdgeSqlValue,
   type Statement,
-  type CapturedStatement,
+  size,
+  utf8,
 } from "./input.ts";
+import { ValidatedMigrationSet } from "./migration-set.ts";
+import { serializedSqlResultBytes, serializedTransactionBytes } from "./result-size.ts";
 
 export type { EdgeSqlBlobValue, EdgeSqlValue, Statement } from "./input.ts";
 export type Row = Record<string, EdgeSqlValue>;
@@ -409,6 +408,29 @@ export class NativeSqliteDatabase {
     this.db.close();
   }
 
+  // A newly provisioned image only. The target separately records whether a
+  // binding was ever issued; this check catches direct local file changes.
+  pristineForRecovery(): boolean {
+    this.maintenance = true;
+    try {
+      const objects = this.db
+        .prepare("SELECT name, type FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'")
+        .all() as { name: string; type: string }[];
+      if (
+        objects.length !== 1 ||
+        objects[0]?.name !== "_takos_migrations" ||
+        objects[0].type !== "table"
+      )
+        return false;
+      const row = this.db.prepare("SELECT count(*) AS n FROM _takos_migrations").get() as {
+        n: number;
+      };
+      return row.n === 0;
+    } finally {
+      this.maintenance = false;
+    }
+  }
+
   // A durable marker is checked after obtaining SQLite's writer lock. This
   // closes the check/lock race with another connection during handoff.
   private checkFence(): void {
@@ -474,12 +496,13 @@ export class NativeSqliteDatabase {
     return { bytes: copy, sha256: createHash("sha256").update(copy).digest("hex") };
   }
 
-  static restore(
-    root: string,
-    uid: string,
+  static inspectSnapshot(
     snapshot: Uint8Array,
     expectedSha256: string,
-  ): NativeSqliteDatabase {
+  ): {
+    path: string;
+    hash: string;
+  }[] {
     if (
       !(snapshot instanceof Uint8Array) ||
       !snapshot.length ||
@@ -502,7 +525,9 @@ export class NativeSqliteDatabase {
         .prepare("SELECT type FROM sqlite_master WHERE name = '_takos_migrations'")
         .get() as { type: string } | undefined;
       if (ledger?.type !== "table") throw error("backend_unavailable", "migration ledger absent");
-      const rows = probe.prepare("SELECT path, hash FROM _takos_migrations").all() as {
+      const rows = probe
+        .prepare("SELECT path, hash FROM _takos_migrations ORDER BY rowid")
+        .all() as {
         path: string;
         hash: string;
       }[];
@@ -517,6 +542,7 @@ export class NativeSqliteDatabase {
         )
       )
         throw error("backend_unavailable", "invalid migration ledger");
+      return rows;
     } catch (e) {
       throw e instanceof Error && e.name === "backend_unavailable"
         ? e
@@ -524,6 +550,16 @@ export class NativeSqliteDatabase {
     } finally {
       probe.close();
     }
+  }
+
+  static restore(
+    root: string,
+    uid: string,
+    snapshot: Uint8Array,
+    expectedSha256: string,
+  ): NativeSqliteDatabase {
+    NativeSqliteDatabase.inspectSnapshot(snapshot, expectedSha256);
+    const copy = Buffer.from(snapshot);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const destination = NativeSqliteDatabase.path(root, uid);
     const temporary = join(root, `.${randomUUID()}.sqlite-restore`);

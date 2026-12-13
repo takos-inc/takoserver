@@ -1,43 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  linkSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { install, sync } from "./files.ts";
 import { resolve } from "node:path";
 import { NativeSqliteDatabase } from "./native.ts";
 
 // This protocol is for trusted local nodes whose old writer can be fenced.
 // The caller must move routing only after this returns its durable receipt.
-function sync(path: string): void {
-  const fd = openSync(path, "r");
-  try {
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
 function sha(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
-function install(path: string, bytes: Uint8Array): void {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, bytes, { flag: "wx", mode: 0o600 });
-    sync(temporary);
-    linkSync(temporary, path);
-    sync(resolve(path, ".."));
-  } finally {
-    if (existsSync(temporary)) unlinkSync(temporary);
-  }
-}
-
 export type RelocationReceipt = {
   uid: string;
   generation: number;

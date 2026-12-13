@@ -1,32 +1,33 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
-  HostKeys,
   createApi,
+  HostKeys,
   type Job,
   type Operation,
   type Resource,
   type Target,
 } from "../src/index.ts";
-import { get } from "../src/storage/transaction.ts";
+import { localSqliteAdmission } from "../src/sqlite/admission.ts";
 import {
+  SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
   SQLITE_DATABASE_FORM as DATABASE,
   SQLITE_MIGRATION_SET_FORM as SET,
-  SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
   sqliteForms,
 } from "../src/sqlite/forms.ts";
 import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
 import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
+import type { RecoveryExpectation } from "../src/sqlite/recovery.ts";
 import { relocateSqlite } from "../src/sqlite/relocation.ts";
-import { localSqliteAdmission } from "../src/sqlite/admission.ts";
 import { LocalSqliteTarget } from "../src/sqlite/target.ts";
+import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const organization = "org-1";
@@ -816,6 +817,217 @@ test("managed relocation rejects an occupied destination without fencing the act
   assert.equal(existsSync(`${dbFile(f.root, uid)}.fence`), false);
   assert.equal(
     (await f.target.binding(organization, uid, () => true).query("SELECT 1 AS n")).rows[0]?.n,
+    1,
+  );
+});
+
+test("managed recovery freezes one source and opens only a confirmed new placement", async (t) => {
+  const source = await fixture(t);
+  const destination = await fixture(t);
+  const sourceUid = await source.install(DATABASE);
+  const set = await source.store(verified(initial));
+  const app = await source.install(APPLICATION, specFor(sourceUid, set));
+  const destinationUid = await destination.install(DATABASE);
+  const old = source.target.binding(organization, sourceUid, () => true);
+  const plan = {
+    source: { organization, uid: sourceUid, placementId: "initial", generation: 1 },
+    destination: { organization, uid: destinationUid, placementId: "recovered", generation: 1 },
+  };
+  assert.throws(() =>
+    source.target.prepareRecovery({
+      ...plan,
+      destination: { ...plan.destination, organization: "other-organization" },
+    }),
+  );
+  assert.equal((await old.query("SELECT n FROM counter")).rows[0]?.n, 1);
+  const image = source.target.prepareRecovery(plan);
+  const expected: RecoveryExpectation = {
+    plan: image.plan,
+    sha256: image.sha256,
+    appliedEntries: image.appliedEntries,
+  };
+  assert.deepEqual(source.target.prepareRecovery(plan), image);
+  await assert.rejects(old.execute("UPDATE counter SET n=4"), { name: "backend_unavailable" });
+  assert.throws(() => source.target.binding(organization, sourceUid, () => true));
+  assert.throws(() =>
+    source.target.prepareRecovery({ ...plan, destination: { ...plan.destination, uid: "other" } }),
+  );
+  const bad = { ...expected, sha256: digest("wrong") };
+  assert.throws(() => destination.target.stageRecovery(organization, destinationUid, image, bad));
+  const wrongHistory = { ...expected, appliedEntries: [] };
+  assert.throws(() =>
+    destination.target.stageRecovery(
+      organization,
+      destinationUid,
+      { ...image, appliedEntries: [] },
+      wrongHistory,
+    ),
+  );
+  assert.equal(existsSync(`${dbFile(destination.root, destinationUid)}.fence`), false);
+  assert.throws(() => destination.target.stageRecovery(organization, "wrong", image, expected));
+  destination.target.stageRecovery(organization, destinationUid, image, expected);
+  destination.restart();
+  assert.deepEqual(
+    destination.target.stageRecovery(organization, destinationUid, image, expected),
+    expected,
+  );
+  assert.throws(() => destination.target.binding(organization, destinationUid, () => true));
+  const initialFile = dbFile(destination.root, destinationUid);
+  assert.equal(existsSync(initialFile), true);
+  assert.equal(existsSync(`${initialFile}.fence`), true);
+  const restoredFile = NativeSqliteDatabase.path(
+    join(destination.root, digest(organization), "placements", digest("recovered")),
+    destinationUid,
+  );
+  assert.equal(existsSync(`${restoredFile}.fence`), true);
+  destination.target.confirmRecovery(organization, destinationUid, expected);
+  destination.restart();
+  assert.deepEqual(
+    destination.target.confirmRecovery(organization, destinationUid, expected),
+    expected,
+  );
+  assert.deepEqual(destination.target.placement(organization, destinationUid), {
+    placementId: "recovered",
+    generation: 2,
+  });
+  const current = destination.target.binding(organization, destinationUid, () => true);
+  assert.equal((await current.query("SELECT n FROM counter")).rows[0]?.n, 1);
+  await current.execute("UPDATE counter SET n=3");
+  assert.equal((await current.query("SELECT n FROM counter")).rows[0]?.n, 3);
+  assert.deepEqual(
+    destination.target.confirmRecovery(organization, destinationUid, expected),
+    expected,
+  );
+  assert.deepEqual(
+    destination.target.stageRecovery(organization, destinationUid, image, expected),
+    expected,
+  );
+  await assert.rejects(old.query("SELECT n FROM counter"), { name: "backend_unavailable" });
+  await source.remove(app);
+  await source.remove(set);
+  await source.remove(sourceUid);
+  assert.equal(existsSync(`${dbFile(source.root, sourceUid)}.fence`), true);
+});
+
+test("recovery rejects a used target or a retargeted image", async (t) => {
+  const source = await fixture(t);
+  const destination = await fixture(t);
+  const sourceUid = await source.install(DATABASE);
+  const destinationUid = await destination.install(DATABASE);
+  const plan = {
+    source: { organization, uid: sourceUid, placementId: "initial", generation: 1 },
+    destination: { organization, uid: destinationUid, placementId: "recovered", generation: 1 },
+  };
+  const image = source.target.prepareRecovery(plan);
+  const expected = { plan: image.plan, sha256: image.sha256, appliedEntries: image.appliedEntries };
+  destination.target.binding(organization, destinationUid, () => true);
+  assert.throws(() =>
+    destination.target.stageRecovery(organization, destinationUid, image, expected),
+  );
+  const other = await fixture(t);
+  const otherUid = await other.install(DATABASE);
+  const otherPlan = { ...plan, destination: { ...plan.destination, uid: otherUid } };
+  // A source image is bound to its original destination and cannot be retargeted.
+  assert.throws(() =>
+    other.target.stageRecovery(organization, otherUid, image, { ...expected, plan: otherPlan }),
+  );
+});
+
+test("recovery refuses modified initial data and unknown destination files", async (t) => {
+  for (const obstruction of ["modified", "similar-prefix", "occupied"] as const) {
+    const source = await fixture(t);
+    const destination = await fixture(t);
+    const sourceUid = await source.install(DATABASE);
+    const destinationUid = await destination.install(DATABASE);
+    const plan = {
+      source: { organization, uid: sourceUid, placementId: "initial", generation: 1 },
+      destination: { organization, uid: destinationUid, placementId: "recovered", generation: 1 },
+    };
+    const image = source.target.prepareRecovery(plan);
+    const expected = {
+      plan: image.plan,
+      sha256: image.sha256,
+      appliedEntries: image.appliedEntries,
+    };
+    if (obstruction !== "occupied") {
+      const file = dbFile(destination.root, destinationUid);
+      const foreign = new DatabaseSync(file);
+      try {
+        foreign.exec(
+          obstruction === "modified"
+            ? "CREATE TABLE foreign_data(x TEXT)"
+            : "CREATE TABLE sqliteExternal(x TEXT)",
+        );
+      } finally {
+        foreign.close();
+      }
+    } else {
+      const root = join(destination.root, digest(organization), "placements", digest("recovered"));
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "unknown"), "foreign", { flag: "wx" });
+    }
+    assert.throws(() =>
+      destination.target.stageRecovery(organization, destinationUid, image, expected),
+    );
+    assert.equal(existsSync(`${dbFile(destination.root, destinationUid)}.fence`), false);
+  }
+});
+
+test("recovery resumes after source fence and destination restore interruptions", async (t) => {
+  const source = await fixture(t);
+  const destination = await fixture(t);
+  const sourceUid = await source.install(DATABASE);
+  const destinationUid = await destination.install(DATABASE);
+  const plan = {
+    source: { organization, uid: sourceUid, placementId: "initial", generation: 1 },
+    destination: { organization, uid: destinationUid, placementId: "recovered", generation: 1 },
+  };
+  const fence = NativeSqliteDatabase.prototype.fenceForRelocation;
+  const fenceSpy = t.mock.method(
+    NativeSqliteDatabase.prototype,
+    "fenceForRelocation",
+    function (this: NativeSqliteDatabase, ...args: Parameters<typeof fence>) {
+      fence.apply(this, args);
+      throw new Error("interrupted after source fence");
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() => source.target.prepareRecovery(plan));
+  } finally {
+    fenceSpy.mock.restore();
+  }
+  source.restart();
+  const image = source.target.prepareRecovery(plan);
+  const expected = { plan: image.plan, sha256: image.sha256, appliedEntries: image.appliedEntries };
+  const restore = NativeSqliteDatabase.restore;
+  const restoreSpy = t.mock.method(
+    NativeSqliteDatabase,
+    "restore",
+    (...args: Parameters<typeof restore>) => {
+      restore(...args).close();
+      throw new Error("interrupted after destination install");
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() =>
+      destination.target.stageRecovery(organization, destinationUid, image, expected),
+    );
+  } finally {
+    restoreSpy.mock.restore();
+  }
+  destination.restart();
+  destination.target.stageRecovery(organization, destinationUid, image, expected);
+  assert.throws(() => destination.target.binding(organization, destinationUid, () => true));
+  destination.target.confirmRecovery(organization, destinationUid, expected);
+  assert.equal(
+    (
+      await destination.target
+        .binding(organization, destinationUid, () => true)
+        .query("SELECT 1 AS n")
+    ).rows[0]?.n,
     1,
   );
 });

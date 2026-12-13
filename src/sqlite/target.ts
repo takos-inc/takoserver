@@ -1,20 +1,30 @@
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
+import { linkSync, mkdirSync } from "node:fs";
+import { present, unlink, sync } from "./files.ts";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { canonical, identifier, type Document } from "../core/json.ts";
+import { canonical, type Document, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
+import { localSqliteAdmission } from "./admission.ts";
 import {
+  SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
   SQLITE_DATABASE_FORM as DATABASE,
   SQLITE_MIGRATION_SET_FORM as SET,
-  SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
   sqliteForms,
 } from "./forms.ts";
-import { localSqliteAdmission } from "./admission.ts";
 import { captureStatement, captureTransaction } from "./input.ts";
-import { NativeSqliteDatabase } from "./native.ts";
-import { relocateSqlite, type RelocationReceipt } from "./relocation.ts";
 import { ValidatedMigrationSet } from "./migration-set.ts";
+import { NativeSqliteDatabase } from "./native.ts";
+import {
+  type RecoveryEvidence,
+  type RecoveryExpectation,
+  type RecoveryPlan,
+  type RecoveryAccess,
+  prepareRecovery,
+  stageRecovery,
+  confirmRecovery,
+} from "./recovery.ts";
+import { type RelocationReceipt, relocateSqlite } from "./relocation.ts";
 
 export type LocalSqliteOptions = {
   root: string;
@@ -64,28 +74,6 @@ function refs(spec: Document) {
 function digest(spec: Document) {
   return (spec.artifact as Document).sha256 as string;
 }
-function present(path: string) {
-  const stat = statSync(path, { throwIfNoEntry: false });
-  if (!stat) return false;
-  if (!stat.isFile()) throw new Error("Expected an ordinary file");
-  return true;
-}
-function unlink(path: string) {
-  try {
-    unlinkSync(path);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-  }
-}
-function sync(path: string) {
-  const fd = openSync(path, "r");
-  try {
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
-
 // One process owns this private directory until close(). Each intent check,
 // SQLite change and receipt runs synchronously, with no interleaving idle sweep.
 // The OS releases the separate exclusive lease on process death.
@@ -129,8 +117,17 @@ export class LocalSqliteTarget implements Target {
               "CREATE UNIQUE INDEX IF NOT EXISTS pending ON attempt(uid) WHERE result IS NULL;" +
               "CREATE TABLE IF NOT EXISTS placement(uid TEXT PRIMARY KEY,owner TEXT NOT NULL,placement_id TEXT NOT NULL,generation INTEGER NOT NULL,pending_id TEXT,pending_from INTEGER);" +
               "CREATE TABLE IF NOT EXISTS placement_history(uid TEXT NOT NULL,source_id TEXT NOT NULL,destination_id TEXT NOT NULL,from_generation INTEGER NOT NULL,receipt TEXT NOT NULL,PRIMARY KEY(uid,from_generation));" +
-              "CREATE UNIQUE INDEX IF NOT EXISTS placement_destination ON placement_history(uid,destination_id)",
+              "CREATE UNIQUE INDEX IF NOT EXISTS placement_destination ON placement_history(uid,destination_id);" +
+              "CREATE TABLE IF NOT EXISTS recovery_use(uid TEXT PRIMARY KEY,used INTEGER NOT NULL);" +
+              "CREATE TABLE IF NOT EXISTS recovery_source(uid TEXT PRIMARY KEY,plan TEXT NOT NULL,sha256 TEXT,entries TEXT);" +
+              "CREATE TABLE IF NOT EXISTS recovery_destination(uid TEXT PRIMARY KEY,evidence TEXT NOT NULL,state TEXT NOT NULL)",
           );
+          // Existing journals cannot prove that a binding was never issued.
+          this.#journal
+            .prepare(
+              "INSERT OR IGNORE INTO recovery_use(uid,used) SELECT uid,1 FROM origin WHERE form=? AND state='live'",
+            )
+            .run(DATABASE);
 
           // Only a pre-placement journal may adopt confirmed original files.
           // A missing row after that upgrade needs operator reconciliation.
@@ -315,17 +312,7 @@ export class LocalSqliteTarget implements Target {
         throw new Error("Destination contains unmanaged SQLite data");
       // An unresolved management operation may have partially changed the
       // database. Resolve it before taking the frozen snapshot.
-      const unresolved = this.#journal
-        .prepare("SELECT uid,request FROM attempt WHERE result IS NULL")
-        .all() as { uid: string; request: string }[];
-      if (
-        unresolved.some((row) => {
-          if (row.uid === uid) return true;
-          const job = JSON.parse(row.request) as Job;
-          return job.form === APPLICATION && refs(job.spec).databaseUid === uid;
-        })
-      )
-        throw new Error("Unresolved SQLite operation");
+      this.#assertNoUnresolved(uid);
       this.#tx(() =>
         this.#journal
           .prepare(
@@ -360,6 +347,56 @@ export class LocalSqliteTarget implements Target {
         .run(uid, placement.placement_id, placementId, expectedGeneration, JSON.stringify(receipt));
     });
     return receipt;
+  }
+
+  // Bind the recovery protocol to this live owner and its existing local
+  // journal. The guest binding and the public Form never expose these calls.
+  #recovery(organization: string, uid: string): RecoveryAccess {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    return {
+      root: this.#root,
+      journal: this.#journal,
+      placement: (id) => this.#placement(id),
+      directory: (id) => this.#directory(id),
+      release: (id) => this.#release(id),
+      transaction: (run) => this.#tx(run),
+      assertIdle: (id) => this.#assertNoUnresolved(id),
+      assertUnapplied: (id) => {
+        const applications = this.#journal
+          .prepare("SELECT spec FROM origin WHERE form=?")
+          .all(APPLICATION) as { spec: string }[];
+        if (applications.some(({ spec }) => refs(JSON.parse(spec) as Document).databaseUid === id))
+          throw new Error("Destination has application history");
+      },
+    };
+  }
+  prepareRecovery(plan: RecoveryPlan) {
+    return prepareRecovery(this.#recovery(plan.source.organization, plan.source.uid), plan);
+  }
+  stageRecovery(
+    organization: string,
+    uid: string,
+    evidence: RecoveryEvidence,
+    expected: RecoveryExpectation,
+  ) {
+    return stageRecovery(this.#recovery(organization, uid), organization, uid, evidence, expected);
+  }
+  confirmRecovery(organization: string, uid: string, expected: RecoveryExpectation) {
+    return confirmRecovery(this.#recovery(organization, uid), organization, uid, expected);
+  }
+  #assertNoUnresolved(uid: string) {
+    const unresolved = this.#journal
+      .prepare("SELECT uid,request FROM attempt WHERE result IS NULL")
+      .all() as { uid: string; request: string }[];
+    if (
+      unresolved.some((row) => {
+        if (row.uid === uid) return true;
+        const job = JSON.parse(row.request) as Job;
+        return job.form === APPLICATION && refs(job.spec).databaseUid === uid;
+      })
+    )
+      throw new Error("Unresolved SQLite operation");
   }
   #live(uid: string, form: string) {
     const value = this.#origin(uid);
@@ -443,7 +480,12 @@ export class LocalSqliteTarget implements Target {
       const placement = this.#journal
         .prepare("SELECT pending_id FROM placement WHERE uid=?")
         .get(databaseUid) as { pending_id: string | null } | undefined;
-      if (placement?.pending_id) throw new Error("Unresolved SQLite relocation");
+      if (placement?.pending_id) {
+        const deletingFrozenSource =
+          action === "delete" &&
+          this.#journal.prepare("SELECT 1 FROM recovery_source WHERE uid=?").get(databaseUid);
+        if (!deletingFrozenSource) throw new Error("Unresolved SQLite relocation");
+      }
     }
     if (row) return row;
     const previous = this.#origin(uid);
@@ -512,6 +554,10 @@ export class LocalSqliteTarget implements Target {
           this.#journal
             .prepare("INSERT INTO placement(uid,owner,placement_id,generation) VALUES(?,?,?,1)")
             .run(job.resourceUid, this.#options.organization, "initial");
+        if (initial)
+          this.#journal
+            .prepare("INSERT INTO recovery_use(uid,used) VALUES(?,0)")
+            .run(job.resourceUid);
       }
       const result = this.#journal
         .prepare("UPDATE attempt SET result=? WHERE op=? AND result IS NULL")
@@ -602,7 +648,12 @@ export class LocalSqliteTarget implements Target {
     if (action === "delete") {
       if (form === DATABASE) {
         this.#release(uid);
-        const root = this.#origin(uid)?.state === "reserved" ? this.#root : this.#activeRoot(uid);
+        const root =
+          this.#origin(uid)?.state === "reserved"
+            ? this.#root
+            : this.#journal.prepare("SELECT 1 FROM recovery_source WHERE uid=?").get(uid)
+              ? this.#directory(this.#placement(uid).placement_id)
+              : this.#activeRoot(uid);
         const path = NativeSqliteDatabase.path(root, uid);
         for (const suffix of ["-journal", "-shm", "-wal", ""]) unlink(path + suffix);
         sync(root);
@@ -656,6 +707,8 @@ export class LocalSqliteTarget implements Target {
     this.#live(uid, DATABASE);
     const placement = this.#placement(uid);
     if (placement.pending_id !== null) throw new Error("Unresolved SQLite relocation");
+    if (this.#journal.prepare("SELECT used FROM recovery_use WHERE uid=?").get(uid)?.used === 0)
+      this.#journal.prepare("UPDATE recovery_use SET used=1 WHERE uid=? AND used=0").run(uid);
     const generation = placement.generation;
     const unavailable = () =>
       Object.assign(new Error("Inactive SQLite binding"), { name: "backend_unavailable" });
