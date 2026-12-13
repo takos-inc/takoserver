@@ -124,7 +124,8 @@ describe("clean-room Core public-probe fixtures", () => {
   });
 
   test("target execution is idempotent, resolves greeting output, and keeps private input out of output", async () => {
-    const target = probeTarget();
+    let now = Date.UTC(2026, 11, 13);
+    const target = probeTarget(() => now);
     const sourceJob = job({
       operationId: "op-kv-1",
       resourceUid: "res_kv",
@@ -154,7 +155,16 @@ describe("clean-room Core public-probe fixtures", () => {
     expect(greetingReceipt.observation.output.signature).toMatch(/^[a-f0-9]{64}$/);
     expect(JSON.stringify(greetingReceipt)).not.toContain("private-test-secret");
     const resource = { uid: "res_greeting" } as Parameters<typeof target.observe>[1];
-    expect(await target.observe("probe-test", resource)).toEqual(greetingReceipt.observation);
+    expect(greetingReceipt.observation.observedAt).toBe(new Date(now).toISOString());
+    now += 1000;
+    // Replay returns the immutable receipt. A fresh observation carries
+    // the same state and output but is timestamped at read time.
+    expect(await target.reconcile(greetingJob)).toEqual(greetingReceipt);
+    expect(await target.execute(greetingJob, {})).toEqual(greetingReceipt);
+    expect(await target.observe("probe-test", resource)).toEqual({
+      ...greetingReceipt.observation,
+      observedAt: new Date(now).toISOString(),
+    });
   });
 
   test("unstarted reconciliation fences the operation against later execution", async () => {

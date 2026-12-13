@@ -143,10 +143,6 @@ type StoredReceipt = Extract<
   { status: "succeeded" | "failed" }
 >;
 
-function observation(observed: Document, output: Document): Observation {
-  return { observed, output, observedAt: new Date().toISOString() };
-}
-
 function failedReceipt(): StoredReceipt {
   return { status: "failed", effect: "none", fenced: true };
 }
@@ -166,7 +162,10 @@ async function sign(text: string, key: string): Promise<string> {
 }
 
 /** Creates isolated, disposable in-memory target state for one test/Host. */
-export function probeTarget(): Target {
+export function probeTarget(now: () => number = Date.now): Target {
+  function observation(observed: Document, output: Document): Observation {
+    return { observed, output, observedAt: new Date(now()).toISOString() };
+  }
   const entities = new Map<string, Entity>();
   const generationByUid = new Map<string, number>();
   const receipts = new Map<string, StoredReceipt>();
