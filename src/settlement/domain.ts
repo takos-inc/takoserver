@@ -64,7 +64,8 @@ export type MeteredHold = {
   periodStart: string;
   periodEnd: string;
   reservedAt: string;
-  status: "held" | "settled";
+  status: "held" | "settled" | "released";
+  releasedAt?: string;
   reading: MeterReading | null;
   record: UsageRecord | null;
 };
@@ -346,6 +347,7 @@ export class Settlement {
     };
     const prior = yield* get<MeteredHold>("settlement_meter_hold", id);
     if (prior) {
+      if (prior.status === "released") problem(409, "idempotency-conflict");
       const { status: _status, reading: _reading, record: _record, ...original } = prior;
       if (canonical(original) !== canonical(requested)) problem(409, "idempotency-conflict");
       return prior;
@@ -419,6 +421,39 @@ export class Settlement {
     yield* put("settlement_meter_hold", id, hold);
     return hold;
   }
+  /** Private executor proof only. A grant stopped before its first instant
+   * cannot emit even a zero reading inside the stopped period. Keep its ID
+   * terminal and return only the unspent capacity, without creating usage. */
+  *releaseUnstartedMeteredHold(id: string, stoppedAt: string): Transaction<void> {
+    if (!identifier(id)) invalid();
+    timestamp(stoppedAt);
+    const hold = yield* get<MeteredHold>("settlement_meter_hold", id);
+    if (!hold) notFound();
+    if (hold.status === "released") {
+      if (hold.releasedAt !== stoppedAt) problem(409, "idempotency-conflict");
+      return;
+    }
+    const a = fromRow(yield* get<Allowance>("allowance", hold.allowanceId));
+    if (
+      hold.status !== "held" ||
+      hold.reading !== null ||
+      hold.record !== null ||
+      a.status !== "closing" ||
+      a.stoppedAt !== stoppedAt ||
+      stoppedAt > hold.periodStart
+    )
+      problem(409, "allowance-state-conflict");
+    if (amount(a.heldAmount) < amount(hold.amount)) throw new Error("Metered hold invariant");
+    a.heldAmount = decimal(amount(a.heldAmount) - amount(hold.amount));
+    updateBalance(a);
+    yield* put("allowance", a.id, a);
+    yield* put("settlement_meter_hold", id, {
+      ...hold,
+      status: "released",
+      releasedAt: stoppedAt,
+    } satisfies MeteredHold);
+  }
+
   /** A trusted final reading consumes the grant once. Unknown execution leaves it held. */
   *recordMeteredAgainstHold(
     id: string,
@@ -428,6 +463,7 @@ export class Settlement {
     if (!identifier(id)) invalid();
     const hold = yield* get<MeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
+    if (hold.status === "released") problem(409, "idempotency-conflict");
     if (hold.status === "settled") {
       if (canonical(hold.reading) !== canonical(reading)) problem(409, "idempotency-conflict");
       return hold.record;

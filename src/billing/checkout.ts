@@ -576,7 +576,12 @@ export class SubscriptionCheckout {
           if (existing.status !== "closed" && existing.status !== "closing") {
             yield* config.domain.close(true, closeKey, canonical(request), existing.id, now);
           }
-          yield* queueServingStop(organization, binding.allowanceId, Date.parse(now));
+          yield* queueServingStop(
+            organization,
+            binding.allowanceId,
+            Date.parse(existing.stoppedAt ?? now),
+            Date.parse(now),
+          );
           yield* remove(BINDING, "current");
         }
       }

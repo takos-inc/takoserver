@@ -437,3 +437,52 @@ test("a switch partitions the old and new Allowance without reassigning a late r
     (await f.store.transact("org", () => f.settlement.allowance(true, "alw_2"))).chargedAmount,
   ).toBe("0.000001");
 });
+
+test("a confirmed stop at or before the first instant returns both unused holds exactly once", async () => {
+  for (const stoppedAt of [anchor, start]) {
+    const f = await fixture();
+    await f.allocator.reserve(principal, "org", request());
+    const release = (at = stoppedAt) =>
+      f.store.transact("org", () => f.allocator.releaseUnstartedTransaction("grant_1", at));
+    await expect(release()).rejects.toMatchObject({ code: "allowance-state-conflict" });
+    await f.store.transact("org", () =>
+      f.settlement.close(true, "close_key_12345678", "digest", "alw_1", stoppedAt),
+    );
+    await expect(release(stoppedAt === anchor ? start : anchor)).rejects.toMatchObject({
+      code: "allowance-state-conflict",
+    });
+    expect((await f.balance()).heldAmount).toBe("0.000001");
+    expect((await release()).status).toBe("released");
+    expect((await release()).status).toBe("released");
+    expect((await f.balance()).heldAmount).toBe("0");
+    expect((await f.balance()).chargedAmount).toBe("0");
+    expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(0);
+    await expect(f.allocator.reserve(principal, "org", request())).rejects.toMatchObject({
+      code: "idempotency-conflict",
+    });
+    await expect(
+      f.allocator.record("org", "grant_1", reading(), reading().recordedAt),
+    ).rejects.toMatchObject({ code: "idempotency-conflict" });
+    expect((await f.balance()).chargedAmount).toBe("0");
+  }
+});
+test("a stop after interval start requires a final reading and never releases unsettled usage", async () => {
+  const f = await fixture();
+  await f.allocator.reserve(principal, "org", request());
+  const at = "2026-01-31T12:31:01.000Z";
+  await f.store.transact("org", () =>
+    f.settlement.close(true, "close_key_12345678", "digest", "alw_1", at),
+  );
+  await expect(
+    f.store.transact("org", () => f.allocator.releaseUnstartedTransaction("grant_1", at)),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  const result = await f.allocator.record(
+    "org",
+    "grant_1",
+    reading("partial", "1", { periodEnd: at }),
+    reading().recordedAt,
+  );
+  expect(result.usage.quantity).toBe("1");
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+});

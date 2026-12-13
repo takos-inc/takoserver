@@ -3,6 +3,7 @@ import type { ServingCandidate, ServingLease, ServingStop } from "../billing/ser
 import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
 
 const ACCESS = "selector-runtime-access";
+const RETIRED = "selector-retired-allowance";
 type Authority = ServingLease | ServingStop;
 type Receiver = { selector: Store; partition: string; organization: string; workerUid: string };
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
@@ -34,6 +35,27 @@ function valid(message: Authority) {
   );
 }
 
+// An allowance can have unsettled windows even after its replacement was
+// installed. Keep the issuer's exact stop independently of the latest lease.
+export function* servingStopFor(
+  organization: string,
+  workerUid: string,
+  allowanceId: string,
+): Transaction<ServingStop | null> {
+  const id = canonical([organization, workerUid, allowanceId]);
+  const stop = yield* get<ServingStop>(RETIRED, id);
+  if (
+    stop &&
+    (!valid(stop) ||
+      !("stoppedAt" in stop) ||
+      stop.organization !== organization ||
+      stop.workerUid !== workerUid ||
+      stop.allowanceId !== allowanceId)
+  )
+    throw new Error("Corrupt serving stop");
+  return stop;
+}
+
 // Trusted operator delivery only. Bind the receiver to the actual selector
 // before examining messages. Never expose this method to a tenant Worker.
 export async function deliverServingAccess(receiver: Receiver, notice: Authority): Promise<void> {
@@ -44,20 +66,29 @@ export async function deliverServingAccess(receiver: Receiver, notice: Authority
   await selector.transact(partition, function* () {
     const id = key(organization, workerUid);
     const prior = yield* get<Authority>(ACCESS, id);
-    if (prior) {
-      if (prior.sequence > message.sequence) return;
-      if (prior.sequence === message.sequence) {
-        if (canonical(prior) !== canonical(message))
-          throw new Error("Conflicting serving authority");
-        return;
-      }
+    if (prior && prior.sequence === message.sequence && canonical(prior) !== canonical(message))
+      throw new Error("Conflicting serving authority");
+    if ("stoppedAt" in message) {
+      const previous = yield* servingStopFor(organization, workerUid, message.allowanceId);
+      if (previous && canonical(previous) !== canonical(message))
+        throw new Error("Conflicting serving stop");
       if (
-        "stoppedAt" in prior &&
+        prior &&
+        prior.sequence > message.sequence &&
         prior.allowanceId === message.allowanceId &&
-        !("stoppedAt" in message)
+        !("stoppedAt" in prior)
       )
-        throw new Error("Retired serving allowance");
+        throw new Error("Stop predates serving grant");
+      if (!previous)
+        yield* put(RETIRED, canonical([organization, workerUid, message.allowanceId]), message);
     }
+    if (prior && prior.sequence >= message.sequence) return;
+    if (
+      !("stoppedAt" in message) &&
+      ((prior && "stoppedAt" in prior && prior.allowanceId === message.allowanceId) ||
+        (yield* servingStopFor(organization, workerUid, message.allowanceId)))
+    )
+      throw new Error("Retired serving allowance");
     yield* put(ACCESS, id, message);
   });
 }
@@ -134,6 +165,7 @@ export function* publishServingCandidate(
       ("stoppedAt" in prior && prior.allowanceId === lease.allowanceId))
   )
     return false;
+  if (yield* servingStopFor(scope.organization, scope.workerUid, lease.allowanceId)) return false;
   yield* put(ACCESS, id, lease);
   return true;
 }

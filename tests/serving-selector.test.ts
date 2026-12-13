@@ -3,6 +3,7 @@ import {
   deliverServingAccess,
   publishServingCandidate,
   servingLeaseFor,
+  servingStopFor,
 } from "../src/edge/serving.ts";
 import { readServingSchedule } from "../src/edge/static-runtime.ts";
 import { put, remove } from "../src/storage/transaction.ts";
@@ -145,4 +146,52 @@ test("a renewal hint survives lease expiry but never authorizes traffic, deletio
   await send({ ...lease, sequence: 3, allowanceId: "other" });
   await selector.transact(scope.partition, () => remove("static-active", scope.workerUid));
   expect(await readServingSchedule(scope)).toBeNull();
+});
+
+test("late old-allowance stops remain available to close budgets without replacing newer service", async () => {
+  const { send, access, selector } = fixture();
+  const replacement = { ...lease, allowanceId: "replacement", sequence: 3 };
+  await send(lease);
+  await send(replacement);
+  const read = (allowance = lease.allowanceId) =>
+    selector.transact("worker", () =>
+      servingStopFor(lease.organization, lease.workerUid, allowance),
+    );
+  expect(await read()).toBeNull();
+  await send(stop);
+  await send(stop);
+  expect(await read()).toEqual(stop);
+  expect(await read("replacement")).toBeNull();
+  await expect(send({ ...stop, stoppedAt: 1900 })).rejects.toThrow("Conflicting");
+  await expect(send({ ...stop, sequence: 4 })).rejects.toThrow("Conflicting");
+  await expect(send({ ...lease, sequence: 5 })).rejects.toThrow("Retired");
+  const scope = {
+    organization: lease.organization,
+    workerUid: lease.workerUid,
+    deploymentUid: lease.deploymentUid,
+    generation: 1,
+    operationId: "stale",
+  };
+  expect(
+    await selector.transact("worker", () =>
+      publishServingCandidate(
+        { operationId: "stale", lease: { ...lease, sequence: 6 } },
+        scope,
+        3500,
+      ),
+    ),
+  ).toBe(false);
+  expect(await read()).toEqual(stop);
+  expect(await access(3500)).toEqual(replacement);
+});
+
+test("a contradictory stop predating the current grant cannot invent a cutoff", async () => {
+  const { send, access, selector } = fixture();
+  const granted = { ...lease, sequence: 3 };
+  await send(granted);
+  await expect(send(stop)).rejects.toThrow("predates");
+  expect(
+    await selector.transact("worker", () => servingStopFor("owner", "worker", "first")),
+  ).toBeNull();
+  expect(await access(3000)).toEqual(granted);
 });

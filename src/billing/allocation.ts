@@ -7,7 +7,13 @@ import type { MeterReading, Settlement } from "../settlement/domain.ts";
 import { amount, ceilCharge, decimal } from "../settlement/money.ts";
 import type { OfferingRef, UsageRecord } from "../settlement/model.ts";
 import { get, put, scan, type Store, type Transaction } from "../storage/transaction.ts";
-import { type BillingLedger, finishMeasurement, type Period, type Reservation } from "./ledger.ts";
+import {
+  type BillingLedger,
+  finishMeasurement,
+  releaseReservation,
+  type Period,
+  type Reservation,
+} from "./ledger.ts";
 import { ATTRIBUTION, type Attribution } from "./attribution.ts";
 
 const ALLOCATION = "billing-meter-allocation";
@@ -187,6 +193,18 @@ export class RuntimeMeterAllocator {
       yield* put(RANGE, rangeKey(request), request);
     }
     return reservation;
+  }
+
+  /** The trusted selector must have fenced this grant and proven that no
+   * execution or unresolved subhold remains. Settlement independently checks
+   * the issuer's durable cancellation and refuses an already-started window. */
+  *releaseUnstartedTransaction(id: string, stoppedAt: string): Transaction<Reservation> {
+    if (!identifier(id)) invalid();
+    const grant = yield* get<RuntimeGrant>(ALLOCATION, id);
+    if (!grant) notFound();
+    if (stoppedAt > grant.request.periodStart) invalidSpec();
+    yield* this.settlement.releaseUnstartedMeteredHold(id, stoppedAt);
+    return yield* releaseReservation(billingId(id));
   }
 
   /** Call only with an authenticated executor's final measurement, including a proven zero. */

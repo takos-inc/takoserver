@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { SubscriptionCheckout, type CheckoutOptions } from "../src/billing/checkout.ts";
-import type { ServingStop } from "../src/billing/serving.ts";
+import { watchServingStops, type ServingStop } from "../src/billing/serving.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import type { Operation, Resource } from "../src/core/model.ts";
 import type { RecordState } from "../src/core/records.ts";
@@ -101,6 +101,7 @@ async function fixture() {
   return {
     store,
     checkout,
+    domain,
     allowanceId,
     setTime: (value: string) => {
       now = value;
@@ -422,4 +423,70 @@ test("a candidate is scoped to the claimed delivery, exact spec, live allowance 
   await save(true);
   f.setPayment(false);
   await expect(f.checkout.prepareServing(owner, job)).rejects.toMatchObject({ code: "not-found" });
+});
+
+test("a pre-funded worker is a stop recipient before a serving lease exists", async () => {
+  const f = await fixture();
+  const subscribe = () =>
+    f.store.transact(organization, () =>
+      watchServingStops(organization, f.allowanceId, "prefunded"),
+    );
+  await subscribe();
+  await subscribe();
+  await expect(f.checkout.servingLease(owner, organization, "unpublished")).rejects.toMatchObject({
+    code: "not-found",
+  });
+  f.setTime("2026-01-31T12:30:45.000Z");
+  const result = await f.checkout.cancel(owner, organization, {
+    operationId: "cancel-before-deploy",
+    service: "runtime",
+  });
+  const messages: ServingStop[] = [];
+  expect(
+    await f.checkout.deliverRuntimeStops(organization, async (message) => {
+      messages.push(message);
+    }),
+  ).toBe(1);
+  expect(messages).toEqual([
+    {
+      organization,
+      workerUid: "prefunded",
+      allowanceId: f.allowanceId,
+      stoppedAt: Date.parse(result.stoppedAt),
+      sequence: 1,
+    },
+  ]);
+  expect(await f.checkout.hasRuntimeStops(organization)).toBe(false);
+});
+
+test("an early allowance closure keeps its own cutoff when the later cancellation is delivered", async () => {
+  const f = await fixture();
+  await seed(f, "dep-1", "worker-1");
+  const lease = await f.checkout.servingLease(owner, organization, "dep-1");
+  const effective = "2026-01-31T12:30:40.000Z";
+  await f.store.transact(organization, () =>
+    f.domain.close(true, "earlier_stop_123456", "close", f.allowanceId, effective),
+  );
+  const later = "2026-01-31T12:30:45.000Z";
+  f.setTime(later);
+  const result = await f.checkout.cancel(owner, organization, {
+    operationId: "cancel-after-close",
+    service: "runtime",
+  });
+  expect(result.stoppedAt).toBe(later);
+  const messages: ServingStop[] = [];
+  expect(
+    await f.checkout.deliverRuntimeStops(organization, async (message) => {
+      messages.push(message);
+    }),
+  ).toBe(1);
+  expect(messages).toEqual([
+    {
+      organization,
+      workerUid: "worker-1",
+      allowanceId: f.allowanceId,
+      stoppedAt: Date.parse(effective),
+      sequence: lease.sequence + 1,
+    },
+  ]);
 });

@@ -28,6 +28,7 @@ const SEQUENCE = "billing-serving-sequence";
 const LEASE = "billing-serving-lease";
 const STOP = "billing-serving-stop";
 type Counter = { sequence: number; at: number };
+type Recipient = Pick<ServingLease, "organization" | "workerUid" | "allowanceId" | "sequence">;
 type StopEvent = Omit<ServingStop, "workerUid">;
 const WORKER_DEPLOYMENT_FORM = "https://edge.forms.takoform.com/forms/WorkerDeployment/1.0.0/";
 
@@ -142,18 +143,42 @@ export function* recordServingLease(lease: ServingLease): Transaction<void> {
   yield* put(LEASE, key(lease.allowanceId, lease.workerUid), lease);
 }
 
+/** A request allocation may be funded before deployment. Subscribe that
+ * selector to cancellation in the same transaction, without granting access. */
+export function* watchServingStops(
+  organization: string,
+  allowanceId: string,
+  workerUid: string,
+): Transaction<void> {
+  if (!identifier(organization) || !identifier(allowanceId) || !identifier(workerUid)) invalid();
+  const id = key(allowanceId, workerUid);
+  const prior = yield* get<Recipient>(LEASE, id);
+  if (prior) {
+    if (
+      prior.organization !== organization ||
+      prior.allowanceId !== allowanceId ||
+      prior.workerUid !== workerUid
+    )
+      throw new Error("Serving recipient mismatch");
+    return;
+  }
+  yield* put(LEASE, id, { organization, allowanceId, workerUid, sequence: 0 } satisfies Recipient);
+}
+
 /** One O(1) outbox event is committed with allowance close. */
 export function* queueServingStop(
   organization: string,
   allowanceId: string,
   stoppedAt: number,
+  queuedAt = stoppedAt,
 ): Transaction<void> {
+  if (!Number.isSafeInteger(stoppedAt) || stoppedAt < 0 || stoppedAt > queuedAt) invalid();
   if (yield* get<StopEvent>(STOP, allowanceId)) throw new Error("Duplicate serving stop");
   yield* put(STOP, allowanceId, {
     organization,
     allowanceId,
     stoppedAt,
-    sequence: yield* nextServingSequence(stoppedAt),
+    sequence: yield* nextServingSequence(queuedAt),
   } satisfies StopEvent);
 }
 
@@ -182,7 +207,7 @@ export async function deliverServingStops(
       throw new Error("Serving stop outbox mismatch");
     const prefix = `${event.allowanceId}:`;
     const leases = await store.transact(organization, () =>
-      scan<ServingLease>(LEASE, prefix, null, limit - delivered),
+      scan<Recipient>(LEASE, prefix, null, limit - delivered),
     );
     for (const leaseRow of leases) {
       const lease = leaseRow.value;
@@ -194,7 +219,7 @@ export async function deliverServingStops(
         throw new Error("Serving lease index mismatch");
       await send({ ...event, workerUid: lease.workerUid });
       await store.transact(organization, function* () {
-        const current = yield* get<ServingLease>(LEASE, leaseRow.key);
+        const current = yield* get<Recipient>(LEASE, leaseRow.key);
         if (current?.sequence === lease.sequence) yield* remove(LEASE, leaseRow.key);
       });
       delivered++;
