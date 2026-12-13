@@ -7,6 +7,9 @@ contract is Takoform Forms commit `fda21a944123654a533a15865d69a72231ec7298`,
 MicroVM conformance evidence**. `containerForm.listed` remains `false`; a
 deployment must not advertise Container support from these source tests.
 
+The [local Docker exercise](local-container.md) measures the cutover for one
+trusted, offline Linux fixture. It can be run independently of a MicroVM host.
+
 ## OSS boundary
 
 `src/edge/container-form.ts` validates the closed public spec, private input
