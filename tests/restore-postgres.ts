@@ -16,8 +16,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
+import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
+import type { Evidence, Target } from "../src/core/model.ts";
 import { postgresStore } from "../src/storage/postgres.ts";
 import { get, put, type Store } from "../src/storage/transaction.ts";
 import { create, fixture, key, operation, target } from "./host-contract.ts";
@@ -47,6 +49,49 @@ const authorize: Authorize = function* () {
 };
 let sourceSql: ReturnType<typeof postgres> | undefined;
 let restoredSql: ReturnType<typeof postgres> | undefined;
+const externalOperations = new Map<string, Evidence>();
+const externalPayments = new Map<string, PaymentReceipt>();
+let operationEffects = 0;
+let paymentCollections = 0;
+let paymentLookups = 0;
+
+const uncertainTarget: Target = {
+  ...target,
+  async execute(job) {
+    assert.equal(externalOperations.has(job.operationId), false);
+    externalOperations.set(job.operationId, {
+      status: "succeeded",
+      observation: {
+        observed: { restored: true },
+        output: { restored: true },
+        observedAt: new Date().toISOString(),
+      },
+    });
+    operationEffects++;
+    throw new Error("synthetic response loss after external operation effect");
+  },
+  async reconcile(job) {
+    return externalOperations.get(job.operationId) ?? { status: "unknown" };
+  },
+};
+
+const paymentRail = {
+  async lookup(externalKey: string) {
+    paymentLookups++;
+    return externalPayments.get(externalKey) ?? null;
+  },
+  async collect(_invoice: unknown, externalKey: string) {
+    assert.equal(externalPayments.has(externalKey), false);
+    const receipt: PaymentReceipt = {
+      externalKey,
+      eventId: "evt_restore_synthetic_paid",
+      outcome: "paid",
+    };
+    externalPayments.set(externalKey, receipt);
+    paymentCollections++;
+    throw new Error("synthetic response loss after external payment effect");
+  },
+};
 
 function docker(args: string[], timeout = 15_000, env = process.env): string {
   return execFileSync("docker", [...localDocker, ...args], {
@@ -252,6 +297,11 @@ try {
   const pending = operation(
     await host.mutate(hostPrincipal, key("physical-restore-pending"), create("wal-pending")),
   );
+  await host.dispatch(organization, pending.id, uncertainTarget);
+  const uncertain = await host.operation(hostPrincipal, pending.id);
+  assert.equal(uncertain.status, "pending");
+  assert.equal(uncertain.reconciling, true);
+  assert.equal(uncertain.effect, "unknown");
   const ledger = new BillingLedger(sourceStore, authorize);
   const period = "2026-01-31T12:30:00.000Z";
   await ledger.consent(principal, organization, "restore-consent", {
@@ -271,6 +321,16 @@ try {
     "restore-pending-payment",
   );
   assert.equal(invoice.payment, "pending");
+  const paymentAfterLostResponse = await collectPostpaidInvoice(
+    ledger,
+    principal,
+    organization,
+    period,
+    "restore-pending-payment",
+    paymentRail,
+  );
+  assert.equal(paymentAfterLostResponse.payment, "pending");
+  assert.equal(paymentCollections, 1);
   await sourceStore.transact(organization, () => put("restore-marker", "after-backup", "wal-only"));
   const laterCommittedAt = new Date().toISOString();
   assert.ok(laterCommittedAt >= backupCompletedAt);
@@ -311,8 +371,22 @@ try {
   assert.equal(recoveredResource.phase, "idle");
   assert.equal(recoveredResource.confirmed?.generation, 1);
   assert.equal(recoveredPending.status, "pending");
+  assert.equal(recoveredPending.reconciling, true);
+  assert.equal(recoveredPending.effect, "unknown");
   assert.equal(recoveredPending.resourceUid, pending.resourceUid);
   assert.ok((await recoveredHost.host.pending(organization)).includes(pending.id));
+  await recoveredHost.host.dispatch(organization, pending.id, uncertainTarget);
+  const reconciledOperation = await recoveredHost.host.operation(
+    recoveredHost.principal,
+    pending.id,
+  );
+  assert.equal(reconciledOperation.status, "succeeded");
+  assert.equal(
+    operationEffects,
+    1,
+    "post-restore reconciliation must not repeat the external effect",
+  );
+  assert.equal((await recoveredHost.host.pending(organization)).includes(pending.id), false);
   const recoveredLedger = new BillingLedger(recoveredStore, authorize);
   const recoveredInvoice = await recoveredLedger.invoice(principal, organization, period);
   const recoveredView = await recoveredLedger.view(
@@ -324,6 +398,35 @@ try {
   assert.equal(recoveredInvoice.paymentIntentKey, "restore-pending-payment");
   assert.equal(recoveredInvoice.totalMicros, 1_000_000);
   assert.equal(recoveredView.active.runtime, true);
+  const reconciledInvoice = await collectPostpaidInvoice(
+    recoveredLedger,
+    principal,
+    organization,
+    period,
+    "restore-pending-payment",
+    paymentRail,
+  );
+  assert.equal(reconciledInvoice.payment, "paid");
+  assert.equal(reconciledInvoice.paymentIntentKey, "restore-pending-payment");
+  assert.equal(paymentCollections, 1, "post-restore reconciliation must not collect twice");
+  assert.ok(paymentLookups >= 2, "the restored invoice intent is looked up before any retry");
+  const resumedWrite = operation(
+    await recoveredHost.host.mutate(
+      recoveredHost.principal,
+      key("physical-restore-after-reconcile"),
+      create("wal-after-restore"),
+    ),
+  );
+  await recoveredHost.host.dispatch(organization, resumedWrite.id, target);
+  const replayedWrite = operation(
+    await recoveredHost.host.mutate(
+      recoveredHost.principal,
+      key("physical-restore-after-reconcile"),
+      create("wal-after-restore"),
+    ),
+  );
+  assert.equal(replayedWrite.id, resumedWrite.id, "post-restore write replay remains idempotent");
+  assert.equal((await recoveredHost.host.pending(organization)).length, 0);
   const restoredAt = new Date().toISOString();
   console.log(
     JSON.stringify({
@@ -336,6 +439,10 @@ try {
       recoveredCompletedOperation: completed.id,
       recoveredPendingOperation: pending.id,
       recoveredPaymentIntent: recoveredInvoice.paymentIntentKey,
+      externalOperationEffects: operationEffects,
+      externalPaymentCollections: paymentCollections,
+      paymentLookups,
+      postRestoreIdempotentOperation: resumedWrite.id,
     }),
   );
 } catch (error) {
