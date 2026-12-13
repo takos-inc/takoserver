@@ -4,7 +4,7 @@ import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import { Settlement, type MeterReading } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
-import { get, put } from "../src/storage/transaction.ts";
+import { get, put, remove } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const anchor = "2026-01-31T12:30:00.000Z",
@@ -520,3 +520,87 @@ test("future metering does not defer checkout cancellation or move charges to th
     expect((await f.balance()).heldAmount).toBe("0");
   }
 });
+
+test("a late funded reading can settle after successful DELETE only up to its durable cutoff", async () => {
+  const f = await fixture();
+  await f.allocator.reserve(principal, "org", request());
+  const deleted = "2026-01-31T12:31:17.123Z";
+  await f.store.transact("org", function* () {
+    yield* f.settlement.cutoff("res_1", deleted);
+    yield* remove("resource", "res_1");
+  });
+  const r = reading("last", "1", { periodEnd: deleted });
+  await expect(
+    f.store.transact("org", () => f.settlement.recordMetered(r, r.recordedAt)),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  await expect(
+    f.allocator.record("org", "grant_1", { ...r, periodEnd: end }, r.recordedAt),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+  const final = await f.allocator.record("org", "grant_1", r, r.recordedAt);
+  expect(final.usage.periodEnd).toBe(deleted);
+  expect((await f.allocator.record("org", "grant_1", r, r.recordedAt)).usage.id).toBe(
+    final.usage.id,
+  );
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  expect((await f.balance()).heldAmount).toBe("0");
+});
+
+test("a vanished resource without DELETE evidence cannot settle a funded reading", async () => {
+  const f = await fixture();
+  await f.allocator.reserve(principal, "org", request());
+  await f.store.transact("org", () => remove("resource", "res_1"));
+  const r = reading();
+  await expect(f.allocator.record("org", "grant_1", r, r.recordedAt)).rejects.toMatchObject({
+    code: "invalid-spec",
+  });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+});
+
+for (const reason of ["delete", "switch"] as const) {
+  test(
+    "a confirmed " +
+      reason +
+      " before start releases the original future grant only at its exact cutoff",
+    async () => {
+      const f = await fixture();
+      await f.allocator.reserve(principal, "org", request());
+      const at = "2026-01-31T12:30:49.321Z";
+      if (reason === "delete") {
+        await f.store.transact("org", function* () {
+          yield* f.settlement.cutoff("res_1", at);
+          yield* remove("resource", "res_1");
+        });
+      } else {
+        await f.store.transact("org", function* () {
+          yield* f.settlement.open(
+            true,
+            "next_key_87654321",
+            "digest",
+            "alw_2",
+            { method, asset: "USD", maxAmount: "1" },
+            anchor,
+            true,
+          );
+          yield* f.settlement.switchBinding(
+            "org",
+            "res_1",
+            form,
+            { offering: ref, allowanceId: "alw_2" },
+            at,
+          );
+        });
+      }
+      const release = (at: string) =>
+        f.store.transact("org", () => f.allocator.releaseUnstartedTransaction("grant_1", at));
+      await expect(release(anchor)).rejects.toMatchObject({ code: "allowance-state-conflict" });
+      expect((await f.balance()).heldAmount).toBe("0.000001");
+      const result = await release(at);
+      expect(result.status).toBe("released");
+      expect(await release(at)).toEqual(result);
+      expect((await f.balance()).heldAmount).toBe("0");
+      expect((await f.balance()).chargedAmount).toBe("0");
+      expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(0);
+    },
+  );
+}

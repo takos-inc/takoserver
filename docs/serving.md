@@ -74,3 +74,20 @@ trusted time source, renewal and stop delivery workers, per-application
 propagation measurements, and validation of behavior at the rollover and
 termination boundaries. The local TTL is an engineering setting, not a
 customer service commitment.
+
+## Closing a funded metering window
+
+The issuer can reconstruct an Edge minute with `meterInterval` from the immutable
+grant, billing assignment history, accepted DELETE intervals and Allowance
+stops. Its returned end may precede the grant's first instant. For a grant
+that had no active interval, the authorized operator can release both holds
+only at that exact stored boundary, including a switch or a DELETE before the
+window starts. A started window requires a measured final quantity.
+
+A successful DELETE removes the live Resource. A late reading can still
+settle against a previously confirmed metered hold when its entire interval
+ends by the retained DELETE cutoff. A missing Resource on its own permits
+neither a direct reading nor settlement without the matching cutoff.
+These checks run inside the organization transaction and issue no external
+requests. The caller must independently retain execution evidence and
+exclude service after the cutoff. See `tests/allocation.test.ts`.

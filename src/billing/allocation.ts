@@ -201,8 +201,8 @@ export class RuntimeMeterAllocator {
   }
 
   /** The trusted selector must have fenced this grant and proven that no
-   * execution or unresolved subhold remains. Settlement independently checks
-   * the issuer's durable cancellation and refuses an already-started window. */
+   * billable execution or unresolved subhold remains. Settlement checks
+   * the issuer's durable cutoff and refuses an already-started window. */
   *releaseUnstartedTransaction(id: string, stoppedAt: string): Transaction<Reservation> {
     if (!identifier(id)) invalid();
     const grant = yield* get<RuntimeGrant>(ALLOCATION, id);

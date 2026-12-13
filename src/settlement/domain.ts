@@ -6,7 +6,6 @@ import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
 import { amount, ceilCharge, decimal, MAX_CAP } from "./money.ts";
 import type {
   Allowance,
-  BindingSegment,
   Offering,
   OfferingRef,
   OperationSettlement,
@@ -17,13 +16,7 @@ import type {
   UsageRecord,
 } from "./model.ts";
 
-type Binding = {
-  current: ResourceSettlement;
-  segments: BindingSegment[];
-  deleteAt: string | null;
-  deleteIntervals: { start: string; end: string | null }[];
-  firstConfirmedAt: string | null;
-};
+import { type Binding, meterInterval } from "./interval.ts";
 type Replay = {
   digest: string;
   profile: "settlement";
@@ -438,9 +431,8 @@ export class Settlement {
       hold.status !== "held" ||
       hold.reading !== null ||
       hold.record !== null ||
-      a.status !== "closing" ||
-      a.stoppedAt !== stoppedAt ||
-      stoppedAt > hold.periodStart
+      stoppedAt > hold.periodStart ||
+      (yield* meterInterval(hold)).end !== stoppedAt
     )
       problem(409, "allowance-state-conflict");
     if (amount(a.heldAmount) < amount(hold.amount)) throw new Error("Metered hold invariant");
@@ -483,7 +475,7 @@ export class Settlement {
     a.heldAmount = decimal(amount(a.heldAmount) - amount(hold.amount));
     updateBalance(a);
     yield* put("allowance", a.id, a);
-    const record = yield* this.recordMeteredInternal(reading, now, amount(hold.amount));
+    const record = yield* this.recordMeteredInternal(reading, now, hold);
     if (
       !record ||
       record.allowanceId !== hold.allowanceId ||
@@ -807,8 +799,9 @@ export class Settlement {
   private *recordMeteredInternal(
     reading: MeterReading,
     now: string,
-    capAmount?: bigint,
+    grant?: MeteredHold,
   ): Transaction<UsageRecord | null> {
+    const capAmount = grant && amount(grant.amount);
     timestamp(reading.periodStart);
     timestamp(reading.periodEnd);
     timestamp(reading.recordedAt);
@@ -832,11 +825,22 @@ export class Settlement {
     }
     const b = yield* get<Binding>("settlement_binding", reading.resourceUid);
     const resource = yield* get<RecordState>("resource", reading.resourceUid);
+    // A successful DELETE removes the live Resource, but a previously
+    // funded hold already proved its creation and confirmation. Only that
+    // exact hold may settle a historical interval ending by the stored cut.
+    const deletedAfterHold =
+      grant !== undefined &&
+      grant.status === "held" &&
+      resource === null &&
+      b?.deleteAt != null &&
+      reading.periodStart < b.deleteAt &&
+      reading.periodEnd <= b.deleteAt;
     if (
       !b ||
-      !resource?.resource.confirmed ||
-      !resource.resource.createdAt ||
-      reading.periodStart < resource.resource.createdAt
+      (!deletedAfterHold &&
+        (!resource?.resource.confirmed ||
+          !resource.resource.createdAt ||
+          reading.periodStart < resource.resource.createdAt))
     )
       invalidSpec();
     const point = reading.periodStart === reading.periodEnd;
