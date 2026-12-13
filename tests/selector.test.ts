@@ -54,7 +54,7 @@ function fixture() {
       },
       {},
     );
-  return { install, plane, storage, reads: () => reads };
+  return { install, plane, target, storage, reads: () => reads };
 }
 test("materialization refuses absent, mismatched or invalid committed manifests without falling back to origin", async () => {
   const { install } = fixture();
@@ -90,4 +90,46 @@ test("selector only returns one file, ingress owns HEAD and stream, invalid path
   expect(reads()).toBe(0);
   expect(await (await serveStaticAsset(result, storage, false)).text()).toBe("ok");
   expect(reads()).toBe(1);
+});
+
+test("stored verification requires the exact accepted manifest and falls back only if unsupported", async () => {
+  const { install, target, storage, reads } = fixture();
+  expect((await install("bundle", STATIC_ASSET_BUNDLE_FORM, bundle)).status).toBe("succeeded");
+  const verify = (generation: number) =>
+    target.execute(
+      {
+        organization: "org",
+        resourceUid: "bundle",
+        form: STATIC_ASSET_BUNDLE_FORM,
+        operationId: `verify-${generation}`,
+        generation,
+        action: "update",
+        spec: bundle,
+      },
+      {},
+    );
+  const check = async (n: number, value: unknown) => {
+    Object.assign(storage, {
+      openManifest: async (hash: string) => {
+        expect(hash).toBe(digest);
+        return value;
+      },
+    });
+    return (await verify(n)).status;
+  };
+  expect(await check(2, manifest)).toBe("succeeded");
+  expect(await check(3, { ...manifest, files: [{ ...index, path: "other.html" }] })).toBe("failed");
+  expect(await check(4, null)).toBe("failed");
+  expect(reads()).toBe(0);
+  let calls = 0;
+  Object.assign(storage, {
+    openManifest: undefined,
+    openBlob: async (hash: string, owner: string) => {
+      calls++;
+      expect([hash, owner]).toEqual([digest, digest]);
+      return null;
+    },
+  });
+  expect((await verify(5)).status).toBe("failed");
+  expect(calls).toBe(1);
 });

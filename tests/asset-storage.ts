@@ -9,8 +9,15 @@ const sha = (value: Uint8Array) =>
   Array.from(sha256(value), (byte) => byte.toString(16).padStart(2, "0")).join("");
 export class MemoryStorage implements AssetBundleStorage {
   readonly manifests = new Map<string, VerifiedAssetManifest>();
-  async openManifest(sha256: string) {
-    return this.manifests.get(sha256) ?? null;
+  async openManifest(digest: string) {
+    const manifest = this.manifests.get(digest);
+    const raw = this.blobs.get(digest);
+    if (!manifest || !raw || sha(raw) !== digest) return null;
+    for (const file of manifest.files) {
+      const blob = this.blobs.get(file.sha256);
+      if (!blob || blob.byteLength !== file.byteSize || sha(blob) !== file.sha256) return null;
+    }
+    return structuredClone(manifest);
   }
   readonly blobs = new Map<string, Uint8Array>();
   commits = 0;

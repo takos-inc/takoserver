@@ -56,6 +56,9 @@ export interface AssetBundleTransaction {
 export interface AssetBundleStorage {
   beginBundle(): Promise<AssetBundleTransaction>;
   openBlob(sha256: string, manifestSha256?: string): Promise<ReadableStream<Uint8Array> | null>;
+  /** Recheck the original manifest, file mapping, sizes and content digests
+   * from storage on each call. Return null for authoritative absence. A
+   * metadata-only cache must omit this capability. */
   openManifest?(sha256: string): Promise<VerifiedAssetManifest | null>;
 }
 

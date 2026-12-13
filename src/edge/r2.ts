@@ -185,12 +185,14 @@ function streamChunks(
 ): ReadableStream<Uint8Array> {
   let index = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let cancelled = false;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         while (true) {
           if (reader) {
             const part = await reader.read();
+            if (cancelled) return;
             if (!part.done) {
               controller.enqueue(part.value);
               return;
@@ -205,6 +207,10 @@ function streamChunks(
           const key = chunkKeys[index++];
           if (!key) throw new Error("missing staged R2 chunk key");
           const object = await retry(() => bucket.get(key));
+          if (cancelled) {
+            await object?.body.cancel().catch(() => undefined);
+            return;
+          }
           if (!object) throw new Error("missing staged R2 chunk");
           reader = object.body.getReader();
         }
@@ -213,6 +219,7 @@ function streamChunks(
       }
     },
     async cancel(reason) {
+      cancelled = true;
       await reader?.cancel(reason).catch(() => undefined);
       reader?.releaseLock();
       reader = undefined;
@@ -320,8 +327,8 @@ export class R2AssetStorage implements AssetBundleStorage {
           const rawManifest = await this.readStaged(stagedManifest, MANIFEST_LIMIT);
           this.verifyManifestMapping(rawManifest, manifest);
 
-          const unique = new Map(Array.from(staged.values(), (blob) => [blob.digest, blob]));
-          for (const blob of unique.values()) await this.publishBlob(blob);
+          // Each streaming copy can use both a staged GET and a final PUT.
+          await inBatches([...staged.values()], 2, (blob) => this.publishBlob(blob));
           await this.publishManifest(manifest);
           state = "committed";
           await this.deletePrefix(stagePrefix).catch(() => undefined);
@@ -401,11 +408,13 @@ export class R2AssetStorage implements AssetBundleStorage {
 
   private async publishBlob(blob: StagedBlob): Promise<void> {
     const key = this.blobKey(blob.digest);
-    const prior = await this.retry(() => this.bucket.get(key));
-    if (prior) {
-      await this.verifyBlob(key, blob.digest, blob.byteSize);
-      return;
-    }
+    const exists = await this.retry(async () => {
+      const prior = await this.bucket.get(key);
+      if (!prior) return false;
+      await this.verifyBody(prior, blob.digest, blob.byteSize);
+      return true;
+    });
+    if (exists) return;
     const chunkKeys = Array.from(
       { length: blob.chunkCount },
       (_, index) => `${blob.prefix}${index.toString().padStart(8, "0")}`,
@@ -414,13 +423,25 @@ export class R2AssetStorage implements AssetBundleStorage {
     for (let attempt = 0; attempt < this.attempts; attempt++) {
       try {
         const fixedLength = new FixedLengthStream(blob.byteSize);
+        const transfer = new AbortController();
         const copy = streamChunks(this.bucket, chunkKeys, this.retry.bind(this)).pipeTo(
           fixedLength.writable,
+          { signal: transfer.signal },
         );
-        void copy.catch(() => undefined);
-        await this.bucket.put(key, fixedLength.readable, {
-          customMetadata: { sha256: blob.digest, byteSize: String(blob.byteSize) },
-        });
+        // A rejected PUT may not consume its input. Stop the corresponding
+        // staging reads before retry or cleanup, including a blocked stream.
+        const upload = Promise.resolve().then(() =>
+          this.bucket.put(key, fixedLength.readable, {
+            customMetadata: { sha256: blob.digest, byteSize: String(blob.byteSize) },
+          }),
+        );
+        try {
+          await Promise.all([copy, upload]);
+        } catch (error) {
+          transfer.abort();
+          await Promise.allSettled([copy, upload]);
+          throw error;
+        }
         uploaded = true;
         break;
       } catch {
@@ -436,10 +457,8 @@ export class R2AssetStorage implements AssetBundleStorage {
   private async publishManifest(manifest: VerifiedAssetManifest): Promise<void> {
     const key = this.manifestKey(manifest.manifestSha256);
     const body = JSON.stringify(manifest);
-    const old = await this.retry(() => this.bucket.get(key));
-    if (old) {
-      const oldBytes = await this.readObjectBytes(key, METADATA_LIMIT);
-      if (!oldBytes) return failClosed();
+    const oldBytes = await this.readObjectBytes(key, METADATA_LIMIT);
+    if (oldBytes) {
       if (new TextDecoder().decode(oldBytes) !== body) return failClosed();
       return;
     }
@@ -522,21 +541,30 @@ export class R2AssetStorage implements AssetBundleStorage {
 
   private async verifyBundle(manifest: VerifiedAssetManifest): Promise<void> {
     await this.verifyManifestBytes(manifest);
-    for (const file of manifest.files)
-      await this.verifyBlob(this.blobKey(file.sha256), file.sha256, file.byteSize);
+    const sizes = new Map<string, number>();
+    for (const file of manifest.files) {
+      const prior = sizes.get(file.sha256);
+      if (prior !== undefined && prior !== file.byteSize) return failClosed();
+      sizes.set(file.sha256, file.byteSize);
+    }
+    await inBatches([...sizes], 4, ([digest, size]) =>
+      this.verifyBlob(this.blobKey(digest), digest, size),
+    );
   }
 
   private async verifyBlob(key: string, digest: string, size?: number): Promise<{ etag: string }> {
-    return this.retry(() => this.verifyBlobOnce(key, digest, size));
+    return this.retry(async () => {
+      const object = await this.bucket.get(key);
+      if (!object) return failClosed();
+      return this.verifyBody(object, digest, size);
+    });
   }
 
-  private async verifyBlobOnce(
-    key: string,
+  private async verifyBody(
+    object: R2BodyObject,
     digest: string,
     size?: number,
   ): Promise<{ etag: string }> {
-    const object = await this.bucket.get(key);
-    if (!object) return failClosed();
     if (!object.etag) return failClosed();
     if (size !== undefined && object.size !== undefined && object.size !== size)
       return failClosed();
@@ -618,6 +646,8 @@ class R2BlobSink implements AssetBlobSink {
   private state: "open" | "committed" | "aborted" = "open";
   private bytes = 0;
   private chunks = 0;
+  private pending: Uint8Array | undefined;
+  private buffered = 0;
   private readonly prefix: string;
   get isClosed(): boolean {
     return this.state !== "open";
@@ -635,21 +665,42 @@ class R2BlobSink implements AssetBlobSink {
     this.prefix = `${stagePrefix}blobs/${this.id}/`;
   }
 
+  private async flush(): Promise<void> {
+    if (!this.pending || this.buffered === 0) return;
+    const part = this.pending.subarray(0, this.buffered);
+    const key = `${this.prefix}${this.chunks.toString().padStart(8, "0")}`;
+    await this.retry(() =>
+      this.bucket.put(key, part, {
+        customMetadata: { kind: "asset-stage-chunk", blob: this.id, index: String(this.chunks) },
+      }),
+    );
+    this.chunks++;
+    this.pending = undefined;
+    this.buffered = 0;
+  }
+
   async write(chunk: Uint8Array): Promise<void> {
     if (this.state !== "open") throw new Error("R2 blob sink is not open");
     if (this.bytes + chunk.byteLength > FILE_LIMIT)
       throw new AssetBundleError("artifact_too_large");
-    for (let offset = 0; offset < chunk.byteLength; offset += CHUNK_SIZE) {
-      const part = chunk.subarray(offset, Math.min(offset + CHUNK_SIZE, chunk.byteLength));
-      const key = `${this.prefix}${this.chunks.toString().padStart(8, "0")}`;
-      await this.retry(() =>
-        this.bucket.put(key, part, {
-          customMetadata: { kind: "asset-stage-chunk", blob: this.id, index: String(this.chunks) },
-        }),
-      );
+    // A network read boundary is not an R2 part boundary. Keep at most
+    // one private chunk and release it when its PUT has been acknowledged.
+    for (let offset = 0; offset < chunk.byteLength; ) {
+      const take = Math.min(CHUNK_SIZE - this.buffered, chunk.byteLength - offset);
+      const needed = this.buffered + take;
+      if (!this.pending || this.pending.byteLength < needed) {
+        const capacity = Math.max(needed, (this.pending?.byteLength ?? 0) * 2, 4096);
+        const next = new Uint8Array(Math.min(CHUNK_SIZE, capacity));
+        if (this.pending) next.set(this.pending.subarray(0, this.buffered));
+        this.pending = next;
+      }
+      const part = chunk.subarray(offset, offset + take);
+      this.pending.set(part, this.buffered);
+      this.buffered += take;
       this.hash.update(part);
-      this.bytes += part.byteLength;
-      this.chunks++;
+      this.bytes += take;
+      offset += take;
+      if (this.buffered === CHUNK_SIZE) await this.flush();
     }
   }
 
@@ -657,6 +708,7 @@ class R2BlobSink implements AssetBlobSink {
     if (this.state !== "open" || !validDigest(expectedDigest))
       throw new Error("invalid R2 blob commit");
     if (hex(this.hash.digest()) !== expectedDigest) throw new AssetBundleError("artifact_invalid");
+    await this.flush();
     this.state = "committed";
     this.onCommit({
       digest: expectedDigest,
@@ -669,10 +721,25 @@ class R2BlobSink implements AssetBlobSink {
   async abort(): Promise<void> {
     if (this.state === "aborted" || this.state === "committed") return;
     this.state = "aborted";
+    this.pending = undefined;
+    this.buffered = 0;
     const page = await this.retry(() => this.bucket.list({ prefix: this.prefix, limit: 1_000 }));
     const keys = page.objects.map((object) => object.key);
     if (page.truncated) throw new AssetBundleError("backend_unavailable");
     if (keys.length) await this.retry(() => this.bucket.delete(keys));
+  }
+}
+
+// Wait for every in-flight copy before a caller may abort its staging
+// prefix. Neither failure nor retry can publish a partial manifest.
+async function inBatches<T>(
+  items: readonly T[],
+  limit: number,
+  operation: (item: T) => Promise<unknown>,
+): Promise<void> {
+  for (const group of batches(items, limit)) {
+    const results = await Promise.allSettled(group.map(operation));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 }
 

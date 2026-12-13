@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { createStaticTarget } from "../src/edge/static-runtime.ts";
+import { STATIC_ASSET_BUNDLE_FORM } from "../src/edge/static-forms.ts";
+import { memoryStore } from "./memory.ts";
+import type { Resource } from "../src/core/model.ts";
 import type { VerifiedAssetManifest } from "../src/edge/assets.ts";
 import {
   R2AssetStorage,
@@ -51,6 +55,7 @@ function digest(bytes: Uint8Array): string {
 class MemoryR2 implements R2BucketLike {
   readonly objects = new Map<string, Stored>();
   readonly puts: string[] = [];
+  readonly gets: string[] = [];
   readonly deletes: string[][] = [];
   private failures = new Map<string, number>();
   private failurePrefixes = new Map<string, number>();
@@ -63,6 +68,7 @@ class MemoryR2 implements R2BucketLike {
   }
 
   async get(key: string): Promise<R2BodyObject | null> {
+    this.gets.push(key);
     const stored = this.objects.get(key);
     if (!stored) return null;
     const bytes = stored.bytes.slice();
@@ -317,4 +323,203 @@ test("invalid digest, mismatched manifest, and corrupted object fail closed", as
   await expect(
     storage.openBlob(onlyFile(parts.manifest).sha256, parts.manifest.manifestSha256),
   ).rejects.toMatchObject({ code: "backend_unavailable" });
+});
+
+test("refresh and forced recheck verify 380 files with one manifest read and no origin calls", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "recheck";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const contents = new Map<string, Uint8Array>();
+  const encoded = new TextEncoder();
+  const files = Array.from({ length: 380 }, (_, i) => {
+    const path = i === 0 ? "index.html" : `part-${i}.html`;
+    const url = `https://assets.example/${path}`;
+    const bytes = encoded.encode(`<p>${i}</p>`);
+    contents.set(url, bytes);
+    return { path, url, sha256: digest(bytes), mediaType: "text/html" };
+  });
+  const raw = encoded.encode(JSON.stringify({ files }));
+  const sha256 = digest(raw);
+  const url = "https://assets.example/manifest.json";
+  contents.set(url, raw);
+  let closed = false;
+  const target = createStaticTarget({
+    selector: memoryStore(),
+    partition: "local-selector",
+    storage,
+    organization: "org",
+    suffix: "apps.example",
+    ready: async () => true,
+    source: {
+      admit: async () => "public",
+      async request(uri) {
+        if (closed) throw new Error("origin closed");
+        const data = contents.get(uri.href);
+        if (!data) throw new Error("unexpected source");
+        return new Response(data.slice());
+      },
+    },
+  });
+  const job = {
+    organization: "org",
+    operationId: "seed",
+    action: "create" as const,
+    generation: 1,
+    resourceUid: "site",
+    form: STATIC_ASSET_BUNDLE_FORM,
+    spec: { artifact: { url, sha256 } },
+  };
+  const created = await target.execute(job, {});
+  if (created.status !== "succeeded") throw new Error("bundle creation failed");
+  closed = true;
+  const resource: Resource = {
+    uid: job.resourceUid,
+    form: job.form,
+    spec: job.spec,
+    name: "site",
+    generation: 1,
+    phase: "idle",
+    clientReference: null,
+    confirmed: { generation: 1, spec: job.spec },
+    lastOperation: "seed",
+    lastError: null,
+    ...created.observation,
+    createdAt: created.observation.observedAt,
+  };
+  const reads = () => {
+    // One stored descriptor, one original manifest, each distinct content blob.
+    expect(bucket.gets.length).toBe(files.length + 2);
+    expect(new Set(bucket.gets).size).toBe(files.length + 2);
+  };
+  bucket.gets.length = 0;
+  const result = await target.observe("org", resource);
+  expect(result.observed.fileCount).toBe(files.length);
+  reads();
+  bucket.gets.length = 0;
+  const check = await target.execute(
+    { ...job, action: "update", operationId: "check-2", generation: 2 },
+    {},
+  );
+  expect(check.status).toBe("succeeded");
+  reads();
+  const last = files.at(-1);
+  if (!last) throw new Error("missing final file");
+  const key = `${prefix}/blobs/${last.sha256}`;
+  const original = bucket.objects.get(key);
+  if (!original) throw new Error("missing published blob");
+  original.bytes[0] = 0;
+  await expect(target.observe("org", resource)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  bucket.objects.delete(`${prefix}/manifests/${sha256}.json`);
+  expect((await target.observe("org", resource)).observed).toEqual({});
+  expect(
+    (await target.execute({ ...job, action: "update", operationId: "check-3", generation: 3 }, {}))
+      .status,
+  ).toBe("failed");
+});
+
+test("fragmented R2 input uses bounded staging chunks and abort drops the private tail", async () => {
+  const bucket = new MemoryR2();
+  const storage = new R2AssetStorage(bucket, { retryDelayMs: 0 });
+  const tx = await storage.beginBundle();
+  const bytes = new Uint8Array(1024 * 1024 + 64_000);
+  bytes.fill(3);
+  const sink = await tx.beginBlob();
+  const fragment = new Uint8Array(4096);
+  for (let i = 0; i < bytes.length; i += fragment.length) {
+    const len = Math.min(bytes.length - i, fragment.length);
+    fragment.set(bytes.subarray(i, i + len));
+    await sink.write(fragment.subarray(0, len));
+    fragment.fill(0);
+  }
+  const chunks = () =>
+    [...bucket.objects].filter(([key]) => key.includes("/blobs/")).map(([, v]) => v.bytes);
+  expect(chunks().map((b) => b.length)).toEqual([1024 * 1024]);
+  await sink.commit(digest(bytes));
+  expect(chunks().map((b) => b.length)).toEqual([1024 * 1024, 64_000]);
+  expect(chunks().every((part) => part.every((v) => v === 3))).toBe(true);
+  const abandoned = await tx.beginBlob();
+  await abandoned.write(new Uint8Array(128));
+  await abandoned.abort();
+  expect(chunks().length).toBe(2);
+  await tx.abort();
+  expect(bucket.objects.size).toBe(0);
+});
+
+test("publication waits for in-flight writes after another blob fails and never writes a marker", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "isolated";
+  const storage = new R2AssetStorage(bucket, { prefix, attempts: 1 });
+  const parts = bundle("interrupted");
+  const tx = await storage.beginBundle();
+  await writeBlob(tx, parts.rawManifest, parts.manifest.manifestSha256);
+  await writeBlob(tx, parts.asset, onlyFile(parts.manifest).sha256);
+  const original = bucket.put.bind(bucket);
+  let writes = 0;
+  let finished = false;
+  bucket.put = async (key, value, options) => {
+    if (key.startsWith(`${prefix}/blobs/`)) {
+      writes++;
+      if (writes === 1) throw new Error("write refused");
+      await new Promise<void>((resolve) => setTimeout(resolve, 2));
+      await original(key, value, options);
+      finished = true;
+      return { key };
+    }
+    return original(key, value, options);
+  };
+  await expect(tx.commit(parts.manifest)).rejects.toMatchObject({ code: "backend_unavailable" });
+  expect(writes).toBe(2);
+  expect(finished).toBe(true);
+  expect(bucket.puts.some((key) => key.includes("/manifests/"))).toBe(false);
+  await tx.abort();
+  const result = await storage.recover();
+  expect(result.manifests).toHaveLength(0);
+  expect(result.orphanBlobsDeleted).toBe(1);
+  expect(bucket.objects.size).toBe(0);
+});
+
+test("an early PUT refusal cancels its blocked staging read before cleanup", async () => {
+  const bucket = new MemoryR2();
+  const storage = new R2AssetStorage(bucket, { prefix: "cancel", attempts: 1 });
+  const parts = bundle("early");
+  const tx = await storage.beginBundle();
+  await writeBlob(tx, parts.rawManifest, parts.manifest.manifestSha256);
+  const old = new Set(bucket.objects.keys());
+  await writeBlob(tx, parts.asset, onlyFile(parts.manifest).sha256);
+  const staged = [...bucket.objects.keys()].find((key) => !old.has(key));
+  if (!staged) throw new Error("missing private asset");
+  let cancelled = false;
+  let seen!: () => void;
+  const reading = new Promise<void>((r) => {
+    seen = r;
+  });
+  const get = bucket.get.bind(bucket);
+  const put = bucket.put.bind(bucket);
+  bucket.get = async (key) => {
+    if (key !== staged) return get(key);
+    return {
+      body: new ReadableStream({
+        pull() {
+          seen();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }),
+    };
+  };
+  bucket.put = async (key, value, options) => {
+    if (key.endsWith(onlyFile(parts.manifest).sha256)) {
+      await reading;
+      throw new Error("destination refused");
+    }
+    return put(key, value, options);
+  };
+  await expect(tx.commit(parts.manifest)).rejects.toMatchObject({ code: "backend_unavailable" });
+  expect(cancelled).toBe(true);
+  await tx.abort();
+  await storage.recover();
+  expect(bucket.objects.size).toBe(0);
 });

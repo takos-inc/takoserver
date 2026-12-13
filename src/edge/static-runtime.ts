@@ -340,6 +340,12 @@ export function staticEndpointHostname(organization: string, uid: string, suffix
 }
 
 async function intact(manifest: VerifiedAssetManifest, storage: AssetBundleStorage) {
+  // R2 and file storage can validate the entire bundle in one pass. Opening
+  // each file individually also re-reads and re-parses the whole manifest.
+  if (storage.openManifest) {
+    const stored = await storage.openManifest(manifest.manifestSha256);
+    return stored !== null && canonical(stored) === canonical(manifest);
+  }
   for (const digest of [manifest.manifestSha256, ...manifest.files.map((file) => file.sha256)]) {
     const stream = await storage.openBlob(digest, manifest.manifestSha256);
     if (!stream) return false;
