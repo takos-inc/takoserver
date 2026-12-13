@@ -50,3 +50,11 @@ Both probe runners propagate incomplete coverage. Inspect the reported failed, p
 ## Accounting evidence
 
 [The combined test](../tests/billing-contract.ts) starts management and runtime on one account, accepts a resource, cancels management, updates the resource, rejects an over-limit update without a hold, and closes a period. It reconciles the runtime-only Settlement amount with the combined invoice. No real charge occurs. The [Settlement tests](../tests/settlement.test.ts) separately exercise exact rounding, standing limits, cutoff and exit rules.
+
+## Evidence by Form and workload
+
+The [18-Form inventory](form-coverage.md) links each declaration to local
+tests and unresolved behavior. The 47 protocol requirements do not certify
+an Edge Form. The [organization](organization-workload.md) and [application
+SQLite](sqlite-workload.md) workloads report separate caller and database
+measurements with their fixture limitations.
