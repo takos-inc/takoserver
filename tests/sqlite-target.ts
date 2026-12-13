@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,6 +23,7 @@ import {
 } from "../src/sqlite/forms.ts";
 import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
 import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
+import { relocateSqlite } from "../src/sqlite/relocation.ts";
 import { LocalSqliteTarget } from "../src/sqlite/target.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -396,3 +397,164 @@ for (const stop of [true, false])
     }
     assert.equal((await binding.query("SELECT n FROM counter")).rows[0]?.n, 5);
   });
+
+function dbFile(root: string, uid: string) {
+  return NativeSqliteDatabase.path(join(root, digest(organization)), uid);
+}
+
+test("a warm WAL never shares session state or grants, and DELETE closes it", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const set = await f.store(verified(initial));
+  const app = await f.install(APPLICATION, specFor(uid, set));
+  const file = dbFile(f.root, uid);
+  let active = false;
+  const binding = f.target.binding(organization, uid, () => active);
+  await assert.rejects(binding.query("SELECT 1"), /Inactive SQLite binding/);
+  assert.equal(existsSync(`${file}-wal`), false);
+  active = true;
+  const counters = "SELECT changes() AS c, total_changes() AS t, last_insert_rowid() AS i";
+  const tx = await binding.transaction([
+    { sql: "INSERT INTO counter VALUES(2)" },
+    { sql: counters },
+  ]);
+  assert.deepEqual({ ...tx.results[1]?.rows[0] }, { c: 1, t: 1, i: 2 });
+  assert.ok(statSync(`${file}-wal`).size > 32);
+  assert.deepEqual({ ...(await binding.query(counters)).rows[0] }, { c: 0, t: 0, i: 0 });
+  active = false;
+  await assert.rejects(binding.execute("DELETE FROM counter"), /Inactive SQLite binding/);
+  const other = f.target.binding(organization, uid, () => true);
+  assert.equal((await other.query("SELECT sum(n) AS n FROM counter")).rows[0]?.n, 3);
+  await f.remove(app);
+  await f.remove(set);
+  await f.remove(uid);
+  for (const suffix of ["", "-wal", "-shm"]) assert.equal(existsSync(file + suffix), false);
+  await assert.rejects(other.query("SELECT 1"));
+});
+
+test("WAL handles are bounded, prefer active databases and drain on shutdown", async (t) => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const uids: string[] = [];
+  for (let i = 0; i < 17; i++) uids.push(await f.install(DATABASE));
+  const open = () => uids.filter((uid) => existsSync(`${dbFile(f.root, uid)}-wal`));
+  const touch = async (uid: string) => {
+    await f.target.binding(organization, uid, () => true).query("SELECT 1");
+  };
+  for (const uid of uids) await touch(uid);
+  assert.deepEqual(open(), uids.slice(0, 16));
+  const first = uids[0];
+  const last = uids[16];
+  assert.ok(first && last);
+  t.mock.timers.tick(29_999);
+  await touch(first);
+  await touch(last);
+  assert.deepEqual(open(), uids.slice(0, 16));
+  t.mock.timers.tick(1);
+  assert.deepEqual(open(), [first]);
+  await touch(last);
+  assert.deepEqual(open(), [first, last]);
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(open(), []);
+  await touch(first);
+  f.restart();
+  assert.deepEqual(open(), []);
+});
+
+test("idle cleanup retries a failed close and the next call can reopen the same database", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const file = dbFile(f.root, uid);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const binding = f.target.binding(organization, uid, () => true);
+  await binding.query("SELECT 1");
+  const spy = t.mock.method(
+    NativeSqliteDatabase.prototype,
+    "close",
+    () => {
+      throw new Error("idle close interrupted");
+    },
+    { times: 1 },
+  );
+  try {
+    t.mock.timers.tick(30_000);
+    assert.equal(spy.mock.callCount(), 1);
+    assert.equal(existsSync(`${file}-wal`), true);
+    t.mock.timers.tick(30_000);
+    assert.equal(existsSync(`${file}-wal`), false);
+    await binding.query("SELECT 1");
+  } finally {
+    spy.mock.restore();
+  }
+});
+
+test("WAL shutdown retries a failed close without releasing the placement lease", async (t) => {
+  const f = await fixture(t);
+  const a = await f.install(DATABASE);
+  const b = await f.install(DATABASE);
+  const binding = f.target.binding(organization, a, () => true);
+  await binding.query("SELECT 1");
+  await f.target.binding(organization, b, () => true).query("SELECT 1");
+  const spy = t.mock.method(
+    NativeSqliteDatabase.prototype,
+    "close",
+    () => {
+      throw new Error("close interrupted");
+    },
+    { times: 1 },
+  );
+  try {
+    assert.throws(() => f.target.close(), AggregateError);
+    assert.equal(existsSync(`${dbFile(f.root, b)}-wal`), false);
+    assert.throws(() => new LocalSqliteTarget(f.options));
+    await assert.rejects(binding.query("SELECT 1"));
+  } finally {
+    spy.mock.restore();
+  }
+  f.restart();
+  assert.equal(existsSync(`${dbFile(f.root, a)}-wal`), false);
+  await assert.rejects(binding.query("SELECT 1"));
+});
+
+test("a committed WAL survives process loss and moves with the fenced snapshot", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const set = verified(initial);
+  const app = await f.install(APPLICATION, specFor(uid, await f.store(set)));
+  f.target.close();
+  const child = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("./interrupt.mjs", import.meta.url)),
+      f.root,
+      "--after-write",
+      organization,
+      uid,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(child.status, 44, child.stderr);
+  assert.ok(statSync(`${dbFile(f.root, uid)}-wal`).size > 32);
+  f.restart();
+  const read = "SELECT n FROM counter";
+  const binding = f.target.binding(organization, uid, () => true);
+  assert.equal((await binding.query(read)).rows[0]?.n, 43);
+  assert.deepEqual((await f.read(app)).observed.appliedEntries, set.entries);
+  await binding.execute("UPDATE counter SET n=n+1");
+  const destination = join(f.root, "destination");
+  const source = join(f.root, digest(organization));
+  const receipt = relocateSqlite(source, destination, uid, 2);
+  await assert.rejects(binding.execute("UPDATE counter SET n=0"), { name: "backend_unavailable" });
+  await assert.rejects(binding.query(read), { name: "backend_unavailable" });
+  assert.deepEqual(relocateSqlite(source, destination, uid, 2), receipt);
+  const moved = NativeSqliteDatabase.open(destination, uid);
+  try {
+    assert.equal((await moved.query(read)).rows[0]?.n, 44);
+    assert.deepEqual(
+      moved.migrationEntries().map(({ path, hash }) => ({ path, sha256: hash })),
+      set.entries,
+    );
+  } finally {
+    moved.close();
+  }
+});

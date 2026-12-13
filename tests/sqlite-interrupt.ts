@@ -5,6 +5,14 @@ import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
 import { LocalSqliteTarget } from "../src/sqlite/target.ts";
 const [, , root, request] = process.argv;
 if (!root || !request) throw new Error("Missing fixture");
+if (request === "--after-write") {
+  const [, , , , organization, uid] = process.argv;
+  if (!organization || !uid) throw new Error("Missing write fixture");
+  const target = new LocalSqliteTarget({ root, organization, resolveSet: () => null });
+  await target.binding(organization, uid, () => true).execute("UPDATE counter SET n=n+42");
+  // No target shutdown or explicit checkpoint before process loss.
+  process.exit(44);
+}
 const job = JSON.parse(request) as Job;
 const target = new LocalSqliteTarget({
   root,

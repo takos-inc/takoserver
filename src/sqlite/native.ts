@@ -444,7 +444,13 @@ export class NativeSqliteDatabase {
   static open(root: string, uid: string): NativeSqliteDatabase {
     const path = NativeSqliteDatabase.path(root, uid);
     if (!existsSync(path)) throw error("backend_unavailable", "database absent");
-    return new NativeSqliteDatabase(new DatabaseSync(path), path);
+    const db = new DatabaseSync(path);
+    try {
+      return new NativeSqliteDatabase(db, path);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
   close(): void {
     this.db.close();

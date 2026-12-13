@@ -21,6 +21,9 @@ export type LocalSqliteOptions = {
   now?: () => number;
 };
 export type SqliteBinding = Pick<NativeSqliteDatabase, "execute" | "query" | "transaction">;
+// Per target, separate from the active request connection.
+const MAX_WAL_KEEPERS = 16;
+const WAL_IDLE_MS = 30_000;
 type Attempt = { request: string; result: string | null; baseline: number | null };
 type Origin = {
   form: string;
@@ -66,14 +69,19 @@ function sync(path: string) {
   }
 }
 
-// One process owns this private directory until close(). No background I/O
-// or awaits between checking an intent, changing SQLite and recording evidence.
+// One process owns this private directory until close(). Each intent check,
+// SQLite change and receipt runs synchronously, with no interleaving idle sweep.
 // The OS releases the separate exclusive lease on process death.
 export class LocalSqliteTarget implements Target {
   readonly #options: LocalSqliteOptions;
   readonly #root: string;
   readonly #lease: DatabaseSync;
   readonly #journal: DatabaseSync;
+  // Keep the WAL open for a bounded hot set. These connections never
+  // execute application SQL, including reads. Each call still gets its
+  // own session, authorizer, transaction, and placement fence check.
+  readonly #keepers = new Map<string, { db: NativeSqliteDatabase; usedAt: number }>();
+  #trim: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
   constructor(options: LocalSqliteOptions) {
@@ -106,14 +114,69 @@ export class LocalSqliteTarget implements Target {
     }
   }
   close() {
-    if (!this.#closed) {
+    if (!this.#closed || this.#keepers.size) {
       this.#closed = true;
+      clearTimeout(this.#trim);
+      this.#trim = undefined;
+      const failures: unknown[] = [];
+      for (const uid of this.#keepers.keys()) {
+        try {
+          this.#release(uid);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      // Deny new work and retain the lease until every connection has
+      // closed. A repeated close can retry the remaining connections.
+      if (failures.length) throw new AggregateError(failures, "Failed to close SQLite connections");
       try {
         this.#journal.close();
       } finally {
         this.#lease.close();
       }
     }
+  }
+  #release(uid: string) {
+    const keeper = this.#keepers.get(uid);
+    if (keeper) {
+      keeper.db.close();
+      this.#keepers.delete(uid);
+      if (!this.#keepers.size) {
+        clearTimeout(this.#trim);
+        this.#trim = undefined;
+      }
+    }
+  }
+  #scheduleTrim() {
+    if (this.#trim || this.#closed || !this.#keepers.size) return;
+    this.#trim = setTimeout(() => {
+      this.#trim = undefined;
+      const cutoff = Date.now() - WAL_IDLE_MS;
+      for (const [uid, entry] of this.#keepers) {
+        if (entry.usedAt > cutoff) continue;
+        try {
+          this.#release(uid);
+        } catch {
+          // Keep the slot and retry next sweep. A persistent close error
+          // is also reported synchronously on DELETE or shutdown.
+        }
+      }
+      this.#scheduleTrim();
+    }, WAL_IDLE_MS);
+    this.#trim.unref();
+  }
+  #keepWalOpen(uid: string) {
+    const now = Date.now();
+    const current = this.#keepers.get(uid);
+    if (current) {
+      current.usedAt = now;
+      return;
+    }
+    // A miss never forces a checkpoint on a different UID.
+    if (this.#keepers.size >= MAX_WAL_KEEPERS) return;
+    if (present(`${NativeSqliteDatabase.path(this.#root, uid)}.fence`)) return;
+    this.#keepers.set(uid, { db: NativeSqliteDatabase.open(this.#root, uid), usedAt: now });
+    this.#scheduleTrim();
   }
   #check(org: string) {
     if (this.#closed || org !== this.#options.organization)
@@ -348,6 +411,7 @@ export class LocalSqliteTarget implements Target {
     const { resourceUid: uid, form, action, spec } = job;
     if (action === "delete") {
       if (form === DATABASE) {
+        this.#release(uid);
         const path = NativeSqliteDatabase.path(this.#root, uid);
         for (const suffix of ["-journal", "-shm", "-wal", ""]) unlink(path + suffix);
       }
@@ -405,6 +469,8 @@ export class LocalSqliteTarget implements Target {
         throw new Error("SQLite operation in progress");
       const db = this.#db(uid);
       try {
+        // Set up any extra handle before a write can commit.
+        this.#keepWalOpen(uid);
         return fn(db);
       } finally {
         db.close();
