@@ -28,6 +28,8 @@ writes a source-only marker.
 Source key and artifact files are changed to confirm that the checkpoint copies
 are independent.
 
+The checkpoint includes one USD 1.25 runtime charge above the USD 1 minimum and an outstanding USD 0.35 reservation in the following period. The restore verifies the invoice, separately stored line detail, and per-app and per-service balances. A synthetic payment lookup outage leaves the intent and second-period hold pending. The fixture refuses a write at this point even though the uncertain Host operation has been resolved. After payment lookup succeeds, the fixture replays the closed-period reading and submits the new USD 0.20 reading twice against the original hold. It checks that usage is counted once and the remainder released. These amounts test the ledger independently of production meters.
+
 The copied SQLite state is opened in a new Miniflare instance with the copied
 key and artifact files. Assertions check the restored Host generation and
 operation records, pending outbox entry, invoice and payment intent, active

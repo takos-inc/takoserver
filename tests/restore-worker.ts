@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { BillingLedger } from "../src/billing/ledger.ts";
+import { restoreUsage } from "./restore-usage.ts";
+import { BillingLedger, type Invoice } from "../src/billing/ledger.ts";
 import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import { Host } from "../src/core/host.ts";
 import { HostKeys, type Sealed } from "../src/core/keys.ts";
@@ -83,6 +84,7 @@ export class RestoreHarness extends DurableObject<Env> {
     };
     const host = new Host({ store, keys, forms: [form], capacity: 4, authorize });
     const ledger = new BillingLedger(store, authorize);
+    const usage = restoreUsage(ledger, principal);
     const external = async (path: string, body: unknown) => {
       const response = await this.env.EFFECT.fetch(`https://fixture.invalid/${path}`, {
         method: "POST",
@@ -109,8 +111,11 @@ export class RestoreHarness extends DurableObject<Env> {
     const rail = {
       lookup: (externalKey: string) =>
         external("payment/lookup", { externalKey }) as Promise<PaymentReceipt | null>,
-      collect: (_invoice: unknown, externalKey: string) =>
-        external("payment/collect", { externalKey }) as Promise<PaymentReceipt>,
+      collect: (invoice: Invoice, externalKey: string) =>
+        external("payment/collect", {
+          externalKey,
+          totalMicros: invoice.totalMicros,
+        }) as Promise<PaymentReceipt>,
     };
     const snapshot = async () => {
       const confirmedId = await store.transact(organization, () =>
@@ -146,6 +151,7 @@ export class RestoreHarness extends DurableObject<Env> {
         pendingEffect: pending.effect,
         outbox: await host.pending(organization),
         invoicePayment: invoice.payment,
+        usage: await usage.read(invoice),
         invoiceIntent: invoice.paymentIntentKey,
         runtimeActive: account.active.runtime,
         allowanceStatus: allowance.status,
@@ -174,7 +180,7 @@ export class RestoreHarness extends DurableObject<Env> {
         paymentMethodId: "synthetic-postpaid",
       });
       await ledger.start(principal, organization, "checkpoint-start", "runtime", period);
-      await ledger.close(principal, organization, period, "2026-02-28T12:30:00.000Z");
+      await usage.seed("checkpoint-v1", period);
       await ledger.preparePayment(principal, organization, period, intent);
       await store.transact(organization, () =>
         settlement.open(
@@ -227,7 +233,10 @@ export class RestoreHarness extends DurableObject<Env> {
     if (action === "resume") {
       const state = await snapshot();
       return {
-        allowed: state.outbox.length === 0 && state.invoicePayment === "paid",
+        allowed:
+          state.outbox.length === 0 &&
+          state.invoicePayment === "paid" &&
+          state.usage.following.reservedMicros === 0,
         reason: "reconciliation-required",
       };
     }
@@ -240,6 +249,10 @@ export class RestoreHarness extends DurableObject<Env> {
           throw new Error("Reconciliation must not collect an unseen payment");
         },
       });
+      const current = await snapshot();
+      if (current.outbox.length || current.invoicePayment !== "paid")
+        return { ...current, postRestoreOperationId: null, replayedOperationId: null };
+      await usage.reconcile();
       const resumed = operation(
         await host.mutate(
           principal,

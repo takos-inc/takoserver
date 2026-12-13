@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import type { PaymentReceipt } from "../src/billing/payment.ts";
+import { expectedUsage } from "./restore-usage.ts";
 import type { Evidence } from "../src/core/model.ts";
 
 const tmpRoot = tmpdir();
@@ -23,13 +24,18 @@ const effects = new Map<string, Evidence>();
 const payments = new Map<string, PaymentReceipt>();
 const calls = { operationApply: 0, operationLookup: 0, paymentCollect: 0, paymentLookup: 0 };
 let mf: Miniflare | undefined;
+let paymentLookupOffline = false;
 
 function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 async function sink(request: Request): Promise<Response> {
   const step = new URL(request.url).pathname;
-  const body = (await request.json()) as { operationId?: string; externalKey?: string };
+  const body = (await request.json()) as {
+    operationId?: string;
+    externalKey?: string;
+    totalMicros?: number;
+  };
   if (step === "/operation/apply") {
     const operationId = body.operationId;
     assert.ok(operationId && /^op_[\w-]+$/u.test(operationId));
@@ -53,9 +59,11 @@ async function sink(request: Request): Promise<Response> {
   assert.ok(externalKey && /^pay_[\w-]{43}$/u.test(externalKey));
   if (step === "/payment/lookup") {
     calls.paymentLookup++;
+    if (paymentLookupOffline) return new Response(null, { status: 503 });
     return Response.json(payments.get(externalKey) ?? null);
   }
   assert.equal(step, "/payment/collect");
+  assert.equal(body.totalMicros, 1_250_000);
   assert.equal(payments.has(externalKey), false, "synthetic payment effect happens once");
   const receipt: PaymentReceipt = {
     externalKey,
@@ -96,6 +104,7 @@ type Snapshot = {
   pendingEffect: string;
   outbox: string[];
   invoicePayment: string;
+  usage: ReturnType<typeof expectedUsage>;
   invoiceIntent: string | null;
   runtimeActive: boolean;
   allowanceStatus: string;
@@ -119,6 +128,7 @@ function assertCheckpoint(state: Snapshot, expectedArtifact: string): void {
   assert.equal(state.pendingEffect, "unknown");
   assert.deepEqual(state.outbox, [state.pendingOperationId]);
   assert.equal(state.invoicePayment, "pending");
+  assert.deepEqual(state.usage, expectedUsage(false));
   assert.equal(state.invoiceIntent, "restore-checkpoint-payment");
   assert.equal(state.runtimeActive, true);
   assert.equal(state.allowanceStatus, "active");
@@ -223,6 +233,20 @@ try {
   assert.equal(refused.body.reason, "reconciliation-required");
   assert.deepEqual(calls, beforeCalls, "readback and resume refusal cause no external replay");
 
+  paymentLookupOffline = true;
+  const incomplete = await request<Snapshot & { postRestoreOperationId: string | null }>(
+    mf,
+    "reconcile",
+    { pendingId: seeded.body.pendingOperationId },
+  );
+  assert.equal(incomplete.status, 200);
+  assert.equal(incomplete.body.pendingStatus, "succeeded");
+  assert.equal(incomplete.body.invoicePayment, "pending");
+  assert.equal(incomplete.body.postRestoreOperationId, null);
+  assert.deepEqual(incomplete.body.usage, expectedUsage(false));
+  assert.equal((await request(mf, "resume")).status, 409);
+  assert.equal(calls.paymentCollect, 1);
+  paymentLookupOffline = false;
   const reconciled = await request<
     Snapshot & {
       postRestoreOperationId: string;
@@ -234,6 +258,7 @@ try {
   assert.equal(reconciled.status, 200);
   assert.equal(reconciled.body.pendingStatus, "succeeded");
   assert.equal(reconciled.body.invoicePayment, "paid");
+  assert.deepEqual(reconciled.body.usage, expectedUsage(true));
   assert.deepEqual(reconciled.body.outbox, []);
   assert.equal(reconciled.body.laterMarker, null);
   assert.equal(calls.operationApply, 1, "post-restore reconciliation must not repeat the effect");
@@ -258,6 +283,9 @@ try {
       restoredAt,
       recoveredOperation: seeded.body.pendingOperationId,
       recoveredPaymentIntent: recovered.body.invoiceIntent,
+      invoiceMicros: recovered.body.usage.invoice.totalMicros,
+      recoveredHoldMicros: recovered.body.usage.following.reservedMicros,
+      settledHoldMicros: reconciled.body.usage.following.usageMicros,
       externalOperationEffects: calls.operationApply,
       externalPaymentCollections: calls.paymentCollect,
       operationLookups: calls.operationLookup,

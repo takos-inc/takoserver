@@ -16,7 +16,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
-import { BillingLedger } from "../src/billing/ledger.ts";
+import { expectedUsage, restoreUsage } from "./restore-usage.ts";
+import { BillingLedger, type Invoice } from "../src/billing/ledger.ts";
 import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import type { Evidence, Target } from "../src/core/model.ts";
@@ -80,7 +81,8 @@ const paymentRail = {
     paymentLookups++;
     return externalPayments.get(externalKey) ?? null;
   },
-  async collect(_invoice: unknown, externalKey: string) {
+  async collect(invoice: Invoice, externalKey: string) {
+    assert.equal(invoice.totalMicros, 1_250_000);
     assert.equal(externalPayments.has(externalKey), false);
     const receipt: PaymentReceipt = {
       externalKey,
@@ -313,7 +315,8 @@ try {
     paymentMethodId: "synthetic-postpaid",
   });
   await ledger.start(principal, organization, "restore-runtime-start", "runtime", period);
-  await ledger.close(principal, organization, period, "2026-02-28T12:30:00.000Z");
+  const usage = restoreUsage(ledger, principal);
+  await usage.seed("restore-v1", period);
   const invoice = await ledger.preparePayment(
     principal,
     organization,
@@ -321,6 +324,7 @@ try {
     "restore-pending-payment",
   );
   assert.equal(invoice.payment, "pending");
+  assert.deepEqual(await usage.read(invoice), expectedUsage(false));
   const paymentAfterLostResponse = await collectPostpaidInvoice(
     ledger,
     principal,
@@ -396,8 +400,26 @@ try {
   );
   assert.equal(recoveredInvoice.payment, "pending");
   assert.equal(recoveredInvoice.paymentIntentKey, "restore-pending-payment");
-  assert.equal(recoveredInvoice.totalMicros, 1_000_000);
+  const restoredUsage = restoreUsage(recoveredLedger, principal);
+  const before = await restoredUsage.read(recoveredInvoice);
+  assert.deepEqual(before, expectedUsage(false));
   assert.equal(recoveredView.active.runtime, true);
+  const unknown = await collectPostpaidInvoice(
+    recoveredLedger,
+    principal,
+    organization,
+    period,
+    "restore-pending-payment",
+    {
+      ...paymentRail,
+      async lookup() {
+        throw new Error("Synthetic lookup outage");
+      },
+    },
+  );
+  assert.equal(unknown.payment, "pending");
+  assert.equal(paymentCollections, 1);
+  assert.deepEqual(await restoredUsage.read(unknown), before);
   const reconciledInvoice = await collectPostpaidInvoice(
     recoveredLedger,
     principal,
@@ -410,6 +432,11 @@ try {
   assert.equal(reconciledInvoice.paymentIntentKey, "restore-pending-payment");
   assert.equal(paymentCollections, 1, "post-restore reconciliation must not collect twice");
   assert.ok(paymentLookups >= 2, "the restored invoice intent is looked up before any retry");
+  await restoredUsage.reconcile();
+  const after = await restoredUsage.read(
+    await recoveredLedger.invoice(principal, organization, period),
+  );
+  assert.deepEqual(after, expectedUsage(true));
   const resumedWrite = operation(
     await recoveredHost.host.mutate(
       recoveredHost.principal,
@@ -439,6 +466,9 @@ try {
       recoveredCompletedOperation: completed.id,
       recoveredPendingOperation: pending.id,
       recoveredPaymentIntent: recoveredInvoice.paymentIntentKey,
+      invoiceMicros: before.invoice.totalMicros,
+      recoveredHoldMicros: before.following.reservedMicros,
+      settledHoldMicros: after.following.usageMicros,
       externalOperationEffects: operationEffects,
       externalPaymentCollections: paymentCollections,
       paymentLookups,
