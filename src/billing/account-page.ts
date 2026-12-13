@@ -1,7 +1,7 @@
 import { identifier, object } from "../core/json.ts";
 import type { CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
-import { validCheckoutTerms } from "./rates.ts";
+import { validCheckoutTerms, type RuntimeRate } from "./rates.ts";
 
 export type AccountPageSession =
   | {
@@ -174,7 +174,7 @@ function html(title: string, main: string, status = 200, extra?: HeadersInit): R
   const h = headers();
   if (extra) for (const [key, value] of new Headers(extra)) h.set(key, value);
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light;--ink:#172d3d;--sub:#526777;--line:#d9e2e7;--sky:#eef5f8;--blue:#0956a4;--navy:#123d5d;--red:#9b3434}*{box-sizing:border-box}body{margin:0;background:#f7fafb;color:var(--ink);font:16px/1.6 system-ui,sans-serif}header{background:var(--navy);color:white;padding:1rem max(1.25rem,calc((100vw - 70rem)/2))}header strong{font-size:1.1rem;letter-spacing:.02em}main{max-width:70rem;margin:auto;padding:clamp(1rem,3vw,2rem)}h1,h2,h3{line-height:1.3}h1{font-size:clamp(1.8rem,4vw,2.5rem);margin:.3rem 0 1.5rem}h2{font-size:1.25rem;margin:0 0 .7rem}.eyebrow{font-size:.8rem;letter-spacing:.08em;font-weight:700;color:var(--sub);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:white;border:1px solid var(--line);border-radius:1rem;padding:1.3rem;box-shadow:0 3px 14px #1731450a;margin-bottom:1rem;overflow-wrap:anywhere}.hero{background:linear-gradient(130deg,#e8f3f8,#fff)}.amount{font-size:clamp(2rem,5vw,3rem);font-weight:750;line-height:1.1;letter-spacing:-.03em}.muted{color:var(--sub)}.pill{display:inline-block;border-radius:99px;background:#e4f2ec;color:#17634a;padding:.15rem .65rem;font-size:.8rem;font-weight:700}.off{background:#edf1f3;color:#526777}.notice{border-left:4px solid var(--blue);padding:.8rem 1rem;background:#eaf3fc;border-radius:.35rem;margin-bottom:1rem}.error{border-left-color:var(--red);background:#fff0ee}label{display:block;font-weight:650;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.8rem;border:1px solid #778c98;border-radius:.5rem;padding:.5rem;background:white}input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle;margin-right:.5rem}button{font:inherit;font-weight:700;border:0;border-radius:.55rem;background:var(--blue);color:white;min-height:2.8rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%}button.secondary{background:white;color:var(--navy);border:1px solid var(--navy)}button.danger{background:#8a3333}button:focus-visible,input:focus-visible{outline:3px solid #ffbb48;outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.5rem 0}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:650;flex-shrink:0;max-width:50%}.small{font-size:.9rem}meter{width:100%;height:1rem}ul{padding-left:1.3rem}.warning{background:#fff7e9;border:1px solid #eed7a2;border-radius:.7rem;padding:1rem}form{margin-top:.8rem}footer{color:var(--sub);font-size:.85rem;margin:2rem 0}@media(max-width:39rem){header{padding:1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong> <span aria-hidden="true">/</span> アカウント</header><main>${main}<footer>表示額は USD。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light;--ink:#172d3d;--sub:#526777;--line:#d9e2e7;--sky:#eef5f8;--blue:#0956a4;--navy:#123d5d;--red:#9b3434}*{box-sizing:border-box}body{margin:0;background:#f7fafb;color:var(--ink);font:16px/1.6 system-ui,sans-serif}header{background:var(--navy);color:white;padding:1rem max(1.25rem,calc((100vw - 70rem)/2))}header strong{font-size:1.1rem;letter-spacing:.02em}main{max-width:70rem;margin:auto;padding:clamp(1rem,3vw,2rem)}h1,h2,h3{line-height:1.3}h1{font-size:clamp(1.8rem,4vw,2.5rem);margin:.3rem 0 1.5rem}h2{font-size:1.25rem;margin:0 0 .7rem}.eyebrow{font-size:.8rem;letter-spacing:.08em;font-weight:700;color:var(--sub);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:white;border:1px solid var(--line);border-radius:1rem;padding:1.3rem;box-shadow:0 3px 14px #1731450a;margin-bottom:1rem;overflow-wrap:anywhere}.hero{background:linear-gradient(130deg,#e8f3f8,#fff)}.amount{font-size:clamp(2rem,5vw,3rem);font-weight:750;line-height:1.1;letter-spacing:-.03em}.muted{color:var(--sub)}.pill{display:inline-block;border-radius:99px;background:#e4f2ec;color:#17634a;padding:.15rem .65rem;font-size:.8rem;font-weight:700}.off{background:#edf1f3;color:#526777}.notice{border-left:4px solid var(--blue);padding:.8rem 1rem;background:#eaf3fc;border-radius:.35rem;margin-bottom:1rem}.error{border-left-color:var(--red);background:#fff0ee}label{display:block;font-weight:650;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.8rem;border:1px solid #778c98;border-radius:.5rem;padding:.5rem;background:white}input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle;margin-right:.5rem}button{font:inherit;font-weight:700;border:0;border-radius:.55rem;background:var(--blue);color:white;min-height:2.8rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%}button.secondary{background:white;color:var(--navy);border:1px solid var(--navy)}button.danger{background:#8a3333}button:focus-visible,input:focus-visible{outline:3px solid #ffbb48;outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.5rem 0}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:650;flex-shrink:0;max-width:50%}.small{font-size:.9rem}meter{width:100%;height:1rem}ul{padding-left:1.3rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.85rem}.rate-refs li{padding:.15rem .45rem;background:var(--sky);border-radius:.3rem;max-width:100%}.warning{background:#fff7e9;border:1px solid #eed7a2;border-radius:.7rem;padding:1rem}form{margin-top:.8rem}footer{color:var(--sub);font-size:.85rem;margin:2rem 0}@media(max-width:39rem){header{padding:1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong> <span aria-hidden="true">/</span> アカウント</header><main>${main}<footer>表示額は USD。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
     { status, headers: h },
   );
 }
@@ -312,6 +312,18 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     : "";
   return `<section class="card" aria-labelledby="quote-title"><p class="eyebrow">サービスを追加</p><h2 id="quote-title">選んだサービスだけを見積もる</h2><p class="muted">見積もりだけでは料金は発生しません。次の画面で単価、最低額、上限を確認します。</p><form method="post">${formFields("quote", session.csrfToken, `<input type="hidden" name="requestId" value="${randomKey()}">${choices}<label for="maximum">月間の総額上限 (USD)</label><input id="maximum" name="maximum" type="text" inputmode="decimal" autocomplete="off" placeholder="例: 10.00" value="${esc(existing)}" required><p class="small muted">追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。</p><p class="small">支払い方法: <strong>${esc(session.paymentMethod.label)}</strong></p><button type="submit">選択したサービスの見積もりへ</button>`)}</form></section>`;
 }
+// Presentation only. Preserve the original order for approval, and never
+// combine different Forms, components, quantities, prices or precision.
+function matchingRates(offers: readonly RuntimeRate[]) {
+  const groups = new Map<string, { offer: RuntimeRate; members: RuntimeRate[] }>();
+  for (const offer of offers) {
+    const key = JSON.stringify([offer.form, offer.billingPrecision, offer.components]);
+    const group = groups.get(key);
+    if (group) group.members.push(offer);
+    else groups.set(key, { offer, members: [offer] });
+  }
+  return groups.values();
+}
 function orderPrices(order: CheckoutOrder): string {
   const { terms } = order;
   const row = (label: string, value: string) =>
@@ -346,10 +358,12 @@ function orderPrices(order: CheckoutOrder): string {
         '<p class="small muted">この注文には従量課金の対象となる稼働項目がありません。</p>',
       );
     let metered = false;
-    for (const offer of runtime) {
-      parts.push(
-        `<p><strong>${esc(offer.id)}</strong> · リビジョン ${esc(offer.revision)}<br><span class="small muted">Form ${esc(offer.form)}</span></p>`,
-      );
+    for (const { offer, members } of matchingRates(runtime)) {
+      const title =
+        members.length === 1
+          ? `<strong>${esc(offer.id)}</strong> · リビジョン ${esc(offer.revision)}`
+          : `<strong>${members.length} 件に共通の単価</strong>`;
+      parts.push(`<p>${title}<br><span class="small muted">Form ${esc(offer.form)}</span></p>`);
       for (const component of offer.components) {
         const id = esc(component.id);
         if (component.kind === "action") {
@@ -364,6 +378,14 @@ function orderPrices(order: CheckoutOrder): string {
             ),
           );
         }
+      }
+      if (members.length > 1) {
+        const refs = members
+          .map(({ id, revision }) => `<li>${esc(id)} (${esc(revision)})</li>`)
+          .join("");
+        parts.push(
+          `<p class="small muted">適用先（リビジョン）</p><ul class="rate-refs">${refs}</ul>`,
+        );
       }
     }
     if (metered)

@@ -61,7 +61,7 @@ async function fixture() {
   });
   const ledger = new BillingLedger(store, authorize);
   const seen: string[] = [];
-  let decorateOrder: "allowance" | "runtime" | "legacy" | "tampered" | null = null;
+  let decorateOrder: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | null = null;
   let decorateUsage = false;
   const api = createAccountApi({
     baseUrl: apiBaseUrl,
@@ -146,6 +146,22 @@ async function fixture() {
               ],
             },
           ];
+        } else if (decorateOrder === "grouped" && "rates" in value.order.terms) {
+          value.order.terms.rates.runtime = Array.from({ length: 4 }, (_, i) => ({
+            id: `offer-${i}`,
+            revision: `r${i}`,
+            form: i === 3 ? "other" : "worker",
+            billingPrecision: 6,
+            components: [
+              {
+                id: "fetch",
+                kind: "metered",
+                meter: "requests",
+                unitQuantity: i === 2 ? "100" : "10",
+                unitPrice: "0.00000017",
+              },
+            ],
+          }));
         } else if (decorateOrder === "tampered" && "rates" in value.order.terms) {
           value.order.terms.rates.runtime = [
             {
@@ -195,7 +211,9 @@ async function fixture() {
     setSession,
     setNow,
     seen,
-    setDecorateOrder: (value: "allowance" | "runtime" | "legacy" | "tampered" | null) => {
+    setDecorateOrder: (
+      value: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | null,
+    ) => {
       decorateOrder = value;
     },
     setDecorateUsage: (value: boolean) => {
@@ -322,6 +340,19 @@ describe("server-rendered account page", () => {
     expect(html).toContain("USD 0.12345678");
     expect(html).toContain("小数点以下6桁に切り上げ");
     expect(html).toContain("選んだサービスを有効にする");
+  });
+
+  test("review groups only identical tariffs and keeps every Offering and revision visible", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("grouped");
+    const html = await (await f.get(quoted.url)).text();
+    expect(html).toContain("2 件に共通の単価");
+    for (const name of ["offer-0 (r0)", "offer-1 (r1)", "offer-2", "offer-3"])
+      expect(html).toContain(name);
+    expect(html.match(/USD 0\.00000017/g)).toHaveLength(3);
+    expect(html).toContain("100単位ごと");
+    expect(html).toContain("Form other");
   });
 
   test("tampered v2 rates are rejected before the account screen renders", async () => {
