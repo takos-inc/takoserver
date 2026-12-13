@@ -413,3 +413,60 @@ test("usage breakdown maintains product and runtime app totals through reserve, 
     reservedMicros: 10,
   });
 });
+
+test("rejoining on a new catalog preserves common terms and fences time, replay and racing approvals", async () => {
+  const f = fixture();
+  await allow(f);
+  await f.store.transact("org", () => put("test-payment-method", "pm-b", true));
+  const input = { paymentMethodId: "pm-a", maximumMicros: 3_000_000 };
+  const quote = (id: string, changes: Partial<typeof input> = {}) =>
+    f.checkout.quote(owner, "org", { ...input, ...changes, services: ["management"] }, id);
+  const initial = await f.checkout.quote(owner, "org", { ...input, services: ["runtime"] });
+  const accept = (order: typeof initial) => f.checkout.approve(owner, "org", approval(order));
+  await accept(initial);
+  const next = { ...terms, priceVersion: "test-revision-2" };
+  f.setTerms(next);
+  const conflict = { code: "billing-conflict" };
+  await expect(quote("other-running")).rejects.toMatchObject(conflict);
+  const stopped = "2026-01-31T12:30:10.000Z";
+  f.setTime(stopped);
+  await f.checkout.cancel(owner, "org", { service: "runtime", operationId: "stop" });
+  f.setTime("2026-01-31T12:29:59.999Z");
+  await expect(quote("before-start")).rejects.toMatchObject(conflict);
+  f.setTime("2026-01-31T12:30:09.999Z");
+  await expect(quote("before-stop")).rejects.toMatchObject(conflict);
+  f.setTime(stopped);
+  await expect(quote("new-limit", { maximumMicros: 4_000_000 })).rejects.toMatchObject(conflict);
+  await expect(quote("new-method", { paymentMethodId: "pm-b" })).rejects.toMatchObject(conflict);
+  f.setTerms({ ...next, minimumMicros: next.minimumMicros + 1 });
+  await expect(quote("new-minimum")).rejects.toMatchObject(conflict);
+  f.setTerms(next);
+  await expect(
+    f.ledger.consent(owner, "org", "direct", {
+      ...initial.consent,
+      priceVersion: next.priceVersion,
+    }),
+  ).rejects.toMatchObject(conflict);
+  const fresh = await quote("again");
+  const other = await quote("other-device");
+  expect(fresh.consent).toEqual({ ...initial.consent, priceVersion: next.priceVersion });
+  expect((await f.checkout.current(owner, "org")).consent).toEqual(initial.consent);
+  await expect(accept({ ...fresh, consent: initial.consent })).rejects.toMatchObject(conflict);
+  f.setTerms(terms);
+  await expect(accept(fresh)).rejects.toMatchObject(conflict);
+  f.setTerms(next);
+  expect((await accept(fresh)).active).toEqual({ management: true, runtime: false });
+  await expect(accept(other)).rejects.toMatchObject(conflict);
+  expect((await f.checkout.status(owner, "org", other.id)).state).toBe("expired");
+  expect((await accept(initial)).order.consent).toEqual(initial.consent);
+  expect((await quote("again")).id).toBe(fresh.id);
+  expect(await f.checkout.current(owner, "org")).toEqual({
+    consent: fresh.consent,
+    anchor: initial.createdAt,
+    active: { management: true, runtime: false },
+  });
+  f.setTerms({ ...next, priceVersion: "test-revision-3" });
+  await expect(
+    f.checkout.quote(owner, "org", { ...input, services: ["runtime"] }),
+  ).rejects.toMatchObject(conflict);
+});

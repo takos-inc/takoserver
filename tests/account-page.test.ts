@@ -36,6 +36,8 @@ async function fixture() {
     yield* put("test-grants", "owner", { write: true, billing: true });
   });
   let now = start;
+  const catalog = { ...terms };
+  let runnerUnitMicros = 10_000;
   let orderId = 0;
   let session: AccountPageSession | null = {
     audience: "web",
@@ -45,13 +47,13 @@ async function fixture() {
   };
   const checkout = new SubscriptionCheckout(store, authorize, {
     management: () => ({
-      priceVersion: terms.priceVersion,
+      priceVersion: catalog.priceVersion,
       runnerUnit: "Runner-minute",
-      runnerUnitMicros: 10_000,
+      runnerUnitMicros,
       stateUnit: "MiB-hour",
       stateUnitMicros: 20_000,
     }),
-    terms: () => terms,
+    terms: () => catalog,
     paymentMethodUsable: function* (_p, _org, id) {
       yield* get("test-payment", id);
       return id === "mock-pm";
@@ -210,6 +212,10 @@ async function fixture() {
     post,
     setSession,
     setNow,
+    changePrices() {
+      catalog.priceVersion = "mock-2";
+      runnerUnitMicros = 12_345;
+    },
     seen,
     setDecorateOrder: (
       value: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | null,
@@ -308,6 +314,49 @@ describe("server-rendered account page", () => {
     const replay = await f.post(viewed.fields);
     expect(replay.status).toBe(303);
     expect(await (await f.get(orderUrl)).text()).toContain("この注文は承認済みです");
+  });
+
+  test("restart keeps the old cap, discloses new prices and waits for a new approval", async () => {
+    const f = await fixture();
+    const first = await approve(f, (await quote(f)).url);
+    expect(first.response.status).toBe(303);
+    f.setNow("2026-12-12T10:01:00.000Z");
+    for (const service of ["management", "runtime"] as const)
+      await f.checkout.cancel(principal, "acme", { service, operationId: `stop-${service}` });
+    f.changePrices();
+    const home = await (await f.get()).text();
+    expect(home).toContain("サービスの再開");
+    expect(home).toContain("これまでの利用分には当時の単価");
+    expect(form(home, "quote")).toContain('value="10.00" readonly');
+    const next = await quote(f, ["management"]);
+    const review = await (await f.get(next.url)).text();
+    expect(review).toContain("料金のバージョン mock-2");
+    expect(review).toContain("$0.012345");
+    expect(review).toContain("$0.02");
+    expect(review).toContain("カード **** 4242");
+    expect(review).not.toContain("mock-pm");
+    expect(form(review, "approve")).toContain('name="confirm" value="yes" required');
+    expect((await f.post(first.fields)).status).toBe(303);
+    expect(await f.checkout.current(principal, "acme")).toMatchObject({
+      active: { management: false, runtime: false },
+      consent: { priceVersion: "mock-1" },
+    });
+    expect((await approve(f, next.url)).response.status).toBe(303);
+    expect(await f.checkout.current(principal, "acme")).toMatchObject({
+      active: { management: true, runtime: false },
+      anchor: start,
+      consent: {
+        priceVersion: "mock-2",
+        maximumMicros: 10_000_000,
+        minimumMicros: 2_000_000,
+        paymentMethodId: "mock-pm",
+      },
+    });
+    expect(await (await f.get()).text()).not.toContain("稼働契約は続きます");
+    f.setSession({ audience: "web", organizationLabel: "Acme", csrfToken, paymentMethod: null });
+    const historical = await (await f.get(next.url)).text();
+    expect(historical).toContain("登録時の支払い方法");
+    expect(historical).not.toContain("mock-pm");
   });
 
   test("runtime allowance cap and method appear inside the total before approval", async () => {

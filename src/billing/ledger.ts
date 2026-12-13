@@ -327,6 +327,37 @@ export function* activeOrderId(service: Service): Transaction<string | null> {
   return interval.orderId;
 }
 
+// Quotes and approvals must agree on which terms may change. Check interval
+// boundaries even when the clock moves back before a previous activation.
+function* purchaseAccount(
+  consent: Consent,
+  services: Service[],
+  at: string,
+): Transaction<Account | null> {
+  const a = yield* get<Account>(ACCOUNT, "current");
+  if (!a) return null;
+  if (canonical({ ...a.consent, priceVersion: consent.priceVersion }) !== canonical(consent))
+    conflict();
+  const changed = a.consent.priceVersion !== consent.priceVersion;
+  if (changed && !a.anchor) conflict();
+  const histories = changed
+    ? Object.values(a.intervals)
+    : services.map((service) => a.intervals[service]);
+  for (const intervals of histories) {
+    const last = intervals.at(-1);
+    if (last && (last.stop === null || last.stop > at || last.start > at)) conflict();
+  }
+  return a;
+}
+
+export function* purchaseRevision(
+  consent: Consent,
+  services: Service[],
+  at: string,
+): Transaction<number> {
+  return (yield* purchaseAccount(consent, services, at))?.revision ?? 0;
+}
+
 export function* activateCheckout(
   consent: Consent,
   services: Service[],
@@ -348,9 +379,8 @@ export function* activateCheckout(
     consent.maximumMicros < consent.minimumMicros
   )
     invalid();
-  let a = yield* get<Account>(ACCOUNT, "current");
+  let a = yield* purchaseAccount(consent, services, at);
   if ((a?.revision ?? 0) !== expectedRevision) conflict();
-  if (a && canonical(a.consent) !== canonical(consent)) conflict();
   if (!a) {
     a = {
       consent,
@@ -365,13 +395,9 @@ export function* activateCheckout(
   if (at < a.anchor) conflict();
   const p = yield* loadPeriod(a, at);
   if (p.closed) conflict();
-  for (const service of services) {
-    if (
-      activeAt(a.intervals[service], at) ||
-      a.intervals[service].some((i) => i.start > at || (i.stop !== null && i.stop > at))
-    )
-      conflict();
-  }
+  // Keep the anchor, usage, reservations and previous order links. Only an
+  // exact approval in this transaction may adopt a replacement price version.
+  a.consent = consent;
   for (const service of services) a.intervals[service].push({ start: at, stop: null, orderId });
   a.revision = expectedRevision + 1;
   yield* put(ACCOUNT, "current", a);

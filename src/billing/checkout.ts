@@ -24,6 +24,7 @@ import { amount, decimal } from "../settlement/money.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
 import {
   activateCheckout,
+  purchaseRevision,
   runtimeAvailable,
   cancelCheckout,
   checkoutState,
@@ -326,9 +327,7 @@ export class SubscriptionCheckout {
       };
       if (!(yield* options.paymentMethodUsable(principal, organization, request.paymentMethodId)))
         throw new Problem(403, "payment-method-forbidden");
-      const state = yield* checkoutState(now);
-      if (services.some((service) => state.active[service])) conflict();
-      if (state.consent && canonical(state.consent) !== canonical(consent)) conflict();
+      const accountRevision = yield* purchaseRevision(consent, services, now);
       if (yield* get<CheckoutOrder>(ORDER, id)) conflict();
       const order: CheckoutOrder = {
         id,
@@ -338,7 +337,7 @@ export class SubscriptionCheckout {
         consent,
         createdAt: now,
         expiresAt,
-        accountRevision: state.revision,
+        accountRevision,
         status: "pending",
         approvedAt: null,
         approval: null,

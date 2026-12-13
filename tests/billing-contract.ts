@@ -2,6 +2,8 @@ import {
   BillingLedger,
   SubscriptionCheckout,
   createAccountApi,
+  createManagementApi,
+  type ManagementQuote,
   Host,
   HostKeys,
   Problem,
@@ -80,6 +82,14 @@ export async function billingContract(store: Store, organization: string) {
     usageDelayLimitSeconds: 60,
   });
   let stateUnitMicros = 20;
+  let priceVersion: string = consent.priceVersion;
+  const catalog = () => ({
+    priceVersion,
+    runnerUnit: "runner",
+    stateUnit: "MiB-hour",
+    runnerUnitMicros: 500000,
+    stateUnitMicros,
+  });
   const checkout = new SubscriptionCheckout(store, authorize, {
     runtime: {
       domain: profile,
@@ -95,18 +105,12 @@ export async function billingContract(store: Store, organization: string) {
       },
     },
     now: () => now,
-    management: () => ({
-      priceVersion: consent.priceVersion,
-      runnerUnit: "runner",
-      stateUnit: "MiB-hour",
-      runnerUnitMicros: 500000,
-      stateUnitMicros,
-    }),
+    management: catalog,
     terms: () => ({
       currency: "USD",
       taxMode: "inclusive",
       minimumMicros: consent.minimumMicros,
-      priceVersion: consent.priceVersion,
+      priceVersion,
       billingPeriod: "utc-monthly-anniversary",
     }),
     paymentMethodUsable: function* (_p, _org, id) {
@@ -421,4 +425,143 @@ export async function billingContract(store: Store, organization: string) {
   );
   await host.dispatch(organization, exit.id, target);
   check((await host.operation(p, exit.id)).status === "succeeded", "exit stays available");
+
+  // Rejoin during the same billing period. Keep one settled measurement, one
+  // outstanding reservation and one unreserved quote across the price change.
+  const stateOrder = await checkout.quote(p, organization, { ...input, services: ["management"] });
+  const echo = (o: typeof order) => ({
+    orderId: o.id,
+    accepted: true as const,
+    services: o.services,
+    terms: o.terms,
+    consent: o.consent,
+  });
+  await checkout.approve(p, organization, echo(stateOrder));
+  const machine = createManagementApi({
+    baseUrl: "https://billing.example",
+    ledger,
+    store,
+    priceCatalog: catalog,
+    now: () => now,
+    verifyMachineCredential: async () => ({
+      audience: "management-metering",
+      principal: p,
+      sourceId: "state",
+    }),
+    ownsWork: function* (_identity, work) {
+      return work.appId === "app-one" && !(yield* get("test", "revoked"));
+    },
+    verifyMeasurement: function* (_identity, _q, units) {
+      return units === 2 && !(yield* get("test", "revoked"));
+    },
+  });
+  const meter = (path: string, payload?: unknown) =>
+    machine(
+      new Request(`https://billing.example/management/metering/quotes${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+      }),
+    );
+  const state = async (workId: string, reserve = true) => {
+    const response = await meter("", {
+      workId,
+      appId: "app-one",
+      meter: "hosted-state",
+      maxUnits: 5,
+    });
+    check(response.status === 201, "state work quoted");
+    const q = (await response.json()) as ManagementQuote;
+    if (reserve) check((await meter(`/${q.id}/reserve`)).status === 200, "state work reserved");
+    return q;
+  };
+  const finish = async (q: ManagementQuote, expected: number) => {
+    const response = await meter(`/${q.id}/finalize`, { units: 2 });
+    const result = (await response.json()) as ManagementQuote;
+    check(
+      response.status === 200 &&
+        result.priceVersion === q.priceVersion &&
+        result.settledMicros === expected,
+      "measurement settles at its reserved rate",
+    );
+  };
+  await finish(await state("before"), 40);
+  const held = await state("held");
+  const unfunded = await state("unfunded", false);
+  now = "2026-02-28T12:33:00.000Z";
+  await checkout.cancel(p, organization, { operationId: "stop-again", service: "management" });
+  priceVersion = "mock-2";
+  stateUnitMicros = 30;
+  const originalKey = await request("quotes", input, "checkout");
+  check(
+    ((await originalKey.json()) as typeof order).id === order.id,
+    "original key retains history",
+  );
+  const renewed = await request("quotes", input, "renewed");
+  check(renewed.status === 201, "both contracts ended, new rates may be offered");
+  const replacement = (await renewed.json()) as typeof order;
+  check(
+    replacement.id !== order.id &&
+      "rates" in replacement.terms &&
+      replacement.terms.rates.management?.state.unitMicros === 30 &&
+      replacement.terms.priceVersion === priceVersion,
+    "fresh order shows new rates",
+  );
+  const resume = () => request(`orders/${replacement.id}/approve`, echo(replacement));
+  check((await resume()).status === 402, "a new runtime allowance requires its own backing");
+  const inactive = await checkout.current(p, organization);
+  check(
+    !inactive.active.management &&
+      !inactive.active.runtime &&
+      inactive.consent?.priceVersion === "mock-1",
+    "failed approval leaves old consent intact",
+  );
+  await store.transact(organization, () => put("test", `approved.${replacement.id}`, true));
+  check(
+    (await resume()).status === 200 && (await resume()).status === 200,
+    "new approval is replayable",
+  );
+  const renewedGrant = await checkout.runtimeAuthorization(p, organization);
+  check(
+    renewedGrant.id !== a.id &&
+      (await approve()).status === 200 &&
+      (await checkout.runtimeAuthorization(p, organization)).id === renewedGrant.id &&
+      (await store.transact(organization, () => profile.allowances(true))).length === 2,
+    "old approval cannot restore its allowance or open another one",
+  );
+  const current = await checkout.current(p, organization);
+  const after = await ledger.usageBreakdown(p, organization, now);
+  check(
+    current.anchor === anchor &&
+      current.consent?.priceVersion === priceVersion &&
+      after.usageMicros === 40 &&
+      after.reservedMicros === 100 &&
+      after.period?.start === bill.periodEnd,
+    "renewal preserves anniversary, usage and pending work",
+  );
+  await rejectCode(
+    ledger.reserve(p, organization, {
+      ...management,
+      at: now,
+      priceVersion,
+      id: "cannot-reset-cap",
+      amountMicros: consent.maximumMicros - 139,
+    }),
+    "billing-limit",
+  );
+  check(
+    (await meter(`/${unfunded.id}/reserve`)).status === 409,
+    "an old quote grants no new reservation",
+  );
+  await finish(held, 40);
+  await finish(held, 40);
+  await finish(await state("after"), 60);
+  const invoice = await ledger.close(p, organization, bill.periodEnd, "2026-03-31T12:30:00.000Z");
+  check(
+    invoice.usageMicros === 140 &&
+      invoice.lineCount === 3 &&
+      invoice.totalMicros === consent.minimumMicros &&
+      invoice.minimumAdjustmentMicros === consent.minimumMicros - 140,
+    "single minimum across old and new prices",
+  );
 }

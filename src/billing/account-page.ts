@@ -307,10 +307,25 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
         `<label><input type="checkbox" name="service" value="${name}">${serviceNames[name]}</label>`,
     )
     .join("");
-  const existing = view.status.consent
-    ? dollars(view.status.consent.maximumMicros).slice(1).replaceAll(",", "")
-    : "";
-  return `<section class="card" aria-labelledby="quote-title"><p class="eyebrow">サービスを追加</p><h2 id="quote-title">選んだサービスだけを見積もる</h2><p class="muted">見積もりだけでは料金は発生しません。次の画面で単価、最低額、上限を確認します。</p><form method="post">${formFields("quote", session.csrfToken, `<input type="hidden" name="requestId" value="${randomKey()}">${choices}<label for="maximum">月間の総額上限 (USD)</label><input id="maximum" name="maximum" type="text" inputmode="decimal" autocomplete="off" placeholder="例: 10.00" value="${esc(existing)}" required><p class="small muted">追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。</p><p class="small">支払い方法: <strong>${esc(session.paymentMethod.label)}</strong></p><button type="submit">選択したサービスの見積もりへ</button>`)}</form></section>`;
+  const consent = view.status.consent;
+  const restarting = consent && available.length === 2;
+  const limit = consent
+    ? `value="${esc(dollars(consent.maximumMicros).slice(1).replaceAll(",", ""))}" readonly`
+    : 'placeholder="例: 10.00" required';
+  const hint = consent
+    ? `最低月額 ${dollars(consent.minimumMicros)}、月間上限、支払い方法、請求期間を引き継ぎます。`
+    : "追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。";
+  const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
+    <label for="maximum">月間の総額上限 (USD)</label>
+    <input id="maximum" name="maximum" type="text" inputmode="decimal" autocomplete="off" ${limit}>
+    <p class="small muted">${hint}</p>
+    <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
+    <button type="submit">選択したサービスの見積もりへ</button>`;
+  return `<section class="card" aria-labelledby="quote-title">
+    <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
+    <h2 id="quote-title">選んだサービスだけを見積もる</h2>
+    <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : "見積もりだけでは料金は発生しません。次の画面で単価、最低額、上限を確認します。"}</p>
+    <form method="post">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
 // combine different Forms, components, quantities, prices or precision.
@@ -423,7 +438,7 @@ function orderCard(
     state === "approved" && order.approvedAt
       ? `承認日時 ${esc(order.approvedAt)}`
       : `見積もりの有効期限 ${esc(order.expiresAt)}`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2><p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>USD / 税込み</span></div><div class="row"><span>最低月額</span><span>${dollars(terms.minimumMicros)}</span></div><div class="row"><span>同意する月間総額上限</span><span>${dollars(order.consent.maximumMicros)}</span></div>${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : order.consent.paymentMethodId)}</p><p class="small muted">管理と稼働を選んでも最低月額は組織に一度だけ。上限を超える追加利用は承認しません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2><p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>USD / 税込み</span></div><div class="row"><span>最低月額</span><span>${dollars(terms.minimumMicros)}</span></div><div class="row"><span>同意する月間総額上限</span><span>${dollars(order.consent.maximumMicros)}</span></div>${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">管理と稼働を選んでも最低月額は組織に一度だけ。上限を超える追加利用は承認しません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,
@@ -435,8 +450,8 @@ function cancelCards(
       const other = name === "management" ? "runtime" : "management";
       const impact =
         name === "management"
-          ? "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残り、稼働契約は続きます。"
-          : "アプリの稼働契約を終了します。管理契約は残り、データの取り出しや削除は別の操作です。";
+          ? "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
+          : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
         ? `終了後も ${serviceNames[other]} は利用中です。`
         : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
