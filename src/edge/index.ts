@@ -97,6 +97,7 @@ export {
   type ContainerTargetOptions,
 } from "./container-target.ts";
 export { createContainerBinding, type ContainerBindingOptions } from "./container-binding.ts";
+export type { EventDelivery } from "./event-delivery.ts";
 export {
   createEventRuntime,
   type EventRuntimeOptions,

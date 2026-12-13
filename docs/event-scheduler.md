@@ -26,3 +26,27 @@ own different indexes. The wake owner must protect registration against a
 concurrent decision to go idle.
 
 An operator timer or alarm must call `tick` repeatedly. No request path starts background polling. Minutes before the first wrapped Cron registration or first tick cannot be reconstructed; existing Resources created without the wrapper require an explicit trusted backfill or successful reconciliation. A lost registry write stays pending only if the Host continues Operation reconciliation. Clock correctness, scheduler Store durability, handler idempotence, and real runtime retirement remain external qualification inputs. This source does not claim live timing, provider delivery, or production readiness.
+
+## Confirmed non-delivery
+
+The trusted Queue and Cron executor ports support `EventDelivery`. A
+successful handler completes with no return value. An operator that can
+prove the application never started returns `not_invoked`. Examples include
+loss of a selected version and rejection of a local spend reservation.
+Return this outcome through every operator relay. Discard the application's
+own return value. A thrown error or an uncertain transport result must not
+be converted into proof that the application never ran.
+
+- A refused queue batch returns to its original due time with the same
+  message IDs, bytes and attempt counts. The old token can no longer settle
+  it. A prior explicit settlement contradicts the refusal. In that case
+  the batch lease expires immediately and the existing retirement and
+  retry logic governs remaining messages. Prior settlements stand.
+- A refused Cron match remains pending with its original `cron` and
+  `scheduledTime` unless its schedule was removed. The next claim has a
+  new execution ID. A real handler exception still completes the match
+  as a failed invocation and does not automatically replay it.
+
+The [queue tests](../tests/queue-target.test.ts) cover zero permitted
+retries and contradictory settlement. The [Cron tests](../tests/cron-runtime.test.ts)
+check exact redispatch, failure diagnostics and deletion.

@@ -1,3 +1,4 @@
+import type { EventDelivery } from "./event-delivery.ts";
 import { canonical, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Target } from "../core/model.ts";
 import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
@@ -75,7 +76,7 @@ export type QueueRuntimePort = {
     spec: ConsumerSpec,
   ) => Promise<"ready" | "dependency_conflict" | "handler_mismatch">;
   /** Select one current weighted Version and keep it fixed for this invocation. */
-  invoke: (workerUid: string, batch: DeliveredBatch, token: string) => Promise<void>;
+  invoke: (workerUid: string, batch: DeliveredBatch, token: string) => Promise<EventDelivery>;
   /** True only after old execution and every binding/settlement capability are fenced. */
   retire: (token: string) => Promise<boolean>;
 };
@@ -593,21 +594,37 @@ export function localQueueTarget(options: QueueTargetOptions) {
   }
   async function finalize(
     record: BatchRecord,
-    kind: "ack" | "retry",
+    kind: "ack" | "retry" | "not_invoked",
     fenced = false,
   ): Promise<boolean> {
     try {
       const completed = await store.transact(organization, function* () {
         const current = yield* get<BatchRecord>(B, record.id);
         if (!current || current.token !== record.token) return false;
-        if (!fenced && validNow(now) >= current.leaseUntil) throw queueError("unknown_batch");
+        if (kind === "not_invoked" && current.settled.length) {
+          // Settlement contradicts the operator's refusal. Reject any later
+          // use of this batch and require retirement before ordinary recovery.
+          current.leaseUntil = Math.min(current.leaseUntil, validNow(now));
+          yield* put(B, current.id, current);
+          return false;
+        }
+        if (!fenced && kind !== "not_invoked" && validNow(now) >= current.leaseUntil)
+          throw queueError("unknown_batch");
         const ids = current.ids.filter((x) => !current.settled.includes(x));
         for (const id of ids) {
           const row = yield* get<Message>(messages(current.queueUid), id);
           if (!row || row.batchId !== record.id) throw unavailable();
           if (kind === "ack" || (yield* expired(current.queueUid, row, validNow(now))))
             yield* removeMessage(current.queueUid, row);
-          else if (row.attempts >= 1 + current.spec.maxRetries) {
+          else if (kind === "not_invoked") {
+            // The operator refused this exact batch before invoking the
+            // handler. Restore its original due time and delivery count.
+            if (!Number.isSafeInteger(row.attempts) || row.attempts < 1) throw unavailable();
+            delete row.batchId;
+            row.attempts--;
+            yield* put(messages(current.queueUid), id, row);
+            yield* put(due(current.queueUid), timeKey(row.visibleAt, id), true);
+          } else if (row.attempts >= 1 + current.spec.maxRetries) {
             if (current.spec.deadLetterQueue) {
               const target = current.spec.deadLetterQueue.resourceUid,
                 destination = yield* get<QueueState>(Q, target);
@@ -715,18 +732,18 @@ export function localQueueTarget(options: QueueTargetOptions) {
     }
     if (typeof claim === "string") return claim;
     const { record, rows } = claim;
-    let success = false;
+    let outcome: "ack" | "retry" | "not_invoked";
     try {
-      await port.invoke(
+      const result = await port.invoke(
         record.spec.worker.resourceUid,
         batchObject(record, name, rows),
         record.token,
       );
-      success = true;
+      outcome = result === "not_invoked" ? result : "ack";
     } catch {
-      success = false;
+      outcome = "retry";
     }
-    if (await finalize(record, success ? "ack" : "retry")) return "delivered";
+    if ((await finalize(record, outcome)) && outcome !== "not_invoked") return "delivered";
     return "unavailable";
   }
   async function recover(consumerUid: string): Promise<{ recovered: number; pending: number }> {

@@ -1,3 +1,4 @@
+import type { EventDelivery } from "./event-delivery.ts";
 import { canonical, type Document, identifier, object } from "../core/json.ts";
 import type {
   Action,
@@ -20,7 +21,7 @@ export const MODULE_WORKER_FORM = "https://edge.forms.takoform.com/forms/ModuleW
 export type CronEvent = { scheduledTime: number; cron: string };
 export type ScheduledSelection = {
   isCurrent: () => Promise<boolean>;
-  invoke: (event: CronEvent, signal: AbortSignal, runId: string) => Promise<void>;
+  invoke: (event: CronEvent, signal: AbortSignal, runId: string) => Promise<EventDelivery>;
 };
 export type CronTargetOptions = {
   store: Store;
@@ -402,36 +403,42 @@ export async function processCronTick(
         continue;
       }
       try {
-        await selection.invoke(
-          { scheduledTime: value.scheduledTime, cron: value.cron },
-          controller.signal,
-          runId,
-        );
-        await store.transact(organization, function* () {
-          const latest = yield* get<Due>(DUE, key);
-          if (latest?.runId === runId && latest.status === "running") {
-            yield* remove(RUNNING, key);
-            yield* remove(DUE, key);
-          }
-        });
-        invoked += 1;
-      } catch (error) {
-        await store.transact(organization, function* () {
-          const latest = yield* get<Due>(DUE, key);
-          if (latest?.runId === runId && latest.status === "running") {
-            yield* remove(RUNNING, key);
-            yield* remove(DUE, key);
-          }
-        });
-        failed += 1;
+        let result: EventDelivery = undefined;
+        let failure: { error: unknown } | null = null;
         try {
-          await options.onFailure?.(
-            value.workerUid,
+          result = await selection.invoke(
             { scheduledTime: value.scheduledTime, cron: value.cron },
-            error,
+            controller.signal,
+            runId,
           );
-        } catch {
-          // Diagnostics must not change delivery state or reach an HTTP response.
+        } catch (error) {
+          failure = { error };
+        }
+        if (result === "not_invoked") {
+          // No handler ran. Keep this exact recorded match. A storage
+          // failure must not be reclassified as an application exception.
+          await store.transact(organization, () => restoreMatch(key, runId));
+        } else {
+          await store.transact(organization, function* () {
+            const latest = yield* get<Due>(DUE, key);
+            if (latest?.runId === runId && latest.status === "running") {
+              yield* remove(RUNNING, key);
+              yield* remove(DUE, key);
+            }
+          });
+          if (!failure) invoked++;
+          else {
+            failed++;
+            try {
+              await options.onFailure?.(
+                value.workerUid,
+                { scheduledTime: value.scheduledTime, cron: value.cron },
+                failure.error,
+              );
+            } catch {
+              // Diagnostics must not change delivery state or reach an HTTP response.
+            }
+          }
         }
       } finally {
         activeRuns.delete(activeKey(organization, runId));
@@ -466,20 +473,22 @@ export async function processCronTick(
       stopped = false;
     }
     if (!stopped) continue;
-    await store.transact(organization, function* () {
-      const latest = yield* get<Due>(DUE, key);
-      if (latest?.status === "running" && latest.runId === value.runId) {
-        delete latest.runId;
-        delete latest.leaseUntil;
-        const schedule = yield* get<Schedule>(SCHEDULE, latest.uid);
-        latest.status = !schedule || schedule.deleting ? "cancelled" : "pending";
-        if (latest.status === "pending") yield* put(PENDING, key, true);
-        yield* put(DUE, key, latest);
-        yield* remove(RUNNING, key);
-      }
-    });
+    const previousRun = value.runId;
+    await store.transact(organization, () => restoreMatch(key, previousRun));
   }
   return { recorded, invoked, failed };
+}
+
+function* restoreMatch(key: string, runId: string): Transaction<void> {
+  const latest = yield* get<Due>(DUE, key);
+  if (latest?.status !== "running" || latest.runId !== runId) return;
+  delete latest.runId;
+  delete latest.leaseUntil;
+  const schedule = yield* get<Schedule>(SCHEDULE, latest.uid);
+  latest.status = !schedule || schedule.deleting ? "cancelled" : "pending";
+  if (latest.status === "pending") yield* put(PENDING, key, true);
+  yield* put(DUE, key, latest);
+  yield* remove(RUNNING, key);
 }
 
 export function createCronTarget(options: CronTargetOptions): Target {

@@ -10,7 +10,7 @@ import {
   type DeliveredBatch,
   type QueueRuntimePort,
 } from "../src/edge/queue-target.ts";
-import { type Store, type Transaction } from "../src/storage/transaction.ts";
+import { get, type Store, type Transaction } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const organization = "queue-tests";
@@ -48,7 +48,7 @@ const createConsumer = (spec: ConsumerSpec = consumerSpec) =>
 function setup(initial?: { store?: Store; spec?: ConsumerSpec }) {
   const store = initial?.store ?? memoryStore();
   let tick = 100_000;
-  let handler: (batch: DeliveredBatch) => Promise<void> = async () => {};
+  let handler: (batch: DeliveredBatch) => Promise<void | "not_invoked"> = async () => {};
   let retirement = true;
   const port: QueueRuntimePort = {
     queueName: async () => "jobs",
@@ -149,6 +149,77 @@ test("handler success ACKs remaining messages; explicit retry is preserved and D
   const dead = (await target.exportPage(organization, "dead", () => {})).messages;
   expect(dead).toMatchObject([{ attempts: 0, body: new Uint8Array([98]) }]);
   expect(dead[0]?.id).not.toBe(two);
+});
+
+test("not_invoked releases an unstarted maxRetries=0 claim without consuming its attempt", async () => {
+  const spec = { ...consumerSpec, maxRetries: 0 };
+  const s = setup({ spec });
+  const target = await create(s);
+  const id = await target.producer(organization, "source", () => {}).send("retry after reopen");
+  const [initial] = (await target.exportPage(organization, "source", () => {})).messages;
+  if (!initial) throw new Error("Missing original message");
+  let calls = 0;
+  let refused!: DeliveredBatch;
+  s.on(async (batch) => {
+    calls += 1;
+    refused = batch;
+    expect(batch.messages).toMatchObject([
+      { id, attempts: 1, body: new TextEncoder().encode("retry after reopen") },
+    ]);
+    return "not_invoked";
+  });
+
+  expect(await target.dispatch("consumer")).toBe("unavailable");
+  await expect(refused.acknowledgeAll()).rejects.toMatchObject(err("unknown_batch"));
+  const deferred = (await target.exportPage(organization, "source", () => {})).messages;
+  expect(deferred).toMatchObject([
+    { id, body: initial.body, timestampMillis: initial.timestampMillis },
+  ]);
+  const stored = await s.store.transact(organization, () =>
+    get<{ attempts: number; visibleAt: number }>("edge-queue-v1:messages:source", id),
+  );
+  expect(stored).toMatchObject({ attempts: 0, visibleAt: initial.timestampMillis });
+  expect((await target.exportPage(organization, "dead", () => {})).messages).toEqual([]);
+  expect(calls).toBe(1);
+
+  s.on(async (batch) => {
+    calls += 1;
+    expect(batch.messages).toMatchObject([{ id, attempts: 1, body: initial.body }]);
+  });
+  expect(await s.open().dispatch("consumer")).toBe("delivered");
+  expect(calls).toBe(2);
+  expect((await s.open().exportPage(organization, "source", () => {})).messages).toEqual([]);
+});
+
+test("not_invoked never resurrects a message already settled by the handler", async () => {
+  const s = setup();
+  const target = await create(s);
+  const [settled, deferred] = await target
+    .producer(organization, "source", () => {})
+    .sendBatch([{ body: "settled" }, { body: "still pending" }]);
+  if (!settled || !deferred) throw new Error("Missing test messages");
+  let oldBatch!: DeliveredBatch;
+  s.on(async (batch) => {
+    oldBatch = batch;
+    await batch.acknowledge(settled);
+    return "not_invoked";
+  });
+  expect(await target.dispatch("consumer")).toBe("unavailable");
+  await expect(oldBatch.acknowledge(deferred)).rejects.toMatchObject(err("unknown_batch"));
+  s.retire(false);
+  expect(await s.open().recover("consumer")).toEqual({ recovered: 0, pending: 1 });
+  expect(await s.open().dispatch("consumer")).toBe("busy");
+  s.retire(true);
+  expect(await s.open().recover("consumer")).toEqual({ recovered: 1, pending: 0 });
+  expect((await s.open().exportPage(organization, "source", () => {})).messages).toMatchObject([
+    { id: deferred, attempts: 1, body: new TextEncoder().encode("still pending") },
+  ]);
+  let delivered: DeliveredBatch | undefined;
+  s.on(async (batch) => {
+    delivered = batch;
+  });
+  expect(await s.open().dispatch("consumer")).toBe("delivered");
+  expect(delivered?.messages.map((m) => [m.id, m.attempts])).toEqual([[deferred, 2]]);
 });
 
 test("lost producer ACK leaves a durable accepted message without falsely reporting success", async () => {

@@ -1,3 +1,4 @@
+import type { EventDelivery } from "./event-delivery.ts";
 import type { Store } from "../storage/transaction.ts";
 import {
   createCronTarget,
@@ -21,14 +22,14 @@ import {
 // ABI (event/batch/step) crosses into the application. Each execution must
 // enforce its own isolation, concurrency, authority, and retirement fences.
 export type EventExecution = {
-  queue(selection: HandlerSelection, batch: DeliveredBatch, token: string): Promise<void>;
+  queue(selection: HandlerSelection, batch: DeliveredBatch, token: string): Promise<EventDelivery>;
   retireBatch(token: string): Promise<boolean>;
   scheduled(
     selection: HandlerSelection,
     event: CronEvent,
     signal: AbortSignal,
     runId: string,
-  ): Promise<void>;
+  ): Promise<EventDelivery>;
   retireScheduled: CronTargetOptions["retire"];
   onScheduledFailure?: CronTargetOptions["onFailure"];
   openWorkflow(selection: HandlerSelection, request: WorkflowSelectionRequest): WorkflowContext;
@@ -64,9 +65,14 @@ export function createEventRuntime({ plane, store, organization, execution }: Ev
       canInvoke: async (uid) =>
         (await checkHandlerVersions(plane, organization, uid, { kind: "queue" }, true)) === "ready",
       async invoke(workerUid, batch, token) {
-        const selection = await selectHandler(plane, organization, workerUid, { kind: "queue" });
-        if (!selection || !(await selection.isCurrent())) throw unavailable();
-        await execution.queue(selection, batch, token);
+        let selection: HandlerSelection | null;
+        try {
+          selection = await selectHandler(plane, organization, workerUid, { kind: "queue" });
+          if (!selection || !(await selection.isCurrent())) return "not_invoked";
+        } catch {
+          return "not_invoked";
+        }
+        return execution.queue(selection, batch, token);
       },
       retire: (token) => execution.retireBatch(token),
     },
@@ -79,8 +85,8 @@ export function createEventRuntime({ plane, store, organization, execution }: Ev
       return {
         isCurrent: selected.isCurrent,
         invoke: async (event, signal, runId) => {
-          if (signal.aborted || !(await selected.isCurrent())) throw unavailable();
-          await execution.scheduled(selected, event, signal, runId);
+          if (signal.aborted || !(await selected.isCurrent())) return "not_invoked";
+          return execution.scheduled(selected, event, signal, runId);
         },
       };
     },

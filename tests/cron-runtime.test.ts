@@ -88,6 +88,101 @@ test("handler failure is terminal for that minute and cannot become an implicit 
   expect(attempts).toBe(1);
 });
 
+test("not_invoked keeps the exact cron due pending for a later tick and completes once reopened", async () => {
+  const store = memoryStore();
+  const attempts: { scheduledTime: number; cron: string }[] = [];
+  const events: { scheduledTime: number; cron: string }[] = [];
+  let failures = 0;
+  const options: CronTargetOptions = {
+    store,
+    organization: "org",
+    now: () => at - 1_000,
+    select: async () => ({
+      isCurrent: async () => true,
+      invoke: async (event) => {
+        attempts.push(event);
+        if (attempts.length === 1) return "not_invoked";
+        events.push(event);
+      },
+    }),
+    onFailure: () => {
+      failures += 1;
+    },
+    retire: async () => true,
+  };
+  await createCronTarget(options).execute(createJob, {});
+
+  expect(await processCronTick(options, at)).toEqual({ recorded: 1, invoked: 0, failed: 0 });
+  expect(attempts).toEqual([{ scheduledTime: at, cron: "0 12 * * *" }]);
+  expect(events).toEqual([]);
+  expect(failures).toBe(0);
+
+  const pending = await store.transact("org", () => scan("worker-cron-due", "cron-1/", null, 2));
+  expect(pending).toHaveLength(1);
+  expect(pending[0]?.value).toMatchObject({
+    uid: "cron-1",
+    scheduledTime: at,
+    cron: "0 12 * * *",
+    status: "pending",
+  });
+
+  expect(await processCronTick(options, at + 60_000)).toEqual({
+    recorded: 0,
+    invoked: 1,
+    failed: 0,
+  });
+  expect(attempts).toEqual([
+    { scheduledTime: at, cron: "0 12 * * *" },
+    { scheduledTime: at, cron: "0 12 * * *" },
+  ]);
+  expect(events).toEqual([{ scheduledTime: at, cron: "0 12 * * *" }]);
+  expect(failures).toBe(0);
+  expect(await processCronTick(options, at + 120_000)).toEqual({
+    recorded: 0,
+    invoked: 0,
+    failed: 0,
+  });
+  expect(events).toHaveLength(1);
+});
+
+test("DELETE after not_invoked prevents the deferred cron due from starting later", async () => {
+  let selections = 0;
+  let invocations = 0;
+  const { options, target } = fixture({
+    select: async () => {
+      selections += 1;
+      return {
+        isCurrent: async () => true,
+        invoke: async () => {
+          invocations += 1;
+          return "not_invoked";
+        },
+      };
+    },
+  });
+  await target.execute(createJob, {});
+  expect(await processCronTick(options, at)).toEqual({ recorded: 1, invoked: 0, failed: 0 });
+  expect(selections).toBe(1);
+  const deleted = await target.execute(
+    {
+      ...createJob,
+      operationId: "delete-deferred-cron",
+      generation: 2,
+      action: "delete",
+      spec: {},
+    },
+    {},
+  );
+  expect(deleted.status).toBe("succeeded");
+  expect(await processCronTick(options, at + 60_000)).toEqual({
+    recorded: 0,
+    invoked: 0,
+    failed: 0,
+  });
+  expect(selections).toBe(1);
+  expect(invocations).toBe(1);
+});
+
 test("UPDATE retains already recorded old cron work and applies only future new cron matches", async () => {
   const { options, target, invocations } = fixture();
   await target.execute(createJob, {});
