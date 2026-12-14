@@ -1,4 +1,5 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { changeBucketStorage } from "./bucket-meter.ts";
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import {
   BucketError,
@@ -35,6 +36,10 @@ export function* replace(
   next?: { head: StoredHead; segments: Segment[] },
 ): Transaction<void> {
   const prior = yield* current(data, key);
+  yield* changeBucketStorage(data.uid, next?.head.uploadedAtMillis ?? data.now(), {
+    previous: prior ? prior.size : 0,
+    next: next ? next.head.size : 0,
+  });
   if (prior) yield* put(data.table, "g:manifest:" + prior.manifest, true);
   if (!next) {
     yield* remove(data.table, headKey(key));

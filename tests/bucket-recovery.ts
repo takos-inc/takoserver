@@ -7,6 +7,8 @@ import { get, put, scan, type Store } from "../src/storage/transaction.ts";
 
 const organization = "kv-recovery";
 const resourceUid = "bucket";
+const meterUid = "bucket-meter-recovery";
+const meterMinute = Date.UTC(2026, 11, 14, 0, 0);
 const create: Job = {
   organization,
   resourceUid,
@@ -17,6 +19,17 @@ const create: Job = {
   form,
 };
 const drop: Job = { ...create, action: "delete", generation: 2, operationId: "drop-objects" };
+const meterCreate: Job = {
+  ...create,
+  resourceUid: meterUid,
+  operationId: "create-meter-objects",
+};
+const meterDrop: Job = {
+  ...meterCreate,
+  action: "delete",
+  generation: 2,
+  operationId: "drop-meter-objects",
+};
 const key = "写真/\u0000🍵";
 const reference = Uint8Array.from({ length: CHUNK_BYTES + 11 }, (_, i) => (i * 197) % 251);
 
@@ -26,6 +39,16 @@ export async function bucketRecovery(
   remote?: BucketTargetOptions["remote"],
 ) {
   const open = () => localBucketTarget({ organization, store, remote, cleanupRows: 5 });
+  let meterNow = step === "seed" ? meterMinute + 1_000 : meterMinute + 10_000;
+  const openMeter = (initialize = false) =>
+    localBucketTarget({
+      organization,
+      store,
+      remote,
+      cleanupRows: 5,
+      now: () => meterNow,
+      ...(initialize ? { storageMeter: { maximumBytes: 8 } } : {}),
+    });
   const target = open();
   const binding = target.binding(organization, resourceUid, () => {});
   if (step === "seed") {
@@ -51,6 +74,11 @@ export async function bucketRecovery(
     await store.transact(organization, () =>
       put("test-state", "objects", { uploadId, part, etag: written.etag, cursor: page.cursor }),
     );
+    const meterTarget = openMeter(true);
+    if ((await meterTarget.execute(meterCreate, {})).status !== "succeeded")
+      throw new Error("Metered bucket creation failed");
+    meterNow = meterMinute + 2_000;
+    await meterTarget.binding(organization, meterUid, () => {}).put("measured", "abc");
     return;
   }
   if ((await target.reconcile(create)).status !== "succeeded")
@@ -83,6 +111,29 @@ export async function bucketRecovery(
   const completed = await binding.get("new");
   if (!completed || (await new Response(completed.body).text()) !== "pending")
     throw new Error("Bucket part recovery failed");
+  const meterTarget = openMeter();
+  const meterHead = await meterTarget.binding(organization, meterUid, () => {}).head("measured");
+  if (meterHead?.size !== 3) throw new Error("Metered bucket lost its object");
+  let meterRetirement = await meterTarget.execute(meterDrop, {});
+  for (let i = 0; meterRetirement.status === "unknown" && i < 40; i++)
+    meterRetirement = await openMeter().reconcile(meterDrop);
+  if (meterRetirement.status !== "succeeded") throw new Error("Metered bucket retirement failed");
+  const reading = await openMeter().closeStorage(organization, meterUid, meterMinute);
+  if (
+    reading.from !== meterMinute + 1_000 ||
+    reading.to !== meterMinute + 10_000 ||
+    reading.maximumBytes !== 8 ||
+    reading.byteMilliseconds !== "24000" ||
+    reading.quantity !== "24" ||
+    reading.parts.length !== 1 ||
+    reading.parts[0]?.quantity !== "24"
+  )
+    throw new Error("Metered bucket restart reading changed");
+  if (
+    JSON.stringify(await openMeter().closeStorage(organization, meterUid, meterMinute)) !==
+    JSON.stringify(reading)
+  )
+    throw new Error("Metered bucket close did not replay");
   if ((await target.execute(drop, {})).status !== "unknown")
     throw new Error("Bucket retirement must page");
   for (let i = 0; i < 40; i++) {

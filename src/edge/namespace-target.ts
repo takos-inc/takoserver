@@ -12,6 +12,10 @@ type NamespaceKind = {
   observation: (exists: boolean) => { observed: Document; output: Document };
   removePage: (uid: string, limit: number) => Transaction<CleanupPage>;
   retirementCode?: "retirement_failed";
+  // Optional execution-local state, committed with initial visibility and
+  // the first deletion fence. Cleanup retries cannot move either boundary.
+  initialize?: (uid: string) => Transaction<void>;
+  retire?: (uid: string) => Transaction<void>;
 };
 type State = {
   generation: number;
@@ -108,6 +112,7 @@ export function namespaceTarget(options: NamespaceTargetOptions, kind: Namespace
         });
       }
       if (action === "delete") {
+        if (state.phase !== "deleting" && kind.retire) yield* kind.retire(uid);
         state.phase = "deleting";
         state.deletion = fingerprint;
         const page = yield* kind.removePage(uid, cleanupRows);
@@ -135,7 +140,10 @@ export function namespaceTarget(options: NamespaceTargetOptions, kind: Namespace
         yield* put(STATE, uid, state);
         return yield* record(exists ? failed : { ...failed, observation: observed(false) });
       }
-      if (!exists) yield* put(NAMESPACE, uid, uid);
+      if (!exists) {
+        if (kind.initialize) yield* kind.initialize(uid);
+        yield* put(NAMESPACE, uid, uid);
+      }
       yield* put(STATE, uid, { generation, phase: "ready" } satisfies State);
       return yield* record({ status: "succeeded", observation: observed(true) });
     });

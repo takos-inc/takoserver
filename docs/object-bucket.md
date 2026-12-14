@@ -41,3 +41,57 @@ conditions, multipart ordering, stale grants and recovery. Both durable
 adapter suites call [the restart scenario](../tests/bucket-recovery.ts).
 The local Worker exercises an R2 binding. These fixtures cannot qualify
 remote capacity, provider billing accuracy or a production collection schedule.
+
+## Committed body storage
+
+This isolated capacity trial starts with a new, empty UID. Supply
+`storageMeter: { maximumBytes }` when constructing the target that creates
+the namespace. The execution owner persists the capacity and start instant.
+Omitting the option on a later boot cannot disable recording. Selecting it
+for a namespace created without a baseline cannot reconstruct past use.
+The cap represents the storage available in this local trial. It does not
+change the Form's per-operation size limits or advertise support.
+
+A successful put, multipart completion or object removal publishes the new
+total with the same transaction that replaces the visible head. A write
+beyond available capacity cannot publish its new head. Only committed body
+bytes count, including any bytes the application has put inside that body.
+Metadata held separately, keys, staging chunks, superseded copies, aborted
+uploads and background reclamation do not count. The first committed
+namespace deletion fence ends accumulation. This local owner timestamp
+does not establish the earlier Host DELETE acceptance instant for billing.
+
+The [meter](../src/edge/bucket-meter.ts) stores a cumulative byte-millisecond
+integer and the current visible size. Size changes at the same millisecond
+have no intervening exposure. It indexes each completed span by its exclusive
+end, so a boundary needs at most one indexed seek. Long idle intervals
+produce no periodic writes. Only the aggregate, timestamps and UID survive
+namespace cleanup in these tables. Do not drop this evidence while a
+reservation, billing dispute or restore may depend on it.
+
+The trusted operator can read `storagePolicy(owner, uid)` and call
+`closeStorage(owner, uid, minuteStart, cuts)`. Neither method is exposed on
+the customer Binding. Use a UTC minute start in Unix milliseconds. Pass up
+to 64 increasing internal boundaries for this local reader. The result
+covers the part of the minute from creation until the deletion fence.
+A future or unknown interval, a clock regression, missing evidence or a
+malformed partition cannot certify a charge. Sealing the interval rules out
+backdated publication. The same measured history can be read again with
+a newly established cutoff, including after retirement.
+
+Each result contains exact `byteMilliseconds`. Its 18-digit decimal
+`quantity` rounds the total up once in byte-seconds. Each part keeps at
+least its integer share and at least one unit for a positive exposure.
+Remaining units go to the largest fractional remainders, earlier first
+on ties. If the total cannot meet all minima, the trial refuses the split.
+For example, two 0.5 byte-second parts cannot both be positive and sum
+to one integer unit. The operator must resolve such cases before offering
+a price. `verifyBucketStorage` checks the scope, bounds and arithmetic of
+a response. It cannot establish the source identity.
+
+[Meter tests](../tests/bucket-meter.test.ts) compare the closed intervals
+with directly sampled body sizes and cover precision beyond safe JavaScript
+integers. The [persistence test](../tests/bucket-recovery.ts) reopens the
+same UID through the two Store adapters. These checks do not establish
+provider pricing, real-time clock consistency across nodes, commercial
+capacity, or a retention and export policy.

@@ -50,6 +50,12 @@ export { applicationIngress } from "./static-runtime.ts";
 export { deliverServingAccess } from "./serving.ts";
 export type { ServingCandidate, ServingLease, ServingStop } from "../billing/serving.ts";
 export { localBucketTarget, type BucketTargetOptions } from "./bucket-target.ts";
+export {
+  BUCKET_STORAGE_METER,
+  type BucketStoragePolicy,
+  type BucketStoragePart,
+  type BucketStorageReading,
+} from "./bucket-meter.ts";
 export type { ObjectBucketBinding } from "./bucket-input.ts";
 export {
   workerCustomDomainForm,
