@@ -226,3 +226,28 @@ test("monthly renewal requires the original approval, skips inactive months and 
   });
   expect(await renew()).toBeNull();
 });
+
+test("a cancellation at the anniversary shows exactly the debit committed before it", async () => {
+  const at = "2026-02-28T09:03:00.000Z",
+    end = "2026-03-31T09:03:00.000Z";
+  for (const renewFirst of [false, true]) {
+    const org = "owner";
+    const { owner, ledger, fund, activate, stop, wallet, renew } = walletFixture(
+      memoryStore(),
+      org,
+    );
+    await fund(300);
+    await activate(["management"]);
+    if (renewFirst) expect(await renew(at)).toBe(end);
+    await stop("management", at);
+    expect(await renew(at)).toBeNull();
+    const due = renewFirst ? base : 0;
+    expect((await wallet(at)).balanceMicros).toBe(200 * YEN - due);
+    const usage = await ledger.usageBreakdown(owner, org, at);
+    expect(usage.active.management).toBe(false);
+    expect(usage.baseChargeMicros).toBe(due);
+    expect(usage.projectedMicros).toBe(due);
+    expect((await ledger.view(owner, org, at)).projectedMicros).toBe(due);
+    expect((await ledger.close(owner, org, at, end)).totalMicros).toBe(due);
+  }
+});

@@ -162,9 +162,13 @@ export function periodBounds(anchor: string, at: string): { start: string; end: 
 function activeAt(intervals: Interval[], at: string): boolean {
   return intervals.some((i) => i.start <= at && (i.stop === null || at < i.stop));
 }
-function billable(account: Account, start: string, end: string): boolean {
+function billable(account: Account, period: Period): boolean {
+  // At the renewal instant a cancellation can follow a committed debit
+  // with the same timestamp. The receipt, not interval overlap, determines
+  // the prepaid fee. A cancellation committed first prevents that debit.
+  if (account.consent.currency === "JPY") return period.baseChargeMicros !== undefined;
   return Object.values(account.intervals).some((intervals) =>
-    intervals.some((i) => i.start < end && (i.stop === null || i.stop > start)),
+    intervals.some((i) => i.start < period.end && (i.stop === null || i.stop > period.start)),
   );
 }
 function validateConsent(consent: Consent) {
@@ -779,9 +783,7 @@ export class BillingLedger {
         active,
         period: p,
         projectedMicros:
-          p && billable(a, p.start, p.end)
-            ? projected(a, p, add(p.usageMicros, p.reservedMicros))
-            : 0,
+          p && billable(a, p) ? projected(a, p, add(p.usageMicros, p.reservedMicros)) : 0,
         blocked:
           (yield* blocked()) ||
           (!!p && (active.management || active.runtime) && !(yield* periodFunded(a, p, at))),
@@ -818,7 +820,7 @@ export class BillingLedger {
         runtime: activeAt(a.intervals.runtime, at),
       };
       const p = a.anchor && at >= a.anchor ? yield* loadPeriod(a, at) : null;
-      const billablePeriod = p ? billable(a, p.start, p.end) : false;
+      const billablePeriod = p ? billable(a, p) : false;
       const usageMicros = p?.usageMicros ?? 0;
       const reservedMicros = p?.reservedMicros ?? 0;
       const sum = add(usageMicros, reservedMicros);
@@ -861,9 +863,7 @@ export class BillingLedger {
       const existing = yield* get<Invoice>(INVOICE, periodStart);
       if (existing) return existing;
       p.closed = true;
-      const adjustment = billable(a, p.start, p.end)
-        ? Math.max(0, a.consent.minimumMicros - p.usageMicros)
-        : 0;
+      const adjustment = billable(a, p) ? Math.max(0, a.consent.minimumMicros - p.usageMicros) : 0;
       if (
         add(p.byService.management.usageMicros, p.byService.runtime.usageMicros) !== p.usageMicros
       )
