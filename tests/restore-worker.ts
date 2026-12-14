@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { restoreUsage } from "./restore-usage.ts";
+import { restoreWallet } from "./restore-wallet.ts";
+import { organization as walletOrganization } from "./runtime-renewal-fixture.ts";
 import { BillingLedger, type Invoice } from "../src/billing/ledger.ts";
 import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import { Host } from "../src/core/host.ts";
@@ -70,6 +72,10 @@ async function digest(value: string): Promise<string> {
 }
 
 export class RestoreHarness extends DurableObject<Env> {
+  async wallet(action: Parameters<typeof restoreWallet>[1]) {
+    return restoreWallet(durableStore(this.ctx), action);
+  }
+
   async run(action: string, pendingId?: string) {
     const store = durableStore(this.ctx);
     const material = JSON.parse(this.env.KEY_MATERIAL) as {
@@ -281,6 +287,13 @@ export class RestoreHarness extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env) {
     const action = new URL(request.url).pathname.slice(1);
+    if (action.startsWith("wallet/")) {
+      const step = action.slice("wallet/".length);
+      if (step !== "seed" && step !== "read" && step !== "reconcile" && step !== "verify") {
+        throw new Error("Unknown wallet action");
+      }
+      return Response.json(await env.STORE.getByName(walletOrganization).wallet(step));
+    }
     const body = (await request.json().catch(() => ({}))) as { pendingId?: string };
     const result = await env.STORE.getByName(organization).run(action, body.pendingId);
     const denied = action === "resume" && "allowed" in result && !result.allowed;

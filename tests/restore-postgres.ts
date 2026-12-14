@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { releasePostgresFixture, uncertainDockerResult } from "../scripts/postgres-cleanup.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   appendFile,
@@ -16,7 +17,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
-import { expectedUsage, restoreUsage } from "./restore-usage.ts";
+import { expectedUsage, expectedWallet, restoreUsage } from "./restore-usage.ts";
+import { restoreWallet } from "./restore-wallet.ts";
 import { BillingLedger, type Invoice } from "../src/billing/ledger.ts";
 import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
@@ -184,6 +186,7 @@ async function switchAndArchive(sql: ReturnType<typeof postgres>): Promise<strin
   return file;
 }
 
+const uncertainLaunches = new Set<string>();
 function run(name: string, data: string, withArchive: boolean): void {
   const args = [
     "run",
@@ -220,28 +223,12 @@ function run(name: string, data: string, withArchive: boolean): void {
   } else {
     args.push(image);
   }
-  docker(args, 60_000, { ...process.env, POSTGRES_PASSWORD: password });
-}
-
-function exactOwned(name: string): boolean {
-  const result = spawnSync(
-    "docker",
-    [...localDocker, "inspect", "--format", `{{index .Config.Labels "${label}"}}`, name],
-    { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  if (result.status !== 0) {
-    if (/no such object|no such container/iu.test(result.stderr ?? "")) return false;
-    throw new Error(`Could not inspect exact test container ${name}`);
+  try {
+    docker(args, 60_000, { ...process.env, POSTGRES_PASSWORD: password });
+  } catch (error) {
+    if (uncertainDockerResult(error)) uncertainLaunches.add(name);
+    throw error;
   }
-  const observed = result.stdout.trim();
-  if (observed !== owner) throw new Error(`Refusing to remove unowned container ${name}`);
-  return true;
-}
-
-function removeOwned(name: string): void {
-  if (!exactOwned(name)) return;
-  docker(["rm", "--force", name], 20_000);
-  if (exactOwned(name)) throw new Error(`Owned container ${name} survived removal`);
 }
 
 async function marker(store: Store, id: string): Promise<string | null> {
@@ -317,6 +304,10 @@ try {
   await ledger.start(principal, organization, "restore-runtime-start", "runtime", period);
   const usage = restoreUsage(ledger, principal);
   await usage.seed("restore-v1", period);
+  const prepaid = await restoreWallet(sourceStore, "seed");
+  const grantId = prepaid.runtime?.id;
+  assert.ok(grantId);
+  assert.deepEqual(prepaid, expectedWallet(grantId));
   const invoice = await ledger.preparePayment(
     principal,
     organization,
@@ -361,6 +352,7 @@ try {
   const recoveredStore = await postgresStore(restoredSql);
   assert.equal(await marker(recoveredStore, "baseline"), "base-only");
   assert.equal(await marker(recoveredStore, "after-backup"), "wal-only");
+  assert.deepEqual(await restoreWallet(recoveredStore, "read"), prepaid);
   const recoveredHost = await fixture(recoveredStore, organization);
   const recoveredCompleted = await recoveredHost.host.operation(
     recoveredHost.principal,
@@ -454,6 +446,9 @@ try {
   );
   assert.equal(replayedWrite.id, resumedWrite.id, "post-restore write replay remains idempotent");
   assert.equal((await recoveredHost.host.pending(organization)).length, 0);
+  const closed = await restoreWallet(recoveredStore, "reconcile");
+  assert.deepEqual(closed, expectedWallet(grantId, true));
+  assert.deepEqual(await restoreWallet(recoveredStore, "verify"), closed);
   const restoredAt = new Date().toISOString();
   console.log(
     JSON.stringify({
@@ -469,6 +464,8 @@ try {
       invoiceMicros: before.invoice.totalMicros,
       recoveredHoldMicros: before.following.reservedMicros,
       settledHoldMicros: after.following.usageMicros,
+      recoveredPrepaidHoldJPYMicros: prepaid.wallet?.reservedMicros,
+      prepaidBalanceJPYMicros: closed.wallet?.balanceMicros,
       externalOperationEffects: operationEffects,
       externalPaymentCollections: paymentCollections,
       paymentLookups,
@@ -482,7 +479,15 @@ try {
   await restoredSql?.end({ timeout: 5 }).catch(() => {});
   for (const name of [restoreName, sourceName]) {
     try {
-      removeOwned(name);
+      await releasePostgresFixture(
+        {
+          name,
+          owner,
+          restore: true,
+          launchUncertain: uncertainLaunches.has(name),
+        },
+        docker,
+      );
     } catch (error) {
       cleanupFailure ??= error;
     }

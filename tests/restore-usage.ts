@@ -1,3 +1,4 @@
+import type { restoreWallet } from "./restore-wallet.ts";
 import type { BillingLedger, Invoice, UsageBreakdown } from "../src/billing/ledger.ts";
 import type { Principal } from "../src/core/access.ts";
 
@@ -85,5 +86,59 @@ export function expectedUsage(reconciled: boolean) {
     },
     closed: totals(1_250_000, 0),
     following: reconciled ? totals(200_000, 0) : totals(0, 350_000),
+  };
+}
+
+export function expectedWallet(
+  id: string,
+  closed = false,
+): Awaited<ReturnType<typeof restoreWallet>> {
+  // Independent amounts and UTC anniversaries for the Node restore driver.
+  const YEN = 1_000_000;
+  const first = "2026-01-14T00:00:00.000Z";
+  const next = "2026-02-14T00:00:00.000Z";
+  const nextEnd = "2026-03-14T00:00:00.000Z";
+  const firstStatement = {
+    start: first,
+    end: next,
+    baseMicros: 100 * YEN,
+    managementMicros: 20 * YEN,
+    runtimeMicros: 80 * YEN,
+    totalMicros: 200 * YEN,
+    releasedMicros: 0,
+  };
+  const secondStatement = {
+    start: next,
+    end: nextEnd,
+    baseMicros: 100 * YEN,
+    managementMicros: 8 * YEN,
+    runtimeMicros: 0,
+    totalMicros: 108 * YEN,
+    releasedMicros: 12 * YEN,
+  };
+  return {
+    order: {
+      state: "approved",
+      approvedAt: first,
+      policy: "monthly-usage-v1",
+      originalMaximum: "100",
+      monthlyLimit: 200 * YEN,
+    },
+    active: { management: !closed, runtime: !closed },
+    wallet: {
+      currency: "JPY",
+      monthlyBaseMicros: 100 * YEN,
+      balanceMicros: (closed ? 192 : 200) * YEN,
+      reservedMicros: closed ? 0 : 20 * YEN,
+      availableMicros: (closed ? 192 : 180) * YEN,
+      deficitMicros: 0,
+      fundedThrough: nextEnd,
+      suspended: false,
+    },
+    history: {
+      statements: closed ? [secondStatement, firstStatement] : [firstStatement],
+      funding: [{ kind: "deposit", postedAt: null, amountMicros: 500 * YEN }],
+    },
+    runtime: closed ? null : { id, maximum: "180", replenished: "80" },
   };
 }

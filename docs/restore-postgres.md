@@ -8,6 +8,19 @@ The recovery readback requires the post-backup marker, the completed Host operat
 
 The archived WAL also carries nonzero application usage. The first invoice has one USD 1.25 runtime charge above the USD 1 minimum, and the following period holds USD 0.35. The restored fixture checks the original invoice, its separate line table, and totals by app and service before any billing replay. An offline payment lookup leaves the intent pending and the hold unchanged. After the original receipt is found, replaying the closed-period reading and submitting the second reading twice leaves the first invoice unchanged and settles USD 0.20 for the second period with no hold left. Missing reservations are never recreated by this replay. These are deterministic ledger inputs, not provider meter evidence.
 
+The test also commits a separate prepaid organization entirely after the base
+backup. WAL must restore the approved JPY order, its original monthly cap,
+the same replenished allowance, one deposit and a JPY 20 hold. The
+[prepaid fixture](restore-durable.md) exercises the same JPY 500 deposit,
+two monthly fees, usage and cancellation in both adapters. It requires JPY 192
+remaining after duplicate delivery of the JPY 8 final reading. No payment
+provider participates.
+
+Cleanup matches the generated name and the per-run restore label before removing
+a full container ID. If the Docker client loses a launch response, cleanup
+waits for late creation and checks for removal. An uncertain cleanup fails
+the run and preserves its directory for inspection.
+
 This proves that one local PostgreSQL 17 physical base image and archived WAL can reconstruct these committed Store records, and that this fixture can clear two pending records through explicit synthetic external witnesses before a post-restore idempotent write. It does not test application startup integration or a production write-resume gate, nor establish a backup schedule, retention policy, remote or encrypted archive custody, corruption detection, point-in-time target selection, replication failover, live payment/provider state, operator recovery time, or production readiness. The billing intent and payment witness are synthetic and no charge occurs; the operation target is also a fixture. External witnesses are test memory outside PostgreSQL and are not evidence of real provider custody.
 
 On 2026-12-12, the focused local run passed: base backup completed at `22:54:46.211Z`, the later writes committed by `22:54:46.254Z`, and restored readback completed at `22:54:55.511Z`. The archived backup-start segment was `000000010000000000000003`; the later committed records required segment `000000010000000000000004`. This is one measured rehearsal, not a recovery-time guarantee.

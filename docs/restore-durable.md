@@ -30,6 +30,17 @@ are independent.
 
 The checkpoint includes one USD 1.25 runtime charge above the USD 1 minimum and an outstanding USD 0.35 reservation in the following period. The restore verifies the invoice, separately stored line detail, and per-app and per-service balances. A synthetic payment lookup outage leaves the intent and second-period hold pending. The fixture refuses a write at this point even though the uncertain Host operation has been resolved. After payment lookup succeeds, the fixture replays the closed-period reading and submits the new USD 0.20 reading twice against the original hold. It checks that usage is counted once and the remainder released. These amounts test the ledger independently of production meters.
 
+A second named object holds an independent JPY order for management and runtime.
+From a synthetic JPY 500 deposit, the first statement charges JPY 100 base,
+JPY 20 management and JPY 80 runtime. Renewal charges one more JPY 100 base
+and replenishes only the JPY 80 runtime usage on the same allowance. A JPY 20
+management reservation is still open at the checkpoint. The source settles it
+and cancels both services after the copy. The restored object must first show
+the original hold, the same allowance ID and the unchanged JPY 200 monthly cap.
+Replaying the deposit, approval and renewal must have no second effect.
+Reporting JPY 8 twice releases JPY 12 once. After both services are cancelled,
+another restart must show two statements and JPY 192 remaining.
+
 The copied SQLite state is opened in a new Miniflare instance with the copied
 key and artifact files. Assertions check the restored Host generation and
 operation records, pending outbox entry, invoice and payment intent, active

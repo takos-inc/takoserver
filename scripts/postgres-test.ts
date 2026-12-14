@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import postgres from "postgres";
 import type { Store } from "../src/storage/transaction";
 import { postgresStore } from "../src/storage/postgres";
-import { releasePostgresFixture } from "./postgres-cleanup.ts";
+import { releasePostgresFixture, uncertainDockerResult } from "./postgres-cleanup.ts";
 
 function docker(args: string[], timeout = 15_000, env = process.env): string {
   return execFileSync("docker", args, {
@@ -53,8 +53,7 @@ export async function withPostgres<T>(
       );
     } catch (error) {
       // The daemon may still create the container after the CLI timed out.
-      const failure = error as NodeJS.ErrnoException & { signal?: string | null };
-      launchUncertain = failure.code === "ETIMEDOUT" || Boolean(failure.signal);
+      launchUncertain = uncertainDockerResult(error);
       throw error;
     }
     const connect = async (): Promise<Store> => {

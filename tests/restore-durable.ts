@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import type { PaymentReceipt } from "../src/billing/payment.ts";
-import { expectedUsage } from "./restore-usage.ts";
+import { expectedUsage, expectedWallet } from "./restore-usage.ts";
+import type { restoreWallet } from "./restore-wallet.ts";
 import type { Evidence } from "../src/core/model.ts";
 
 const tmpRoot = tmpdir();
@@ -120,6 +121,15 @@ async function request<T>(instance: Miniflare, action: string, body: unknown = {
   });
   return { status: response.status, body: (await response.json()) as T };
 }
+async function wallet(instance: Miniflare, step: Parameters<typeof restoreWallet>[1]) {
+  const result = await request<Awaited<ReturnType<typeof restoreWallet>>>(
+    instance,
+    `wallet/${step}`,
+  );
+  assert.equal(result.status, 200);
+  return result.body;
+}
+
 function assertCheckpoint(state: Snapshot, expectedArtifact: string): void {
   assert.equal(state.completedStatus, "succeeded");
   assert.equal(state.confirmedGeneration, 1);
@@ -159,6 +169,10 @@ try {
   const seeded = await request<Snapshot>(mf, "seed");
   assert.equal(seeded.status, 200);
   assertCheckpoint(seeded.body, hash(artifact));
+  const prepaid = await wallet(mf, "seed");
+  const grantId = prepaid.runtime?.id;
+  assert.ok(grantId);
+  assert.deepEqual(prepaid, expectedWallet(grantId));
   assert.deepEqual(calls, {
     operationApply: 1,
     operationLookup: 0,
@@ -188,6 +202,10 @@ try {
   assert.equal(later.body.pendingEffect, "unknown");
   assert.equal(later.body.invoicePayment, "pending");
   assert.equal(later.body.laterMarker, "source-only");
+  // The source closes both services after the checkpoint. A restored object
+  // must still contain the original hold before receiving the final reading.
+  const closed = await wallet(mf, "reconcile");
+  assert.deepEqual(closed, expectedWallet(grantId, true));
   assert.equal(
     calls.operationApply,
     1,
@@ -225,6 +243,7 @@ try {
   const recovered = await request<Snapshot>(mf, "read");
   assert.equal(recovered.status, 200);
   assertCheckpoint(recovered.body, manifest.artifactSha256);
+  assert.deepEqual(await wallet(mf, "read"), prepaid);
   assert.equal(recovered.body.confirmedId, seeded.body.confirmedId);
   assert.equal(recovered.body.pendingOperationId, seeded.body.pendingOperationId);
   const refused = await request<{ allowed: boolean; reason: string }>(mf, "resume");
@@ -274,6 +293,11 @@ try {
   const allowed = await request<{ allowed: boolean }>(mf, "resume");
   assert.equal(allowed.status, 200);
   assert.equal(allowed.body.allowed, true);
+  assert.deepEqual(await wallet(mf, "reconcile"), closed);
+  await mf.dispose();
+  mf = undefined;
+  mf = await start(restoredState, backupKeys, backupArtifact);
+  assert.deepEqual(await wallet(mf, "verify"), closed);
   const restoredAt = new Date().toISOString();
   console.log(
     JSON.stringify({
@@ -286,6 +310,8 @@ try {
       invoiceMicros: recovered.body.usage.invoice.totalMicros,
       recoveredHoldMicros: recovered.body.usage.following.reservedMicros,
       settledHoldMicros: reconciled.body.usage.following.usageMicros,
+      recoveredPrepaidHoldJPYMicros: prepaid.wallet?.reservedMicros,
+      prepaidBalanceJPYMicros: closed.wallet?.balanceMicros,
       externalOperationEffects: calls.operationApply,
       externalPaymentCollections: calls.paymentCollect,
       operationLookups: calls.operationLookup,
