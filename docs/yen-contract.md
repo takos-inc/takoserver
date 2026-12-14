@@ -6,6 +6,23 @@ The JPY checkout catalog and approved consent carry `currency: "JPY"`, `minimumM
 
 The public account status exposes a JPY wallet readback even before consent when the trusted catalog selects JPY. No browser endpoint directly credits it. The management catalog selects JPY explicitly; an omitted currency retains USD. The JPY runtime adapter sets `RuntimeAccounting.currency: "JPY"`, which gates new free, included, and priced create/update work on the paid runtime subscription and positive wallet availability while allowing deletion and recovery paths. Runtime authorization for serving has the same wallet availability gate. Settlement configuration selects one asset (`currency`, default USD), and its methods, Offerings, Allowances, usage, summaries, and standing receipts must agree. Historical USD rows remain in USD and are excluded from JPY summaries.
 
+## Choosing the organization currency
+
+Opening a quote or reviewing a payment method leaves the currency unassigned.
+The operator calls `openYenWallet(organization)` in the same transaction
+as the first explicitly confirmed JPY funding instruction. The new balance
+is zero. This operation never creates a credit, subscription, invoice or
+standing authorization. A failed or delayed payment leaves the organization
+in JPY so a later success for the original key still has a destination.
+Only a matching confirmed receipt can increase the balance.
+
+If the USD agreement commits first, opening a yen wallet fails. If the JPY
+wallet commits first, new USD quotes and approvals fail, including direct
+ledger consent. Outstanding USD orders expire. An approved agreement and
+its replay keep their currency and original base when the sales catalog
+changes. Configure the operator's catalog per organization. A JPY wallet
+without an agreement requires a JPY catalog to obtain a new quote.
+
 ## Paid period and recovery
 
 The first approval sets a UTC anniversary at minute precision. A missing day clips to the last day of a short month and returns to the original day in the next month. The same organization period has one base receipt, including when management has no Runner activity or the second service starts later. A pre-existing hold cannot fund a renewal. Closing a period after its last hold settles records the base separately and produces a paid invoice without a collection key. For cancellation and renewal with the same timestamp, transaction order decides. Cancellation first prevents the renewal. A previously posted debit remains visible in both the estimate and the final invoice.

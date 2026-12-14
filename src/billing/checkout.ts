@@ -60,7 +60,14 @@ import {
   replenishRuntime,
   initialCycle,
 } from "./runtime-renewal.ts";
-import { walletStatus, type WalletStatus } from "./wallet.ts";
+import {
+  acceptsYenWallet,
+  hasWallet,
+  walletBalance,
+  walletStatus,
+  wholeYen,
+  type WalletStatus,
+} from "./wallet.ts";
 const ORIGIN = "billing-runtime-origin";
 const REQUEST = "billing-checkout-request";
 const PENDING = "billing-checkout-pending";
@@ -109,7 +116,8 @@ export type CheckoutCurrent = {
   consent: Consent | null;
   active: Record<Service, boolean>;
   anchor: string | null;
-  wallet?: WalletStatus;
+  quoteUnavailable?: true;
+  wallet?: Omit<WalletStatus, "monthlyBaseMicros"> & { monthlyBaseMicros: number | null };
   runtimeRenewal?: RenewalStatus;
 };
 export type CheckoutContext = {
@@ -176,8 +184,8 @@ function purchaseTerms(
   organization: string,
   services: Service[],
   maximumMicros: number,
+  base = options.terms(organization),
 ): CheckoutTerms {
-  const base = options.terms(organization);
   const rates: CheckoutRates = {};
   if (services.includes("management")) {
     const catalog = options.management?.(organization);
@@ -242,6 +250,36 @@ function purchaseTerms(
         : {}),
     },
   };
+}
+
+// A pending quote may predate both a catalog change and the first
+// confirmed wallet instruction. Never apply a limit in the old unit
+// to the new catalog. Approved history bypasses this purchase-only check.
+function* termsStillOffered(options: CheckoutOptions, order: CheckoutOrder): Transaction<boolean> {
+  const catalog = options.terms(order.organization);
+  if (
+    catalog.currency !== order.consent.currency ||
+    catalog.priceVersion !== order.consent.priceVersion
+  )
+    return false;
+  if (
+    catalog.currency === "USD"
+      ? yield* hasWallet()
+      : !(yield* acceptsYenWallet()) ||
+        catalog.monthlyBaseMicros !== order.consent.monthlyBaseMicros
+  )
+    return false;
+  return (
+    canonical(
+      purchaseTerms(
+        options,
+        order.organization,
+        order.services,
+        order.consent.maximumMicros,
+        catalog,
+      ),
+    ) === canonical(order.terms)
+  );
 }
 
 function* authorize(
@@ -479,12 +517,7 @@ export class SubscriptionCheckout {
         return { order, state: "approved", active: (yield* checkoutState(now)).active };
       }
       if (now < order.createdAt || stateOf(order, now) !== "pending") conflict();
-      if (
-        canonical(
-          purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
-        ) !== canonical(order.terms)
-      )
-        conflict();
+      if (!(yield* termsStillOffered(options, order))) conflict();
       if (
         !(yield* options.paymentMethodUsable(
           principal,
@@ -716,10 +749,7 @@ export class SubscriptionCheckout {
       let state = stateOf(order, now);
       if (
         state === "pending" &&
-        (revision !== order.accountRevision ||
-          canonical(
-            purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
-          ) !== canonical(order.terms))
+        (revision !== order.accountRevision || !(yield* termsStillOffered(options, order)))
       )
         state = "expired";
       return { order, state, active };
@@ -734,24 +764,43 @@ export class SubscriptionCheckout {
     return this.store.transact(organization, function* () {
       yield* authorize(grant, principal, organization, false);
       const { consent, active, anchor } = yield* checkoutState(now);
-      const terms = options.terms(organization);
-      if (terms.currency === "JPY") {
-        if (
-          !Number.isSafeInteger(terms.monthlyBaseMicros) ||
-          terms.monthlyBaseMicros <= 0 ||
-          terms.monthlyBaseMicros % 1_000_000 !== 0
-        )
-          invalid();
-        const runtimeRenewal = active.runtime ? yield* renewalStatus() : undefined;
+      // History, cancellation and wallet readback belong to the agreement
+      // already in force, including its original base fee.
+      const catalog = options.terms(organization);
+      if (!consent && catalog.currency === "USD" && (yield* hasWallet())) {
+        // Funds can arrive before a service is selected. Keep them visible
+        // without inventing a monthly price from an incompatible catalog.
         return {
           consent,
           active,
           anchor,
+          quoteUnavailable: true as const,
+          wallet: { ...(yield* walletBalance(now, organization)), monthlyBaseMicros: null },
+        };
+      }
+      const changed =
+        consent !== null &&
+        (consent.currency !== catalog.currency ||
+          consent.minimumMicros !== catalog.minimumMicros ||
+          consent.monthlyBaseMicros !== catalog.monthlyBaseMicros ||
+          ((active.management || active.runtime) && consent.priceVersion !== catalog.priceVersion));
+      const state = {
+        consent,
+        active,
+        anchor,
+        ...(changed ? { quoteUnavailable: true as const } : {}),
+      };
+      const terms = consent ?? catalog;
+      if (terms.currency === "JPY") {
+        if (!wholeYen(terms.monthlyBaseMicros)) invalid();
+        const runtimeRenewal = active.runtime ? yield* renewalStatus() : undefined;
+        return {
+          ...state,
           ...(runtimeRenewal ? { runtimeRenewal } : {}),
           wallet: yield* walletStatus(terms.monthlyBaseMicros, now, organization),
         };
       }
-      return { consent, active, anchor };
+      return state;
     });
   }
 
@@ -784,9 +833,7 @@ export class SubscriptionCheckout {
           order.status === "pending" &&
           stateOf(order, now) === "pending" &&
           order.accountRevision === current.revision &&
-          canonical(
-            purchaseTerms(options, organization, order.services, order.consent.maximumMicros),
-          ) === canonical(order.terms)
+          (yield* termsStillOffered(options, order))
         )
           pendingOrderId = order.id;
       }

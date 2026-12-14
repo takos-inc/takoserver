@@ -14,6 +14,7 @@ function fixture(
     reservedMicros?: number;
     fundedThrough?: string;
     balanceMicros?: number;
+    noPrice?: boolean;
     audience?: "web" | "mobile-read";
     fundingPath?: string;
   } = {},
@@ -31,12 +32,13 @@ function fixture(
         }
       : { audience, organizationLabel: "組織 A" };
   const status = {
+    ...(options.noPrice ? { quoteUnavailable: true } : {}),
     consent: null,
     active: { management: false, runtime: false },
     anchor: null,
     wallet: {
       currency: "JPY",
-      monthlyBaseMicros: baseMicros,
+      monthlyBaseMicros: options.noPrice ? null : baseMicros,
       balanceMicros,
       reservedMicros: options.reservedMicros ?? 0,
       availableMicros: options.suspended ? 0 : balanceMicros,
@@ -121,7 +123,10 @@ function fixture(
       if (path.endsWith("/status")) return Response.json(status);
       if (path.endsWith("/usage")) return Response.json(usage);
       if (path.endsWith("/checkout-context"))
-        return Response.json({ ...context, pendingOrderId: audience === "web" ? orderId : null });
+        return Response.json({
+          ...context,
+          pendingOrderId: audience === "web" && !options.noPrice ? orderId : null,
+        });
       if (path.endsWith("/quotes") && request.method === "POST") {
         submissions.push((await request.json()) as Record<string, unknown>);
         return Response.json({ id: orderId }, { status: 201 });
@@ -135,6 +140,39 @@ function fixture(
 }
 
 describe("JPY account wallet page", () => {
+  test("a wallet without a compatible plan stays readable on Web and mobile without a false price or quote", async () => {
+    for (const audience of ["web", "mobile-read"] as const) {
+      const f = fixture({ audience, noPrice: true, fundingPath: "/account/funding" });
+      const res = await f.page(new Request("https://host.example/account"));
+      const html = await res.text();
+      expect(res.status).toBe(200);
+      expect(html).toContain("残高</span><span>¥300");
+      expect(html).toContain("未契約");
+      expect(html).not.toContain("¥0 / 月");
+      expect(html).not.toContain('name="action" value="quote"');
+      expect(html).not.toContain('name="action" value="approve"');
+      expect(html).not.toContain('href="/account/funding"');
+      if (audience === "web") {
+        expect(html).toContain("現在の料金表");
+        const sent = await f.page(
+          new Request("https://host.example/account", {
+            method: "POST",
+            headers: { Origin: "https://host.example" },
+            body: new URLSearchParams({
+              action: "quote",
+              csrf,
+              requestId: "a".repeat(48),
+              service: "management",
+              maximum: "500",
+            }),
+          }),
+        );
+        expect(sent.status).toBe(409);
+        expect(f.submissions).toHaveLength(0);
+      }
+    }
+  });
+
   test("shows the configured base, shared balance and local funding link before enrollment", async () => {
     const f = fixture({ fundingPath: "/account/funding" });
     const response = await f.page(new Request("https://host.example/account"));

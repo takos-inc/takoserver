@@ -94,6 +94,14 @@ export function* walletStatus(
   organization?: string,
 ): Transaction<WalletStatus> {
   if (!wholeYen(monthlyBaseMicros)) invalid();
+  return { ...(yield* walletBalance(at, organization)), monthlyBaseMicros };
+}
+
+/** Cash readback never supplies a new subscription price. */
+export function* walletBalance(
+  at: string,
+  organization?: string,
+): Transaction<Omit<WalletStatus, "monthlyBaseMicros">> {
   timestamp(at);
   const state = yield* read();
   if (state && organization !== undefined && state.organization !== organization) conflict();
@@ -101,7 +109,6 @@ export function* walletStatus(
     reserved = state?.reserved ?? 0;
   return {
     currency: "JPY",
-    monthlyBaseMicros,
     balanceMicros: Math.max(0, net),
     reservedMicros: reserved,
     availableMicros: state?.suspended ? 0 : Math.max(0, net - reserved),
@@ -123,6 +130,26 @@ function validateCredit(c: WalletCredit) {
     invalid();
 }
 
+export function* acceptsYenWallet(): Transaction<boolean> {
+  const account = yield* get<{ consent: { currency: string } }>("billing-account", "current");
+  return account === null || account.consent.currency === "JPY";
+}
+
+function emptyBalance(organization: string): Balance {
+  return { organization, net: 0, reserved: 0, fundedThrough: null, suspended: false };
+}
+
+/** An explicit inbound JPY instruction fixes this organization's wallet
+ * currency before any external collection. It creates no credit, paid
+ * period, subscription or spending authority. */
+export function* openYenWallet(organization: string): Transaction<void> {
+  if (!identifier(organization)) invalid();
+  if (!(yield* acceptsYenWallet())) conflict();
+  const state = yield* read();
+  if (state && state.organization !== organization) conflict();
+  if (!state) yield* write(emptyBalance(organization));
+}
+
 /** Only the operator's verified receipt handler may enter these transactions. */
 export function* creditWallet(
   input: WalletCredit,
@@ -131,8 +158,7 @@ export function* creditWallet(
   const credit = structuredClone(input);
   validateCredit(credit);
   const { organization, operationId, paymentId, amountMicros } = credit;
-  const account = yield* get<{ consent: { currency: string } }>("billing-account", "current");
-  if (account && account.consent.currency !== "JPY") conflict();
+  if (!(yield* acceptsYenWallet())) conflict();
   const old = yield* get<PostedCredit>(CREDITS, operationId);
   const linked = yield* get<string>(PAYMENTS, paymentId);
   const existing = yield* read();
@@ -142,13 +168,7 @@ export function* creditWallet(
       conflict();
     return; // A late success cannot reopen a reversed payment.
   }
-  const state = existing ?? {
-    organization,
-    net: 0,
-    reserved: 0,
-    fundedThrough: null,
-    suspended: false,
-  };
+  const state = existing ?? emptyBalance(organization);
   state.net = money(state.net + amountMicros);
   state.fundingSequence = money((state.fundingSequence ?? 0) + 1);
   yield* recordFunding(state.fundingSequence, { kind: "deposit", amountMicros, postedAt });

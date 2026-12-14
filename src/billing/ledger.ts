@@ -421,7 +421,10 @@ function* purchaseAccount(
   at: string,
 ): Transaction<Account | null> {
   const a = yield* get<Account>(ACCOUNT, "current");
-  if (!a) return null;
+  if (!a) {
+    if (consent.currency === "USD" && (yield* hasWallet())) conflict();
+    return null;
+  }
   if (canonical({ ...a.consent, priceVersion: consent.priceVersion }) !== canonical(consent))
     conflict();
   const changed = a.consent.priceVersion !== consent.priceVersion;

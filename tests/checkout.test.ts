@@ -6,6 +6,7 @@ import {
   type CheckoutCatalog,
 } from "../src/billing/checkout.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
+import { openYenWallet } from "../src/billing/wallet.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
@@ -541,4 +542,72 @@ test("rejoining on a new catalog preserves common terms and fences time, replay 
   await expect(
     f.checkout.quote(owner, "org", { ...input, services: ["runtime"] }),
   ).rejects.toMatchObject(conflict);
+});
+
+test("an incoming yen wallet closes unapproved dollar quotes before a provider reply", async () => {
+  const f = fixture();
+  await allow(f);
+  const scope = "workspace";
+  const request = {
+    services: ["management" as const],
+    maximumMicros: 4_000_000,
+    paymentMethodId: "pm-a",
+  };
+  const order = await f.checkout.quote(owner, "org", request, "early-dollar", 65_536, scope);
+  expect((await f.checkout.context(owner, "org", scope)).pendingOrderId).toBe(order.id);
+  await f.store.transact("org", () => openYenWallet("org"));
+  expect((await f.checkout.status(owner, "org", order.id, scope)).state).toBe("expired");
+  expect((await f.checkout.context(owner, "org", scope)).pendingOrderId).toBeNull();
+  expect(await f.checkout.current(owner, "org")).toMatchObject({
+    consent: null,
+    quoteUnavailable: true,
+    wallet: { currency: "JPY", monthlyBaseMicros: null, balanceMicros: 0 },
+  });
+  await expect(f.checkout.approve(owner, "org", approval(order), scope)).rejects.toMatchObject({
+    status: 409,
+  });
+  await expect(f.checkout.quote(owner, "org", request)).rejects.toMatchObject({ status: 409 });
+  await expect(f.ledger.consent(owner, "org", "usd-direct", order.consent)).rejects.toMatchObject({
+    status: 409,
+  });
+  const usage = await f.ledger.usageBreakdown(owner, "org", "2026-01-31T12:30:00.000Z");
+  expect(usage).toMatchObject({
+    currency: "JPY",
+    usageMicros: 0,
+    projectedMicros: 0,
+    period: null,
+    active: { management: false, runtime: false },
+    walletHistory: { statements: [], funding: [] },
+  });
+  await expect(f.checkout.quote(other, "other", request)).rejects.toMatchObject({ status: 403 });
+  await f.store.transact("other", () => put("test-payment-method", "pm-a", true));
+  expect((await f.checkout.quote(other, "other", request)).terms.currency).toBe("USD");
+});
+
+test("dollar agreements and replay stay readable if a newer catalog sells only yen", async () => {
+  const f = fixture();
+  await allow(f);
+  const request = {
+    services: ["management" as const],
+    maximumMicros: 4_000_000,
+    paymentMethodId: "pm-a",
+  };
+  const order = await f.checkout.quote(owner, "org", request);
+  const approved = await f.checkout.approve(owner, "org", approval(order));
+  const prior = await f.checkout.current(owner, "org");
+  expect(prior.consent?.currency).toBe("USD");
+  f.setTerms({
+    currency: "JPY",
+    taxMode: "inclusive",
+    minimumMicros: 0,
+    monthlyBaseMicros: 100_000_000,
+    billingPeriod: "utc-monthly-anniversary",
+    priceVersion: "yen-prices",
+  });
+  expect(await f.checkout.current(owner, "org")).toEqual({ ...prior, quoteUnavailable: true });
+  expect(await f.checkout.approve(owner, "org", approval(order))).toEqual(approved);
+  await expect(f.store.transact("org", () => openYenWallet("org"))).rejects.toMatchObject({
+    status: 409,
+  });
+  expect((await f.checkout.current(owner, "org")).wallet).toBeUndefined();
 });

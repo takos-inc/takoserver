@@ -36,9 +36,10 @@ type Status = {
     | null;
   active: Record<Service, boolean>;
   anchor: string | null;
+  quoteUnavailable?: true;
   wallet?: {
     currency: "JPY";
-    monthlyBaseMicros: number;
+    monthlyBaseMicros: number | null;
     balanceMicros: number;
     reservedMicros: number;
     availableMicros: number;
@@ -158,6 +159,7 @@ function validStatus(value: unknown): value is Status {
     typeof value.active.runtime !== "boolean"
   )
     return false;
+  if (Object.hasOwn(value, "quoteUnavailable") && value.quoteUnavailable !== true) return false;
   if (value.consent !== null) {
     const consent = value.consent;
     if (!object(consent) || !safeInteger(consent.maximumMicros)) return false;
@@ -184,9 +186,15 @@ function validStatus(value: unknown): value is Status {
     const wallet = value.wallet;
     if (!object(wallet) || wallet.currency !== "JPY") return false;
     if (
-      !safeInteger(wallet.monthlyBaseMicros) ||
-      wallet.monthlyBaseMicros <= 0 ||
-      wallet.monthlyBaseMicros % 1_000_000 !== 0 ||
+      (wallet.monthlyBaseMicros === null
+        ? value.quoteUnavailable !== true ||
+          value.consent !== null ||
+          value.anchor !== null ||
+          wallet.fundedThrough !== null ||
+          wallet.reservedMicros !== 0
+        : !safeInteger(wallet.monthlyBaseMicros) ||
+          wallet.monthlyBaseMicros <= 0 ||
+          wallet.monthlyBaseMicros % 1_000_000 !== 0) ||
       !safeInteger(wallet.balanceMicros) ||
       wallet.balanceMicros < 0 ||
       !safeInteger(wallet.reservedMicros) ||
@@ -218,6 +226,12 @@ function validStatus(value: unknown): value is Status {
     }
   }
   if (object(value.consent) && value.consent.currency === "JPY" && !Object.hasOwn(value, "wallet"))
+    return false;
+  if (
+    value.quoteUnavailable &&
+    value.consent === null &&
+    (!object(value.wallet) || value.wallet.monthlyBaseMicros !== null)
+  )
     return false;
   if ((value.active.management || value.active.runtime) && value.consent === null) return false;
   return value.anchor === null || typeof value.anchor === "string";
@@ -483,14 +497,19 @@ function walletCard(view: View, session: AccountPageSession): string {
     wallet.fundedThrough !== null &&
     Number.isFinite(Date.parse(wallet.fundedThrough)) &&
     Date.parse(wallet.fundedThrough) <= Date.parse(view.usage.asOf);
-  const fundingLink = session.audience === "web" ? session.fundingPath : undefined;
-  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div><div class="row"><span>月額基本料</span><span>${money(wallet.monthlyBaseMicros, "JPY")} / 月</span></div><div class="row"><span>不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div><p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
+  const fundingLink =
+    session.audience === "web" && wallet.monthlyBaseMicros !== null
+      ? session.fundingPath
+      : undefined;
+  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div><div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div><div class="row"><span>不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div><p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
 }
 function quoteForm(view: View, session: Extract<AccountPageSession, { audience: "web" }>): string {
   const available = (["management", "runtime"] as const).filter(
     (name) => !view.status.active[name],
   );
   if (!available.length || view.status.wallet?.suspended) return "";
+  if (view.status.quoteUnavailable)
+    return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
   if (!session.paymentMethod || !view.paymentMethodAvailable)
     return `<section class="card"><h2>サービスの追加</h2><p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
@@ -624,11 +643,12 @@ function orderCard(
     order.services.includes("runtime") && allowance
       ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。" : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
       : "";
-  const canApprove = state === "pending" && "rates" in terms;
+  const canApprove = state === "pending" && "rates" in terms && !view.status.quoteUnavailable;
   const wallet = view.status.wallet;
   const walletReady =
     terms.currency !== "JPY" ||
     (!!wallet &&
+      wallet.monthlyBaseMicros !== null &&
       !wallet.suspended &&
       wallet.deficitMicros === 0 &&
       ((wallet.fundedThrough !== null &&
@@ -637,15 +657,17 @@ function orderCard(
   const confirmation =
     state === "approved"
       ? '<p class="notice">この注文は承認済みです。</p>'
-      : "prices" in terms
-        ? '<p class="notice error">この旧見積もりは承認できません。現在の単価で新しい見積もりを作成してください。</p>'
-        : canApprove && session.paymentMethod?.id === order.consent.paymentMethodId && walletReady
-          ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、基本料、上限と更新条件を確認して申し込みます。</label><button type="submit">選んだサービスを有効にする</button>`)}</form>`
-          : canApprove && !walletReady
-            ? '<p class="notice error">この契約はまだ有効化されていません。必要な入金を確認してから、見積もりを開き直してください。契約の終了は引き続きできます。</p>'
-            : state === "pending"
-              ? '<p class="notice error">支払い方法が変わりました。現在の方法で見積もりを作り直してください。</p>'
-              : '<p class="notice">この見積もりの期限が切れました。必要なら新しい見積もりを作成してください。</p>';
+      : view.status.quoteUnavailable
+        ? '<p class="notice">現在の料金表ではこの見積もりを承認できません。</p>'
+        : "prices" in terms
+          ? '<p class="notice error">この旧見積もりは承認できません。現在の単価で新しい見積もりを作成してください。</p>'
+          : canApprove && session.paymentMethod?.id === order.consent.paymentMethodId && walletReady
+            ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、基本料、上限と更新条件を確認して申し込みます。</label><button type="submit">選んだサービスを有効にする</button>`)}</form>`
+            : canApprove && !walletReady
+              ? '<p class="notice error">この契約はまだ有効化されていません。必要な入金を確認してから、見積もりを開き直してください。契約の終了は引き続きできます。</p>'
+              : state === "pending"
+                ? '<p class="notice error">支払い方法が変わりました。現在の方法で見積もりを作り直してください。</p>'
+                : '<p class="notice">この見積もりの期限が切れました。必要なら新しい見積もりを作成してください。</p>';
   const orderTime =
     state === "approved" && order.approvedAt
       ? `承認日時 ${esc(order.approvedAt)}`
@@ -916,11 +938,14 @@ export function createAccountPage(
         const current = statusResponse.ok ? await json(statusResponse) : null;
         if (!validStatus(current)) throw new TypeError("Invalid current status");
         const currency = current.consent?.currency ?? current.wallet?.currency ?? "USD";
+        if (current.quoteUnavailable)
+          return error("現在の料金表では新しい申込みを受け付けていません。", 409);
         amount = amountMicros(maximum, currency);
         if (
           amount === null ||
           (currency === "JPY" &&
             (!current.wallet ||
+              current.wallet.monthlyBaseMicros === null ||
               amount < current.wallet.monthlyBaseMicros ||
               amount % 1_000_000 !== 0))
         )

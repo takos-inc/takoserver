@@ -36,6 +36,25 @@ The account UI should show both services, the shared minimum and maximum, and th
 
 The service authenticator may attach an opaque `checkoutScope` from a verified server-side Workspace selection. The Account API separates these scopes from standalone cookie sessions. Session renewal can recover a new order without knowing its ID. Neither a form nor a query string changes the scope. The quote transaction stores the latest pending order for actor and scope within the organization. A later account GET may read that ID after a lost quote response, including after a client restart. Expired, approved, superseded, changed-price, and changed-revision orders are not auto-restored. A buyer can create a new quote with a new idempotency key while reviewing a pending one. Quote and approval still require their normal explicit steps; this read never approves spending.
 
+### Catalog and organization currency
+
+`GET /account/status` uses the approved currency and monthly base while
+the customer views, replays or cancels an existing agreement. The optional
+`quoteUnavailable: true` flag prevents the UI from offering a new purchase
+that the active agreement or wallet cannot accept. The flag is omitted
+for normal sales. It gives no authority to change the agreement, and the
+issuer rechecks every order in its approval transaction.
+
+A person can confirm a payment before approving a subscription. If that
+organization has a JPY wallet and only a USD catalog is configured, the
+status includes `quoteUnavailable: true`, `consent: null` and the JPY
+wallet with `monthlyBaseMicros: null`. There is no agreed base. Both
+services are inactive, the anchor and funded-through time are null, and
+there is no reserved spend. The UI still shows the posted balance and
+history. A null price never authorizes free work. An approved JPY
+agreement always has a positive whole-yen base. An existing USD agreement
+does not include a JPY wallet.
+
 ### JPY wallet history
 
 The usage snapshot may include `walletHistory` for JPY. When present, this

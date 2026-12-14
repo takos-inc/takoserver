@@ -10,7 +10,13 @@ import {
   type Service,
 } from "../src/billing/ledger.ts";
 import { collectPostpaidInvoice } from "../src/billing/payment.ts";
-import { creditWallet, reverseWallet, walletStatus, YEN } from "../src/billing/wallet.ts";
+import {
+  creditWallet,
+  openYenWallet,
+  reverseWallet,
+  walletStatus,
+  YEN,
+} from "../src/billing/wallet.ts";
 import type { Authorize } from "../src/core/access.ts";
 import type { Store } from "../src/storage/transaction.ts";
 import { rejectCode } from "./host-contract.ts";
@@ -114,6 +120,30 @@ export async function walletContract(store: Store, organization: string) {
   check(
     (await store.transact(organization, () => checkoutState(activation))).revision === 0,
     "No order on failure",
+  );
+  // Reproduce the period between confirmation and a payment result. A
+  // fresh postpaid account cannot take over this organization in that gap.
+  await store.transact(organization, () => openYenWallet(organization));
+  await store.transact(organization, () => openYenWallet(organization));
+  const before = await wallet();
+  check(
+    before.balanceMicros === 0 && before.reservedMicros === 0 && before.fundedThrough === null,
+    "Opening a wallet grants no paid service",
+  );
+  await rejectCode(
+    ledger.consent(owner, organization, "racing-usd", {
+      currency: "USD",
+      minimumMicros: YEN,
+      maximumMicros: 10 * YEN,
+      taxMode: "inclusive",
+      priceVersion: "legacy",
+      paymentMethodId: "saved",
+    }),
+    "billing-conflict",
+  );
+  check(
+    (await store.transact(organization, () => checkoutState(activation))).consent === null,
+    "A top-up never starts a subscription",
   );
   await Promise.all([fund(500), fund(500)]);
   check((await wallet()).balanceMicros === 500 * YEN, "An acknowledged deposit is not duplicated");

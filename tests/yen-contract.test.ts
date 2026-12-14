@@ -558,3 +558,64 @@ test("standing resource receipt uses JPY and excludes wallet base and management
   );
   expect(allowance?.billedAmount).toBe("2");
 });
+
+test("readback follows approved yen terms when the sales catalog raises the base or changes currency", async () => {
+  const f = fixture();
+  const org = principal.organization;
+  await f.store.transact(org, () =>
+    creditWallet({
+      organization: org,
+      amountMicros: 500_000_000,
+      currency: "JPY",
+      operationId: "deposit",
+      paymentId: "confirmed",
+    }),
+  );
+  const order = await f.checkout.quote(principal, org, {
+    services: ["management"],
+    maximumMicros: 200_000_000,
+    paymentMethodId: "pm-a",
+  });
+  const ack = {
+    orderId: order.id,
+    accepted: true as const,
+    terms: order.terms,
+    services: order.services,
+    consent: order.consent,
+  };
+  const approval = await f.checkout.approve(principal, org, ack);
+  const original = await f.checkout.current(principal, org);
+  expect(original.wallet).toMatchObject({
+    monthlyBaseMicros: 100_000_000,
+    balanceMicros: 400_000_000,
+  });
+  const changed: CheckoutCatalog[] = [
+    {
+      ...terms,
+      currency: "JPY",
+      minimumMicros: 0,
+      monthlyBaseMicros: 150_000_000,
+      priceVersion: "new-yen",
+    },
+    {
+      currency: "USD",
+      minimumMicros: 2_000_000,
+      taxMode: "inclusive",
+      priceVersion: "new-usd",
+      billingPeriod: "utc-monthly-anniversary",
+    },
+  ];
+  for (const catalog of changed) {
+    const reopened = new SubscriptionCheckout(f.store, authorize, {
+      now: () => at,
+      terms: () => catalog,
+      paymentMethodUsable: function* () {
+        yield* [];
+        return true;
+      },
+    });
+    expect(await reopened.current(principal, org)).toEqual({ ...original, quoteUnavailable: true });
+    expect(await reopened.approve(principal, org, ack)).toEqual(approval);
+  }
+  expect((await f.ledger.usageBreakdown(principal, org, at)).projectedMicros).toBe(100_000_000);
+});

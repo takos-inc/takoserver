@@ -36,7 +36,7 @@ async function fixture() {
     yield* put("test-grants", "owner", { write: true, billing: true });
   });
   let now = start;
-  const catalog = { ...terms };
+  let catalog: CheckoutCatalog = { ...terms };
   let runnerUnitMicros = 10_000;
   let orderId = 0;
   let eligible = true;
@@ -226,6 +226,16 @@ async function fixture() {
       store.transact("acme", function* () {
         yield* put("test-grants", "owner", { write: false, billing: true });
       }),
+    sellYen() {
+      catalog = {
+        currency: "JPY",
+        minimumMicros: 0,
+        monthlyBaseMicros: 100_000_000,
+        taxMode: "inclusive",
+        billingPeriod: "utc-monthly-anniversary",
+        priceVersion: "yen-v1",
+      };
+    },
     changePrices() {
       catalog.priceVersion = "mock-2";
       runnerUnitMicros = 12_345;
@@ -387,6 +397,40 @@ describe("server-rendered account page", () => {
     expect(html).not.toContain("mock-pm");
     expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(response.headers.get("cache-control")).toContain("no-store");
+  });
+
+  test("a dollar account can still cancel and open receipts when only JPY plans are offered", async () => {
+    const f = await fixture();
+    const order = await quote(f, ["management"]);
+    const approved = await approve(f, order.url);
+    expect(approved.response.status).toBe(303);
+    f.sellYen();
+    const status = await f.get();
+    expect(status.status).toBe(200);
+    const html = await status.text();
+    expect(html).toContain("現在の料金表");
+    expect(html).not.toContain('name="action" value="quote"');
+    expect(html).not.toContain("円建て");
+    expect(html).not.toContain("共通ウォレット");
+    const receipt = await (await f.get(order.url)).text();
+    expect(receipt).toContain("この注文は承認済みです。");
+    expect(receipt).toContain("$2.00");
+    expect((await f.post(approved.fields)).status).toBe(303);
+    const cancel = form(html, "cancel", "management");
+    f.setNow("2026-12-12T10:01:00.000Z");
+    const result = await f.post([
+      ["action", "cancel"],
+      ["csrf", hidden(cancel, "csrf")],
+      ["service", "management"],
+      ["requestId", hidden(cancel, "requestId")],
+      ["confirm", "yes"],
+    ]);
+    expect(result.status).toBe(303);
+    expect(await f.checkout.current(principal, "acme")).toMatchObject({
+      consent: { currency: "USD" },
+      active: { management: false, runtime: false },
+      quoteUnavailable: true,
+    });
   });
 
   test("quote is inert, resume shows terms, explicit POST approves and replay is safe", async () => {
