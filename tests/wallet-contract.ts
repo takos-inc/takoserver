@@ -1,6 +1,7 @@
 import {
   BillingLedger,
   activateCheckout,
+  advanceWalletStatements,
   renewActiveWallet,
   cancelCheckout,
   checkoutState,
@@ -223,6 +224,46 @@ export async function walletContract(store: Store, organization: string) {
   await reverse(500);
   await reverse(500);
   await fund(500);
+  check(
+    (await advanceWalletStatements(store, organization, apr, 60)) === Date.parse(apr) + 60_000,
+    "Unfinished statement waits for reporting delay",
+  );
+  check(
+    (await advanceWalletStatements(store, organization, "2026-04-30T09:04:00.000Z", 60)) === null,
+    "Last statement closes after cancellation",
+  );
+  const history = (await ledger.usageBreakdown(owner, organization, "2026-05-01T00:00:00.000Z"))
+    .walletHistory;
+  check(
+    history && history.statements.length === 3 && history.funding.length === 2,
+    "Three prepaid months and two cash entries",
+  );
+  const [latest, quiet, combined] = history.statements;
+  check(
+    latest?.start === mar &&
+      latest.totalMicros === base &&
+      latest.releasedMicros === 40 * YEN &&
+      quiet?.start === feb &&
+      quiet.totalMicros === base &&
+      quiet.releasedMicros === 0,
+    "Idle months exclude released holds",
+  );
+  check(
+    combined?.start === start &&
+      combined.baseMicros === base &&
+      combined.managementMicros === 20 * YEN &&
+      combined.runtimeMicros === 80 * YEN &&
+      combined.releasedMicros === 100 * YEN &&
+      combined.totalMicros === 200 * YEN,
+    "Combined charge excludes unused reservations",
+  );
+  check(
+    history.funding[0]?.kind === "reversal" &&
+      history.funding[1]?.kind === "deposit" &&
+      history.funding.every((line) => line.amountMicros === 500 * YEN) &&
+      !JSON.stringify(history).includes("payment-origin"),
+    "No duplicate deposit, reversal or private identifiers",
+  );
   const disputed = await wallet(apr);
   check(
     disputed.suspended && disputed.deficitMicros === 400 * YEN && disputed.availableMicros === 0,

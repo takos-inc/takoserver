@@ -17,7 +17,7 @@ export type { Store, Transaction } from "./storage/transaction.ts";
 export type { Principal, Authorize, Grants } from "./core/access.ts";
 export { Settlement } from "./settlement/domain.ts";
 export type { SettlementConfig, Offering, PaymentMethod, Allowance } from "./settlement/model.ts";
-export { BillingLedger, periodBounds } from "./billing/ledger.ts";
+export { BillingLedger, periodBounds, advanceWalletStatements } from "./billing/ledger.ts";
 export {
   createLoginVerificationHandler,
   type LoginVerificationOptions,

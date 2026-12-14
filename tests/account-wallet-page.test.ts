@@ -8,6 +8,7 @@ const csrf = "a".repeat(48);
 function fixture(
   options: {
     suspended?: boolean;
+    walletHistory?: unknown;
     deficitMicros?: number;
     reservedMicros?: number;
     fundedThrough?: string;
@@ -44,6 +45,7 @@ function fixture(
     },
   };
   const usage = {
+    ...(options.walletHistory ? { walletHistory: options.walletHistory } : {}),
     currency: "JPY",
     asOf: "2026-12-14T03:00:00.000Z",
     period: null,
@@ -152,6 +154,9 @@ describe("JPY account wallet page", () => {
     expect(html).toContain("JPY ¥2.500000");
     expect(html).toContain("JPY ¥200");
     expect(html).toContain("上限と更新条件を確認して申し込みます");
+    expect(html).toContain("毎月の更新時に");
+    expect(html).toContain("カードからの自動入金はありません");
+    expect(html).not.toContain("更新時には明示的な承認が必要");
     expect(html).not.toContain("method-private-id");
   });
 
@@ -224,6 +229,66 @@ describe("JPY account wallet page", () => {
     expect(f.seen).not.toContain("/api/v1/account/checkout-context");
   });
 
+  test("shows final charges separately from cash movements on Web and mobile", async () => {
+    const walletHistory = {
+      statements: [
+        {
+          start: "2026-10-01T00:00:00.000Z",
+          end: "2026-11-01T00:00:00.000Z",
+          baseMicros,
+          managementMicros: 20_000_000,
+          runtimeMicros: 80_000_000,
+          totalMicros: 200_000_000,
+          releasedMicros: 12_000_000,
+        },
+      ],
+      funding: [
+        { kind: "reversal", amountMicros: 500_000_000, postedAt: "2026-11-02T13:05:00.000Z" },
+        { kind: "deposit", amountMicros: 500_000_000, postedAt: null },
+      ],
+    };
+    for (const audience of ["web", "mobile-read"] as const) {
+      const r = await fixture({ audience, walletHistory }).page(
+        new Request("https://host.example/account"),
+      );
+      const page = await r.text();
+      expect(r.status).toBe(200);
+      expect(page).toContain("確定明細と入金履歴");
+      expect(page).toContain("基本料 ¥100 ・管理 ¥20 ・稼働 ¥80");
+      expect(page).toContain("未使用の予約解除額 ¥12");
+      expect(page).toContain("<strong>¥200</strong>");
+      expect(page).toContain("+¥500");
+      expect(page).toContain("−¥500");
+      expect(page).toContain("2026-11-02 13:05 UTC");
+      expect(page).toContain("記録日時なし");
+      if (audience === "mobile-read") {
+        expect(page).not.toContain("<form");
+        expect(page).not.toContain("<a ");
+      }
+    }
+    for (const malformed of [
+      {
+        ...walletHistory,
+        statements: [{ ...walletHistory.statements[0], end: "2026-10-02T00:00:00.000Z" }],
+      },
+      {
+        ...walletHistory,
+        funding: [{ ...walletHistory.funding[0], postedAt: "2027-01-01T00:00:00.000Z" }],
+      },
+      {
+        ...walletHistory,
+        statements: [{ ...walletHistory.statements[0], totalMicros: 700_000_000 }],
+      },
+      { ...walletHistory, funding: [{ ...walletHistory.funding[0], paymentId: "hidden-payment" }] },
+      { ...walletHistory, funding: [{ ...walletHistory.funding[0], postedAt: "bad-date" }] },
+    ]) {
+      const r = await fixture({ walletHistory: malformed }).page(
+        new Request("https://host.example/account"),
+      );
+      expect(r.status).toBe(503);
+      expect(await r.text()).not.toContain("hidden-payment");
+    }
+  });
   test("rejects funding paths with authority, query, fragment or encoded delimiters", async () => {
     for (const fundingPath of [
       "//evil.example/pay",

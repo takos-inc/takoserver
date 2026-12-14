@@ -1,3 +1,4 @@
+import { recordFunding } from "./wallet-history.ts";
 import { canonical, identifier } from "../core/json.ts";
 import { invalid, Problem } from "../core/problem.ts";
 import { get, put, type Transaction } from "../storage/transaction.ts";
@@ -23,6 +24,7 @@ type Balance = {
   net: number;
   reserved: number;
   openReversals?: number;
+  fundingSequence?: number;
   fundedThrough: string | null;
   suspended: boolean;
 };
@@ -60,6 +62,8 @@ function verify(state: Balance) {
     !Number.isSafeInteger(state.reserved) ||
     state.reserved < 0 ||
     typeof state.suspended !== "boolean" ||
+    (state.fundingSequence !== undefined &&
+      (!Number.isSafeInteger(state.fundingSequence) || state.fundingSequence < 0)) ||
     (state.openReversals !== undefined &&
       (!Number.isSafeInteger(state.openReversals) ||
         state.openReversals < 0 ||
@@ -120,7 +124,10 @@ function validateCredit(c: WalletCredit) {
 }
 
 /** Only the operator's verified receipt handler may enter these transactions. */
-export function* creditWallet(input: WalletCredit): Transaction<void> {
+export function* creditWallet(
+  input: WalletCredit,
+  postedAt: string | null = null,
+): Transaction<void> {
   const credit = structuredClone(input);
   validateCredit(credit);
   const { organization, operationId, paymentId, amountMicros } = credit;
@@ -143,12 +150,17 @@ export function* creditWallet(input: WalletCredit): Transaction<void> {
     suspended: false,
   };
   state.net = money(state.net + amountMicros);
+  state.fundingSequence = money((state.fundingSequence ?? 0) + 1);
+  yield* recordFunding(state.fundingSequence, { kind: "deposit", amountMicros, postedAt });
   yield* put(CREDITS, operationId, { credit, reversed: false } satisfies PostedCredit);
   yield* put(PAYMENTS, paymentId, operationId);
   yield* write(state);
 }
 
-export function* reverseWallet(input: WalletCredit): Transaction<void> {
+export function* reverseWallet(
+  input: WalletCredit,
+  postedAt: string | null = null,
+): Transaction<void> {
   const credit = structuredClone(input);
   validateCredit(credit);
   const state = yield* required();
@@ -164,6 +176,12 @@ export function* reverseWallet(input: WalletCredit): Transaction<void> {
   // Preserve every outstanding hold. Recovery of incurred costs must still
   // be possible, but a dispute is never new spending authority.
   state.net = money(state.net - credit.amountMicros);
+  state.fundingSequence = money((state.fundingSequence ?? 0) + 1);
+  yield* recordFunding(state.fundingSequence, {
+    kind: "reversal",
+    amountMicros: credit.amountMicros,
+    postedAt,
+  });
   // A legacy suspension without a count needs independent reconciliation.
   if (!state.suspended || state.openReversals !== undefined)
     state.openReversals = money((state.openReversals ?? 0) + 1);

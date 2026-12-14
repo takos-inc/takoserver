@@ -1,3 +1,10 @@
+import {
+  issueWalletStatement,
+  nextStatement,
+  scheduleStatement,
+  walletHistory,
+  type WalletHistory,
+} from "./wallet-history.ts";
 import { issueStanding, accrueStanding } from "./invoice.ts";
 import {
   finishWallet,
@@ -36,6 +43,8 @@ type Account = {
 };
 export type Period = {
   baseChargeMicros?: number;
+  releasedMicros?: number;
+  statementDue?: string;
   start: string;
   end: string;
   closed: boolean;
@@ -47,6 +56,7 @@ export type Period = {
 };
 export type UsageAmounts = { usageMicros: number; reservedMicros: number };
 export type UsageBreakdown = {
+  walletHistory?: WalletHistory;
   currency?: "JPY";
   baseChargeMicros?: number;
   asOf: string;
@@ -207,6 +217,7 @@ function* activatePeriod(a: Account, p: Period, organization?: string): Transact
   }
   if (!organization) conflict();
   yield* fundWalletPeriod(organization, p, baseOf(a.consent));
+  if (!p.statementDue) yield* scheduleStatement(p);
   yield* put(PERIOD, p.start, p);
 }
 
@@ -508,6 +519,104 @@ export function* renewActiveWallet(organization: string, at: string): Transactio
   return p.end;
 }
 
+function* closePeriod(
+  organization: string,
+  periodStart: string,
+  at: string,
+  receiptUrl?: (organization: string, periodStart: string) => string,
+): Transaction<Invoice> {
+  instant(periodStart);
+  instant(at);
+  const a = yield* account();
+  if (!a.anchor || periodBounds(a.anchor, periodStart).start !== periodStart) invalid();
+  const p = yield* loadPeriod(a, periodStart);
+  if (at < p.end || p.reservedMicros !== 0) conflict();
+  const existing = yield* get<Invoice>(INVOICE, periodStart);
+  if (existing) return existing;
+  p.closed = true;
+  const adjustment = billable(a, p) ? Math.max(0, a.consent.minimumMicros - p.usageMicros) : 0;
+  if (add(p.byService.management.usageMicros, p.byService.runtime.usageMicros) !== p.usageMicros)
+    conflict();
+  const wallet = a.consent.currency === "JPY";
+  const base = p.baseChargeMicros ?? 0;
+  if (wallet && (base || p.usageMicros || p.lineCount))
+    yield* requireBaseReceipt(p, baseOf(a.consent));
+  if (!wallet && base !== 0) conflict();
+  const first = yield* readLines(p.start, 0, p.lineCount, 64);
+  const invoice: Invoice = {
+    ...(wallet ? { currency: "JPY" as const, baseChargeMicros: base } : {}),
+    periodStart: p.start,
+    periodEnd: p.end,
+    usageMicros: p.usageMicros,
+    minimumAdjustmentMicros: adjustment,
+    totalMicros: add(add(p.usageMicros, adjustment), base),
+    ...first,
+    lineCount: p.lineCount,
+    payment: wallet ? "paid" : "unprepared",
+    paymentIntentKey: null,
+  };
+  if (invoice.totalMicros > a.consent.maximumMicros) conflict();
+  const url = receiptUrl?.(organization, periodStart) ?? null;
+  if (
+    url !== null &&
+    (!url.startsWith("https://") || new URL(url).username || new URL(url).password)
+  )
+    invalid();
+  yield* issueStanding(invoice, at, url);
+  if (wallet && base > 0) yield* issueWalletStatement(p, invoice);
+  yield* put(PERIOD, periodStart, p);
+  yield* put(INVOICE, periodStart, invoice);
+  return invoice;
+}
+
+/** One prepaid close per invocation, with independent retries for unreported holds.
+ * Internal operator clock only. An account read never invokes this operation. */
+export async function advanceWalletStatements(
+  store: Store,
+  organization: string,
+  at: string,
+  delaySeconds: number,
+): Promise<number | null> {
+  const now = instant(at).getTime();
+  if (
+    !identifier(organization) ||
+    !Number.isSafeInteger(delaySeconds) ||
+    delaySeconds < 0 ||
+    !Number.isSafeInteger(delaySeconds * 1000)
+  )
+    invalid();
+  const when = (ticket: { at: string; end: string }) => {
+    const ready = Date.parse(ticket.end) + delaySeconds * 1000;
+    if (!Number.isSafeInteger(ready) || ready > 8_640_000_000_000_000) invalid();
+    return Math.max(Date.parse(ticket.at), ready);
+  };
+  return store.transact(organization, function* () {
+    const due = yield* nextStatement();
+    if (!due) return null;
+    if (when(due) > now) return when(due);
+    const current = yield* account();
+    if (current.consent.currency !== "JPY") conflict();
+    const p = yield* get<Period>(PERIOD, due.start);
+    if (
+      !p ||
+      p.start !== due.start ||
+      p.end !== due.end ||
+      p.statementDue !== due.at ||
+      p.closed ||
+      !p.baseChargeMicros
+    )
+      conflict();
+    if (p.reservedMicros !== 0) {
+      yield* scheduleStatement(p, new Date(now + 15 * 60_000).toISOString());
+      yield* put(PERIOD, p.start, p);
+    } else {
+      yield* closePeriod(organization, due.start, at);
+    }
+    const next = yield* nextStatement();
+    return next ? Math.max(now + 250, when(next)) : null;
+  });
+}
+
 export class BillingLedger {
   constructor(
     private readonly store: Store,
@@ -701,6 +810,8 @@ export class BillingLedger {
       budget();
     if (a.consent.currency === "JPY") {
       if (admittedAt < p.start) throw new Problem(409, "wallet-renewal-required");
+      // A subsequent release must remain representable even if all holds are returned.
+      add(p.releasedMicros ?? 0, add(p.reservedMicros, input.amountMicros));
       yield* reserveWallet(organization, p, baseOf(a.consent), input.amountMicros);
     }
     const reservation: Reservation = {
@@ -803,6 +914,13 @@ export class BillingLedger {
       const a = yield* get<Account>(ACCOUNT, "current");
       if (!a) {
         return {
+          ...((yield* hasWallet())
+            ? {
+                currency: "JPY" as const,
+                baseChargeMicros: 0,
+                walletHistory: yield* walletHistory(),
+              }
+            : {}),
           asOf: at,
           period: null,
           active: { management: false, runtime: false },
@@ -831,7 +949,11 @@ export class BillingLedger {
         usageMicros,
         reservedMicros,
         ...(a.consent.currency === "JPY"
-          ? { currency: "JPY" as const, baseChargeMicros: p?.baseChargeMicros ?? 0 }
+          ? {
+              currency: "JPY" as const,
+              baseChargeMicros: p?.baseChargeMicros ?? 0,
+              walletHistory: yield* walletHistory(),
+            }
           : {}),
         projectedMicros: billablePeriod && p ? projected(a, p, sum) : 0,
         minimumAdjustmentMicros: billablePeriod ? Math.max(0, a.consent.minimumMicros - sum) : 0,
@@ -854,49 +976,7 @@ export class BillingLedger {
     const receiptUrl = this.receiptUrl;
     return this.store.transact(organization, function* () {
       yield* auth(authorize, principal, organization, true);
-      instant(periodStart);
-      instant(at);
-      const a = yield* account();
-      if (!a.anchor || periodBounds(a.anchor, periodStart).start !== periodStart) invalid();
-      const p = yield* loadPeriod(a, periodStart);
-      if (at < p.end || p.reservedMicros !== 0) conflict();
-      const existing = yield* get<Invoice>(INVOICE, periodStart);
-      if (existing) return existing;
-      p.closed = true;
-      const adjustment = billable(a, p) ? Math.max(0, a.consent.minimumMicros - p.usageMicros) : 0;
-      if (
-        add(p.byService.management.usageMicros, p.byService.runtime.usageMicros) !== p.usageMicros
-      )
-        conflict();
-      const wallet = a.consent.currency === "JPY";
-      const base = p.baseChargeMicros ?? 0;
-      if (wallet && (base || p.usageMicros || p.lineCount))
-        yield* requireBaseReceipt(p, baseOf(a.consent));
-      if (!wallet && base !== 0) conflict();
-      const first = yield* readLines(p.start, 0, p.lineCount, 64);
-      const invoice: Invoice = {
-        ...(wallet ? { currency: "JPY" as const, baseChargeMicros: base } : {}),
-        periodStart: p.start,
-        periodEnd: p.end,
-        usageMicros: p.usageMicros,
-        minimumAdjustmentMicros: adjustment,
-        totalMicros: add(add(p.usageMicros, adjustment), base),
-        ...first,
-        lineCount: p.lineCount,
-        payment: wallet ? "paid" : "unprepared",
-        paymentIntentKey: null,
-      };
-      if (invoice.totalMicros > a.consent.maximumMicros) conflict();
-      const url = receiptUrl?.(organization, periodStart) ?? null;
-      if (
-        url !== null &&
-        (!url.startsWith("https://") || new URL(url).username || new URL(url).password)
-      )
-        invalid();
-      yield* issueStanding(invoice, at, url);
-      yield* put(PERIOD, periodStart, p);
-      yield* put(INVOICE, periodStart, invoice);
-      return invoice;
+      return yield* closePeriod(organization, periodStart, at, receiptUrl);
     });
   }
 
@@ -1003,7 +1083,10 @@ export function* releaseReservation(id: string): Transaction<Reservation> {
   const p = yield* get<Period>(PERIOD, r.periodStart);
   if (!p || p.closed) conflict();
   if ((r.currency === "JPY") !== (p.baseChargeMicros !== undefined)) conflict();
-  if (r.currency === "JPY") yield* finishWallet(r.reservedMicros, 0);
+  if (r.currency === "JPY") {
+    p.releasedMicros = add(p.releasedMicros ?? 0, r.reservedMicros);
+    yield* finishWallet(r.reservedMicros, 0);
+  }
   p.reservedMicros -= r.reservedMicros;
   bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);
   r.status = "released";
@@ -1036,7 +1119,10 @@ export function* finishMeasurement(
   r.settledMicros = Math.min(r.reservedMicros, measuredMicros);
   r.absorbedMicros = measuredMicros - r.settledMicros;
   if ((r.currency === "JPY") !== (p.baseChargeMicros !== undefined)) conflict();
-  if (r.currency === "JPY") yield* finishWallet(r.reservedMicros, r.settledMicros);
+  if (r.currency === "JPY") {
+    p.releasedMicros = add(p.releasedMicros ?? 0, r.reservedMicros - r.settledMicros);
+    yield* finishWallet(r.reservedMicros, r.settledMicros);
+  }
   p.reservedMicros -= r.reservedMicros;
   p.usageMicros = add(p.usageMicros, r.settledMicros);
   bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);

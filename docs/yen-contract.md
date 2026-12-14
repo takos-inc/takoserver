@@ -16,6 +16,19 @@ Check `GET /account/management-authorization` for every official management admi
 
 Legacy USD checkout objects keep their original shape, minimum inclusive postpaid billing, approved order replay, and historical pricing. JPY does not convert or migrate USD obligations. The implementation is unactivated Next source; deployment, provider settlement, production funds, and store policy qualification remain separate work.
 
+## Statement scheduling
+
+Schedule `advanceWalletStatements(store, organization, at, delaySeconds)`
+on the issuer clock even after cancellation. Supply the configured reporting
+delay in seconds. Each paid period enters a durable due index in the same
+transaction as its base debit. The function returns the next wake time in
+epoch milliseconds or null. One call closes at most one period and uses the
+same receipt and invoice transaction as an explicit close. A pending hold
+defers that period for 15 minutes without blocking a newer month. No hold
+expires on a timer. Empty unfunded periods create no wallet statement.
+The read model indexes only confirmed cash entries and closed statements.
+Posting and deduplication are atomic. See [account usage](account-api.md#jpy-wallet-history).
+
 ## Reversal review
 
 The displayed balance and deficit represent the positive and negative parts

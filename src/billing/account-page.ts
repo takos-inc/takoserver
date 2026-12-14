@@ -1,3 +1,4 @@
+import { validWalletHistory } from "./wallet-history.ts";
 import { identifier, object } from "../core/json.ts";
 import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
@@ -234,6 +235,11 @@ function validUsage(value: unknown): value is AccountUsage {
     typeof value.blocked !== "boolean"
   )
     return false;
+  if (
+    Object.hasOwn(value, "walletHistory") &&
+    (value.currency !== "JPY" || !validWalletHistory(value.walletHistory, value.asOf))
+  )
+    return false;
   const byService = value.byService,
     byApp = value.byApp;
   if (
@@ -450,6 +456,25 @@ function usageCard(view: View): string {
       .join("") || '<p class="muted">この期間のアプリ別利用はありません。</p>';
   return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${money(usage.projectedMicros, currency)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${money(usage.usageMicros, currency)} ・予約中 ${money(usage.reservedMicros, currency)}${currency === "USD" ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${esc(usage.asOf)} UTC</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">アプリ別の内訳</h2>${apps}</section></div>`;
 }
+function walletHistoryCard(usage: AccountUsage): string {
+  const history = usage.walletHistory;
+  if (!history || (!history.statements.length && !history.funding.length)) return "";
+  const yen = (value: number) => money(value, "JPY");
+  const date = (value: string) => esc(value.slice(0, 16).replace("T", " ")) + " UTC";
+  const statements = history.statements
+    .map(
+      (line) =>
+        `<div class="row"><span>${date(line.start)} から<br>${date(line.end)} まで</span><strong>${yen(line.totalMicros)}</strong></div><p class="small">基本料 ${yen(line.baseMicros)} ・管理 ${yen(line.managementMicros)} ・稼働 ${yen(line.runtimeMicros)}</p><p class="small muted">未使用の予約解除額 ${yen(line.releasedMicros)}</p>`,
+    )
+    .join("");
+  const funding = history.funding
+    .map(
+      (line) =>
+        `<div class="row"><span>${line.kind === "deposit" ? "入金" : "入金取消"}<br><small class="muted">${line.postedAt ? date(line.postedAt) : "記録日時なし"}</small></span><strong>${line.kind === "deposit" ? "+" : "−"}${yen(line.amountMicros)}</strong></div>`,
+    )
+    .join("");
+  return `<details class="card"><summary>確定明細と入金履歴</summary>${statements ? `<h3>確定した利用料</h3><p class="small muted">直近6期間まで表示します。予約を解除した金額は利用料に含みません。</p>${statements}` : ""}${funding ? `<h3>入金と取消</h3><p class="small muted">直近6件まで表示します。入金は利用料とは別に記録します。</p>${funding}` : ""}</details>`;
+}
 function walletCard(view: View, session: AccountPageSession): string {
   const wallet = view.status.wallet;
   if (!wallet) return "";
@@ -629,7 +654,7 @@ function orderCard(
     terms.currency === "JPY" && "monthlyBaseMicros" in terms
       ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, "JPY")} / 月</span></div>`
       : `<div class="row"><span>最低月額</span><span>${money(terms.minimumMicros, terms.currency)}</span></div>`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2><p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">管理と稼働を選んでも基本料は組織に一度だけです。契約期間の更新時には明示的な承認が必要です。上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2><p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,
@@ -673,7 +698,7 @@ function render(
     : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${walletCard(view, session)}${usageCard(view)}${purchase}`,
+    `${heading}${banner}${blocked}${walletCard(view, session)}${usageCard(view)}${walletHistoryCard(view.usage)}${purchase}`,
   );
 }
 

@@ -36,6 +36,26 @@ The account UI should show both services, the shared minimum and maximum, and th
 
 The service authenticator may attach an opaque `checkoutScope` from a verified server-side Workspace selection. The Account API separates these scopes from standalone cookie sessions. Session renewal can recover a new order without knowing its ID. Neither a form nor a query string changes the scope. The quote transaction stores the latest pending order for actor and scope within the organization. A later account GET may read that ID after a lost quote response, including after a client restart. Expired, approved, superseded, changed-price, and changed-revision orders are not auto-restored. A buyer can create a new quote with a new idempotency key while reviewing a pending one. Quote and approval still require their normal explicit steps; this read never approves spending.
 
+### JPY wallet history
+
+The usage snapshot may include `walletHistory` for JPY. When present, this
+object contains exactly two arrays. Either can be empty. They are available
+to the same billing readers on Web and mobile, including after cancellation.
+
+- `statements` contains up to six closed prepaid periods, newest period first.
+  Each row has UTC `start` (inclusive) and `end` (exclusive), `baseMicros`,
+  `managementMicros`, `runtimeMicros`, `releasedMicros` and `totalMicros`.
+  Total is the base plus the two usage amounts. Released funds were held and
+  never spent. A period awaiting final reports has no statement yet.
+- `funding` contains up to six confirmed cash entries, newest posting first.
+  Each row has `kind` (`deposit` or `reversal`), positive whole-yen
+  `amountMicros` and UTC `postedAt`, or null when the posting time is unknown.
+  The array records posting order even if the clock moves backward.
+
+This summary contains no processor, payment method, operation, order, or
+actor identifiers. It is a partial view. Use the current wallet for available
+funds. Neither list infers a balance or renews a contract.
+
 ## Which prices the customer approves
 
 `CheckoutOptions.terms(organization)` supplies `currency`, `taxMode`, `minimumMicros`, `priceVersion` and `billingPeriod`. A JPY catalog also supplies `monthlyBaseMicros` and sets `minimumMicros` to zero. The operator provides the same local management catalog to `CheckoutOptions.management` and [management metering](management.md). Runtime rates come directly from the configured Settlement domain for the selected payment method. The buyer cannot supply either catalog.
