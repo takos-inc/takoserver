@@ -16,12 +16,14 @@ export type CheckoutCatalog = CatalogCommon &
         currency: "USD";
         minimumMicros: number;
         monthlyBaseMicros?: never;
+        cardMinimumMicros?: never;
         collectionMode?: never;
         thresholdMicros?: never;
       }
     | {
         currency: "JPY";
         minimumMicros: 0;
+        cardMinimumMicros?: never;
         monthlyBaseMicros: number;
         collectionMode?: never;
         thresholdMicros?: never;
@@ -35,6 +37,8 @@ export type ThresholdTerms = {
   minimumMicros: 0;
   monthlyBaseMicros: number;
   thresholdMicros: number;
+  /** Opt in to monthly USD cent settlement and a final payment floor. */
+  cardMinimumMicros?: number;
 };
 
 export function isThreshold<T>(value: T): value is T & ThresholdTerms {
@@ -44,7 +48,11 @@ export function isThreshold<T>(value: T): value is T & ThresholdTerms {
     value.collectionMode === "threshold-v1" &&
     value.minimumMicros === 0 &&
     wholeCents(value.monthlyBaseMicros) &&
-    wholeCents(value.thresholdMicros)
+    wholeCents(value.thresholdMicros) &&
+    (!Object.hasOwn(value, "cardMinimumMicros") ||
+      (wholeCents(value.cardMinimumMicros) &&
+        value.cardMinimumMicros <= value.monthlyBaseMicros &&
+        value.cardMinimumMicros <= value.thresholdMicros))
   );
 }
 export function wholeCents(v: unknown): v is number {
@@ -166,6 +174,7 @@ export function validCheckoutTerms(
       ...common,
       ...(yen || threshold ? ["monthlyBaseMicros"] : []),
       ...(threshold ? ["collectionMode", "thresholdMicros"] : []),
+      ...(threshold && value.cardMinimumMicros !== undefined ? ["cardMinimumMicros"] : []),
       legacy ? "prices" : "rates",
       ...(hasAllowance ? ["runtimeAllowance"] : []),
     ]) ||
@@ -242,6 +251,7 @@ export function validCheckoutAgreement(
       "paymentMethodId",
       ...(yen || threshold ? ["monthlyBaseMicros"] : []),
       ...(threshold ? ["collectionMode", "thresholdMicros"] : []),
+      ...(threshold && terms.cardMinimumMicros !== undefined ? ["cardMinimumMicros"] : []),
     ]) ||
     consent.currency !== terms.currency ||
     consent.taxMode !== terms.taxMode ||
@@ -249,7 +259,10 @@ export function validCheckoutAgreement(
     consent.priceVersion !== terms.priceVersion ||
     !identifier(consent.paymentMethodId) ||
     !positive(consent.maximumMicros) ||
-    (threshold && (!isThreshold(consent) || terms.thresholdMicros !== consent.thresholdMicros)) ||
+    (threshold &&
+      (!isThreshold(consent) ||
+        terms.thresholdMicros !== consent.thresholdMicros ||
+        terms.cardMinimumMicros !== consent.cardMinimumMicros)) ||
     (yen || threshold
       ? consent.monthlyBaseMicros !== terms.monthlyBaseMicros ||
         consent.maximumMicros % (yen ? 1_000_000 : 10_000) !== 0 ||

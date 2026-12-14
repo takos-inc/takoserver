@@ -7,6 +7,7 @@ import {
 } from "./wallet-history.ts";
 import { issueStanding, accrueStanding } from "./invoice.ts";
 import { atoms, split } from "./fraction.ts";
+import { cardClosing, type CardAdjustment } from "./card-settlement.ts";
 import { isThreshold, wholeCents } from "./rates.ts";
 import {
   recentThresholdStatements,
@@ -47,6 +48,7 @@ export type Consent = {
   currency: "USD" | "JPY";
   collectionMode?: "threshold-v1";
   thresholdMicros?: number;
+  cardMinimumMicros?: number;
   monthlyBaseMicros?: number;
   taxMode: "inclusive";
   minimumMicros: number;
@@ -136,6 +138,7 @@ export type ReservationRequest = {
   amountMicros: number;
 };
 export type Invoice = {
+  cardAdjustment?: CardAdjustment;
   collectionMode?: "threshold-v1";
   usageSubmicros?: number;
   totalSubmicros?: number;
@@ -238,7 +241,11 @@ function validateConsent(consent: Consent) {
       invalid();
     return;
   }
-  if (Object.hasOwn(consent, "collectionMode") || Object.hasOwn(consent, "thresholdMicros"))
+  if (
+    Object.hasOwn(consent, "collectionMode") ||
+    Object.hasOwn(consent, "thresholdMicros") ||
+    Object.hasOwn(consent, "cardMinimumMicros")
+  )
     invalid();
   if (consent.currency === "JPY") {
     if (
@@ -701,6 +708,7 @@ export function* closePeriod(
   periodStart: string,
   at: string,
   receiptUrl?: (organization: string, periodStart: string) => string,
+  closeKind?: "renewal" | "final",
 ): Transaction<Invoice> {
   instant(periodStart);
   instant(at);
@@ -723,29 +731,41 @@ export function* closePeriod(
   const base = p.baseChargeMicros ?? 0;
   if (wallet && (base || p.usageMicros || p.lineCount))
     yield* requireBaseReceipt(p, baseOf(a.consent));
-  const threshold = isThreshold(a.consent);
+  const consent = a.consent;
+  const threshold = isThreshold(consent);
+  let card: ReturnType<typeof cardClosing> | undefined;
   if (threshold) {
-    if ((yield* outstandingUsage(p, a.consent)) !== 0n || !base) conflict();
+    if (consent.cardMinimumMicros !== undefined) {
+      if (!closeKind) conflict();
+      card = cardClosing(
+        periodUsage(p),
+        consent.cardMinimumMicros,
+        consent.thresholdMicros,
+        closeKind === "final",
+      );
+    }
+    // A failed or missing transfer cannot be converted into an adjustment.
+    if ((yield* outstandingUsage(p, consent)) !== (card?.waived ?? 0n) || !base) conflict();
   } else if (!wallet && base !== 0) conflict();
+  const total = split(periodUsage(p) + atoms(adjustment) + atoms(base) - (card?.waived ?? 0n));
   const first = yield* readLines(p.start, 0, p.lineCount, 64);
   const invoice: Invoice = {
     ...(wallet ? { currency: "JPY" as const, baseChargeMicros: base } : {}),
     ...(threshold ? { collectionMode: "threshold-v1" as const, baseChargeMicros: base } : {}),
-    ...(p.usageSubmicros
-      ? { usageSubmicros: p.usageSubmicros, totalSubmicros: p.usageSubmicros }
-      : {}),
+    ...(card ? { cardAdjustment: card.adjustment } : {}),
+    ...(p.usageSubmicros ? { usageSubmicros: p.usageSubmicros } : {}),
+    ...(total.submicros ? { totalSubmicros: total.submicros } : {}),
     periodStart: p.start,
     periodEnd: p.end,
     usageMicros: p.usageMicros,
     minimumAdjustmentMicros: adjustment,
-    totalMicros: add(add(p.usageMicros, adjustment), base),
+    totalMicros: total.micros,
     ...first,
     lineCount: p.lineCount,
     payment: wallet || threshold ? "paid" : "unprepared",
     paymentIntentKey: null,
   };
-  if (atoms(invoice.totalMicros, invoice.totalSubmicros) > atoms(a.consent.maximumMicros))
-    conflict();
+  if (periodUsage(p) + atoms(adjustment) + atoms(base) > atoms(a.consent.maximumMicros)) conflict();
   const url = receiptUrl?.(organization, periodStart) ?? null;
   if (
     url !== null &&
@@ -754,7 +774,7 @@ export function* closePeriod(
     invalid();
   yield* issueStanding(invoice, at, url);
   if (wallet && base > 0) yield* issueWalletStatement(p, invoice);
-  if (threshold) yield* sealThresholdStatement(p);
+  if (threshold) yield* sealThresholdStatement(p, invoice);
   yield* put(PERIOD, periodStart, p);
   yield* put(INVOICE, periodStart, invoice);
   return invoice;

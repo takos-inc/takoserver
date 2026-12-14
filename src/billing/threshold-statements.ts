@@ -3,9 +3,11 @@ import { amount, decimal } from "../settlement/money.ts";
 import { get, put, scan, type Transaction } from "../storage/transaction.ts";
 import { atoms } from "./fraction.ts";
 import type { CollectionItem } from "./collection.ts";
-import type { Period } from "./ledger.ts";
+import type { Period, Invoice } from "./ledger.ts";
+import { validCardStatement, type CardAdjustment } from "./card-settlement.ts";
 
 export type ThresholdStatement = {
+  cardAdjustment?: CardAdjustment;
   start: string;
   end: string;
   baseMicros: number;
@@ -70,10 +72,13 @@ export function* indexStatementPayment(
   } satisfies Index);
 }
 
-export function* sealThresholdStatement(period: Period): Transaction<void> {
+export function* sealThresholdStatement(period: Period, invoice: Invoice): Transaction<void> {
   if (!period.closed || period.collectionMode !== "threshold-v1") conflict();
   const index = yield* get<Index>(INDEX, period.start);
-  if (!index) return;
+  if (!index) {
+    if (invoice.cardAdjustment) conflict();
+    return;
+  }
   const baseMicros = period.baseChargeMicros ?? 0;
   const management = atoms(
     period.byService.management.usageMicros,
@@ -83,9 +88,10 @@ export function* sealThresholdStatement(period: Period): Transaction<void> {
     period.byService.runtime.usageMicros,
     period.byService.runtime.usageSubmicros,
   );
-  const total = atoms(baseMicros) + management + runtime;
+  const total = atoms(invoice.totalMicros, invoice.totalSubmicros);
   if (
     !baseMicros ||
+    !validCardStatement(invoice, baseMicros, management + runtime, total) ||
     !Number.isSafeInteger(index.count) ||
     index.count < 1 ||
     amount(index.applied) !== total ||
@@ -94,6 +100,7 @@ export function* sealThresholdStatement(period: Period): Transaction<void> {
   )
     conflict();
   const statement: ThresholdStatement = {
+    ...(invoice.cardAdjustment ? { cardAdjustment: invoice.cardAdjustment } : {}),
     start: period.start,
     end: period.end,
     baseMicros,

@@ -30,6 +30,7 @@ export type {
   CollectionRequest,
   CollectionRail,
 } from "./billing/collection.ts";
+export type { CardAdjustment } from "./billing/card-settlement.ts";
 export type { ThresholdStatement, StatementPayment } from "./billing/threshold-statements.ts";
 export * as reservations from "./core/reservations.ts";
 export {

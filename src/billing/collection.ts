@@ -23,6 +23,7 @@ export type ThresholdSummary = {
   collectionMode: "threshold-v1";
   monthlyBaseMicros: number;
   thresholdMicros: number;
+  cardMinimumMicros?: number;
   state: "unstarted" | "current" | "pending" | "failed" | "action-required" | "due";
   basePaidMicros: number;
   collectedUsage: string;
@@ -177,6 +178,8 @@ function verifyAttempt(row: Attempt, sequence: number): void {
     item.amount !== decimal(total) ||
     item.usageAmount !== decimal(usage) ||
     total > atoms(consent.maximumMicros) ||
+    (consent.cardMinimumMicros !== undefined &&
+      (total < atoms(consent.cardMinimumMicros) || total % 1_000_000n !== 0n)) ||
     (activation && usage !== 0n) ||
     (item.kind === "threshold"
       ? usage !== atoms(consent.thresholdMicros)
@@ -236,7 +239,8 @@ export function* fundingFor(p: Period, consent: ThresholdTerms | Consent): Trans
     base.item.basePeriodStart !== p.start ||
     base.item.baseMicros !== p.baseChargeMicros ||
     ("paymentMethodId" in consent && base.consent.paymentMethodId !== consent.paymentMethodId) ||
-    base.consent.thresholdMicros !== consent.thresholdMicros
+    base.consent.thresholdMicros !== consent.thresholdMicros ||
+    base.consent.cardMinimumMicros !== consent.cardMinimumMicros
   )
     conflict();
   return funding;
@@ -310,6 +314,7 @@ export function* enqueueCollection(
       currency: "USD",
     },
   };
+  verifyAttempt(attempt, sequence);
   h.sequence = sequence;
   h.outstanding = sequence;
   yield* put(HISTORY, key, attempt);
@@ -368,7 +373,10 @@ export function* retryDeclined(
   // consent to charge that base again, but not the previous month's usage.
   if (a.item.kind === "renewal" && !continuing) {
     const due = amount(a.item.usageAmount);
-    if (due)
+    if (
+      due &&
+      (a.consent.cardMinimumMicros === undefined || due >= atoms(a.consent.cardMinimumMicros))
+    )
       yield* enqueueCollection(h, a.consent, at, "final", a.item.usagePeriodStart, due, null);
     else yield* put(HEAD, KEY, h);
     return;
@@ -590,6 +598,9 @@ export function* collectionSummary(
     collectionMode: "threshold-v1",
     monthlyBaseMicros: terms.monthlyBaseMicros,
     thresholdMicros: terms.thresholdMicros,
+    ...(terms.cardMinimumMicros !== undefined
+      ? { cardMinimumMicros: terms.cardMinimumMicros }
+      : {}),
     state: "unstarted",
     basePaidMicros: 0,
     collectedUsage: "0",

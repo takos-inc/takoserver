@@ -6,6 +6,7 @@ import { ORDER } from "./approved-rates.ts";
 import { replenishRuntime } from "./runtime-renewal.ts";
 import { isThreshold, validCheckoutAgreement } from "./rates.ts";
 import { atoms } from "./fraction.ts";
+import { cardUsageDue } from "./card-settlement.ts";
 import {
   checkoutState,
   closePeriod,
@@ -88,13 +89,17 @@ function* inspect(organization: string, now: string): Transaction<Plan | number 
   if (head.due !== atThreshold) conflict();
   if (atThreshold) return { ...plan, kind: "threshold", usage: step, next: null };
   const continuing = active.management || active.runtime;
-  if (continuing && now < p.end) return Date.parse(p.end);
+  // The card tail belongs to the original billing period, even while
+  // cancelled. Reopening must not trigger a second floor or a second base.
+  if ((continuing || consent.cardMinimumMicros !== undefined) && now < p.end)
+    return Date.parse(p.end);
   if (periodHeld(p) !== 0n) return Date.parse(now) + POLL_MS;
+  const usage = cardUsageDue(due, consent, !continuing);
   if (!continuing) {
-    if (due > 0n) return { ...plan, kind: "final", usage: due, next: null };
+    if (usage > 0n) return { ...plan, kind: "final", usage, next: null };
     return now < p.end ? Date.parse(p.end) : { work: "close", start };
   }
-  return { ...plan, kind: "renewal", usage: due, next: periodBounds(anchor, now).start };
+  return { ...plan, kind: "renewal", usage, next: periodBounds(anchor, now).start };
 }
 
 export async function thresholdDueInMs(
@@ -123,7 +128,7 @@ function* prepare(
   if (plan === null || typeof plan === "number") return plan;
   if (plan.work === "resume") return plan.attempt;
   if (plan.work === "close") {
-    yield* closePeriod(organization, plan.start, now);
+    yield* closePeriod(organization, plan.start, now, undefined, "final");
     yield* clearCollectionPeriod(organization, plan.start);
     return null;
   }
@@ -195,7 +200,7 @@ export async function advanceThreshold(
         if (!item.usagePeriodStart || !item.basePeriodStart) conflict();
         const { consent, active } = yield* checkoutState(now);
         if (!isThreshold(consent) || canonical(consent) !== canonical(attempt.consent)) conflict();
-        yield* closePeriod(organization, item.usagePeriodStart, now);
+        yield* closePeriod(organization, item.usagePeriodStart, now, undefined, "renewal");
         const next = yield* openThresholdPeriod(organization, item.basePeriodStart);
         const recurring = yield* ports.recurring(consent, active, now);
         if (

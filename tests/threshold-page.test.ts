@@ -50,6 +50,7 @@ function fixture(
     corrupt?: string;
     runtime?: boolean;
     history?: boolean;
+    cardMinimum?: boolean;
     availableServices?: string[];
   } = {},
 ) {
@@ -62,9 +63,12 @@ function fixture(
         paymentMethod:
           options.method === false ? null : { id: "method-opaque", label: "Card 4242" },
       };
+  const cardMinimum = options.cardMinimum ? 500_000 : undefined;
+  const cardTerms = cardMinimum === undefined ? {} : { cardMinimumMicros: cardMinimum };
   const quotedTerms = options.runtime
     ? {
         ...terms,
+        ...cardTerms,
         rates: {
           ...terms.rates,
           runtime: [
@@ -92,13 +96,14 @@ function fixture(
           renewal: "monthly-usage-v1",
         },
       }
-    : terms;
+    : { ...terms, ...cardTerms };
+  const quotedConsent = { ...consent, ...cardTerms };
   const order = {
     id: "quote-1",
     organization: "acme",
     services: options.runtime ? ["management", "runtime"] : ["management"],
     terms: quotedTerms,
-    consent,
+    consent: quotedConsent,
     createdAt: "2026-12-14T00:00:00.000Z",
     expiresAt: "2026-12-14T00:15:00.000Z",
     accountRevision: 0,
@@ -107,13 +112,14 @@ function fixture(
     approval: null,
   };
   const status = {
-    consent: options.enrolled ? consent : null,
+    consent: options.enrolled ? quotedConsent : null,
     availableServices: options.availableServices,
     active: { management: !!options.enrolled, runtime: false },
     anchor: options.enrolled ? "2026-12-14T00:00:00.000Z" : null,
     collection: options.enrolled
       ? {
           ...summary,
+          ...cardTerms,
           state: "current",
           basePaidMicros: 2_000_000,
           collectedUsage: "10",
@@ -146,7 +152,7 @@ function fixture(
             },
           ],
         }
-      : summary,
+      : { ...summary, ...cardTerms },
   };
   const usage = options.enrolled
     ? {
@@ -216,6 +222,17 @@ function fixture(
                       runtimeAmount: "0",
                       total: "5.4",
                       paymentCount: 2,
+                      ...(options.cardMinimum
+                        ? {
+                            cardAdjustment: {
+                              minimumMicros: 500_000,
+                              thresholdMicros: 10_000_000,
+                              final: true,
+                              subcent: "0",
+                              belowMinimum: "0",
+                            },
+                          }
+                        : {}),
                     },
                   ],
                 }
@@ -231,6 +248,17 @@ function fixture(
             runtimeAmount: "0",
             total: "5.4",
             paymentCount: 2,
+            ...(options.cardMinimum
+              ? {
+                  cardAdjustment: {
+                    minimumMicros: options.corrupt === "floor" ? 510_000 : 500_000,
+                    thresholdMicros: 10_000_000,
+                    final: true,
+                    subcent: "0",
+                    belowMinimum: "0",
+                  },
+                }
+              : {}),
           },
           after: 0,
           nextAfter: null,
@@ -248,7 +276,7 @@ function fixture(
               kind: "renewal",
               settledAt: "2026-12-14T00:00:00.000Z",
               amount: "5.4",
-              appliedAmount: "3.4",
+              appliedAmount: options.corrupt === "allocation" ? "3.39" : "3.4",
               component: "usage",
             },
           ],
@@ -305,6 +333,41 @@ describe("threshold account page", () => {
     ).text();
     expect(collecting).toContain("決済を処理中");
     expect(collecting).not.toContain('name="action" value="approve"');
+  });
+  test("card minimum and monthly adjustment terms are fixed in the quote and approval", async () => {
+    const f = fixture({ cardMinimum: true });
+    const html = await (await f.get(`${pageUrl}?order=quote-1`)).text();
+    expect(html).toContain("カード決済の最低額");
+    expect(html).toContain("$0.50");
+    expect(html).toContain("1セント未満を切り捨てて翌月へ持ち越しません");
+    expect(html).toContain("カード決済の最低額と月次端数処理");
+    expect(html).not.toContain('name="cardMinimumMicros"');
+
+    const summary = await fixture({
+      enrolled: true,
+      mobile: true,
+      history: true,
+      cardMinimum: true,
+    }).get();
+    const summaryHtml = await summary.text();
+    expect(summaryHtml).toContain("カード決済の最低額");
+    expect(summaryHtml).toContain("最低額未満なら運営が負担");
+    expect(summaryHtml).toContain("1セント未満の運営負担 $0.00");
+    expect(summaryHtml).toContain("最低額未満の運営負担 $0.00");
+  });
+  test("the card detail must match the same adjustment and the applied payment total", async () => {
+    const url = `${pageUrl}?statement=${Date.parse("2026-11-14T00:00:00.000Z")}&after=0`;
+    const detail = (corrupt?: string) =>
+      fixture({
+        enrolled: true,
+        mobile: true,
+        history: true,
+        cardMinimum: true,
+        ...(corrupt ? { corrupt } : {}),
+      }).get(url);
+    expect((await detail()).status).toBe(200);
+    expect((await detail("allocation")).status).toBe(503);
+    expect((await detail("floor")).status).toBe(503);
   });
   test("runtime rate precision and renewed allowance use the USD payment terms", async () => {
     const f = fixture({ runtime: true });

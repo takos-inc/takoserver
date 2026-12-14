@@ -1,4 +1,5 @@
 import { thresholdContract } from "./threshold-contract.ts";
+import { cardContract } from "./card-contract.ts";
 import { walletContract } from "./wallet-contract.ts";
 import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
@@ -111,8 +112,11 @@ await withPostgres(async (store, restart) => {
   );
   await kvRecovery(store, "seed");
   await bucketRecovery(store, "seed");
+  await cardContract(store, "usd-card", "seed");
   await thresholdContract(store, "usd-collections", "seed");
   let currentStore = await restart();
+  await cardContract(currentStore, "usd-card", "resume");
+  console.log("Monthly card settlement and final recovery passed on PostgreSQL");
   await thresholdContract(currentStore, "usd-collections", "resume");
   console.log("USD collection and lost-payment recovery passed on PostgreSQL");
   await kvRecovery(currentStore, "resume");

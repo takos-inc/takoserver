@@ -108,12 +108,15 @@ funds. Neither list infers a balance or renews a contract.
 
 For `collectionMode: "threshold-v1"`, usage includes `thresholdStatements`, an array
 of up to six fully closed periods, newest first. It is `[]` when none have
-closed. Other collection modes omit the member. Each row has exactly `start`,
+closed. Other collection modes omit the member. Each row has `start`,
 `end`, `baseMicros`, `managementAmount`, `runtimeAmount`, `total`, and
 `paymentCount`. Times are canonical UTC ISO instants; the amount strings are
-canonical USD decimals with up to eight fractional places. `total` is the
-base plus management and runtime usage. A period pending final measurement or
-payment is absent.
+canonical USD decimals with up to eight fractional places. A card contract
+adds `cardAdjustment` with `minimumMicros`, `thresholdMicros`, `final`,
+`subcent` and `belowMinimum`. The last two are canonical USD amounts. Subtract
+both from the base plus management and runtime usage to obtain `total`.
+Exact-amount contracts omit the adjustment. A period pending final measurement
+or payment is absent. See [monthly card settlement](threshold-billing.md#monthly-card-settlement).
 
 The detail route returns exactly `{statement, after, nextAfter, payments}`.
 `statement` is the same row. `nextAfter` is the next offset or null. Each
@@ -134,7 +137,7 @@ historical statement availability.
 
 ## Which prices the customer approves
 
-`CheckoutOptions.terms(organization)` supplies `currency`, `taxMode`, `minimumMicros`, `priceVersion` and `billingPeriod`. JPY and threshold USD catalogs also supply `monthlyBaseMicros` and set `minimumMicros` to zero. Threshold USD requires `collectionMode` and `thresholdMicros`. The operator provides the same local management catalog to `CheckoutOptions.management` and [management metering](management.md). Runtime rates come directly from the configured Settlement domain for the selected payment method. The buyer cannot supply either catalog.
+`CheckoutOptions.terms(organization)` supplies `currency`, `taxMode`, `minimumMicros`, `priceVersion` and `billingPeriod`. JPY and threshold USD catalogs also supply `monthlyBaseMicros` and set `minimumMicros` to zero. Threshold USD requires `collectionMode` and `thresholdMicros`. An optional `cardMinimumMicros` pins the payment floor and monthly settlement policy in new orders, their consent and the status collection. The operator provides the same local management catalog to `CheckoutOptions.management` and [management metering](management.md). Runtime rates come directly from the configured Settlement domain for the selected payment method. The buyer cannot supply either catalog.
 
 Each new order stores a `terms.rates` object with exactly the selected service keys. An example for a combined order follows. All values are synthetic.
 

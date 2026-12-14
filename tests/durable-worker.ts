@@ -1,4 +1,5 @@
 import { thresholdContract } from "./threshold-contract.ts";
+import { cardContract } from "./card-contract.ts";
 import { walletContract } from "./wallet-contract.ts";
 import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
@@ -59,6 +60,10 @@ export class DurableStoreHarness extends DurableObject<Env> {
       throw new Error("Unexpected bucket contents");
   }
 
+  async card(organization: string, phase: "seed" | "resume") {
+    await cardContract(this.store, organization, phase);
+  }
+
   async threshold(organization: string, phase: "seed" | "resume") {
     await thresholdContract(this.store, organization, phase);
   }
@@ -89,6 +94,8 @@ interface RequestBody {
     | "supplemental"
     | "runHostContract"
     | "runWalletContract"
+    | "seedCard"
+    | "resumeCard"
     | "seedCollection"
     | "resumeCollection"
     | "seedRecovery"
@@ -113,6 +120,11 @@ export default {
           break;
         case "run":
           result = await stub.run(body.organization, body.commands ?? []);
+          break;
+        case "seedCard":
+        case "resumeCard":
+          await stub.card(body.organization, body.method === "seedCard" ? "seed" : "resume");
+          result = null;
           break;
         case "seedCollection":
         case "resumeCollection":

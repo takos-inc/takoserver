@@ -31,6 +31,30 @@ read the account status. The initial period begins when the paid service can
 be activated. A second approval of an already funded service period can
 complete locally. Keep the service-specific cancellation controls separate.
 
+### Monthly card settlement
+
+For a new USD card agreement, the operator supplies `cardMinimumMicros`
+in the catalog. It is a positive whole-cent multiple in millionths of USD,
+no greater than the base or the threshold. The exact value appears in the
+quote terms, approval consent and status collection. A buyer cannot set
+it. Use a new price version and verify the payment method can handle that
+minimum. An omitted field preserves the original exact-amount agreement.
+
+The ledger still meters usage and enforces the cap in units of $0.00000001.
+While the period is open, each full threshold is collected as usual. At
+close, add both services' usage, subtract all confirmed usage allocations
+and discard the fractional cent once. A renewal adds the remaining cents
+to the new base. If both services have ended, hold the residual until the
+original close date, including all reactivations in the same period. When
+the residual is below the card minimum, waive those cents too. Exactly the
+minimum is payable. Never emit a zero transfer or carry a fraction forward.
+
+For a $0.50 minimum and $0.49999999 residual, a $2 renewal costs $2.49.
+If the customer ends all services instead, the final payment is omitted.
+The statement reports $0.00999999 in fractional cents and $0.49 in waived
+whole cents. No adjustment can close the period while reservations, failed
+payments or ambiguous outcomes remain unresolved.
+
 ## Reading status and usage
 
 `GET /account/status` includes `collection` for this offer or agreement.
@@ -131,7 +155,16 @@ application grant.
 up to six fully closed periods, newest first, or `[]`. Each redacted row
 contains canonical UTC `start` and `end`, `baseMicros`, exact USD decimal
 `managementAmount`, `runtimeAmount`, `total`, and `paymentCount`. The total
-equals base plus both usage components. `GET /account/statements/{startMs}/{after}`
+equals base plus both usage components less any operator adjustment.
+Card invoices and statements always include `cardAdjustment`, even when
+both reductions are zero. It records the approved `minimumMicros` and
+`thresholdMicros`, a boolean `final` for a close without renewal, and
+nonnegative canonical USD amounts `subcent` and `belowMinimum`. The
+payment count and allocation sum include only actual payments. Resource
+charges, Settlement UsageRecords and the gross per-service amounts retain
+their original precision. The adjustment belongs to the organization.
+
+`GET /account/statements/{startMs}/{after}`
 pages the positive successful payment allocations for one closed period, at
 most 20 oldest-first per call. The `startMs` path member is `Date.parse(start)`;
 `after` is a zero-based offset. A renewal payment covering old usage and the
@@ -147,7 +180,8 @@ limit. An adapter that cannot honor an amount exactly must leave it unresolved
 and prevent new work. The local fixture can transfer eight-place amounts.
 It is not evidence of real card support.
 
-The [restart contract](../tests/threshold-contract.ts) exercises identical
+The [exact-amount restart contract](../tests/threshold-contract.ts) and
+[card recovery contract](../tests/card-contract.ts) exercise identical
 outcomes in memory, PostgreSQL and Durable Objects. [Web checkout](../tests/threshold-web.test.ts)
 and [exact runtime usage](../tests/usd-collection-precision.test.ts) cover the
 corresponding customer views and grant changes.

@@ -168,11 +168,16 @@ try {
   assert.equal(recovery.response.status, 200);
   const operationId = recovery.payload.result;
   assert.equal(typeof operationId, "string");
+  const card = await request(mf, { organization: "usd-card", method: "seedCard" });
+  assert.equal(card.response.status, 200, JSON.stringify(card.payload));
   const pending = await request(mf, { organization: "usd-collections", method: "seedCollection" });
   assert.equal(pending.response.status, 200, JSON.stringify(pending.payload));
   await mf.dispose();
 
   mf = createMiniflare();
+  const cardClosed = await request(mf, { organization: "usd-card", method: "resumeCard" });
+  assert.equal(cardClosed.response.status, 200, JSON.stringify(cardClosed.payload));
+  console.log("Monthly card settlement and final recovery passed on SQLite Durable Objects");
   const collected = await request(mf, {
     organization: "usd-collections",
     method: "resumeCollection",

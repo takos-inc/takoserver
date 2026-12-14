@@ -69,6 +69,7 @@ function consent(value: unknown): value is Consent {
       "minimumMicros",
       ...(yen || threshold ? ["monthlyBaseMicros"] : []),
       ...(threshold ? ["collectionMode", "thresholdMicros"] : []),
+      ...(threshold && value.cardMinimumMicros !== undefined ? ["cardMinimumMicros"] : []),
       "maximumMicros",
       "priceVersion",
       "paymentMethodId",

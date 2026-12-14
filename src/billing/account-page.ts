@@ -1,9 +1,10 @@
 import { validWalletHistory } from "./wallet-history.ts";
-import { identifier, object } from "../core/json.ts";
+import { canonical, identifier, object } from "../core/json.ts";
 import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
 import type { StatementPayment, ThresholdStatement } from "./threshold-statements.ts";
 import { type RuntimeRate, validCheckoutAgreement, validCheckoutTerms } from "./rates.ts";
+import { validCardStatement } from "./card-settlement.ts";
 
 export type AccountPageSession =
   | {
@@ -41,6 +42,7 @@ type Status = {
         minimumMicros: 0;
         monthlyBaseMicros: number;
         thresholdMicros: number;
+        cardMinimumMicros?: number;
         maximumMicros: number;
       }
     | {
@@ -92,6 +94,7 @@ type ThresholdSummary = {
   collectionMode: "threshold-v1";
   monthlyBaseMicros: number;
   thresholdMicros: number;
+  cardMinimumMicros?: number;
   state: "unstarted" | "current" | "pending" | "failed" | "action-required" | "due";
   basePaidMicros: number;
   collectedUsage: string;
@@ -191,6 +194,10 @@ function validCollection(value: unknown): value is ThresholdSummary {
     value.collectionMode !== "threshold-v1" ||
     !positiveCent(value.monthlyBaseMicros) ||
     !positiveCent(value.thresholdMicros) ||
+    (Object.hasOwn(value, "cardMinimumMicros") &&
+      (!positiveCent(value.cardMinimumMicros) ||
+        Number(value.cardMinimumMicros) > value.monthlyBaseMicros ||
+        Number(value.cardMinimumMicros) > value.thresholdMicros)) ||
     !["unstarted", "current", "pending", "failed", "action-required", "due"].includes(
       String(value.state),
     ) ||
@@ -320,6 +327,11 @@ function validStatus(value: unknown): value is Status {
   if (value.consent !== null) {
     const consent = value.consent;
     if (!object(consent) || !safeInteger(consent.maximumMicros)) return false;
+    if (
+      Object.hasOwn(consent, "cardMinimumMicros") &&
+      (consent.currency !== "USD" || consent.collectionMode !== "threshold-v1")
+    )
+      return false;
     if (consent.currency === "USD") {
       if (consent.collectionMode === "threshold-v1") {
         if (
@@ -330,7 +342,11 @@ function validStatus(value: unknown): value is Status {
           consent.maximumMicros < consent.monthlyBaseMicros ||
           !object(value.collection) ||
           value.collection.monthlyBaseMicros !== consent.monthlyBaseMicros ||
-          value.collection.thresholdMicros !== consent.thresholdMicros
+          value.collection.thresholdMicros !== consent.thresholdMicros ||
+          Object.hasOwn(consent, "cardMinimumMicros") !==
+            Object.hasOwn(value.collection, "cardMinimumMicros") ||
+          (Object.hasOwn(consent, "cardMinimumMicros") &&
+            consent.cardMinimumMicros !== value.collection.cardMinimumMicros)
         )
           return false;
       } else if (
@@ -505,21 +521,26 @@ function validUsage(value: unknown): value is AccountUsage {
 }
 function validThresholdStatement(value: unknown): value is ThresholdStatement {
   if (!object(value) || !instant(value.start) || !instant(value.end)) return false;
-  return (
-    Object.keys(value).sort().join(",") ===
-      "baseMicros,end,managementAmount,paymentCount,runtimeAmount,start,total" &&
-    value.start < value.end &&
-    positiveCent(value.baseMicros) &&
-    safeInteger(value.paymentCount) &&
-    value.paymentCount >= 1 &&
-    canonicalUsd(value.managementAmount) &&
-    canonicalUsd(value.runtimeAmount) &&
-    canonicalUsd(value.total) &&
-    usdUnits(value.total) ===
-      BigInt(value.baseMicros) * 100n +
-        usdUnits(value.managementAmount) +
-        usdUnits(value.runtimeAmount)
-  );
+  const hasAdjustment = Object.hasOwn(value, "cardAdjustment");
+  if (
+    Object.keys(value).sort().join(",") !==
+    (hasAdjustment
+      ? "baseMicros,cardAdjustment,end,managementAmount,paymentCount,runtimeAmount,start,total"
+      : "baseMicros,end,managementAmount,paymentCount,runtimeAmount,start,total")
+  )
+    return false;
+  if (
+    value.start >= value.end ||
+    !positiveCent(value.baseMicros) ||
+    !safeInteger(value.paymentCount) ||
+    value.paymentCount < 1 ||
+    !canonicalUsd(value.managementAmount) ||
+    !canonicalUsd(value.runtimeAmount) ||
+    !canonicalUsd(value.total)
+  )
+    return false;
+  const usage = usdUnits(value.managementAmount) + usdUnits(value.runtimeAmount);
+  return validCardStatement(value, value.baseMicros, usage, usdUnits(value.total));
 }
 function validStatementPage(
   value: unknown,
@@ -530,13 +551,7 @@ function validStatementPage(
   if (
     Object.keys(value).sort().join(",") !== "after,nextAfter,payments,statement" ||
     !validThresholdStatement(value.statement) ||
-    value.statement.start !== statement.start ||
-    value.statement.end !== statement.end ||
-    value.statement.baseMicros !== statement.baseMicros ||
-    value.statement.managementAmount !== statement.managementAmount ||
-    value.statement.runtimeAmount !== statement.runtimeAmount ||
-    value.statement.total !== statement.total ||
-    value.statement.paymentCount !== statement.paymentCount ||
+    canonical(value.statement) !== canonical(statement) ||
     value.after !== after ||
     value.payments.length !== Math.min(20, statement.paymentCount - after) ||
     value.nextAfter !==
@@ -545,21 +560,36 @@ function validStatementPage(
         : null)
   )
     return false;
-  return value.payments.every(
-    (payment) =>
-      object(payment) &&
-      Object.keys(payment).sort().join(",") ===
-        "amount,appliedAmount,component,kind,sequence,settledAt" &&
-      safeInteger(payment.sequence) &&
-      payment.sequence > 0 &&
-      ["activation", "threshold", "renewal", "final"].includes(String(payment.kind)) &&
-      instant(payment.settledAt) &&
-      canonicalUsd(payment.amount) &&
-      canonicalUsd(payment.appliedAmount) &&
-      usdUnits(payment.appliedAmount) > 0n &&
-      usdUnits(payment.appliedAmount) <= usdUnits(payment.amount) &&
-      ["base", "usage"].includes(String(payment.component)),
-  );
+  const payments = value.payments;
+  if (
+    !payments.every(
+      (payment, i) =>
+        object(payment) &&
+        Object.keys(payment).sort().join(",") ===
+          "amount,appliedAmount,component,kind,sequence,settledAt" &&
+        safeInteger(payment.sequence) &&
+        payment.sequence > 0 &&
+        (!i || payment.sequence > payments[i - 1].sequence) &&
+        ["activation", "threshold", "renewal", "final"].includes(String(payment.kind)) &&
+        instant(payment.settledAt) &&
+        canonicalUsd(payment.amount) &&
+        canonicalUsd(payment.appliedAmount) &&
+        usdUnits(payment.appliedAmount) > 0n &&
+        usdUnits(payment.appliedAmount) <= usdUnits(payment.amount) &&
+        ["base", "usage"].includes(String(payment.component)),
+    )
+  )
+    return false;
+  if (!statement.cardAdjustment) return true;
+  const minimum = BigInt(statement.cardAdjustment.minimumMicros) * 100n;
+  let applied = 0n;
+  for (const payment of payments) {
+    const charge = usdUnits(payment.amount);
+    const allocation = usdUnits(payment.appliedAmount);
+    if (charge < minimum || charge % 1_000_000n || allocation % 1_000_000n) return false;
+    applied += allocation;
+  }
+  return after !== 0 || value.nextAfter !== null || applied === usdUnits(statement.total);
 }
 function validOrder(value: unknown): value is CheckoutStatus {
   if (
@@ -789,7 +819,11 @@ function collectionCard(summary: ThresholdSummary): string {
         : summary.state === "pending"
           ? "決済を処理中です。完了まで同じ料金を再度支払わないでください。"
           : "";
-  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2><p class="small muted">${labels[summary.state]}。月額基本料 ${money(summary.monthlyBaseMicros, "USD")}。未精算の利用料が ${money(summary.thresholdMicros, "USD")} に達するたびに請求します。月次更新時は残額を精算します。</p>${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
+  const cardTerms =
+    summary.cardMinimumMicros === undefined
+      ? ""
+      : `<div class="row"><span>カード決済の最低額</span><span>${money(summary.cardMinimumMicros, "USD")}</span></div><p class="small muted">月次締めでは利用額を組織単位で合算し、1セント未満を切り捨てて翌月へ持ち越しません。両サービスの契約がなく、締め日の残額がこの最低額未満なら運営が負担します。</p>`;
+  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2><p class="small muted">${labels[summary.state]}。月額基本料 ${money(summary.monthlyBaseMicros, "USD")}。未精算の利用料が ${money(summary.thresholdMicros, "USD")} に達するたびに請求します。月次更新時は残額を精算します。</p>${cardTerms}${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
 }
 function walletHistoryCard(usage: AccountUsage): string {
   const history = usage.walletHistory;
@@ -828,10 +862,13 @@ function thresholdStatementCard(view: View): string {
               "",
             )}${detail.nextAfter !== null ? `<p><a href="?statement=${Date.parse(statement.start)}&amp;after=${detail.nextAfter}">次の支払いを見る</a></p>` : ""}`
         : "";
-      return `<div class="row"><span>${date(statement.start)} から<br>${date(statement.end)} まで</span><strong>${usdText(statement.total)}</strong></div><p class="small">基本料 ${money(statement.baseMicros, "USD")} · 管理 ${usdText(statement.managementAmount)} · 稼働 ${usdText(statement.runtimeAmount)}</p><p class="small muted">支払い配賦 ${statement.paymentCount} 件 · <a href="?statement=${Date.parse(statement.start)}&amp;after=0">内訳を見る</a></p>${payments}`;
+      const cardAdjustment = statement.cardAdjustment
+        ? `<p class="small muted">カード最低額 ${money(statement.cardAdjustment.minimumMicros, "USD")} · 精算間隔 ${money(statement.cardAdjustment.thresholdMicros, "USD")} · ${statement.cardAdjustment.final ? "締め日に有料契約なし" : "契約継続"}</p><p class="small">1セント未満の運営負担 ${usdText(statement.cardAdjustment.subcent)} · 最低額未満の運営負担 ${usdText(statement.cardAdjustment.belowMinimum)}</p>`
+        : "";
+      return `<div class="row"><span>${date(statement.start)} から<br>${date(statement.end)} まで</span><strong>${usdText(statement.total)}</strong></div><p class="small">基本料 ${money(statement.baseMicros, "USD")} · 管理 ${usdText(statement.managementAmount)} · 稼働 ${usdText(statement.runtimeAmount)}</p>${cardAdjustment}<p class="small muted">支払い配賦 ${statement.paymentCount} 件 · <a href="?statement=${Date.parse(statement.start)}&amp;after=0">内訳を見る</a></p>${payments}`;
     })
     .join("");
-  return `<section class="card"><h2>確定した月次明細</h2><p class="small muted">直近6期間の利用料と支払いを表示します。決済全体の金額と、この期間へ充当した金額を分けています。</p>${summaries || '<p class="muted">確定した明細はまだありません。</p>'}</section>`;
+  return `<section class="card"><h2>確定した月次明細</h2><p class="small muted">直近6期間の利用料と支払いを表示します。決済全体の金額と、この期間へ充当した金額、カード決済の調整額を分けています。</p>${summaries || '<p class="muted">確定した明細はまだありません。</p>'}</section>`;
 }
 function remainingBudget({ status, usage }: View): string {
   const { wallet, consent } = status;
@@ -879,6 +916,13 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const thresholdMicros = threshold
     ? consent.thresholdMicros
     : view.status.collection?.thresholdMicros;
+  const cardMinimumMicros = threshold
+    ? consent.cardMinimumMicros
+    : view.status.collection?.cardMinimumMicros;
+  const cardTerms =
+    cardMinimumMicros === undefined
+      ? ""
+      : `<p class="small muted">カード決済の最低額は ${money(cardMinimumMicros, "USD")} です。月次締めでは組織の利用額を合算して1セント未満を切り捨て、翌月へ持ち越しません。両方を解約しても同じ月の再開分は合算します。契約を終了した月の残額が最低額未満なら運営が負担します。</p>`;
   const baseOnly =
     !!consent &&
     (consent.currency === "JPY" || threshold) &&
@@ -901,7 +945,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     return '<p class="notice">現在、新たに申し込めるサービスはありません。明細の確認や契約の終了は引き続き行えます。</p>';
   }
   if (!session.paymentMethod || !view.paymentMethodAvailable)
-    return `<section class="card"><h2>サービスの追加</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
+    return `<section class="card"><h2>サービスの追加</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}${cardTerms}<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
     .map(
       (name) =>
@@ -919,7 +963,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     ? currency === "JPY"
       ? `月額基本料 ${money(consent.monthlyBaseMicros ?? 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
       : threshold
-        ? `月額基本料 ${money(consent.monthlyBaseMicros, "USD")}、${money(consent.thresholdMicros, "USD")} ごとの自動請求、月間上限、支払い方法、請求期間を引き継ぎます。`
+        ? `月額基本料 ${money(consent.monthlyBaseMicros, "USD")}、${money(consent.thresholdMicros, "USD")} ごとの自動請求、月間上限、支払い方法、請求期間を引き継ぎます。${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
         : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
     : currency === "JPY"
       ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。Runner などの従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
@@ -929,7 +973,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
     <input id="maximum" name="maximum" type="text" inputmode="${currency === "JPY" ? "numeric" : "decimal"}" autocomplete="off" ${limit}>
-    <p class="small muted">${hint}</p>${baseOnly ? baseOnlyNotice : ""}
+    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice : ""}
     <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
     <button type="submit">選択したサービスの見積もりへ</button>`;
   return `<section class="card" aria-labelledby="quote-title">
@@ -1060,9 +1104,10 @@ function orderNotice(
     (terms.currency === "JPY" && terms.monthlyBaseMicros !== wallet?.monthlyBaseMicros) ||
     (terms.collectionMode === "threshold-v1" &&
       (terms.monthlyBaseMicros !== view.status.collection?.monthlyBaseMicros ||
-        terms.thresholdMicros !== view.status.collection?.thresholdMicros))
+        terms.thresholdMicros !== view.status.collection?.thresholdMicros ||
+        terms.cardMinimumMicros !== view.status.collection?.cardMinimumMicros))
   )
-    return "通貨または月額基本料が変わりました。現在の条件で見積もりを作り直してください。";
+    return "通貨または料金の条件が変わりました。現在の条件で見積もりを作り直してください。";
   if (session.paymentMethod?.id !== consent.paymentMethodId)
     return "支払い方法が変わりました。現在の方法で見積もりを作り直してください。";
   if (terms.currency !== "JPY") return null;
@@ -1085,6 +1130,11 @@ function orderCard(
   const labels = order.services.map((name) => serviceNames[name]).join("、");
   const terms = order.terms;
   const threshold = terms.collectionMode === "threshold-v1";
+  const cardMinimum = threshold ? terms.cardMinimumMicros : undefined;
+  const cardTerms =
+    cardMinimum === undefined
+      ? ""
+      : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。両方を解約しても締め日までは再開分を合算します。締め日に契約がなく、残額が ${money(cardMinimum, "USD")} 未満なら運営が負担します。継続する場合は、残額を翌月の基本料とまとめて請求します。月間上限は端数を引く前の金額で判定します。</p>`;
   const prices = orderPrices(order);
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
@@ -1100,7 +1150,7 @@ function orderCard(
         : `<div class="notice"><strong>基本料の支払いに必要な入金額は ${money(notice.depositMicros, "JPY")} です</strong><p class="small">この契約はまだ有効化されていません。入金だけでは契約は始まりません。入金後にこの見積もりを確認し、承認してください。</p>${session.fundingPath ? `<a class="fund" href="${esc(session.fundingPath)}">入金額を選ぶ</a>` : ""}</div>`;
   const confirmation =
     notice === null
-      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件を確認して申し込みます。</label><button type="submit">${threshold ? "基本料の支払いに進む" : "選んだサービスを有効にする"}</button>`)}</form>`
+      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件${cardMinimum === undefined ? "" : "、カード決済の最低額と月次端数処理"}を確認して申し込みます。</label><button type="submit">${threshold ? "基本料の支払いに進む" : "選んだサービスを有効にする"}</button>`)}</form>`
       : "";
   const meteredLimit =
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
@@ -1114,7 +1164,7 @@ function orderCard(
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
       ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, terms.currency)} / 月</span></div>`
       : `<div class="row"><span>最低月額</span><span>${money(terms.minimumMicros, terms.currency)}</span></div>`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? "初回は基本料の支払いが成功してから利用を開始します。継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${cardTerms}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? "初回は基本料の支払いが成功してから利用を開始します。継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,

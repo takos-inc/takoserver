@@ -637,7 +637,13 @@ export class SubscriptionCheckout {
           ? { monthlyBaseMicros: terms.monthlyBaseMicros }
           : {}),
         ...(isThreshold(terms)
-          ? { collectionMode: terms.collectionMode, thresholdMicros: terms.thresholdMicros }
+          ? {
+              collectionMode: terms.collectionMode,
+              thresholdMicros: terms.thresholdMicros,
+              ...(terms.cardMinimumMicros !== undefined
+                ? { cardMinimumMicros: terms.cardMinimumMicros }
+                : {}),
+            }
           : {}),
         maximumMicros: request.maximumMicros,
         priceVersion: terms.priceVersion,
@@ -982,6 +988,7 @@ export class SubscriptionCheckout {
           consent.minimumMicros !== catalog.minimumMicros ||
           consent.collectionMode !== catalog.collectionMode ||
           consent.thresholdMicros !== catalog.thresholdMicros ||
+          consent.cardMinimumMicros !== catalog.cardMinimumMicros ||
           consent.monthlyBaseMicros !== catalog.monthlyBaseMicros ||
           ((active.management || active.runtime) && consent.priceVersion !== catalog.priceVersion));
       const state = {
