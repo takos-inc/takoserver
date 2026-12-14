@@ -1,4 +1,4 @@
-import { get, put, scan, type Transaction } from "../storage/transaction.ts";
+import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 
 export const WORKFLOW_STEPS_METER = "https://edge.forms.takoform.com/meters/workflow-steps/1.0.0";
 
@@ -8,7 +8,11 @@ export type WorkflowMeterEvent = {
   occurredAt: number;
   kind: WorkflowMeterKind;
 };
-export type WorkflowMeterState = { meterId?: string; meterSequence?: number };
+export type WorkflowMeterState = {
+  meterId?: string;
+  meterSequence?: number;
+  meterOpenedAt?: number;
+};
 
 const BUCKET = (uid: string) => `workflow-meter:${uid}`;
 const timestamp = (at: number) => {
@@ -16,6 +20,75 @@ const timestamp = (at: number) => {
     throw new TypeError("Invalid workflow meter timestamp");
   return String(at).padStart(16, "0");
 };
+
+const ACTIVE = (uid: string) => `workflow-meter-open:${uid}`;
+export type WorkflowMeterBoundary = { since: number; through: number };
+
+function validateBoundary(boundary: WorkflowMeterBoundary) {
+  timestamp(boundary.since);
+  timestamp(boundary.through);
+  if (boundary.since > boundary.through) throw new Error("Invalid workflow meter boundary");
+}
+
+function activeKey(instance: WorkflowMeterState, at: number): string {
+  if (!instance.meterId || !/^[0-9a-f-]{36}$/.test(instance.meterId))
+    throw new Error("Missing workflow meter identity");
+  return `${timestamp(at)}:${instance.meterId}`;
+}
+
+// Index the oldest outstanding writer. An execution can emit no events until
+// this claim has committed, and it keeps the claim through physical retirement.
+export function* openWorkflowMeter(
+  uid: string,
+  boundary: WorkflowMeterBoundary | undefined,
+  instance: WorkflowMeterState,
+  at: number,
+): Transaction<boolean> {
+  if (!boundary) return true; // Legacy namespaces have diagnostic reads only.
+  validateBoundary(boundary);
+  if (at < boundary.through) return false;
+  const key = activeKey(instance, at);
+  if (instance.meterOpenedAt !== undefined || (yield* get(ACTIVE(uid), key)) !== null)
+    throw new Error("Duplicate workflow meter owner");
+  instance.meterOpenedAt = at;
+  yield* put(ACTIVE(uid), key, at);
+  return true;
+}
+
+export function* retireWorkflowMeter(uid: string, instance: WorkflowMeterState): Transaction<void> {
+  const at = instance.meterOpenedAt;
+  if (at === undefined) return;
+  const key = activeKey(instance, at);
+  if ((yield* get<number>(ACTIVE(uid), key)) !== at)
+    throw new Error("Missing workflow meter owner");
+  yield* remove(ACTIVE(uid), key);
+  delete instance.meterOpenedAt;
+}
+
+export function* closeWorkflowMeter(
+  uid: string,
+  boundary: WorkflowMeterBoundary,
+  from: number,
+  to: number,
+  observedAt: number,
+): Transaction<WorkflowMeterBoundary> {
+  validateBoundary(boundary);
+  timestamp(from);
+  timestamp(to);
+  timestamp(observedAt);
+  if (
+    from < boundary.since ||
+    from >= to ||
+    Math.floor(from / 60_000) !== Math.floor((to - 1) / 60_000)
+  )
+    throw new TypeError("Invalid workflow meter interval");
+  if (to > observedAt) throw new Error("Workflow meter interval is still open");
+  if (to <= boundary.through) return boundary;
+  const [first] = yield* scan<number>(ACTIVE(uid), "", null, 1);
+  if (first && (!first.key.startsWith(`${timestamp(first.value)}:`) || first.value < to))
+    throw new Error("Workflow meter has an unresolved execution");
+  return { since: boundary.since, through: to };
+}
 
 /** The caller must write the instance transition in this same Store transaction. */
 export function* recordWorkflowMeter(
@@ -26,6 +99,8 @@ export function* recordWorkflowMeter(
 ): Transaction<void> {
   if (!instance.meterId || !/^[0-9a-f-]{36}$/.test(instance.meterId))
     throw new Error("Missing workflow meter identity");
+  if (instance.meterOpenedAt !== undefined && occurredAt < instance.meterOpenedAt)
+    throw new Error("Workflow meter clock moved backwards");
   const sequence = instance.meterSequence ?? 0;
   if (!Number.isSafeInteger(sequence) || sequence < 0 || sequence >= Number.MAX_SAFE_INTEGER)
     throw new Error("Workflow meter sequence exhausted");

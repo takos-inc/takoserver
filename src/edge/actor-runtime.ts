@@ -29,7 +29,12 @@ export type {
   ActorTerminationProof,
   RecoverActorExecution,
 } from "./actor-execution.ts";
-import { readActorMeter, type ActorMeasurement, type ActorMeterKind } from "./actor-meter.ts";
+import {
+  closeActorMeter,
+  readActorMeter,
+  type ActorMeasurement,
+  type ActorMeterKind,
+} from "./actor-meter.ts";
 
 export type ActorTurn = Readonly<{ signal: AbortSignal }>;
 export interface ActorSocket {
@@ -842,6 +847,17 @@ export class LocalActorRuntime {
   /** Trusted meter read, scoped to this runtime's organization and one namespace. */
   meter(namespaceUid: string, from: number, to: number) {
     return readActorMeter(this.options.store, this.options.organization, namespaceUid, from, to);
+  }
+  /** Trusted source closure. This is not a billing or public usage API. */
+  closeMeter(namespaceUid: string, from: number, to: number) {
+    return closeActorMeter(
+      this.options.store,
+      this.options.organization,
+      namespaceUid,
+      from,
+      to,
+      this.now,
+    );
   }
   async retire(namespaceUid: string): Promise<boolean> {
     this.retiring.add(namespaceUid);

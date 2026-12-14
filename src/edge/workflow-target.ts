@@ -17,7 +17,14 @@ import {
   type WorkflowSpec,
   type WorkflowStatus,
 } from "./workflow-forms.ts";
-import { readWorkflowMeter, recordWorkflowMeter } from "./workflow-meter.ts";
+import {
+  closeWorkflowMeter,
+  openWorkflowMeter,
+  readWorkflowMeter,
+  recordWorkflowMeter,
+  retireWorkflowMeter,
+  type WorkflowMeterBoundary,
+} from "./workflow-meter.ts";
 
 export type WorkflowFailure =
   | "run_threw"
@@ -117,6 +124,7 @@ type Instance = {
   /** Random, non-caller identifier for immutable meter rows. */
   meterId?: string;
   meterSequence?: number;
+  meterOpenedAt?: number;
   /** Missing on pre-meter records; those records must never acquire a new start. */
   meterStarted?: boolean;
   status: WorkflowStatus;
@@ -133,6 +141,8 @@ type Instance = {
   nextEvent: number;
 };
 type State = {
+  // Absence on an old owner or a delete-only tombstone cannot prove a zero.
+  meter?: WorkflowMeterBoundary;
   generation: number;
   phase: "ready" | "deleting" | "retired";
   spec: WorkflowSpec;
@@ -291,6 +301,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     )
       throw new Error("Invalid workflow operation");
     const fingerprint = canonical(job);
+    const acceptedAt = now();
     const result = await transact(function* (): Transaction<Evidence | "delete-more"> {
       const prior = yield* get<Receipt>(RECEIPT, id);
       if (prior) {
@@ -330,7 +341,12 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const spec = job.spec as WorkflowSpec;
         if (!identifier(spec.worker?.resourceUid) || typeof spec.className !== "string")
           return yield* record(failed);
-        yield* put(STATE, uid, { generation, phase: "ready", spec } satisfies State);
+        yield* put(STATE, uid, {
+          generation,
+          phase: "ready",
+          spec,
+          meter: { since: acceptedAt, through: acceptedAt },
+        } satisfies State);
         return yield* record({
           status: "succeeded",
           observation: {
@@ -382,6 +398,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             const current = yield* get<Instance>(INSTANCE(uid), instanceKey(instance.id));
             if (current?.epoch !== instance.epoch || current.status !== "running") return;
             current.epoch++;
+            yield* retireWorkflowMeter(uid, current);
             current.status = "terminated";
             current.terminalAt = now();
             current.events = [];
@@ -544,6 +561,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             if (!current) throw workflowError("unknown_instance");
             if (!terminal(current.status)) {
               current.epoch++;
+              yield* retireWorkflowMeter(uid, current);
               current.status = "terminated";
               current.terminalAt = now();
               current.events = [];
@@ -610,7 +628,15 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       },
     };
   }
-  return { target, binding, advance: drive, wakeDue, exportInstance, meterEvents };
+  return {
+    target,
+    binding,
+    advance: drive,
+    wakeDue,
+    exportInstance,
+    meterEvents,
+    closedMeterEvents,
+  };
 
   /** Operator-side evidence only. The authority callback is evaluated in the read transaction. */
   async function meterEvents(
@@ -628,6 +654,32 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       const grant = authorize();
       if (grant !== undefined) yield* grant;
       return yield* readWorkflowMeter(uid, from, to, after, limit);
+    });
+  }
+
+  /** Trusted, source-final evidence. A diagnostic page alone does not close an interval. */
+  async function closedMeterEvents(
+    owner: string,
+    uid: string,
+    from: number,
+    to: number,
+    after: string | null,
+    limit: number,
+    authorize: WorkflowAuthority,
+  ) {
+    checkScope(owner, uid);
+    if (typeof authorize !== "function") throw new TypeError("Workflow authority required");
+    const observedAt = now();
+    return transact(function* () {
+      const grant = authorize();
+      if (grant !== undefined) yield* grant;
+      const state = yield* get<State>(STATE, uid);
+      if (!state?.meter || (state.phase !== "ready" && state.phase !== "retired"))
+        throw new Error("Workflow meter owner unavailable");
+      const meter = yield* closeWorkflowMeter(uid, state.meter, from, to, observedAt);
+      const page = yield* readWorkflowMeter(uid, from, to, after, limit);
+      if (meter.through !== state.meter.through) yield* put(STATE, uid, { ...state, meter });
+      return page;
     });
   }
 
@@ -710,6 +762,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
         if (current?.epoch === oldEpoch && current.status === "running") {
           current.epoch++;
+          yield* retireWorkflowMeter(uid, current);
           current.status = "queued";
           yield* put(INSTANCE(uid), instanceKey(id), current);
         }
@@ -740,6 +793,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     if (!(await currentSelection(selection))) return false;
     const epoch = instance.epoch + 1;
     const legacyMeterId = crypto.randomUUID();
+    const claimedAt = now();
     const claimed = await transact(function* () {
       const currentState = yield* get<State>(STATE, uid),
         current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
@@ -756,6 +810,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       current.status = "running";
       current.versionUid = selection.versionUid;
       if (!current.meterId) current.meterId = legacyMeterId;
+      if (!(yield* openWorkflowMeter(uid, currentState.meter, current, claimedAt))) return false;
       yield* put(INSTANCE(uid), instanceKey(id), current);
       return true;
     });
@@ -772,6 +827,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         )
           return;
         current.epoch++;
+        yield* retireWorkflowMeter(uid, current);
         current.status = "queued";
         delete current.versionUid;
         yield* put(INSTANCE(uid), instanceKey(id), current);
@@ -1121,6 +1177,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
         if (!latest || latest.epoch !== epoch || latest.stopRequested) return;
         const waiting = Object.values(latest.steps).find(pending);
+        yield* retireWorkflowMeter(uid, latest);
         latest.status = waiting?.kind === "wait" ? "waiting" : "sleeping";
         latest.epoch++;
         yield* put(INSTANCE(uid), instanceKey(id), latest);
@@ -1200,6 +1257,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         terminal(current.status)
       )
         return;
+      yield* retireWorkflowMeter(uid, current);
       current.status = status;
       current.epoch++;
       current.terminalAt = now();

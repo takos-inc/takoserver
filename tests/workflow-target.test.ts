@@ -709,3 +709,185 @@ test("late selection failure leaves the new owner's completion intact", async ()
   expect(await instance.status()).toEqual({ status: "complete", output: { run: 1 } });
   expect({ runs, retired, opens: h.opens }).toEqual({ runs: 1, retired: 1, opens: 1 });
 });
+
+test("workflow meter cannot finalize a page before a pending execution has committed its checkpoint", async () => {
+  const blocked = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let delayCommit = false;
+  const h = harness(async (_event, step) => {
+    return step.do("effect", () => {
+      delayCommit = true;
+      return { result: "once" };
+    });
+  });
+  const transact = h.store.transact.bind(h.store);
+  h.store.transact = async (owner, run) => {
+    if (delayCommit) {
+      delayCommit = false;
+      blocked.resolve();
+      await release.promise;
+    }
+    return transact(owner, run);
+  };
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "gated" });
+  const drive = a.advance(organization, uid, instance.id);
+  const page = () =>
+    h.make().meterEvents(organization, uid, 1_000_000, 1_020_000, null, 256, () => {});
+  const close = (cursor: string | null = null, limit = 256) =>
+    h.make().closedMeterEvents(organization, uid, 1_000_000, 1_020_000, cursor, limit, () => {});
+  try {
+    await blocked.promise;
+    h.setTime(1_020_000);
+    expect((await page()).events.map((event) => event.kind)).toEqual(["start"]);
+    await expect(close()).rejects.toThrow("unresolved execution");
+  } finally {
+    release.resolve();
+    await drive;
+  }
+  const full = await close();
+  expect(full.events.map((event) => event.kind)).toEqual(["start", "do"]);
+  expect(await page()).toEqual(full);
+  const first = await close(null, 1);
+  expect(first.next).toBe(full.events[0]?.id ?? null);
+  expect((await close(first.next, 2)).events).toEqual(full.events.slice(1));
+  expect((await instance.status()).status).toBe("complete");
+});
+
+test("workflow closure checks ownership, readiness, time and authority without sealing on rejection", async () => {
+  const h = harness(() => ({ result: "ok" }));
+  const a = h.make();
+  const close = (from = 1_000_000, to = 1_020_000, name = uid) =>
+    a.closedMeterEvents(organization, name, from, to, null, 5, () => {});
+  await expect(close()).rejects.toThrow("owner unavailable");
+  await a.target.execute(job, {});
+  await expect(close()).rejects.toThrow("still open");
+  h.setTime(1_080_000);
+  await expect(close(999_999)).rejects.toThrow("Invalid workflow meter interval");
+  await expect(close(1_000_000, 1_020_001)).rejects.toThrow("Invalid workflow meter interval");
+  await expect(
+    a.closedMeterEvents("different", uid, 1_000_000, 1_020_000, null, 1, () => {}),
+  ).rejects.toMatchObject(error("backend_unavailable"));
+  await expect(
+    a.closedMeterEvents(organization, uid, 1_000_000, 1_020_000, null, 1, () => {
+      throw error("forbidden");
+    }),
+  ).rejects.toMatchObject(error("forbidden"));
+  await expect(
+    a.closedMeterEvents(organization, uid, 1_000_000, 1_020_000, null, 0, () => {}),
+  ).rejects.toThrow("Invalid workflow meter range");
+  h.setTime(1_000_001);
+  const current = await a.binding(organization, uid, () => {}).create({ id: "valid" });
+  expect(await a.advance(organization, uid, current.id)).toBe(true);
+  h.setTime(1_020_000);
+  const first = await close();
+  expect(first.events.map((e) => e.kind)).toEqual(["start"]);
+  await a.target.execute({ ...job, operationId: "retire", generation: 2, action: "delete" }, {});
+  expect(await close()).toEqual(first);
+  await a.target.execute(
+    { ...job, resourceUid: "unborn", operationId: "tombstone", action: "delete" },
+    {},
+  );
+  await expect(close(1_000_000, 1_020_000, "unborn")).rejects.toThrow("owner unavailable");
+});
+
+test("a stale workflow claim cannot insert events before a sealed cursor, even after restart", async () => {
+  let effects = 0;
+  const h = harness(async (_event, step) => {
+    return step.do("visit", () => ({ count: ++effects }));
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const binding = a.binding(organization, uid, () => {});
+  const original = await binding.create({ id: "past" });
+  const late = await binding.create({ id: "late" });
+  h.setTime(1_019_999);
+  await a.advance(organization, uid, original.id);
+  h.setTime(1_020_000);
+  const frozen = () =>
+    h.make().closedMeterEvents(organization, uid, 1_000_000, 1_020_000, null, 1, () => {});
+  const first = await frozen();
+  expect(first.events.map((e) => e.kind)).toEqual(["start"]);
+  h.setTime(1_000_002);
+  expect(await h.make().advance(organization, uid, late.id)).toBe(false);
+  expect(effects).toBe(1);
+  h.setTime(1_020_000);
+  expect(await h.make().advance(organization, uid, late.id)).toBe(true);
+  expect(effects).toBe(2);
+  expect(await frozen()).toEqual(first);
+  const rest = await h
+    .make()
+    .closedMeterEvents(organization, uid, 1_000_000, 1_020_000, first.next, 256, () => {});
+  expect(rest.events.map((e) => e.kind)).toEqual(["do"]);
+  h.setTime(1_080_000);
+  const future = await h
+    .make()
+    .closedMeterEvents(organization, uid, 1_020_000, 1_080_000, null, 256, () => {});
+  expect(future.events.map((e) => [e.kind, e.occurredAt])).toEqual([
+    ["start", 1_020_000],
+    ["do", 1_020_000],
+  ]);
+});
+
+test("an execution with unproved retirement prevents closure until the matching owner is fenced", async () => {
+  let fenced = false;
+  const h = harness(() => ({}), { retire: async () => false, retireOwner: async () => fenced });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "stopped" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  h.setTime(1_020_000);
+  const read = () =>
+    h.make().closedMeterEvents(organization, uid, 1_000_000, 1_020_000, null, 32, () => {});
+  await expect(read()).rejects.toThrow("unresolved execution");
+  await expect(
+    h
+      .make()
+      .binding(organization, uid, () => {})
+      .get(instance.id)
+      .then((i) => i.terminate()),
+  ).rejects.toMatchObject(error("backend_unavailable"));
+  await expect(read()).rejects.toThrow("unresolved execution");
+  fenced = true;
+  await (
+    await h
+      .make()
+      .binding(organization, uid, () => {})
+      .get(instance.id)
+  ).terminate();
+  expect((await read()).events.map((e) => e.kind)).toEqual(["start"]);
+});
+
+test("a later execution cannot keep a previous UTC minute open", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const h = harness(async () => {
+    entered.resolve();
+    await release.promise;
+    return { done: true };
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "later" });
+  h.setTime(1_020_000);
+  const run = a.advance(organization, uid, instance.id);
+  try {
+    await entered.promise;
+    h.setTime(1_080_000);
+    expect(
+      (await h.make().closedMeterEvents(organization, uid, 1_000_000, 1_020_000, null, 8, () => {}))
+        .events,
+    ).toEqual([]);
+    await expect(
+      h.make().closedMeterEvents(organization, uid, 1_020_000, 1_080_000, null, 8, () => {}),
+    ).rejects.toThrow("unresolved execution");
+  } finally {
+    release.resolve();
+    await run;
+  }
+  expect(
+    (await h.make().closedMeterEvents(organization, uid, 1_020_000, 1_080_000, null, 8, () => {}))
+      .events,
+  ).toHaveLength(1);
+});

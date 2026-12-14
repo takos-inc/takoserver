@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
-import { completeActorMeasurement, openBucket, type ActorMeasurement } from "./actor-meter.ts";
+import {
+  actorMeterClosedThrough,
+  completeActorMeasurement,
+  openBucket,
+  type ActorMeasurement,
+} from "./actor-meter.ts";
 
 // Each selection receives an operator-only execution token. A process lease
 // serializes owners on disk. These rows survive its loss and block a successor
@@ -123,16 +128,19 @@ export async function claimActorExecution(
     executionId: crypto.randomUUID(),
   });
   const bucket = openBucket(uid);
-  const reserve = () => {
-    const startedAt = now();
-    if (!Number.isSafeInteger(startedAt) || startedAt < 0) throw unavailable();
-    return store.transact(organization, function* (): Transaction<Open | null> {
-      const old = yield* get<Open>(bucket, key);
-      if (old) return old;
-      yield* put(bucket, key, { startedAt, executionId: ticket.executionId } satisfies Open);
-      return null;
+  const reserve = () =>
+    store.transact(organization, () => {
+      const startedAt = now();
+      if (!Number.isSafeInteger(startedAt) || startedAt < 0) throw unavailable();
+      return (function* (): Transaction<Open | null> {
+        const old = yield* get<Open>(bucket, key);
+        if (old) return old;
+        const closedThrough = yield* actorMeterClosedThrough(uid);
+        if (closedThrough !== null && startedAt < closedThrough) throw unavailable();
+        yield* put(bucket, key, { startedAt, executionId: ticket.executionId } satisfies Open);
+        return null;
+      })();
     });
-  };
   const previous = await reserve();
   if (previous) {
     await recover(store, organization, uid, key, previous, inspect, now);

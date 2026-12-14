@@ -5,14 +5,18 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { ACTOR_NAMESPACE_FORM } from "../src/edge/actor-form.ts";
-import { readActorMeter } from "../src/edge/actor-meter.ts";
+import {
+  closeActorMeter,
+  completeActorMeasurement,
+  readActorMeter,
+} from "../src/edge/actor-meter.ts";
 import {
   claimActorExecution,
   stageActorCompletion,
   recordActorStop,
 } from "../src/edge/actor-execution.ts";
 import { createActorTarget } from "../src/edge/actor-target.ts";
-import type { Store, Transaction } from "../src/storage/transaction.ts";
+import { put, type Store, type Transaction } from "../src/storage/transaction.ts";
 import {
   LocalActorRuntime,
   type ActorContext,
@@ -521,6 +525,10 @@ test("Actor meter persists completed stream duration across minute, restart and 
       requests: "1",
       durationMs: "10",
     });
+    assert.deepEqual(await restarted.closeMeter("namespace-a", 0, 60_000), {
+      requests: "1",
+      durationMs: "10",
+    });
     assert.deepEqual(await restarted.meter("namespace-a", 60_000, 120_000), {
       requests: "1",
       durationMs: "15",
@@ -539,6 +547,10 @@ test("Actor meter persists completed stream duration across minute, restart and 
     );
     assert.equal((await target.execute(job("delete", 2), {})).status, "succeeded");
     assert.deepEqual(await restarted.meter("namespace-a", 0, 60_000), {
+      requests: "1",
+      durationMs: "10",
+    });
+    assert.deepEqual(await restarted.closeMeter("namespace-a", 0, 60_000), {
       requests: "1",
       durationMs: "10",
     });
@@ -708,6 +720,121 @@ test("Actor meter minute indexing is atomic and reads no completed history from 
   assert.deepEqual(await readActorMeter(store, "org-a", "namespace-a", 0, 60_000), {
     requests: "1",
     durationMs: "10",
+  });
+});
+
+test("Actor source meter closure rejects unknown, future and unresolved ranges, then replays", async () => {
+  const store = memoryStore();
+  let now = 120_000;
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root: join(tmpdir(), "actor-close-unused"),
+    store,
+    broker,
+    now: () => now,
+    select: async () => null,
+    authorize: async () => {},
+  });
+  await assert.rejects(runtime.closeMeter("unknown", 0, 60_000), /not initialized/);
+  await store.transact("org-a", function* (): Transaction<void> {
+    yield* put("actor-namespace-state-v1", "ns", { phase: "ready" });
+    yield* put("actor-namespace-state-v1", "never-ready", { phase: "retired" });
+  });
+  await assert.rejects(runtime.closeMeter("never-ready", 0, 60_000), /not initialized/);
+  now = 119_999;
+  await assert.rejects(runtime.closeMeter("ns", 60_000, 120_000), /not closed/);
+  now = 120_000;
+  const ticket = await claimActorExecution(store, "org-a", "ns", "one", () => 100);
+  await assert.rejects(runtime.closeMeter("ns", 0, 60_000), /unresolved turn/);
+  await stageActorCompletion(store, ticket, {
+    startedAt: 100,
+    events: [{ kind: "fetch", at: 101 }],
+  });
+  await recordActorStop(store, ticket, 110, 110);
+  const usage = { requests: "1", durationMs: "10" };
+  assert.deepEqual(await runtime.closeMeter("ns", 0, 60_000), usage);
+  assert.deepEqual(await runtime.closeMeter("ns", 0, 60_000), usage);
+  await assert.rejects(
+    store.transact("org-a", function* (): Transaction<void> {
+      yield* completeActorMeasurement("ns", "late", 100, 110, {
+        startedAt: 100,
+        events: [{ kind: "fetch", at: 101 }],
+      });
+    }),
+    /interval is closed/,
+  );
+  assert.deepEqual(await runtime.meter("ns", 0, 60_000), usage);
+  now = 119_999;
+  await assert.rejects(runtime.closeMeter("ns", 60_001, 120_000), /not closed/);
+  now = 180_000;
+  // A turn at the cutoff remains valid; rollback before the cutoff does not.
+  const boundary = await claimActorExecution(store, "org-a", "ns", "boundary", () => 60_000);
+  await stageActorCompletion(store, boundary, {
+    startedAt: 60_000,
+    events: [{ kind: "fetch", at: 60_000 }],
+  });
+  await recordActorStop(store, boundary, 60_010, 60_010);
+  assert.deepEqual(await runtime.closeMeter("ns", 60_000, 120_000), {
+    requests: "1",
+    durationMs: "10",
+  });
+  now = 120_012;
+  // An actual cutoff need not wait for the next UTC minute. A nonbillable
+  // gap can be skipped and later reread without extending a grant.
+  assert.deepEqual(await runtime.closeMeter("ns", 120_010, 120_012), {
+    requests: "0",
+    durationMs: "0",
+  });
+  assert.deepEqual(await runtime.closeMeter("ns", 120_000, 120_010), {
+    requests: "0",
+    durationMs: "0",
+  });
+  now = 1;
+  await assert.rejects(
+    claimActorExecution(store, "org-a", "ns", "rolled-back", () => now),
+    { name: "backend_unavailable" },
+  );
+  assert.deepEqual(await runtime.meter("ns", 0, 60_000), usage);
+});
+
+test("Actor queued reservation reads its clock only after source closure", async () => {
+  const backing = memoryStore();
+  await backing.transact("org-a", function* (): Transaction<void> {
+    yield* put("actor-namespace-state-v1", "ns", { phase: "ready" });
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let holdNext = true;
+  const store: Store = {
+    async transact<T>(organization: string, run: () => Transaction<T>): Promise<T> {
+      if (holdNext) {
+        holdNext = false;
+        await gate;
+      }
+      return backing.transact(organization, run);
+    },
+  };
+  let now = 100;
+  let clockReads = 0;
+  const queued = claimActorExecution(store, "org-a", "ns", "queued", () => {
+    clockReads++;
+    return now;
+  });
+  assert.equal(clockReads, 0);
+  now = 120_000;
+  assert.deepEqual(await closeActorMeter(store, "org-a", "ns", 0, 60_000, () => now), {
+    requests: "0",
+    durationMs: "0",
+  });
+  now = 100;
+  release();
+  await assert.rejects(queued, { name: "backend_unavailable" });
+  assert.equal(clockReads, 1);
+  assert.deepEqual(await readActorMeter(store, "org-a", "ns", 0, 60_000), {
+    requests: "0",
+    durationMs: "0",
   });
 });
 

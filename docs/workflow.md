@@ -69,7 +69,21 @@ enter the meter event. `meterEvents` requires the exact organization and an
 operator authority callback, and returns at most 256 events per page for a
 half-open `[from, to)` range. A reader can split UTC 60-second intervals at
 an Allowance switch, stop, or DELETE cutoff and count only events actually
-inside each part. Repeated reads return the same event IDs for deduplication.
+inside each part. Repeated reads identify the same events, but a diagnostic
+page can gain a checkpoint while an earlier execution is outstanding.
+
+For settlement, use `closedMeterEvents` with the same scope and page arguments.
+A new namespace records its observation start. A claim registers an indexed
+writer before execution and keeps it through physical retirement. Closing a
+range in the ready or retired namespace requires the owner clock to have
+reached the end, the range to start at or after initialization, and no
+outstanding writer from before the exclusive end. Reading a page and advancing
+the cutoff commit together. Claims below the cutoff and checkpoints before
+their claim are rejected, including after restart or clock rollback. A range
+must stay within one UTC minute and can end at a stop or funding boundary.
+Earlier evidence remains readable. Legacy namespaces without this proof
+support diagnostic reads only. A missing owner cannot certify zero use.
+
 Workflow deletion purges instance history but retains these evidence rows for
 late reconciliation. This path does not create UsageRecords, set prices,
 activate an Offering, or authorize billing. An operator still has to enforce

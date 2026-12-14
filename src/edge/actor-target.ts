@@ -25,6 +25,7 @@ type State = {
   phase: "ready" | "deleting" | "retired";
   spec: Document;
   epoch: number;
+  everReady?: true;
   deletion?: string;
 };
 type Receipt = { fingerprint: string; evidence: Evidence };
@@ -32,6 +33,14 @@ const stateBucket = "actor-namespace-state-v1";
 const receiptBucket = "actor-namespace-receipt-v1";
 const unavailable = () =>
   Object.assign(new Error("Actor namespace unavailable"), { name: "backend_unavailable" });
+
+/** Operator evidence needs a real installation, including after successful deletion. */
+export function* requireActorMeterOwner(uid: string): Transaction<void> {
+  if (!identifier(uid)) throw new TypeError("Invalid Actor meter UID");
+  const state = yield* get<State>(stateBucket, uid);
+  if (state?.phase !== "ready" && !(state?.phase === "retired" && state.everReady === true))
+    throw new Error("Actor meter namespace was not initialized or is changing");
+}
 
 export function createActorTarget(options: ActorTargetOptions): Target & {
   assertActive: (namespaceUid: string, expectedEpoch?: number) => Promise<ActorNamespaceState>;
@@ -143,6 +152,9 @@ export function createActorTarget(options: ActorTargetOptions): Target & {
             generation: job.generation,
             phase: "deleting",
             epoch: (current?.epoch ?? 0) + 1,
+            ...(current?.everReady === true || current?.phase === "ready"
+              ? { everReady: true as const }
+              : {}),
             deletion: fingerprint,
           };
       if (!resumed) {
@@ -203,6 +215,7 @@ export function createActorTarget(options: ActorTargetOptions): Target & {
       phase: "ready",
       spec: job.spec,
       epoch: (current?.epoch ?? 0) + 1,
+      everReady: true,
     };
     const observed = await observation(job.resourceUid, job.spec, prepared === "ready");
     return record({ status: "succeeded", observation: observed }, state);
