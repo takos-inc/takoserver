@@ -13,6 +13,7 @@ import {
   preflightActorRequest,
   registerActorRequestWindow,
   readActorMeter,
+  type ActorMeasurement,
   type ActorRequestBudget,
 } from "../src/edge/actor-meter.ts";
 import {
@@ -629,6 +630,10 @@ test("Actor meter counts a broker-committed connection separately from its fetch
     },
     async commit() {
       committed++;
+    },
+    async commitFunded(_response, execution, permit) {
+      committed++;
+      return { kind: "committed", execution, permit, committedAt: now };
     },
   };
   class Upgrading extends Counter {
@@ -1575,6 +1580,10 @@ test("Actor upgrade refuses the connection when its second slot is unavailable",
     async commit() {
       committed++;
     },
+    async commitFunded() {
+      committed++;
+      throw new Error("second slot was not reserved");
+    },
   };
   class Upgrade extends Counter {
     override async start() {}
@@ -1778,6 +1787,414 @@ test("Actor never closes a request whose original permit expired at the event", 
     closeFundedActorRequests(store, "org-a", "ns", 0, 60_000, "expired", "1", () => 60_000),
     /unresolved turn/,
   );
+});
+
+test("Actor funded broker proof uses physical commit time after a delayed reply or proves no connection", async () => {
+  for (const outcome of ["committed", "not-committed", "revoked"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "actor-funded-proof-"));
+    const store = memoryStore();
+    await store.transact("org-a", function* (): Transaction<void> {
+      yield* put("actor-namespace-state-v1", "ns", { phase: "ready" });
+      yield* registerActorRequestWindow("ns", {
+        holdId: "hold",
+        from: 0,
+        to: 60_000,
+        maxQuantity: "2",
+      });
+    });
+    let now = 59_990;
+    let issued = 0;
+    let legacyCommit = 0,
+      paidCommit = 0;
+    const called = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let reserved: Response | null = null;
+    const budget: ActorRequestBudget = {
+      available() {
+        return immediate(outcome !== "revoked" || issued < 2);
+      },
+      consume(_organization, _uid, at) {
+        issued++;
+        return immediate({
+          holdId: "hold",
+          slot: String(issued),
+          admittedAt: at,
+          expiresAt: 60_000,
+        });
+      },
+    };
+    const socketBroker: ActorSocketBroker = {
+      ...broker,
+      reserve() {
+        reserved = new Response(null);
+        return {
+          response: reserved,
+          socket: {
+            id: "socket",
+            send() {},
+            close() {},
+            getAttachment() {
+              return null;
+            },
+            setAttachment() {},
+          },
+        };
+      },
+      isReserved(response) {
+        return response === reserved;
+      },
+      async commit() {
+        legacyCommit++;
+      },
+      async commitFunded(_response, execution, permit) {
+        paidCommit++;
+        called.resolve();
+        await release.promise;
+        return outcome === "committed"
+          ? { kind: "committed", execution, permit, committedAt: 59_995 }
+          : { kind: "not-committed", execution, permit };
+      },
+    };
+    class Upgrade extends Counter {
+      override async start() {}
+      override async fetch(request: Request) {
+        return this.context.sockets.accept(request).response;
+      }
+    }
+    const runtime = new LocalActorRuntime({
+      organization: "org-a",
+      root,
+      store,
+      broker: socketBroker,
+      now: () => now,
+      requestBudgetFor: () => budget,
+      authorize: async () => {},
+      select: async () => ({
+        constructor: Upgrade as never,
+        env: {},
+        versionUid: "v",
+        namespaceEpoch: 1,
+        isCurrent: async () => true,
+        async terminate() {},
+      }),
+    });
+    try {
+      const pending = runtime.fetch(
+        "ns",
+        "id",
+        new Request("https://example.test/", {
+          headers: { upgrade: "websocket" },
+        }),
+        true,
+      );
+      if (outcome !== "revoked") {
+        await called.promise;
+        now = 60_010;
+      }
+      release.resolve();
+      const response = await pending;
+      assert.equal(response.status, outcome === "committed" ? 200 : 500);
+      await response.text();
+      assert.equal(await runtime.deliverAlarm("ns", "id"), false);
+      now = 60_010;
+      assert.equal(paidCommit, outcome === "revoked" ? 0 : 1);
+      assert.equal(legacyCommit, 0);
+      assert.equal(issued, 2);
+      assert.deepEqual(await runtime.closeFundedRequests("ns", 0, 60_000, "hold", "2"), {
+        requests: outcome === "committed" ? "2" : "1",
+        durationMs: outcome === "revoked" ? "0" : "10",
+        requestHoldId: "hold",
+      });
+    } finally {
+      release.resolve();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Actor unknown funded commit keeps its owner through throw, mismatch, early proof and abort", async () => {
+  for (const fault of ["throw", "mismatch", "permit", "early", "expired", "abort"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "actor-funded-unknown-"));
+    const store = memoryStore();
+    await store.transact("org-a", function* (): Transaction<void> {
+      yield* put("actor-namespace-state-v1", "ns", { phase: "ready" });
+      yield* registerActorRequestWindow("ns", {
+        holdId: "hold",
+        from: 0,
+        to: 60_000,
+        maxQuantity: "2",
+      });
+    });
+    let now = 59_990;
+    let issued = 0;
+    let terminated = 0;
+    const permits: NonNullable<ActorMeasurement["events"][number]["permit"]>[] = [];
+    const called = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let reserved: Response | null = null;
+    const budget: ActorRequestBudget = {
+      available() {
+        return immediate(true);
+      },
+      consume(_organization, _uid, at) {
+        issued++;
+        const permit = { holdId: "hold", slot: String(issued), admittedAt: at, expiresAt: 60_000 };
+        permits.push(permit);
+        return immediate(permit);
+      },
+    };
+    const socketBroker: ActorSocketBroker = {
+      ...broker,
+      reserve() {
+        reserved = new Response(null);
+        return {
+          response: reserved,
+          socket: {
+            id: "socket",
+            send() {},
+            close() {},
+            getAttachment() {
+              return null;
+            },
+            setAttachment() {},
+          },
+        };
+      },
+      isReserved(response) {
+        return response === reserved;
+      },
+      async commitFunded(_response, execution, permit) {
+        called.resolve();
+        await release.promise;
+        if (fault === "throw" || fault === "abort") throw new Error("broker reply lost");
+        return fault === "mismatch"
+          ? {
+              kind: "committed",
+              execution: { ...execution, executionId: "wrong" },
+              permit,
+              committedAt: 59_995,
+            }
+          : fault === "permit"
+            ? {
+                kind: "committed",
+                execution,
+                permit: { ...permit, slot: "999" },
+                committedAt: 59_995,
+              }
+            : {
+                kind: "committed",
+                execution,
+                permit,
+                committedAt: fault === "expired" ? 60_000 : 59_989,
+              };
+      },
+    };
+    class Upgrade extends Counter {
+      override async start() {}
+      override async fetch(request: Request) {
+        return this.context.sockets.accept(request).response;
+      }
+    }
+    const options = {
+      organization: "org-a",
+      root,
+      store,
+      broker: socketBroker,
+      now: () => now,
+      requestBudgetFor: () => budget,
+      authorize: async () => {},
+      select: async () => ({
+        constructor: Upgrade as never,
+        env: {},
+        versionUid: "v",
+        namespaceEpoch: 1,
+        isCurrent: async () => true,
+        async terminate() {
+          terminated++;
+        },
+      }),
+    };
+    const runtime = new LocalActorRuntime(options);
+    const abort = new AbortController();
+    try {
+      const pending = runtime.fetch(
+        "ns",
+        "id",
+        new Request("https://example.test/", {
+          headers: { upgrade: "websocket" },
+          signal: abort.signal,
+        }),
+        true,
+      );
+      await called.promise;
+      if (fault === "abort") abort.abort();
+      now = 60_010;
+      release.resolve();
+      if (fault === "abort") await assert.rejects(pending, { name: "request_aborted" });
+      else {
+        const response = await pending;
+        assert.equal(response.status, 500);
+        await response.text();
+      }
+      assert.equal(await runtime.deliverAlarm("ns", "id"), false);
+      assert.equal(terminated, 1);
+      await assert.rejects(runtime.meter("ns", 0, 60_000), /unresolved turn/);
+      const recovered = new LocalActorRuntime({
+        ...options,
+        recover: async (execution) => ({
+          kind: "measured",
+          execution,
+          stoppedAt: 60_010,
+          contextClosed: true as const,
+          streamsClosed: true as const,
+          upgradeReservationsClosed: true as const,
+          measurement: {
+            startedAt: 59_990,
+            events: [{ kind: "fetch" as const, at: 59_990, permit: permits[0] }],
+          },
+        }),
+      });
+      await assert.rejects(recovered.fetch("ns", "id", new Request("https://example.test/")), {
+        name: "backend_unavailable",
+      });
+      await assert.rejects(recovered.meter("ns", 0, 60_000), /unresolved turn/);
+      // A termination receipt cannot replace the independent broker lookup.
+      // Recover through retirement without making a second connection.
+      let queries = 0;
+      const inspect: RecoverActorExecution = async (execution) => ({
+        kind: "recorded",
+        execution,
+        stoppedAt: 60_010,
+        contextClosed: true,
+        streamsClosed: true,
+        upgradeReservationsClosed: true,
+      });
+      const rebuild = () =>
+        new LocalActorRuntime({
+          ...options,
+          recover: inspect,
+          broker: {
+            ...socketBroker,
+            async lookupFunded(execution, permit) {
+              queries++;
+              assert.deepEqual(permit, permits[1]);
+              if (queries === 1) return null;
+              if (queries === 2)
+                return {
+                  kind: "committed",
+                  execution,
+                  permit: { ...permit, slot: "42" },
+                  committedAt: 59_995,
+                };
+              return fault === "abort"
+                ? { kind: "not-committed", execution, permit }
+                : { kind: "committed", execution, permit, committedAt: 59_995 };
+            },
+          },
+        });
+      for (let i = 0; i < 2; i++) {
+        assert.equal(await rebuild().retire("ns"), false);
+        await assert.rejects(rebuild().meter("ns", 0, 60_000), /unresolved turn/);
+      }
+      const final = rebuild();
+      assert.equal(await final.retire("ns"), true);
+      const usage = {
+        requests: fault === "abort" ? "1" : "2",
+        durationMs: "10",
+        requestHoldId: "hold",
+      };
+      for (let i = 0; i < 2; i++) {
+        assert.deepEqual(await final.closeFundedRequests("ns", 0, 60_000, "hold", "2"), usage);
+      }
+      assert.equal(issued, 2);
+      assert.equal(terminated, 1);
+      assert.equal(queries, 3);
+    } finally {
+      release.resolve();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Actor keeps legacy broker commits free and refuses paid commits without proof port", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-legacy-broker-"));
+  const store = memoryStore();
+  const now = 1_000;
+  let used = 0;
+  let legacyCommits = 0;
+  let reserved: Response | null = null;
+  const budget: ActorRequestBudget = {
+    available() {
+      return immediate(true);
+    },
+    consume(_organization, _uid, at) {
+      used++;
+      return immediate({ holdId: "hold", slot: String(used), admittedAt: at, expiresAt: 60_000 });
+    },
+  };
+  const socketBroker: ActorSocketBroker = {
+    ...broker,
+    reserve() {
+      reserved = new Response(null);
+      return {
+        response: reserved,
+        socket: {
+          id: "socket",
+          send() {},
+          close() {},
+          getAttachment() {
+            return null;
+          },
+          setAttachment() {},
+        },
+      };
+    },
+    isReserved(response) {
+      return response === reserved;
+    },
+    async commit() {
+      legacyCommits++;
+    },
+  };
+  class Upgrade extends Counter {
+    override async start() {}
+    override async fetch(request: Request) {
+      return this.context.sockets.accept(request).response;
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker: socketBroker,
+    now: () => now,
+    requestBudgetFor: (_organization, uid) => (uid === "paid" ? budget : null),
+    authorize: async () => {},
+    select: async () => ({
+      constructor: Upgrade as never,
+      env: {},
+      versionUid: "v",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {},
+    }),
+  });
+  const request = () => new Request("https://example.test/", { headers: { upgrade: "websocket" } });
+  try {
+    const paid = await runtime.fetch("paid", "id", request(), true);
+    assert.equal(paid.status, 500);
+    await paid.text();
+    assert.equal(await runtime.deliverAlarm("paid", "id"), false);
+    assert.equal(legacyCommits, 0);
+    assert.equal(used, 1);
+    const free = await runtime.fetch("free", "id", request(), true);
+    assert.equal(free.status, 200);
+    await free.text();
+    assert.equal(await runtime.deliverAlarm("free", "id"), false);
+    assert.equal(legacyCommits, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a delivered idle Actor window can close after restart without claiming an unrelated zero", async () => {

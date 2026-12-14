@@ -5,6 +5,7 @@ import {
   completeActorMeasurement,
   openBucket,
   type ActorMeasurement,
+  type ActorRequestPermit,
 } from "./actor-meter.ts";
 
 // Each selection receives an operator-only execution token. A process lease
@@ -33,10 +34,34 @@ export type RecoverActorExecution = (
   execution: ActorExecution,
 ) => Promise<ActorTerminationProof | null>;
 
+export type ActorFundedCommitProof = Readonly<
+  | {
+      kind: "committed";
+      execution: ActorExecution;
+      permit: ActorRequestPermit;
+      committedAt: number;
+    }
+  | {
+      kind: "not-committed";
+      execution: ActorExecution;
+      permit: ActorRequestPermit;
+    }
+>;
+export type RecoverFundedUpgrade = (
+  execution: ActorExecution,
+  permit: ActorRequestPermit,
+) => Promise<ActorFundedCommitProof | null>;
+
+type Upgrade =
+  | { kind: "pending"; permit: ActorRequestPermit; sentAt: number }
+  | { kind: "committed"; permit: ActorRequestPermit; sentAt: number; committedAt: number }
+  | { kind: "not-committed"; permit: ActorRequestPermit; sentAt: number };
+
 type Open = {
   startedAt: number;
   executionId: string;
   closing?: ActorMeasurement | null;
+  upgrade?: Upgrade;
 };
 const unavailable = () =>
   Object.assign(new Error("Unresolved Actor execution"), {
@@ -47,6 +72,112 @@ function* current(ticket: ActorExecution): Transaction<Open> {
   const row = yield* get<Open>(openBucket(ticket.namespaceUid), ticket.actorKey);
   if (!row || row.executionId !== ticket.executionId) throw unavailable();
   return row;
+}
+
+function samePermit(left: ActorRequestPermit, right: ActorRequestPermit): boolean {
+  return (
+    left.holdId === right.holdId &&
+    left.slot === right.slot &&
+    left.admittedAt === right.admittedAt &&
+    left.expiresAt === right.expiresAt
+  );
+}
+
+/** Make a possible connection effect durable before asking the broker to commit. */
+export function markActorFundedCommit(
+  store: Store,
+  ticket: ActorExecution,
+  permit: ActorRequestPermit,
+  measurement: ActorMeasurement,
+  now: () => number,
+): Promise<void> {
+  const closing = structuredClone(measurement);
+  return store.transact(ticket.organization, () => {
+    const sentAt = now();
+    return (function* (): Transaction<void> {
+      if (!Number.isSafeInteger(sentAt) || sentAt < permit.admittedAt || sentAt >= permit.expiresAt)
+        throw unavailable();
+      const row = yield* current(ticket);
+      const first = closing.events[0];
+      if (
+        row.upgrade ||
+        row.closing !== undefined ||
+        closing.events.length !== 1 ||
+        first?.kind !== "fetch" ||
+        !first.permit ||
+        first.permit.holdId !== permit.holdId ||
+        first.permit.slot === permit.slot ||
+        first.at > sentAt
+      )
+        throw unavailable();
+      yield* put(openBucket(ticket.namespaceUid), ticket.actorKey, {
+        ...row,
+        closing,
+        upgrade: { kind: "pending", permit, sentAt },
+      } satisfies Open);
+    })();
+  });
+}
+
+/** Only a matching broker result can resolve a pending connection effect. */
+export function resolveActorFundedCommit(
+  store: Store,
+  ticket: ActorExecution,
+  input: ActorFundedCommitProof,
+  now: () => number,
+  submittedAt?: number,
+): Promise<Upgrade> {
+  const proof = structuredClone(input);
+  return store.transact(ticket.organization, () => {
+    const observedAt = now();
+    return (function* (): Transaction<Upgrade> {
+      const row = yield* current(ticket);
+      const pending = row.upgrade;
+      const execution = proof?.execution;
+      if (
+        pending?.kind !== "pending" ||
+        row.closing?.events.length !== 1 ||
+        row.closing.events[0]?.kind !== "fetch" ||
+        !execution ||
+        execution.organization !== ticket.organization ||
+        execution.namespaceUid !== ticket.namespaceUid ||
+        execution.actorKey !== ticket.actorKey ||
+        execution.executionId !== ticket.executionId ||
+        !proof.permit ||
+        !samePermit(proof.permit, pending.permit) ||
+        !Number.isSafeInteger(observedAt) ||
+        observedAt < pending.sentAt
+      )
+        throw unavailable();
+      let resolved: Upgrade;
+      if (proof.kind === "committed") {
+        if (
+          !Number.isSafeInteger(proof.committedAt) ||
+          proof.committedAt < pending.sentAt ||
+          (submittedAt !== undefined && proof.committedAt < submittedAt) ||
+          proof.committedAt >= pending.permit.expiresAt ||
+          proof.committedAt > observedAt
+        )
+          throw unavailable();
+        resolved = { ...pending, kind: "committed", committedAt: proof.committedAt };
+        // Publish the proven connection and the decision atomically. If
+        // termination confirmation is lost, the caller need only replay it.
+        row.closing.events.push({
+          kind: "connection",
+          at: proof.committedAt,
+          permit: pending.permit,
+        });
+      } else if (proof.kind === "not-committed") {
+        if ("committedAt" in proof) throw unavailable();
+        resolved = { ...pending, kind: "not-committed" };
+      } else throw unavailable();
+      yield* put(openBucket(ticket.namespaceUid), ticket.actorKey, {
+        ...row,
+        upgrade: resolved,
+      } satisfies Open);
+      return resolved;
+    })();
+  });
 }
 
 async function finish(
@@ -73,12 +204,24 @@ async function finish(
     throw unavailable();
   await store.transact(ticket.organization, function* (): Transaction<void> {
     const row = yield* current(ticket);
+    if (row.upgrade && (row.upgrade.kind === "pending" || !row.closing)) throw unavailable();
     let measurement: ActorMeasurement | null;
     if (proof.kind === "recorded" && row.closing !== undefined) measurement = row.closing;
     else if (proof.kind === "never-entered" && row.closing === undefined) measurement = null;
     else if (proof.kind === "measured" && row.closing === undefined && proof.measurement)
       measurement = proof.measurement;
     else throw unavailable();
+    const connections = measurement?.events.filter((event) => event.kind === "connection") ?? [];
+    if (row.upgrade?.kind === "committed") {
+      if (
+        connections.length !== 1 ||
+        connections[0]?.at !== row.upgrade.committedAt ||
+        !connections[0]?.permit ||
+        !samePermit(connections[0].permit, row.upgrade.permit)
+      )
+        throw unavailable();
+    } else if (row.upgrade?.kind === "not-committed" && connections.length !== 0)
+      throw unavailable();
     yield* completeActorMeasurement(
       ticket.namespaceUid,
       ticket.executionId,
@@ -98,6 +241,7 @@ async function recover(
   previous: Open,
   inspect: RecoverActorExecution | undefined,
   now: () => number,
+  lookup?: RecoverFundedUpgrade,
 ) {
   if (!inspect || !/^[0-9a-f]{64}$/.test(key) || !previous.executionId) throw unavailable();
   const ticket = Object.freeze({
@@ -106,9 +250,17 @@ async function recover(
     actorKey: key,
     executionId: previous.executionId,
   });
-  const proof = await inspect(ticket);
+  const proof = structuredClone(await inspect(ticket));
   if (!proof) throw unavailable();
-  await finish(store, ticket, structuredClone(proof), now());
+  if (previous.upgrade?.kind === "pending") {
+    // Reconciliation is read-only at the broker. Never ask it to commit a
+    // second time. Physical termination alone cannot prove a socket outcome.
+    if (!lookup || proof.kind !== "recorded") throw unavailable();
+    const answer = await lookup(ticket, Object.freeze({ ...previous.upgrade.permit }));
+    if (!answer) throw unavailable();
+    await resolveActorFundedCommit(store, ticket, answer, now);
+  }
+  await finish(store, ticket, proof, now());
 }
 
 /** Called under this ID's exclusive local lease, before asking the executor to open. */
@@ -119,6 +271,7 @@ export async function claimActorExecution(
   id: string,
   now: () => number,
   inspect?: RecoverActorExecution,
+  lookup?: RecoverFundedUpgrade,
 ): Promise<ActorExecution> {
   const key = actorKey(id);
   const ticket = Object.freeze({
@@ -143,7 +296,7 @@ export async function claimActorExecution(
     });
   const previous = await reserve();
   if (previous) {
-    await recover(store, organization, uid, key, previous, inspect, now);
+    await recover(store, organization, uid, key, previous, inspect, now, lookup);
     if (await reserve()) throw unavailable();
   }
   return ticket;
@@ -226,13 +379,14 @@ export async function drainActorExecutions(
   uid: string,
   now: () => number,
   inspect?: RecoverActorExecution,
+  lookup?: RecoverFundedUpgrade,
 ) {
   for (;;) {
     const page = await store.transact(organization, () =>
       scan<Open>(openBucket(uid), "", null, 128),
     );
     for (const { key, value } of page)
-      await recover(store, organization, uid, key, value, inspect, now);
+      await recover(store, organization, uid, key, value, inspect, now, lookup);
     if (page.length < 128) return;
   }
 }
