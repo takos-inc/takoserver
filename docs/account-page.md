@@ -28,6 +28,11 @@ An authorized Web user may select only currently inactive services and enter the
 
 For an existing agreement the page checks the purchase-only checkout context before showing or submitting a quote. It presents the session's eligible method only when it matches the retained method currently allowed by Takoserver. Otherwise it asks the buyer to review the previous payment method and does not offer an impossible quote. `/account/status` continues to omit the method ID. After a lost quote redirect, a fresh browser session for the same actor and organization can reopen the latest valid standalone quote on a plain GET. The explicit `?order=` link still takes precedence. Hosted Workspace orders have their own scope. A billing member without write access sees usage only. An unavailable retained method also suppresses approval of a pending order.
 
+The runtime section shows explicitly when a new JPY order permits restoring
+prior settled runtime spend in later periods. No replenishment is authorized
+by the monthly base alone, a wallet deposit or an account read. Earlier JPY
+orders without this term retain their fixed cumulative cap.
+
 The review displays the [full price table](account-api.md#which-prices-the-customer-approves) for each selected service. Identical components on the same Form with the same precision share one visible price table. Every applicable Offering ID and revision appears next to that table. Approval still submits the ungrouped original order. Legacy orders retain both original reference prices with unselected services identified. Unapproved legacy quotes can be replaced from the quote form. An approved order can be reopened without a second purchase.
 
 Each active service has its own cancellation card. The warning names what continues, states that connection removal and data deletion are separate, and requires a confirmation checkbox. Cancellation sends one service and a replay key to the public API. Retrying the same submitted form uses the same key and returns the same result. The page redirects back to current status after success; it does not trust a query string to assert that a purchase or cancellation succeeded.

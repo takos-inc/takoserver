@@ -1,4 +1,5 @@
 import type { Invoice } from "./ledger.ts";
+import { postRuntimeCharge } from "./runtime-renewal.ts";
 import { get, put, scan, type Transaction } from "../storage/transaction.ts";
 import type { Allowance } from "../settlement/model.ts";
 import { amount, decimal } from "../settlement/money.ts";
@@ -10,6 +11,7 @@ export function* accrueStanding(
   period: string,
   operationId: string,
   micros: number,
+  currency: "JPY" | "USD" = "USD",
 ): Transaction<void> {
   const usage = yield* get<Attribution>(ATTRIBUTION, operationId);
   if (!usage) return;
@@ -18,6 +20,7 @@ export function* accrueStanding(
   const next = prior + micros;
   if (!Number.isSafeInteger(next)) throw new Error("Invalid period charge");
   yield* put(CHARGES, key, next);
+  if (currency === "JPY") yield* postRuntimeCharge(usage.allowanceId, period, micros);
 }
 // A standing authorization spans periods. Invoice only this period's attributed charges.
 export function* issueStanding(

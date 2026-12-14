@@ -1,3 +1,4 @@
+import { retainMeterRetirement } from "../settlement/interval.ts";
 import { retain } from "./maintenance.ts";
 import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
@@ -95,6 +96,7 @@ export function* settle(
     op.status = "succeeded";
     op.effect = "complete";
     if (op.action === "delete") {
+      if (profile && r.confirmed && r.settlement) yield* retainMeterRetirement(r.uid, r.form);
       yield* saveResource(r.uid, before, null);
       yield* remove("name", r.name);
       yield* put("metadata", "live", (yield* count()) - 1);

@@ -103,4 +103,21 @@ For a runtime purchase, configure `runtime` with a canonical HTTPS Host origin, 
 
 The operator's synchronous `backingConfirmed` reads trusted approval evidence for this organization, payment method, order and amount. Recheck it for approval and delegation. Network calls belong outside these transactions. Activation, opening the allowance and recording the receipt commit together. Failure rolls all three back. An exact retry returns the original order and the current services. The authorized service reads the active binding after approval and the consuming Host checks each use. Never copy an ID from a browser field. A plan without this adapter grants no allowance.
 
-Cancelling management preserves the runtime grant. Cancelling runtime removes the current binding and starts closing the associated allowance. The operator must finish metering and settle outstanding amounts separately. Replaying a prior approval cannot restore the binding. Period close preserves cumulative charges and the lifetime ceiling. Any increase requires separate explicit approval. The read route refuses a changed ceiling until it has been authorized and bound again.
+Cancelling management preserves the runtime grant. Cancelling runtime removes the current binding and starts closing the associated allowance. The operator must finish metering and settle outstanding amounts separately. Replaying a prior approval cannot restore the binding. Period close preserves cumulative charges and the lifetime ceiling. An
+increase needs explicit authorization. An unrecognized ceiling cannot be
+used for automatic service or Direct Login.
+
+For the [monthly option](yen-contract.md#optional-monthly-runtime-replenishment),
+a JPY runtime quote can include `terms.runtimeAllowance.renewal` with the
+single value `monthly-usage-v1`. Display and echo the entire immutable order.
+The quoted `maximumAmount` is the initial amount. An active subscription
+with this option also returns `runtimeRenewal` on `GET /account/status`.
+Its fields are `policy: "monthly-usage-v1"` and `replenishedAmount`, a
+canonical nonnegative decimal JPY string with up to six fractional digits.
+It is the cumulative confirmed increase, initially `"0"`.
+`GET /account/runtime-authorization` returns the same binding ID and the
+current cumulative `maximumAmount`. Check that it equals the approved monthly
+limit minus base plus the confirmed increase, using exact decimal arithmetic.
+Without the option no increase may be inferred. Recheck at the next read if
+the snapshots differ during renewal. A canceled grant has no current renewal
+status. These reads perform no funding.

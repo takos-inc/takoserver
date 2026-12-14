@@ -622,7 +622,7 @@ function orderCard(
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
-      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">この枠は基本料を差し引いた上限内の実行費です。別の料金は加算されません。基本料は重ねて請求されません。</p>`
+      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。" : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
       : "";
   const canApprove = state === "pending" && "rates" in terms;
   const wallet = view.status.wallet;

@@ -585,15 +585,22 @@ export async function advanceWalletStatements(
     !Number.isSafeInteger(delaySeconds * 1000)
   )
     invalid();
-  const when = (ticket: { at: string; end: string }) => {
+  const retryMs = 15 * 60_000;
+  const reportAt = (ticket: { end: string }) => {
     const ready = Date.parse(ticket.end) + delaySeconds * 1000;
     if (!Number.isSafeInteger(ready) || ready > 8_640_000_000_000_000) invalid();
-    return Math.max(Date.parse(ticket.at), ready);
+    return ready;
   };
+  // The first wake also checks whether old work is still using this
+  // period’s headroom. A later ticket already stores its exact wake.
+  const when = (ticket: { at: string; end: string }) =>
+    ticket.at === ticket.end
+      ? Math.min(reportAt(ticket), Date.parse(ticket.end) + retryMs)
+      : Date.parse(ticket.at);
   return store.transact(organization, function* () {
     const due = yield* nextStatement();
     if (!due) return null;
-    if (when(due) > now) return when(due);
+    if (Date.parse(due.at) > now) return when(due);
     const current = yield* account();
     if (current.consent.currency !== "JPY") conflict();
     const p = yield* get<Period>(PERIOD, due.start);
@@ -606,8 +613,17 @@ export async function advanceWalletStatements(
       !p.baseChargeMicros
     )
       conflict();
-    if (p.reservedMicros !== 0) {
-      yield* scheduleStatement(p, new Date(now + 15 * 60_000).toISOString());
+    const ready = reportAt(due);
+    if (now < ready || p.reservedMicros !== 0) {
+      // A reporting delay may span months. Surface late captures and releases
+      // to the renewal driver within 15 minutes without closing a bill early.
+      const deadline =
+        now >= ready
+          ? now + retryMs
+          : p.byService.runtime.reservedMicros > 0
+            ? Math.min(ready, now + retryMs)
+            : ready;
+      yield* scheduleStatement(p, new Date(deadline).toISOString());
       yield* put(PERIOD, p.start, p);
     } else {
       yield* closePeriod(organization, due.start, at);
@@ -1136,7 +1152,7 @@ export function* finishMeasurement(
     amountMicros: r.settledMicros,
   } satisfies Invoice["lines"][number]);
   if (r.service === "runtime" && r.settledMicros > 0)
-    yield* accrueStanding(p.start, id, r.settledMicros);
+    yield* accrueStanding(p.start, id, r.settledMicros, r.currency);
   yield* put(RESERVATION, id, r);
   yield* put(PERIOD, p.start, p);
   return r;

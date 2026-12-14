@@ -90,3 +90,14 @@ activate an Offering, or authorize billing. An operator still has to enforce
 settlement, stop boundaries, and evidence retention before charging or pruning
 the ledger. One row is retained per start or checkpoint, so capacity planning
 and an operator-owned retention policy are required before production use.
+
+## Final usage after deletion
+
+Accepting a DELETE starts the non-chargeable interval. On confirmed
+deletion the Host saves only the UID, Form and original cutoff on the
+historical Settlement binding, atomically with removing the live Resource.
+A funded interval ending by that cutoff can still be verified after the
+ordinary operation receipt has expired. A missing or mismatched proof
+cannot establish the Form of a missing Resource. A late reading still
+requires the original reservation and closed execution evidence. This
+record alone grants no execution, data access or spending authority.

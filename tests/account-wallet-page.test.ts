@@ -9,6 +9,7 @@ function fixture(
   options: {
     suspended?: boolean;
     walletHistory?: unknown;
+    monthlyRuntime?: boolean;
     deficitMicros?: number;
     reservedMicros?: number;
     fundedThrough?: string;
@@ -84,7 +85,12 @@ function fixture(
         },
       ],
     },
-    runtimeAllowance: { method: "runtime-budget-v1", asset: "JPY", maximumAmount: "200" },
+    runtimeAllowance: {
+      method: "runtime-budget-v1",
+      asset: "JPY",
+      maximumAmount: "200",
+      ...(options.monthlyRuntime ? { renewal: "monthly-usage-v1" } : {}),
+    },
   };
   const order = {
     id: orderId,
@@ -160,6 +166,22 @@ describe("JPY account wallet page", () => {
     expect(html).not.toContain("method-private-id");
   });
 
+  test("only an order offering recurring runtime authority asks to replenish settled usage", async () => {
+    const show = async (monthlyRuntime: boolean) => {
+      const r = await fixture({ monthlyRuntime }).page(
+        new Request("https://host.example/account?order=" + orderId),
+      );
+      expect(r.status).toBe(200);
+      return r.text();
+    };
+    const monthly = await show(true);
+    expect(monthly).toContain("前の期間までに支払った稼働費の分だけ利用枠を補います");
+    expect(monthly).toContain("枠の補充で入金やカード決済は発生しません");
+    expect(monthly).not.toContain("自動で補充されません");
+    const original = await show(false);
+    expect(original).toContain("自動で補充されません");
+    expect(original).not.toContain("利用枠を補います");
+  });
   test("an expired paid-through date permits explicit reactivation with enough new funds", async () => {
     const f = fixture({ fundedThrough: "2026-11-30T00:00:00.000Z", balanceMicros: baseMicros });
     const response = await f.page(new Request(`https://host.example/account?order=${orderId}`));

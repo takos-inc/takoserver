@@ -26,7 +26,12 @@ export type RuntimeRate = {
 };
 export type CheckoutRates = { management?: ManagementRates; runtime?: RuntimeRate[] };
 export type CheckoutTerms = CheckoutCatalog & {
-  runtimeAllowance?: { method: string; asset: "USD" | "JPY"; maximumAmount: string };
+  runtimeAllowance?: {
+    method: string;
+    asset: "USD" | "JPY";
+    maximumAmount: string;
+    renewal?: "monthly-usage-v1";
+  };
 } & ({ rates: CheckoutRates } | { prices: Record<Service, UnitPrice> });
 
 const common = ["currency", "taxMode", "minimumMicros", "priceVersion", "billingPeriod"];
@@ -143,7 +148,13 @@ export function validCheckoutTerms(
     if (
       !services.includes("runtime") ||
       !object(a) ||
-      !exact(a, ["method", "asset", "maximumAmount"]) ||
+      !exact(a, [
+        "method",
+        "asset",
+        "maximumAmount",
+        ...(Object.hasOwn(a, "renewal") ? ["renewal"] : []),
+      ]) ||
+      (Object.hasOwn(a, "renewal") && (!yen || a.renewal !== "monthly-usage-v1")) ||
       typeof a.method !== "string" ||
       !a.method.length ||
       a.method.length > 2048 ||

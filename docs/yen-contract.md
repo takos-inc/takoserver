@@ -16,6 +16,45 @@ Check `GET /account/management-authorization` for every official management admi
 
 Legacy USD checkout objects keep their original shape, minimum inclusive postpaid billing, approved order replay, and historical pricing. JPY does not convert or migrate USD obligations. The implementation is unactivated Next source; deployment, provider settlement, production funds, and store policy qualification remain separate work.
 
+## Optional monthly runtime replenishment
+
+An opt-in `CheckoutOptions.runtime.replenishmentConfirmed` callback and an
+eligible standing method with top-up support allow a new JPY quote to offer
+`runtimeAllowance.renewal: "monthly-usage-v1"`. The exact approval must
+include that term. Old approvals and their replays retain the original fixed
+ceiling. An older pending order whose terms would now differ needs a new quote.
+
+An Allowance's `maxAmount` is cumulative. Its initial amount is the approved
+monthly limit less the shared base. On a funded anniversary, the issuer may
+add only previously settled runtime charges for that same binding, less all
+confirmed replenishments. Management charges, released holds, deposits and
+current-period runtime charges never increase this figure. A late charge is
+assigned by its original billing period. A method minimum never rounds the
+increment up. The uncredited balance can accumulate across periods.
+
+The issuer transaction checks the active order, origin, lifetime ceiling,
+settled and held amounts, method availability, pending funding, original
+backing and a local approval of the exact increase. The callback must verify
+current authority, payment method and mandate for the supplied organization,
+order, Allowance, period, old maximum, increment and new maximum. It may not
+perform I/O or external collection. Settlement funding, its replay record and
+the binding's cumulative increase commit together. Neither the order nor the
+shared monthly cap changes. An independent ceiling change needs reconciliation.
+
+For example, an approved monthly limit of 200 yen and a base of 100 yen
+open a 100 yen Allowance. Settling 80 yen of runtime in period one permits
+a cumulative cap of 180 yen in period two. The original 80 yen remains
+charged. No new deposit or payment is implied. Every new reservation must
+also fit the shared monthly budget and spendable wallet.
+
+An operator can use `advanceWalletPeriod` to receive the paid period end
+and an independent retry flag. Retry a deferred replenishment within an hour.
+When runtime alone has no usable headroom and no confirmed replenishment,
+a debit for a new unusable month is rolled back. A continuing management
+contract can still renew independently. Prior runtime holds stay intact.
+Use the earlier pending statement deadline and recheck late settlements
+within 15 minutes, even if the closing delay is longer.
+
 ## Statement scheduling
 
 Schedule `advanceWalletStatements(store, organization, at, delaySeconds)`

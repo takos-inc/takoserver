@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { Host, HostKeys } from "../src/index.ts";
+import { type Binding, retiredMeterForm } from "../src/settlement/interval.ts";
+import { form as recordForm, target, key, operation } from "./host-contract.ts";
 import { RuntimeMeterAllocator, type RuntimeGrantRequest } from "../src/billing/allocation.ts";
 import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
@@ -519,6 +522,79 @@ test("future metering does not defer checkout cancellation or move charges to th
     );
     expect((await f.balance()).heldAmount).toBe("0");
   }
+});
+
+test("successful Host DELETE retains only metering identity until after the operation expires", async () => {
+  const f = await fixture();
+  let clock = Date.parse(anchor);
+  const host = new Host({
+    store: f.store,
+    profile: f.settlement,
+    clock: () => clock,
+    authorize,
+    accounting: { ledger: f.ledger, priceVersion: "mock_1", appFor: () => "app_1" },
+    forms: [{ ...recordForm, form }],
+    capacity: 3,
+    keys: await HostKeys.fromBytes(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)),
+  });
+  const create = operation(
+    await host.mutate(principal, key("create-billed"), {
+      action: "create",
+      body: {
+        form,
+        name: "paid-record",
+        spec: { value: "not-retained" },
+        settlement: { offering: ref, allowanceId: "alw_1" },
+      },
+    }),
+  );
+  const uid = create.resourceUid;
+  await host.dispatch("org", create.id, target);
+  const retired = () => f.store.transact("org", () => retiredMeterForm(uid));
+  const binding = () => f.store.transact("org", () => get<Binding>("settlement_binding", uid));
+  expect(await retired()).toBeNull();
+  await f.allocator.reserve(principal, "org", request("pre-delete", { resourceUid: uid }));
+  const cutoff = "2026-01-31T12:31:17.123Z";
+  clock = Date.parse(cutoff);
+  const first = operation(
+    await host.mutate(principal, key("delete-1"), { action: "delete", uid, generation: 1 }),
+  );
+  expect((await binding())?.retired).toBeUndefined();
+  await host.dispatch("org", first.id, {
+    ...target,
+    execute: async () => ({ status: "failed", effect: "none", fenced: true }),
+  });
+  expect((await binding())?.retired).toBeUndefined();
+  expect(await retired()).toBeNull();
+  clock += 1_000;
+  const retry = operation(
+    await host.mutate(principal, key("delete-2"), { action: "delete", uid, generation: 2 }),
+  );
+  expect(await retired()).toBeNull();
+  await host.dispatch("org", retry.id, target);
+  await expect(host.read(principal, uid)).rejects.toMatchObject({ code: "not-found" });
+  expect((await binding())?.retired).toEqual({ uid, form, cutoff });
+  expect(await retired()).toBe(form);
+  const after = reading("retired-charge", "1", { resourceUid: uid, periodEnd: cutoff });
+  clock = Date.parse(after.recordedAt);
+  await expect(
+    f.allocator.record("org", "pre-delete", { ...after, periodEnd: end }, after.recordedAt),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  const result = await f.allocator.record("org", "pre-delete", after, after.recordedAt);
+  expect(result.usage.periodEnd).toBe(cutoff);
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  clock += 86_400_001;
+  await host.maintain("org");
+  await expect(host.operation(principal, retry.id)).rejects.toMatchObject({ code: "not-found" });
+  expect(await retired()).toBe(form);
+  const replayed = await f.allocator.record(
+    "org",
+    "pre-delete",
+    after,
+    new Date(clock).toISOString(),
+  );
+  expect(replayed.usage.id).toBe(result.usage.id);
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
 });
 
 test("a late funded reading can settle after successful DELETE only up to its durable cutoff", async () => {

@@ -48,7 +48,18 @@ import {
   type ServingStop,
 } from "./serving.ts";
 
-import { BINDING, ORDER, type Grant } from "./approved-rates.ts";
+import { ORDER } from "./approved-rates.ts";
+import {
+  BINDING,
+  MONTHLY_USAGE,
+  type Grant,
+  type RenewalStatus,
+  type Replenishment,
+  renewalStatus,
+  matchesRuntimeCeiling,
+  replenishRuntime,
+  initialCycle,
+} from "./runtime-renewal.ts";
 import { walletStatus, type WalletStatus } from "./wallet.ts";
 const ORIGIN = "billing-runtime-origin";
 const REQUEST = "billing-checkout-request";
@@ -99,6 +110,7 @@ export type CheckoutCurrent = {
   active: Record<Service, boolean>;
   anchor: string | null;
   wallet?: WalletStatus;
+  runtimeRenewal?: RenewalStatus;
 };
 export type CheckoutContext = {
   paymentMethodId: string | null;
@@ -118,6 +130,13 @@ export type CheckoutOptions = {
     domain: Settlement;
     method: string;
     hostOrigin: string;
+    // Optional standing mandate for future months. Recheck the exact
+    // cumulative increase against local funding and payer authority.
+    replenishmentConfirmed?: (
+      organization: string,
+      order: Readonly<CheckoutOrder>,
+      request: Readonly<Replenishment>,
+    ) => Transaction<boolean>;
     // Check a trusted, persisted postpaid approval covering this exact purchase.
     backingConfirmed: (
       organization: string,
@@ -212,7 +231,16 @@ function purchaseTerms(
     invalid();
   return {
     ...terms,
-    runtimeAllowance: { method: runtime.method, asset: base.currency, maximumAmount: decimal(cap) },
+    runtimeAllowance: {
+      method: runtime.method,
+      asset: base.currency,
+      maximumAmount: decimal(cap),
+      ...(base.currency === "JPY" &&
+      entry.supportsTopUp &&
+      typeof runtime.replenishmentConfirmed === "function"
+        ? { renewal: MONTHLY_USAGE }
+        : {}),
+    },
   };
 }
 
@@ -283,7 +311,7 @@ function* runtimeGrant(
     allowance.windowExpiresAt !== null ||
     allowance.method !== terms.method ||
     allowance.asset !== terms.asset ||
-    allowance.maxAmount !== terms.maximumAmount ||
+    !matchesRuntimeCeiling(binding, terms, allowance) ||
     amount(allowance.availableAmount) === 0n
   )
     notFound();
@@ -291,7 +319,9 @@ function* runtimeGrant(
   if (!anchor) notFound();
   return {
     authorization: {
-      ...terms,
+      method: terms.method,
+      asset: terms.asset,
+      maximumAmount: allowance.maxAmount,
       id: allowance.id,
       hostOrigin: config.hostOrigin,
       principal: organization,
@@ -492,7 +522,13 @@ export class SubscriptionCheckout {
           true,
         );
         if (opened.id !== allowanceId || opened.status !== "active") conflict();
-        yield* put(BINDING, "current", { orderId: order.id, allowanceId } satisfies Grant);
+        const binding: Grant = { orderId: order.id, allowanceId };
+        if (terms.renewal === MONTHLY_USAGE) {
+          const { anchor } = yield* checkoutState(now);
+          if (!anchor) conflict();
+          binding.monthly = initialCycle(periodBounds(anchor, now).start);
+        }
+        yield* put(BINDING, "current", binding);
         yield* put(BINDING, "order." + order.id, { allowanceId });
       }
       order.status = "approved";
@@ -508,12 +544,19 @@ export class SubscriptionCheckout {
    * card collection or customer-supplied amount is allowed during renewal.
    */
   async renewWalletPeriod(organization: string): Promise<string | null> {
+    return (await this.advanceWalletPeriod(organization)).end;
+  }
+  async advanceWalletPeriod(organization: string): Promise<{ end: string | null; retry: boolean }> {
     validId(organization);
+    const runtime = this.options.runtime;
     const now = this.now();
     if (!isInstant(now)) invalid();
     return this.store.transact(organization, function* () {
-      const { consent, active } = yield* checkoutState(now);
-      if (consent?.currency !== "JPY" || (!active.management && !active.runtime)) return null;
+      const { consent, active, anchor } = yield* checkoutState(now);
+      if (consent?.currency !== "JPY" || (!active.management && !active.runtime))
+        return { end: null, retry: false };
+      if (!anchor) conflict();
+      let recurring: CheckoutOrder | undefined;
       for (const service of SERVICES) {
         if (!active[service]) continue;
         const id = yield* activeOrderId(service);
@@ -539,8 +582,24 @@ export class SubscriptionCheckout {
             })
         )
           conflict();
+        if (service === "runtime" && order.terms.runtimeAllowance?.renewal) {
+          if (!runtime || (yield* get<string>(ORIGIN, order.id)) !== runtime.hostOrigin) conflict();
+          recurring = order;
+        }
       }
-      return yield* renewActiveWallet(organization, now);
+      const end = yield* renewActiveWallet(organization, now);
+      const retry = Boolean(
+        end &&
+          recurring &&
+          !(yield* replenishRuntime(
+            runtime,
+            recurring,
+            periodBounds(anchor, now).start,
+            now,
+            active.management,
+          )),
+      );
+      return { end, retry };
     });
   }
 
@@ -683,10 +742,12 @@ export class SubscriptionCheckout {
           terms.monthlyBaseMicros % 1_000_000 !== 0
         )
           invalid();
+        const runtimeRenewal = active.runtime ? yield* renewalStatus() : undefined;
         return {
           consent,
           active,
           anchor,
+          ...(runtimeRenewal ? { runtimeRenewal } : {}),
           wallet: yield* walletStatus(terms.monthlyBaseMicros, now, organization),
         };
       }

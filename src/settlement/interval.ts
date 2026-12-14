@@ -1,15 +1,53 @@
 import { canonical } from "../core/json.ts";
 import { invalidSpec } from "../core/problem.ts";
-import { get, scan, type Transaction } from "../storage/transaction.ts";
+import { get, put, scan, type Transaction } from "../storage/transaction.ts";
 import type { Allowance, BindingSegment, OfferingRef, ResourceSettlement } from "./model.ts";
 
 export type Binding = {
   current: ResourceSettlement;
+  retired?: MeterRetirement;
   segments: BindingSegment[];
   deleteAt: string | null;
   deleteIntervals: { start: string; end: string | null }[];
   firstConfirmedAt: string | null;
 };
+
+type MeterRetirement = { uid: string; form: string; cutoff: string };
+
+// Delivery invokes this only for a confirmed resource in the transaction
+// that commits a successful DELETE. Keep no resource state or user content.
+// Retain the first cutoff across a failed delete and its successful retry.
+export function* retainMeterRetirement(uid: string, form: string): Transaction<void> {
+  const binding = yield* get<Binding>("settlement_binding", uid);
+  if (!binding?.deleteAt || !binding.segments.some((s) => s.allowanceId !== null)) return;
+  const last = binding.deleteIntervals?.at(-1);
+  if (last?.start !== binding.deleteAt || last.end !== null) return;
+  binding.retired = { uid, form, cutoff: binding.deleteAt };
+  yield* put("settlement_binding", uid, binding);
+}
+
+// A missing live record or a DELETE request alone proves no historical Form.
+// A caller still needs the original funded hold, interval and execution facts.
+export function* retiredMeterForm(uid: string): Transaction<string | null> {
+  const binding = yield* get<Binding>("settlement_binding", uid);
+  const proof = binding?.retired;
+  const last = binding?.deleteIntervals?.at(-1);
+  if (
+    !proof ||
+    proof.uid !== uid ||
+    !proof.form ||
+    typeof proof.form !== "string" ||
+    !binding?.deleteAt ||
+    binding.deleteAt !== proof.cutoff ||
+    !last ||
+    last.start !== proof.cutoff ||
+    last.end !== null ||
+    (yield* get("resource", uid))
+  )
+    return null;
+  instant(proof.cutoff);
+  return proof.form;
+}
 
 type GrantInterval = {
   resourceUid: string;

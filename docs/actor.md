@@ -69,3 +69,14 @@ Do not add this Form to advertised `GET /forms` until those gaps and the frozen 
 ## Local verification
 
 The focused runtime, target and Node adapter cases live in `tests/actor-runtime.ts` and `tests/actor-service.ts` and require the existing esbuild-to-Node test runner because the core model contains TypeScript parameter properties. Native SQL cases live in `tests/actor-sql.ts` and run with `node --experimental-strip-types --test`. The Bun-discovered cases include `tests/actor-form.test.ts`, `tests/actor-binding.test.ts` and `tests/actor-admission.test.ts`. The last uses the real Host with synthetic compiler receipts to check uniqueness before and after delivery, Worker deletion protection, class proof across weighted Versions and claim release. These checks exercise a synthetic organization and local files only; they do not establish a production lease, broker, provider, or data-plane serving result.
+
+## Final usage after deletion
+
+Accepting a DELETE starts the non-chargeable interval. On confirmed
+deletion the Host saves only the UID, Form and original cutoff on the
+historical Settlement binding, atomically with removing the live Resource.
+A funded interval ending by that cutoff can still be verified after the
+ordinary operation receipt has expired. A missing or mismatched proof
+cannot establish the Form of a missing Resource. A late reading still
+requires the original reservation and closed execution evidence. This
+record alone grants no execution, data access or spending authority.

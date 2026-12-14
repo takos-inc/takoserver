@@ -1,6 +1,7 @@
 import { canonical } from "../core/json.ts";
 import { Problem } from "../core/problem.ts";
-import type { Offering } from "../settlement/model.ts";
+import type { Allowance, Offering } from "../settlement/model.ts";
+import { BINDING, matchesRuntimeCeiling, type Grant } from "./runtime-renewal.ts";
 import { get, type Transaction } from "../storage/transaction.ts";
 import type { CheckoutOrder } from "./checkout.ts";
 import { activeOrderId, type Service } from "./ledger.ts";
@@ -8,8 +9,6 @@ import type { ManagementPriceCatalog } from "./management.ts";
 import { managementRates, runtimeRate, validCheckoutAgreement } from "./rates.ts";
 
 export const ORDER = "billing-checkout-order";
-export const BINDING = "billing-runtime-grant";
-export type Grant = { orderId: string; allowanceId: string };
 
 function conflict(): never {
   throw new Problem(409, "billing-conflict");
@@ -77,4 +76,8 @@ export function* requireRuntimeRate(
     canonical(expected) !== canonical(runtimeRate(offering, purchase.terms.currency))
   )
     conflict();
+  if (allowance.renewal || grant.monthly) {
+    const current = yield* get<Allowance>("allowance", allowanceId);
+    if (!current || !matchesRuntimeCeiling(grant, allowance, current)) conflict();
+  }
 }
