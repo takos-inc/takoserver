@@ -101,3 +101,39 @@ ordinary operation receipt has expired. A missing or mismatched proof
 cannot establish the Form of a missing Resource. A late reading still
 requires the original reservation and closed execution evidence. This
 record alone grants no execution, data access or spending authority.
+
+## Internal paid execution budget
+
+A trusted executor may inject `EventExecution.workflowBudget` (or
+`WorkflowTargetOptions.budget`) for a paid Workflow. The port runs inside the
+Workflow Store transaction. `available` confirms an active funded window;
+it may remain true when no unspent slots remain so a recorded step can replay
+or a waiting step can complete. `consume` must durably reserve a unique,
+one-based decimal `slot` and return its `holdId`, `admittedAt` and `expiresAt`.
+The injector owns issuance, uniqueness, reservation reconciliation, and the
+funding decision. A missing port on an instance created for paid execution
+blocks new execution. An instance created without the port cannot silently
+switch to paid execution.
+
+The first start reserves one slot after selection is confirmed and before
+opening the guest. An unopened start may reuse its still-valid permit; if its
+failure proves that no guest ran and the permit expires, a new funded window
+can reserve a different slot. A resumed instance checks the current active
+window without consuming another start. Each new `step.do` attempt reserves
+one slot before invoking its effect. An unconfirmed attempt keeps its permit
+pending across owner recovery and cannot be rerun or reallocated without an
+operator resolution. The meter stays open while such an attempt is unresolved,
+including after physical retirement. Only an attempt known to have stopped
+before invoking the effect can release that barrier without a result. Its
+unconsumed work does not produce a billable event. Initial `sleep` and
+`waitForEvent` checkpoints reserve
+and record a slot in their transaction, including immediate completions.
+Recorded results, wake completion, and replay add no slots. Denial, expiry,
+missing budget authority, and budget errors suspend before a new guest effect.
+
+Each paid meter event retains the exact permit used for that execution. A
+`step.do` event uses its actual result commit time even if that time falls in
+a later funding window; the old permit remains attached for settlement review.
+Free execution leaves the `permit` field absent. The port does not create a
+UsageRecord or activate a price. A private issuer and settlement reconciler
+must verify each permit and handle spent slots without confirmed results.

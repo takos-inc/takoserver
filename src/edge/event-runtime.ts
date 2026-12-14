@@ -34,6 +34,7 @@ export type EventExecution = {
   onScheduledFailure?: CronTargetOptions["onFailure"];
   openWorkflow(selection: HandlerSelection, request: WorkflowSelectionRequest): WorkflowContext;
   retireWorkflow: NonNullable<WorkflowTargetOptions["retireOwner"]>;
+  workflowBudget?: WorkflowTargetOptions["budget"];
 };
 export type EventRuntimeOptions = {
   plane: Pick<StaticPlane, "selector" | "partition" | "now">;
@@ -95,6 +96,7 @@ export function createEventRuntime({ plane, store, organization, execution }: Ev
   };
   const workflow = localWorkflowTarget({
     ...shared,
+    budget: execution.workflowBudget,
     async select(request) {
       if (request.organization !== organization) return null;
       const selection = await selectHandler(plane, organization, request.workerUid, {

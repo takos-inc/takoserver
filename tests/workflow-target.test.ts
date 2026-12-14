@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import type { Job } from "../src/core/model.ts";
 import {
   localWorkflowTarget,
+  type WorkflowBudget,
   type WorkflowContext,
   type WorkflowSelectionRequest,
   type WorkflowStep,
 } from "../src/edge/workflow-target.ts";
+import type { WorkflowPermit } from "../src/edge/workflow-meter.ts";
+import { get, put, type Transaction } from "../src/storage/transaction.ts";
 import {
   DURABLE_WORKFLOW_FORM,
   validateWorkflowSpec,
@@ -36,6 +39,7 @@ function harness(
     selectError?: (request: WorkflowSelectionRequest) => boolean;
     current?: (request: WorkflowSelectionRequest) => Promise<boolean>;
     openError?: (request: WorkflowSelectionRequest) => boolean;
+    budget?: WorkflowBudget;
   },
 ) {
   const store = memoryStore();
@@ -47,6 +51,7 @@ function harness(
     localWorkflowTarget({
       store,
       organization,
+      budget: options?.budget,
       now: () => now,
       select: async (request) => {
         selections.push(request);
@@ -87,6 +92,35 @@ function harness(
       now = value;
     },
   };
+}
+
+function fundedBudget(windows: { from: number; to: number; holdId: string; limit: number }[]) {
+  const admitted: { kind: string; permit: WorkflowPermit }[] = [];
+  const windowAt = (at: number) => windows.find((window) => window.from <= at && at < window.to);
+  const budget: WorkflowBudget = {
+    *available(_owner, _uid, at, holdId): Transaction<boolean> {
+      const window = windowAt(at);
+      // Exercise the same indexed Store transaction as the production port.
+      yield* get<number>("workflow-test-budget", window?.holdId ?? "none");
+      return Boolean(window && (!holdId || holdId === window.holdId));
+    },
+    *consume(_owner, _uid, at, kind): Transaction<WorkflowPermit | null> {
+      const window = windowAt(at);
+      if (!window) return null;
+      const used = (yield* get<number>("workflow-test-budget", window.holdId)) ?? 0;
+      if (used >= window.limit) return null;
+      const permit = {
+        holdId: window.holdId,
+        slot: String(used + 1),
+        admittedAt: at,
+        expiresAt: window.to,
+      };
+      yield* put("workflow-test-budget", window.holdId, used + 1);
+      admitted.push({ kind, permit });
+      return permit;
+    },
+  };
+  return { budget, admitted };
 }
 
 test("workflow meter keeps exact checkpoint times across boundary, replay, and deletion", async () => {
@@ -890,4 +924,528 @@ test("a later execution cannot keep a previous UTC minute open", async () => {
     (await h.make().closedMeterEvents(organization, uid, 1_020_000, 1_080_000, null, 8, () => {}))
       .events,
   ).toHaveLength(1);
+});
+
+test("paid workflow waits for a new funded window before a new sleep checkpoint", async () => {
+  let effects = 0;
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "first", limit: 2 },
+    { from: 1_005_000, to: 1_100_000, holdId: "second", limit: 1 },
+  ]);
+  const h = harness(
+    async (_event, step) => {
+      await step.do("once", () => ({ n: ++effects }));
+      await step.sleep("zero", 0);
+      return { done: true };
+    },
+    { budget: funded.budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "paid" });
+  expect(await a.advance(organization, uid, "paid")).toBe(true);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect(effects).toBe(1);
+  expect(funded.admitted.map(({ kind, permit }) => [kind, permit.slot])).toEqual([
+    ["start", "1"],
+    ["do", "2"],
+  ]);
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_005_000, null, 256, () => {})).events.map(
+      (event) => [event.kind, event.permit?.holdId],
+    ),
+  ).toEqual([
+    ["start", "first"],
+    ["do", "first"],
+  ]);
+  h.setTime(1_005_000);
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "complete", output: { done: true } });
+  expect(effects).toBe(1);
+  expect(funded.admitted.map(({ kind, permit }) => [kind, permit.holdId])).toEqual([
+    ["start", "first"],
+    ["do", "first"],
+    ["sleep", "second"],
+  ]);
+  expect(
+    (await a.meterEvents(organization, uid, 1_005_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => [event.kind, event.permit?.slot],
+    ),
+  ).toEqual([["sleep", "1"]]);
+});
+
+test("paid retry consumes a fresh slot in the next window without restarting the instance", async () => {
+  let attempts = 0;
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "old", limit: 2 },
+    { from: 1_005_000, to: 1_100_000, holdId: "new", limit: 1 },
+  ]);
+  const h = harness(
+    async (_event, step) =>
+      step.do(
+        "retry",
+        () => {
+          if (++attempts === 1) throw new Error("transient");
+          return { ok: true };
+        },
+        { maxAttempts: 2, initialDelaySeconds: 0 },
+      ),
+    { budget: funded.budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "retry-paid" });
+  await a.advance(organization, uid, instance.id);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect(attempts).toBe(1);
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(attempts).toBe(1);
+  h.setTime(1_005_000);
+  await h.make().wakeDue(organization, uid);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(attempts).toBe(2);
+  const events = (await a.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {}))
+    .events;
+  expect(events.map((event) => [event.kind, event.permit?.holdId])).toEqual([
+    ["start", "old"],
+    ["do", "old"],
+    ["do", "new"],
+  ]);
+});
+
+test("paid start denial leaves the claim untouched and an unused expired permit is not reused", async () => {
+  let openFails = true;
+  const funded = fundedBudget([
+    { from: 1_005_000, to: 1_010_000, holdId: "expired", limit: 1 },
+    { from: 1_010_000, to: 1_100_000, holdId: "replacement", limit: 1 },
+  ]);
+  const h = harness(async () => ({ ok: true }), {
+    budget: funded.budget,
+    openError: () => openFails,
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "start-paid" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  expect((await a.exportInstance(organization, uid, instance.id, () => {})).epoch).toBe(0);
+  expect(funded.admitted).toEqual([]);
+  h.setTime(1_005_000);
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  expect(funded.admitted.map(({ permit }) => permit.holdId)).toEqual(["expired"]);
+  expect(
+    (await a.meterEvents(organization, uid, 1_005_000, 1_100_000, null, 256, () => {})).events,
+  ).toEqual([]);
+  h.setTime(1_010_000);
+  openFails = false;
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted.map(({ permit }) => permit.holdId)).toEqual(["expired", "replacement"]);
+  expect(
+    (await a.meterEvents(organization, uid, 1_005_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => [event.kind, event.permit?.holdId],
+    ),
+  ).toEqual([["start", "replacement"]]);
+});
+
+test("paid wait checkpoints once, then resumes with zero remaining slots in a later window", async () => {
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "waiting", limit: 2 },
+    { from: 1_010_000, to: 1_100_000, holdId: "resume", limit: 0 },
+  ]);
+  const h = harness(
+    async (_event, step) => step.waitForEvent("answer", { type: "ready", timeoutSeconds: 30 }),
+    { budget: funded.budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "paid-wait" });
+  await a.advance(organization, uid, instance.id);
+  expect(await instance.status()).toEqual({ status: "waiting" });
+  await instance.sendEvent({ type: "ready", payload: { ok: true } });
+  h.setTime(1_006_000);
+  expect(await h.make().wakeDue(organization, uid)).toBe(0);
+  expect(await instance.status()).toEqual({ status: "queued" });
+  h.setTime(1_010_000);
+  expect(await h.make().wakeDue(organization, uid)).toBe(1);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start", "waitForEvent"]);
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => [event.kind, event.permit?.holdId],
+    ),
+  ).toEqual([
+    ["start", "waiting"],
+    ["waitForEvent", "waiting"],
+  ]);
+});
+
+test("paid immediate wait consumes once and records the matching permit", async () => {
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "immediate", limit: 2 }]);
+  const h = harness(
+    async (_event, step) => step.waitForEvent("immediate", { type: "ready", timeoutSeconds: 30 }),
+    { budget: funded.budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "immediate" });
+  await instance.sendEvent({ type: "ready", payload: { ok: true } });
+  await a.advance(organization, uid, instance.id);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start", "waitForEvent"]);
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => event.permit?.slot,
+    ),
+  ).toEqual(["1", "2"]);
+});
+
+test("expired do permit before effect is spent but produces no effect or meter event", async () => {
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "expired-do", limit: 2 },
+    { from: 1_005_000, to: 1_100_000, holdId: "fresh-do", limit: 1 },
+  ]);
+  let effects = 0,
+    shift = true;
+  let h: ReturnType<typeof harness>;
+  const budget: WorkflowBudget = {
+    available: funded.budget.available,
+    *consume(owner, workflow, at, kind) {
+      const permit = yield* funded.budget.consume(owner, workflow, at, kind);
+      if (kind === "do" && shift) {
+        shift = false;
+        h.setTime(1_005_000);
+      }
+      return permit;
+    },
+  };
+  h = harness(async (_event, step) => step.do("effect", () => ({ n: ++effects })), { budget });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "expiry" });
+  await a.advance(organization, uid, instance.id);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect(effects).toBe(0);
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_005_000, null, 256, () => {})).events.map(
+      (event) => event.kind,
+    ),
+  ).toEqual(["start"]);
+  await h.make().wakeDue(organization, uid);
+  expect(await instance.status()).toEqual({ status: "complete", output: { n: 1 } });
+  expect(effects).toBe(1);
+  expect(funded.admitted.map(({ kind, permit }) => [kind, permit.holdId])).toEqual([
+    ["start", "expired-do"],
+    ["do", "expired-do"],
+    ["do", "fresh-do"],
+  ]);
+  expect(
+    (await a.meterEvents(organization, uid, 1_005_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => [event.kind, event.permit?.holdId],
+    ),
+  ).toEqual([["do", "fresh-do"]]);
+});
+
+test("a lost paid do outcome keeps its consumed slot pending across owner recovery", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "unknown", limit: 3 }]);
+  let effects = 0;
+  const h = harness(
+    async (_event, step) =>
+      step.do("uncertain", async () => {
+        effects++;
+        entered.resolve();
+        await release.promise;
+        return { ok: true };
+      }),
+    { budget: funded.budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "uncertain" });
+  const first = a.advance(organization, uid, instance.id);
+  try {
+    await entered.promise;
+    expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start", "do"]);
+    expect(await h.make().advance(organization, uid, instance.id)).toBe(false);
+    expect(
+      (await a.exportInstance(organization, uid, instance.id, () => {})).budgetAttempt,
+    ).toMatchObject({ name: "uncertain", attempt: 1 });
+  } finally {
+    release.resolve();
+    await first;
+  }
+  expect(effects).toBe(1);
+  expect(await h.make().advance(organization, uid, instance.id)).toBe(false);
+  expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start", "do"]);
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => event.kind,
+    ),
+  ).toEqual(["start"]);
+  h.setTime(1_001_000);
+  await expect(
+    h.make().closedMeterEvents(organization, uid, 1_000_000, 1_001_000, null, 32, () => {}),
+  ).rejects.toThrow("unresolved execution");
+});
+
+test("start expiry while committing the slot never opens an unfunded context", async () => {
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "expire-start", limit: 1 },
+    { from: 1_005_000, to: 1_010_000, holdId: "next-start", limit: 1 },
+  ]);
+  let h: ReturnType<typeof harness>;
+  let shift = true;
+  const budget: WorkflowBudget = {
+    available: funded.budget.available,
+    *consume(owner, workflow, at, kind) {
+      const permit = yield* funded.budget.consume(owner, workflow, at, kind);
+      if (shift && kind === "start") {
+        shift = false;
+        h.setTime(1_005_000);
+      }
+      return permit;
+    },
+  };
+  h = harness(async () => ({ ok: true }), { budget });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "expiry-in-start" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  expect(h.opens).toBe(0);
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_005_000, null, 256, () => {})).events,
+  ).toEqual([]);
+  expect(await h.make().advance(organization, uid, instance.id)).toBe(true);
+  expect(h.opens).toBe(1);
+  expect(await instance.status()).toMatchObject({ status: "complete" });
+});
+
+test("a do slot expiring during the final read cannot run the effect or strand an unknown result", async () => {
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "short-do", limit: 2 },
+    { from: 1_005_000, to: 1_010_000, holdId: "next-do", limit: 1 },
+  ]);
+  let h: ReturnType<typeof harness>;
+  let effects = 0,
+    advanceClock = false;
+  const budget: WorkflowBudget = {
+    *consume(owner, workflow, at, kind) {
+      const permit = yield* funded.budget.consume(owner, workflow, at, kind);
+      if (kind === "do" && permit?.holdId === "short-do") advanceClock = true;
+      return permit;
+    },
+    *available(owner, workflow, at, holdId) {
+      const authorized = yield* funded.budget.available(owner, workflow, at, holdId);
+      if (advanceClock && holdId === "short-do") {
+        advanceClock = false;
+        h.setTime(1_005_000);
+      }
+      return authorized;
+    },
+  };
+  h = harness(async (_event, step) => step.do("once", () => ({ count: ++effects })), { budget });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "expiry-in-read" });
+  await a.advance(organization, uid, instance.id);
+  expect(effects).toBe(0);
+  expect(await instance.status()).toMatchObject({ status: "sleeping" });
+  expect(await h.make().advance(organization, uid, instance.id)).toBe(true);
+  expect(effects).toBe(1);
+  expect(await instance.status()).toMatchObject({ status: "complete" });
+});
+
+test("paid budget loss and availability exceptions fail closed before any new claim", async () => {
+  let throwing = true;
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "guard", limit: 2 }]);
+  const budget: WorkflowBudget = {
+    *available(owner, workflow, at, holdId) {
+      if (throwing) throw new Error("budget unavailable");
+      return yield* funded.budget.available(owner, workflow, at, holdId);
+    },
+    consume: funded.budget.consume,
+  };
+  const h = harness(async () => ({ ok: true }), { budget });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "guarded" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  expect((await a.exportInstance(organization, uid, instance.id, () => {})).epoch).toBe(0);
+  expect(funded.admitted).toEqual([]);
+  throwing = false;
+  const missing = localWorkflowTarget({
+    store: h.store,
+    organization,
+    now: () => 1_000_000,
+    select: async () => ({
+      versionUid: "v-1",
+      open: () => ({ run: async () => ({}), retire: async () => true }),
+    }),
+  });
+  expect(await missing.advance(organization, uid, instance.id)).toBe(false);
+  expect((await a.exportInstance(organization, uid, instance.id, () => {})).epoch).toBe(0);
+  expect(await a.advance(organization, uid, instance.id)).toBe(true);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {})).events.map(
+      (event) => event.kind,
+    ),
+  ).toEqual(["start"]);
+});
+
+test("paid do completion after expiry retains its original permit and actual event time", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_005_000, holdId: "old-period", limit: 2 },
+    { from: 1_005_000, to: 1_100_000, holdId: "new-period", limit: 0 },
+  ]);
+  const h = harness(
+    async (_event, step) =>
+      step.do("long", async () => {
+        entered.resolve();
+        await release.promise;
+        return { ok: true };
+      }),
+    { budget: funded.budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "late-result" });
+  const run = a.advance(organization, uid, instance.id);
+  try {
+    await entered.promise;
+    h.setTime(1_005_000);
+  } finally {
+    release.resolve();
+    await run;
+  }
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  h.setTime(1_005_001);
+  const before = await a.closedMeterEvents(
+    organization,
+    uid,
+    1_000_000,
+    1_005_000,
+    null,
+    256,
+    () => {},
+  );
+  const after = await a.closedMeterEvents(
+    organization,
+    uid,
+    1_005_000,
+    1_005_001,
+    null,
+    256,
+    () => {},
+  );
+  expect(before.events.map((event) => event.kind)).toEqual(["start"]);
+  expect(after.events.map((event) => [event.kind, event.occurredAt, event.permit?.holdId])).toEqual(
+    [["do", 1_005_000, "old-period"]],
+  );
+});
+
+test("a restarted paid Workflow cannot resume without its budget port", async () => {
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "persistent", limit: 2 }]);
+  const run: WorkflowContext["run"] = async (_event, step) => {
+    await step.sleep("pause", 10);
+    return { ok: true };
+  };
+  const h = harness(run, { budget: funded.budget });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "paid-restart" });
+  await a.advance(organization, uid, instance.id);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  h.setTime(1_010_000);
+  const missing = localWorkflowTarget({
+    store: h.store,
+    organization,
+    now: () => 1_010_000,
+    select: async () => ({ versionUid: "v-1", open: () => ({ run, retire: async () => true }) }),
+  });
+  expect(await missing.advance(organization, uid, instance.id)).toBe(false);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  expect(await h.make().advance(organization, uid, instance.id)).toBe(true);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start", "sleep"]);
+});
+
+test("a malformed paid permit cannot open the guest or create meter evidence", async () => {
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "bad", limit: 1 }]);
+  const budget: WorkflowBudget = {
+    available: funded.budget.available,
+    *consume(owner, workflow, at, kind) {
+      const permit = yield* funded.budget.consume(owner, workflow, at, kind);
+      return permit ? { ...permit, unexpected: "private" } : null;
+    },
+  };
+  const h = harness(async () => ({ ok: true }), { budget });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "bad-permit" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  expect(h.opens).toBe(0);
+  expect(await instance.status()).toEqual({ status: "queued" });
+  expect(
+    (await a.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {})).events,
+  ).toEqual([]);
+});
+
+test("a stale paid selection before reservation can retry without inventing a slot", async () => {
+  let checks = 0;
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "stale", limit: 1 }]);
+  const h = harness(async () => ({ ok: true }), {
+    budget: funded.budget,
+    current: async (request) => request.instanceId !== "stale-paid" || ++checks !== 3,
+  });
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "stale-paid" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(false);
+  expect(funded.admitted).toEqual([]);
+  expect(await a.advance(organization, uid, instance.id)).toBe(true);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start"]);
+});
+
+test("a failed paid checkpoint rolls back its permit and pauses outside guest code", async () => {
+  const funded = fundedBudget([
+    { from: 900_000, to: 1_010_000, holdId: "checkpoint-window", limit: 2 },
+  ]);
+  let fail = true,
+    caught = 0;
+  const budget: WorkflowBudget = {
+    available: funded.budget.available,
+    *consume(owner, workflow, at, kind) {
+      const permit = yield* funded.budget.consume(owner, workflow, at, kind);
+      if (kind === "sleep" && fail) throw new Error("Unconfirmed budget write");
+      return permit;
+    },
+  };
+  const h = harness(
+    async (_event, step) => {
+      try {
+        await step.sleep("paid-sleep", 0);
+      } catch {
+        caught++;
+        return { paused: false };
+      }
+      return { ok: true };
+    },
+    { budget },
+  );
+  const a = h.make();
+  await a.target.execute(job, {});
+  const instance = await a.binding(organization, uid, () => {}).create({ id: "failed-checkpoint" });
+  expect(await a.advance(organization, uid, instance.id)).toBe(true);
+  expect(caught).toBe(0);
+  expect(await instance.status()).toEqual({ status: "sleeping" });
+  fail = false;
+  expect(await h.make().advance(organization, uid, instance.id)).toBe(true);
+  expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
+  const page = await a.meterEvents(organization, uid, 900_000, 1_010_000, null, 256, () => {});
+  expect(page.events.map((e) => e.permit?.slot)).toEqual(["1", "2"]);
 });

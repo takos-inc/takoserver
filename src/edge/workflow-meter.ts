@@ -3,15 +3,23 @@ import { get, put, remove, scan, type Transaction } from "../storage/transaction
 export const WORKFLOW_STEPS_METER = "https://edge.forms.takoform.com/meters/workflow-steps/1.0.0";
 
 export type WorkflowMeterKind = "start" | "do" | "sleep" | "waitForEvent";
+export type WorkflowPermit = {
+  holdId: string;
+  slot: string;
+  admittedAt: number;
+  expiresAt: number;
+};
 export type WorkflowMeterEvent = {
   id: string;
   occurredAt: number;
   kind: WorkflowMeterKind;
+  permit?: WorkflowPermit;
 };
 export type WorkflowMeterState = {
   meterId?: string;
   meterSequence?: number;
   meterOpenedAt?: number;
+  budgetAttempt?: { permit: WorkflowPermit };
 };
 
 const BUCKET = (uid: string) => `workflow-meter:${uid}`;
@@ -61,6 +69,10 @@ export function* retireWorkflowMeter(uid: string, instance: WorkflowMeterState):
   const key = activeKey(instance, at);
   if ((yield* get<number>(ACTIVE(uid), key)) !== at)
     throw new Error("Missing workflow meter owner");
+  // Fencing a runtime proves it stopped. It cannot prove the outcome of a
+  // previously entered effect. Keep the closure barrier through owner recovery
+  // and deletion until the unresolved attempt is reconciled.
+  if (instance.budgetAttempt) return;
   yield* remove(ACTIVE(uid), key);
   delete instance.meterOpenedAt;
 }
@@ -96,6 +108,7 @@ export function* recordWorkflowMeter(
   instance: WorkflowMeterState,
   occurredAt: number,
   kind: WorkflowMeterKind,
+  permit?: WorkflowPermit,
 ): Transaction<void> {
   if (!instance.meterId || !/^[0-9a-f-]{36}$/.test(instance.meterId))
     throw new Error("Missing workflow meter identity");
@@ -106,7 +119,7 @@ export function* recordWorkflowMeter(
     throw new Error("Workflow meter sequence exhausted");
   const key = `${timestamp(occurredAt)}:${instance.meterId}:${String(sequence).padStart(16, "0")}`;
   if (yield* get(BUCKET(uid), key)) throw new Error("Duplicate workflow meter event");
-  yield* put(BUCKET(uid), key, { occurredAt, kind });
+  yield* put(BUCKET(uid), key, { occurredAt, kind, ...(permit ? { permit } : {}) });
   instance.meterSequence = sequence + 1;
 }
 
@@ -124,16 +137,15 @@ export function* readWorkflowMeter(
     throw new TypeError("Invalid workflow meter range");
   if (after !== null && (after <= timestamp(from) || after >= timestamp(to)))
     throw new TypeError("Invalid workflow meter cursor");
-  const rows = yield* scan<{ occurredAt: number; kind: WorkflowMeterKind }>(
-    BUCKET(uid),
-    "",
-    after ?? timestamp(from),
-    limit,
-  );
+  const rows = yield* scan<{
+    occurredAt: number;
+    kind: WorkflowMeterKind;
+    permit?: WorkflowPermit;
+  }>(BUCKET(uid), "", after ?? timestamp(from), limit);
   const events: WorkflowMeterEvent[] = [];
   for (const row of rows) {
     if (row.key >= timestamp(to)) break;
-    events.push({ id: row.key, occurredAt: row.value.occurredAt, kind: row.value.kind });
+    events.push({ id: row.key, ...row.value });
   }
   return {
     events,

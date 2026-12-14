@@ -1,3 +1,10 @@
+import {
+  WorkflowBudgetUnavailable,
+  sameAttempt,
+  validPermit,
+  workflowAdmission,
+  type WorkflowBudget,
+} from "./workflow-admission.ts";
 import type { Evidence, Job, Resource, Target } from "../core/model.ts";
 import { canonical, identifier } from "../core/json.ts";
 import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
@@ -24,6 +31,7 @@ import {
   recordWorkflowMeter,
   retireWorkflowMeter,
   type WorkflowMeterBoundary,
+  type WorkflowPermit,
 } from "./workflow-meter.ts";
 
 export type WorkflowFailure =
@@ -73,11 +81,13 @@ export type WorkflowSelectionRequest = {
   instanceId: string;
 };
 export type WorkflowAuthority = () => void | Transaction<void>;
+export type { WorkflowBudget } from "./workflow-admission.ts";
 export type WorkflowTargetOptions = {
   store: Store;
   organization: string;
   now?: () => number;
   select: (request: WorkflowSelectionRequest) => Promise<WorkflowSelection | null>;
+  budget?: WorkflowBudget;
   /** Proves an owner from a previous process has stopped before recovery. */
   retireOwner?: (
     workflowUid: string,
@@ -127,6 +137,11 @@ type Instance = {
   meterOpenedAt?: number;
   /** Missing on pre-meter records; those records must never acquire a new start. */
   meterStarted?: boolean;
+  budgetRequired?: boolean;
+  budgetStart?: WorkflowPermit;
+  /** True only after a failed open proves the guest never started. */
+  budgetStartUnused?: boolean;
+  budgetAttempt?: { name: string; attempt: number; permit: WorkflowPermit };
   status: WorkflowStatus;
   createdAt: number;
   terminalAt?: number;
@@ -224,7 +239,15 @@ function statusOf(instance: Instance) {
 
 /** Execution state is stored solely in the supplied store, never in Core's management store. */
 export function localWorkflowTarget(options: WorkflowTargetOptions) {
-  const { store, organization, now = Date.now, select, retireOwner, cleanupRows = 64 } = options;
+  const {
+    store,
+    organization,
+    now = Date.now,
+    select,
+    retireOwner,
+    budget,
+    cleanupRows = 64,
+  } = options;
   if (!identifier(organization) || !validSeconds(cleanupRows, 1, 256))
     throw new TypeError("Invalid workflow target");
   const active = new Map<
@@ -233,6 +256,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
   >();
   const activeKey = (uid: string, id: string) => JSON.stringify([uid, id]);
   const transact = <T>(run: () => Transaction<T>) => store.transact(organization, run);
+  const { available, consume } = workflowAdmission(organization, budget);
   function checkScope(owner: string, uid: string) {
     if (owner !== organization || !identifier(uid)) throw workflowError("backend_unavailable");
   }
@@ -607,6 +631,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             meterId,
             meterSequence: 0,
             meterStarted: false,
+            budgetRequired: Boolean(budget),
             status: "queued",
             createdAt: now(),
             epoch: 0,
@@ -791,6 +816,48 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     });
     if (!selection || !identifier(selection.versionUid)) return false;
     if (!(await currentSelection(selection))) return false;
+    // A denial before the claim must leave both the instance and budget untouched.
+    const preclaimAt = now();
+    if (!budget && (instance.budgetRequired || instance.budgetAttempt)) return false;
+    let admitted = !budget;
+    if (budget) {
+      try {
+        admitted = await transact(function* () {
+          const currentState = yield* get<State>(STATE, uid),
+            current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
+          if (
+            currentState?.phase !== "ready" ||
+            !current ||
+            current.epoch !== instance.epoch ||
+            current.stopRequested ||
+            current.budgetAttempt
+          )
+            return false;
+          if (
+            current.budgetRequired === false ||
+            (current.meterStarted && current.budgetRequired !== true)
+          )
+            return false;
+          if (
+            current.meterStarted === false &&
+            current.budgetStart &&
+            !validPermit(current.budgetStart, preclaimAt) &&
+            !current.budgetStartUnused
+          )
+            return false;
+          const holdId =
+            current.meterStarted === false &&
+            current.budgetStart &&
+            (!current.budgetStartUnused || validPermit(current.budgetStart, preclaimAt))
+              ? current.budgetStart.holdId
+              : undefined;
+          return yield* available(uid, preclaimAt, holdId);
+        });
+      } catch {
+        return false;
+      }
+    }
+    if (!admitted) return false;
     const epoch = instance.epoch + 1;
     const legacyMeterId = crypto.randomUUID();
     const claimedAt = now();
@@ -803,6 +870,8 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         current.epoch !== epoch - 1 ||
         terminal(current.status) ||
         current.stopRequested ||
+        current.budgetAttempt ||
+        (!budget && current.budgetRequired) ||
         current.status === "running"
       )
         return false;
@@ -815,7 +884,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       return true;
     });
     if (!claimed) return false;
-    const releaseClaim = () =>
+    const releaseClaim = (unusedStart = false) =>
       transact(function* () {
         const currentState = yield* get<State>(STATE, uid),
           current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
@@ -829,6 +898,8 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         current.epoch++;
         yield* retireWorkflowMeter(uid, current);
         current.status = "queued";
+        if (unusedStart && current.budgetStart && current.meterStarted === false)
+          current.budgetStartUnused = true;
         delete current.versionUid;
         yield* put(INSTANCE(uid), instanceKey(id), current);
       });
@@ -838,11 +909,54 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       await releaseClaim();
       return false;
     }
+    const reserveAt = now();
+    let reserved: boolean | WorkflowPermit = !budget;
+    if (budget) {
+      try {
+        reserved = await transact(function* () {
+          const state = yield* get<State>(STATE, uid),
+            current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
+          if (
+            state?.phase !== "ready" ||
+            !current ||
+            current.epoch !== epoch ||
+            current.status !== "running" ||
+            current.stopRequested
+          )
+            return false;
+          if (current.budgetRequired === false || current.budgetAttempt) return false;
+          if (current.meterStarted === false) {
+            if (
+              current.budgetStart &&
+              validPermit(current.budgetStart, reserveAt) &&
+              (yield* available(uid, reserveAt, current.budgetStart.holdId))
+            ) {
+              return current.budgetStart;
+            }
+            if (current.budgetStart && !current.budgetStartUnused) return false;
+            const permit = yield* consume(uid, reserveAt, "start");
+            if (!permit) return false;
+            current.budgetStart = permit;
+            current.budgetStartUnused = false;
+            current.budgetRequired = true;
+            yield* put(INSTANCE(uid), instanceKey(id), current);
+            return permit;
+          }
+          return current.budgetRequired === true && (yield* available(uid, reserveAt));
+        });
+      } catch {
+        reserved = false;
+      }
+    }
+    if (!reserved || (reserved !== true && !validPermit(reserved, now()))) {
+      await releaseClaim(Boolean(reserved));
+      return false;
+    }
     let context: WorkflowContext;
     try {
       context = selection.open();
     } catch {
-      await releaseClaim();
+      await releaseClaim(true);
       return false;
     }
     const owned = (start = false) => {
@@ -856,17 +970,37 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
           current.status === "running" &&
           !current.stopRequested;
         if (!valid) return false;
+        if (current.budgetRequired === true) {
+          if (!budget) return false;
+          const holdId =
+            start && current.meterStarted === false ? current.budgetStart?.holdId : undefined;
+          if (
+            start &&
+            current.meterStarted === false &&
+            !validPermit(current.budgetStart ?? null, startedAt)
+          )
+            return false;
+          if (!(yield* available(uid, startedAt, holdId))) return false;
+        } else if (budget) return false;
         if (start && current.meterStarted === false) {
-          yield* recordWorkflowMeter(uid, current, startedAt, "start");
+          yield* recordWorkflowMeter(uid, current, startedAt, "start", current.budgetStart);
           current.meterStarted = true;
+          current.budgetStartUnused = false;
+          if (current.budgetRequired === undefined) current.budgetRequired = false;
           yield* put(INSTANCE(uid), instanceKey(id), current);
         }
         return true;
       });
     };
-    if (!(await owned())) {
+    let initialOwned = false;
+    try {
+      initialOwned = await owned();
+    } catch {
+      /* fail closed */
+    }
+    if (!initialOwned) {
       try {
-        await context.retire();
+        if (await context.retire()) await releaseClaim(true);
       } catch {
         /* no application run was started */
       }
@@ -922,6 +1056,9 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const checked = validate(Boolean(record));
         if (!record && Object.keys(current.steps).length >= 1024) critical("step_limit_exceeded");
         return await perform(current, checked);
+      } catch (error) {
+        if (error instanceof WorkflowBudgetUnavailable) return interrupt();
+        throw error;
       } finally {
         inStep = false;
       }
@@ -941,6 +1078,84 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
               | undefined;
             const config = retry?.retry ?? checked;
             if (retry && now() < retry.due) return interrupt();
+            const attempt = (retry?.attemptHistory.length ?? 0) + 1;
+            let attemptPermit: WorkflowPermit | undefined;
+            if (current.budgetRequired === true) {
+              if (!budget) return interrupt();
+              const admittedAt = now();
+              try {
+                attemptPermit = await transact(function* () {
+                  const state = yield* get<State>(STATE, uid),
+                    latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
+                  if (
+                    state?.phase !== "ready" ||
+                    !latest ||
+                    latest.epoch !== epoch ||
+                    latest.stopRequested ||
+                    latest.budgetAttempt
+                  )
+                    return undefined;
+                  const prior = stepOf(latest, name);
+                  if (
+                    (prior?.kind === "do" ? (prior.attemptHistory?.length ?? 0) : 0) !==
+                    attempt - 1
+                  )
+                    return undefined;
+                  const permit = yield* consume(uid, admittedAt, "do");
+                  if (!permit) return undefined;
+                  latest.budgetAttempt = { name, attempt, permit };
+                  yield* put(INSTANCE(uid), instanceKey(id), latest);
+                  return permit;
+                });
+              } catch {
+                return interrupt();
+              }
+              if (!attemptPermit) return interrupt();
+              const beforeEffect = now();
+              let allowed = false;
+              try {
+                allowed = await transact(function* () {
+                  const state = yield* get<State>(STATE, uid),
+                    latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
+                  if (
+                    state?.phase !== "ready" ||
+                    !latest ||
+                    latest.epoch !== epoch ||
+                    latest.stopRequested ||
+                    !sameAttempt(latest.budgetAttempt, name, attempt, attemptPermit)
+                  )
+                    return false;
+                  if (
+                    validPermit(attemptPermit, beforeEffect) &&
+                    (yield* available(uid, beforeEffect, attemptPermit.holdId))
+                  )
+                    return true;
+                  // No effect was entered, so this spent slot cannot be billed or reused.
+                  delete latest.budgetAttempt;
+                  yield* put(INSTANCE(uid), instanceKey(id), latest);
+                  return false;
+                });
+              } catch {
+                return interrupt();
+              }
+              if (!allowed) return interrupt();
+              // The Store promise may have been delayed even if the last
+              // availability read succeeded. Nothing may await between this
+              // check and the actual effect invocation.
+              if (!validPermit(attemptPermit, now())) {
+                await transact(function* () {
+                  const latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
+                  if (
+                    latest?.epoch === epoch &&
+                    sameAttempt(latest.budgetAttempt, name, attempt, attemptPermit)
+                  ) {
+                    delete latest.budgetAttempt;
+                    yield* put(INSTANCE(uid), instanceKey(id), latest);
+                  }
+                });
+                return interrupt();
+              }
+            } else if (budget) return interrupt();
             let value: DataDocument | undefined,
               failed = false,
               nonretry = false;
@@ -1004,8 +1219,15 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 attempts - 1
               )
                 return false;
+              if (latest.budgetAttempt && latest.budgetRequired !== true) return false;
+              if (
+                latest.budgetRequired === true &&
+                !sameAttempt(latest.budgetAttempt, name, attempts, attemptPermit)
+              )
+                return false;
+              if (latest.budgetRequired === true) delete latest.budgetAttempt;
               setStep(latest, name, next);
-              yield* recordWorkflowMeter(uid, latest, committedAt, "do");
+              yield* recordWorkflowMeter(uid, latest, committedAt, "do", attemptPermit);
               yield* put(INSTANCE(uid), instanceKey(id), latest);
               return true;
             });
@@ -1103,13 +1325,22 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                   return false;
                 const index = latest.events.findIndex((event) => event.sequence === match.sequence);
                 if (index < 0) return false;
+                let permit: WorkflowPermit | undefined;
+                if (!record) {
+                  if (latest.budgetRequired === true) {
+                    if (!budget) return false;
+                    permit = (yield* consume(uid, committedAt, "waitForEvent")) ?? undefined;
+                    if (!permit) return false;
+                  } else if (budget) return false;
+                }
                 latest.events.splice(index, 1);
                 setStep(latest, name, {
                   kind: "wait",
                   state: "success",
                   ...(match.payload === undefined ? {} : { value: match.payload }),
                 });
-                if (!record) yield* recordWorkflowMeter(uid, latest, committedAt, "waitForEvent");
+                if (!record)
+                  yield* recordWorkflowMeter(uid, latest, committedAt, "waitForEvent", permit);
                 yield* put(INSTANCE(uid), instanceKey(id), latest);
                 return true;
               });
@@ -1146,8 +1377,14 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     };
     const outcome = Promise.resolve()
       .then(async () => {
-        if (abort.signal.aborted || !(await owned(true)) || abort.signal.aborted)
-          throw workflowError("backend_unavailable");
+        if (abort.signal.aborted) return interrupt();
+        let permitted = false;
+        try {
+          permitted = await owned(true);
+        } catch {
+          /* fail closed */
+        }
+        if (!permitted || abort.signal.aborted) return interrupt();
         return context.run(
           { instanceId: id, ...(instance.params === undefined ? {} : { params: instance.params }) },
           step,
@@ -1178,6 +1415,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         if (!latest || latest.epoch !== epoch || latest.stopRequested) return;
         const waiting = Object.values(latest.steps).find(pending);
         yield* retireWorkflowMeter(uid, latest);
+        if (latest.meterStarted === false && latest.budgetStart) latest.budgetStartUnused = true;
         latest.status = waiting?.kind === "wait" ? "waiting" : "sleeping";
         latest.epoch++;
         yield* put(INSTANCE(uid), instanceKey(id), latest);
@@ -1225,7 +1463,18 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         state = yield* get<State>(STATE, uid);
       if (state?.phase !== "ready" || !current || current.epoch !== epoch || current.stopRequested)
         return false;
+      if (current.budgetAttempt) return false;
       if (meterAt !== undefined && stepOf(current, name)) return false;
+      let permit: WorkflowPermit | undefined;
+      if (meterAt !== undefined) {
+        if (current.budgetRequired === true) {
+          if (!budget) return false;
+          permit =
+            (yield* consume(uid, meterAt, record.kind === "wait" ? "waitForEvent" : "sleep")) ??
+            undefined;
+          if (!permit) return false;
+        } else if (budget) return false;
+      }
       setStep(current, name, record);
       if (meterAt !== undefined)
         yield* recordWorkflowMeter(
@@ -1233,6 +1482,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
           current,
           meterAt,
           record.kind === "wait" ? "waitForEvent" : "sleep",
+          permit,
         );
       yield* put(INSTANCE(uid), instanceKey(id), current);
       return true;

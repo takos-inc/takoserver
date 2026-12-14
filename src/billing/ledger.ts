@@ -739,17 +739,27 @@ export class BillingLedger {
   }
 
   async serviceFunded(principal: Principal, organization: string, service: Service, at: string) {
-    const authorize = this.authorize;
-    return this.store.transact(organization, function* () {
-      yield* auth(authorize, principal, organization, false, true);
-      ensureService(service);
-      instant(at);
-      const a = yield* get<Account>(ACCOUNT, "current");
-      if (!a?.anchor || at < a.anchor || !activeAt(a.intervals[service], at) || (yield* blocked()))
-        return false;
-      const p = yield* loadPeriod(a, at);
-      return !p.closed && (yield* periodFunded(a, p, at));
-    });
+    return this.store.transact(organization, () =>
+      this.serviceFundedTransaction(principal, organization, service, at),
+    );
+  }
+
+  /** Recheck a service inside issuance of an already funded execution window.
+   * Using the last reserved unit requires no additional spending headroom. */
+  *serviceFundedTransaction(
+    principal: Principal,
+    organization: string,
+    service: Service,
+    at: string,
+  ): Transaction<boolean> {
+    yield* auth(this.authorize, principal, organization, false, true);
+    ensureService(service);
+    instant(at);
+    const a = yield* get<Account>(ACCOUNT, "current");
+    if (!a?.anchor || at < a.anchor || !activeAt(a.intervals[service], at) || (yield* blocked()))
+      return false;
+    const p = yield* loadPeriod(a, at);
+    return !p.closed && (yield* periodFunded(a, p, at));
   }
 
   async reserve(
