@@ -1,0 +1,296 @@
+import { describe, expect, test } from "bun:test";
+import { createAccountPage, type AccountPageSession } from "../src/billing/account-page.ts";
+
+const pageUrl = "https://host.example/account";
+const csrf = "account-csrf-0123456789-0123456789";
+const terms = {
+  currency: "USD",
+  collectionMode: "threshold-v1",
+  minimumMicros: 0,
+  monthlyBaseMicros: 2_000_000,
+  thresholdMicros: 10_000_000,
+  taxMode: "inclusive",
+  billingPeriod: "utc-monthly-anniversary",
+  priceVersion: "operator-quote-1",
+  rates: {
+    management: {
+      runner: { unit: "runner-minute", unitMicros: 10_000 },
+      state: { unit: "state-86400000000000-byte-ms", unitMicros: 1 },
+    },
+  },
+};
+const consent = {
+  currency: "USD",
+  collectionMode: "threshold-v1",
+  minimumMicros: 0,
+  monthlyBaseMicros: 2_000_000,
+  thresholdMicros: 10_000_000,
+  maximumMicros: 30_000_000,
+  taxMode: "inclusive",
+  priceVersion: "operator-quote-1",
+  paymentMethodId: "method-opaque",
+};
+const summary = {
+  collectionMode: "threshold-v1",
+  monthlyBaseMicros: 2_000_000,
+  thresholdMicros: 10_000_000,
+  state: "unstarted",
+  basePaidMicros: 0,
+  collectedUsage: "0",
+  uncollectedUsage: "0",
+  pendingAmount: "0",
+  recent: [],
+};
+function fixture(
+  options: {
+    enrolled?: boolean;
+    method?: boolean;
+    mobile?: boolean;
+    orderState?: string;
+    corrupt?: string;
+    runtime?: boolean;
+  } = {},
+) {
+  const session: AccountPageSession = options.mobile
+    ? { audience: "mobile-read", organizationLabel: "Acme" }
+    : {
+        audience: "web",
+        organizationLabel: "Acme",
+        csrfToken: csrf,
+        paymentMethod:
+          options.method === false ? null : { id: "method-opaque", label: "Card 4242" },
+      };
+  const quotedTerms = options.runtime
+    ? {
+        ...terms,
+        rates: {
+          ...terms.rates,
+          runtime: [
+            {
+              id: "runtime-offer",
+              revision: "rev-1",
+              form: "form-1",
+              billingPrecision: 8,
+              components: [
+                {
+                  id: "request",
+                  kind: "metered",
+                  meter: "request",
+                  unitQuantity: "1",
+                  unitPrice: "0.00000001",
+                },
+              ],
+            },
+          ],
+        },
+        runtimeAllowance: {
+          method: "https://method.example/postpaid",
+          asset: "USD",
+          maximumAmount: "28",
+          renewal: "monthly-usage-v1",
+        },
+      }
+    : terms;
+  const order = {
+    id: "quote-1",
+    organization: "acme",
+    services: options.runtime ? ["management", "runtime"] : ["management"],
+    terms: quotedTerms,
+    consent,
+    createdAt: "2026-12-14T00:00:00.000Z",
+    expiresAt: "2026-12-14T00:15:00.000Z",
+    accountRevision: 0,
+    status: "pending",
+    approvedAt: null,
+    approval: null,
+  };
+  const status = {
+    consent: options.enrolled ? consent : null,
+    active: { management: !!options.enrolled, runtime: false },
+    anchor: options.enrolled ? "2026-12-14T00:00:00.000Z" : null,
+    collection: options.enrolled
+      ? {
+          ...summary,
+          state: "current",
+          basePaidMicros: 2_000_000,
+          collectedUsage: "10",
+          uncollectedUsage: "0.00000001",
+          pendingAmount: "10",
+          recent: [
+            {
+              sequence: 2,
+              kind: "threshold",
+              status: "pending",
+              amount: "10",
+              usageAmount: "10",
+              baseMicros: 0,
+              usagePeriodStart: "2026-12-14T00:00:00.000Z",
+              basePeriodStart: null,
+              createdAt: "2026-12-14T01:00:00.000Z",
+              settledAt: null,
+            },
+            {
+              sequence: 1,
+              kind: "activation",
+              status: "paid",
+              amount: "2",
+              usageAmount: "0",
+              baseMicros: 2_000_000,
+              usagePeriodStart: null,
+              basePeriodStart: "2026-12-14T00:00:00.000Z",
+              createdAt: "2026-12-14T00:00:00.000Z",
+              settledAt: "2026-12-14T00:00:01.000Z",
+            },
+          ],
+        }
+      : summary,
+  };
+  const usage = options.enrolled
+    ? {
+        collectionMode: "threshold-v1",
+        baseChargeMicros: 2_000_000,
+        asOf: "2026-12-14T01:00:00.000Z",
+        period: { start: "2026-12-14T00:00:00.000Z", end: "2027-01-14T00:00:00.000Z" },
+        active: status.active,
+        usageMicros: 1,
+        usageSubmicros: 1,
+        reservedMicros: 0,
+        projectedMicros: 2_000_001,
+        projectedSubmicros: 1,
+        minimumAdjustmentMicros: 0,
+        byService: {
+          management: { usageMicros: 1, usageSubmicros: 1, reservedMicros: 0 },
+          runtime: { usageMicros: 0, reservedMicros: 0 },
+        },
+        byApp: {},
+        blocked: false,
+      }
+    : {
+        asOf: "2026-12-14T00:00:00.000Z",
+        period: null,
+        active: status.active,
+        usageMicros: 0,
+        reservedMicros: 0,
+        projectedMicros: 0,
+        minimumAdjustmentMicros: 0,
+        byService: {
+          management: { usageMicros: 0, reservedMicros: 0 },
+          runtime: { usageMicros: 0, reservedMicros: 0 },
+        },
+        byApp: {},
+        blocked: false,
+      };
+  const sent: string[] = [];
+  const page = createAccountPage({
+    pageUrl,
+    apiBaseUrl: "https://host.example/api/v1",
+    authenticate: async () => session,
+    apiFetch: async (request) => {
+      const path = new URL(request.url).pathname;
+      if (request.method === "POST") {
+        sent.push(path);
+        return Response.json({ id: "quote-1" });
+      }
+      if (path.endsWith("/status"))
+        return Response.json(
+          options.corrupt === "status"
+            ? { ...status, collection: { ...summary, thresholdMicros: -1 } }
+            : status,
+        );
+      if (path.endsWith("/usage"))
+        return Response.json(
+          options.corrupt === "usage" ? { ...usage, usageSubmicros: 100 } : usage,
+        );
+      if (path.endsWith("/checkout-context"))
+        return Response.json({
+          paymentMethodId: options.enrolled ? "method-opaque" : null,
+          paymentMethodUnavailable: false,
+          pendingOrderId: null,
+        });
+      if (path.endsWith("/orders/quote-1"))
+        return Response.json({
+          order,
+          state: options.orderState ?? "pending",
+          active: status.active,
+        });
+      return new Response(null, { status: 404 });
+    },
+  });
+  const get = (url = pageUrl) => page(new Request(url));
+  const post = (fields: Record<string, string>) =>
+    page(
+      new Request(pageUrl, {
+        method: "POST",
+        headers: { Origin: "https://host.example" },
+        body: new URLSearchParams(fields),
+      }),
+    );
+  return { get, post, sent };
+}
+
+describe("threshold account page", () => {
+  test("shows operator price before payment registration without old minimum or top-up", async () => {
+    const f = fixture({ method: false });
+    const response = await f.get();
+    const html = await response.text();
+    expect(response.status).toBe(200);
+    expect(html).toContain("月額基本料は $2.00");
+    expect(html).toContain("$10.00 に達するたび");
+    expect(html).not.toContain("最低月額");
+    expect(html).not.toContain("入金額を選ぶ");
+    expect(html).not.toContain("<form");
+  });
+  test("review uses server rates and waits for payment success", async () => {
+    const f = fixture();
+    const html = await (await f.get(`${pageUrl}?order=quote-1`)).text();
+    expect(html).toContain("1分あたり");
+    expect(html).toContain("1 GB・30日あたり");
+    expect(html).toContain("$0.03");
+    expect(html).toContain("基本料の支払いに進む");
+    expect(html).not.toContain("最低月額");
+    const collecting = await (
+      await fixture({ orderState: "collecting" }).get(`${pageUrl}?order=quote-1`)
+    ).text();
+    expect(collecting).toContain("決済を処理中");
+    expect(collecting).not.toContain('name="action" value="approve"');
+  });
+  test("runtime rate precision and renewed allowance use the USD payment terms", async () => {
+    const f = fixture({ runtime: true });
+    const response = await f.get(`${pageUrl}?order=quote-1`);
+    const html = await response.text();
+    expect(response.status).toBe(200);
+    expect(html).toContain("USD 0.00000001");
+    expect(html).toContain("小数点以下8桁");
+    expect(html).toContain("USD 28");
+    expect(html).toContain("月間上限と支払い状況の範囲");
+    expect(html).not.toContain("残高の範囲");
+  });
+  test("current usage and collection keep eight decimal places and monthly headroom", async () => {
+    const f = fixture({ enrolled: true, mobile: true });
+    const response = await f.get();
+    const html = await response.text();
+    expect(response.status).toBe(200);
+    expect(html).toContain("$2.00000101");
+    expect(html).toContain("$27.99999899");
+    expect(html).toContain("未精算の従量料金");
+    expect(html).toContain("$0.00000001");
+    expect(html).toContain("最近の支払い");
+    expect(html).not.toContain("<form");
+  });
+  test("invalid server values and invalid caps cannot purchase", async () => {
+    for (const corrupt of ["status", "usage"]) {
+      const f = fixture({ enrolled: corrupt === "usage", corrupt });
+      expect((await f.get()).status).toBe(503);
+    }
+    const f = fixture();
+    const response = await f.post({
+      action: "quote",
+      csrf,
+      requestId: "a".repeat(32),
+      service: "management",
+      maximum: "2.001",
+    });
+    expect(response.status).toBe(400);
+    expect(f.sent).toHaveLength(0);
+  });
+});

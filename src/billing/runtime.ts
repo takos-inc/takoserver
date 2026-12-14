@@ -12,6 +12,7 @@ import {
   runtimeAvailable,
 } from "./ledger.ts";
 import { walletStatus } from "./wallet.ts";
+import { split } from "./fraction.ts";
 
 export type RuntimeAccounting = {
   currency?: "USD" | "JPY";
@@ -20,11 +21,9 @@ export type RuntimeAccounting = {
   appFor: (organization: string, resource: Resource) => string;
 };
 import { ATTRIBUTION, type Attribution } from "./attribution.ts";
-function toMicros(value: string): number {
+function toMoneyParts(value: string): { micros: number; submicros: number } {
   const n = amount(value);
-  if (n % 100n !== 0n || n / 100n > BigInt(Number.MAX_SAFE_INTEGER))
-    throw new Problem(422, "invalid-spec");
-  return Number(n / 100n);
+  return split(n);
 }
 
 // Optional commercial policy. The Host's Core and Settlement remain usable independently.
@@ -60,13 +59,15 @@ export function* reserveAction(
     const allowance = yield* get<{ asset: string }>("allowance", charge.allowanceId);
     if (allowance?.asset !== "JPY") throw new Problem(409, "billing-conflict");
   }
+  const held = toMoneyParts(charge.holdAmount);
   yield* accounting.ledger.reserveTransaction(p, p.organization, {
     id: op.id,
     service: "runtime",
     meter: "resource",
     at: op.createdAt,
     priceVersion: accounting.priceVersion,
-    amountMicros: toMicros(charge.holdAmount),
+    amountMicros: held.micros,
+    ...(held.submicros ? { amountSubmicros: held.submicros } : {}),
     appId: accounting.appFor(p.organization, r),
   });
   yield* put(ATTRIBUTION, op.id, {
@@ -88,5 +89,6 @@ export function* settleAction(op: Operation, at: string): Transaction<void> {
     yield* releaseReservation(op.id);
     return;
   }
-  yield* finishMeasurement(op.id, toMicros(op.settlement.holdAmount), at);
+  const settled = toMoneyParts(op.settlement.holdAmount);
+  yield* finishMeasurement(op.id, settled.micros, at, settled.submicros);
 }

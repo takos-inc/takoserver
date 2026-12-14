@@ -106,6 +106,7 @@ export type BindingSegment = {
 };
 export type SettlementConfig = {
   currency?: "USD" | "JPY";
+  collectionMode?: "threshold-v1";
   offerings: Offering[];
   active: OfferingRef[];
   methods: PaymentMethod[];

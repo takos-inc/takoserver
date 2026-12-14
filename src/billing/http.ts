@@ -2,7 +2,7 @@ import type { Principal } from "../core/access.ts";
 import { identifier, object } from "../core/json.ts";
 import { Problem } from "../core/problem.ts";
 import type { CheckoutApproval, QuoteRequest, SubscriptionCheckout } from "./checkout.ts";
-import { validCheckoutTerms } from "./rates.ts";
+import { isThreshold, validCheckoutTerms, wholeCents } from "./rates.ts";
 import type { BillingLedger, Consent, Service } from "./ledger.ts";
 
 export type AccountAuthentication =
@@ -52,6 +52,7 @@ function serviceList(value: unknown): value is Service[] {
 function consent(value: unknown): value is Consent {
   if (!object(value)) return false;
   const yen = value.currency === "JPY";
+  const threshold = isThreshold(value);
   const monthlyBase = value.monthlyBaseMicros;
   const maximum = value.maximumMicros;
   const yenMoney =
@@ -66,14 +67,19 @@ function consent(value: unknown): value is Consent {
       "currency",
       "taxMode",
       "minimumMicros",
-      ...(yen ? ["monthlyBaseMicros"] : []),
+      ...(yen || threshold ? ["monthlyBaseMicros"] : []),
+      ...(threshold ? ["collectionMode", "thresholdMicros"] : []),
       "maximumMicros",
       "priceVersion",
       "paymentMethodId",
     ]) &&
     (value.currency === "USD" || yen) &&
     value.taxMode === "inclusive" &&
-    (yen ? yenMoney : money(value.minimumMicros, true) && money(maximum, true)) &&
+    (yen
+      ? yenMoney
+      : threshold
+        ? wholeCents(maximum) && maximum >= value.monthlyBaseMicros
+        : money(value.minimumMicros, true) && money(maximum, true)) &&
     identifier(value.priceVersion) &&
     identifier(value.paymentMethodId)
   );

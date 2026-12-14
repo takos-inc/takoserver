@@ -23,6 +23,13 @@ export {
   type LoginVerificationOptions,
 } from "./identity/browser.ts";
 export { collectPostpaidInvoice, type PaymentRail } from "./billing/payment.ts";
+export type {
+  CollectionItem,
+  ThresholdSummary,
+  CollectionReceipt,
+  CollectionRequest,
+  CollectionRail,
+} from "./billing/collection.ts";
 export * as reservations from "./core/reservations.ts";
 export {
   SubscriptionCheckout,

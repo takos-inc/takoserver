@@ -12,16 +12,51 @@ type CatalogCommon = {
 };
 export type CheckoutCatalog = CatalogCommon &
   (
-    | { currency: "USD"; minimumMicros: number; monthlyBaseMicros?: never }
-    | { currency: "JPY"; minimumMicros: 0; monthlyBaseMicros: number }
+    | {
+        currency: "USD";
+        minimumMicros: number;
+        monthlyBaseMicros?: never;
+        collectionMode?: never;
+        thresholdMicros?: never;
+      }
+    | {
+        currency: "JPY";
+        minimumMicros: 0;
+        monthlyBaseMicros: number;
+        collectionMode?: never;
+        thresholdMicros?: never;
+      }
+    | ThresholdTerms
   );
+
+export type ThresholdTerms = {
+  currency: "USD";
+  collectionMode: "threshold-v1";
+  minimumMicros: 0;
+  monthlyBaseMicros: number;
+  thresholdMicros: number;
+};
+
+export function isThreshold<T>(value: T): value is T & ThresholdTerms {
+  return (
+    object(value) &&
+    value.currency === "USD" &&
+    value.collectionMode === "threshold-v1" &&
+    value.minimumMicros === 0 &&
+    wholeCents(value.monthlyBaseMicros) &&
+    wholeCents(value.thresholdMicros)
+  );
+}
+export function wholeCents(v: unknown): v is number {
+  return positive(v) && v % 10_000 === 0;
+}
 type UnitPrice = { unit: string; unitMicros: number };
 export type ManagementRates = { runner: UnitPrice; state: UnitPrice };
 export type RuntimeRate = {
   id: string;
   revision: string;
   form: string;
-  billingPrecision: 6;
+  billingPrecision: 6 | 8;
   components: Component[];
 };
 export type CheckoutRates = { management?: ManagementRates; runtime?: RuntimeRate[] };
@@ -100,7 +135,7 @@ function offer(value: unknown): value is RuntimeRate {
     typeof value.form !== "string" ||
     !value.form.trim() ||
     value.form.length > 2048 ||
-    value.billingPrecision !== 6 ||
+    (value.billingPrecision !== 6 && value.billingPrecision !== 8) ||
     !sorted(value.components, component) ||
     value.components.length === 0
   )
@@ -125,10 +160,12 @@ export function validCheckoutTerms(
   const legacy = Object.hasOwn(value, "prices");
   const hasAllowance = Object.hasOwn(value, "runtimeAllowance");
   const yen = value.currency === "JPY";
+  const threshold = isThreshold(value);
   if (
     !exact(value, [
       ...common,
-      ...(yen ? ["monthlyBaseMicros"] : []),
+      ...(yen || threshold ? ["monthlyBaseMicros"] : []),
+      ...(threshold ? ["collectionMode", "thresholdMicros"] : []),
       legacy ? "prices" : "rates",
       ...(hasAllowance ? ["runtimeAllowance"] : []),
     ]) ||
@@ -139,7 +176,7 @@ export function validCheckoutTerms(
       ? value.minimumMicros !== 0 ||
         !positive(value.monthlyBaseMicros) ||
         value.monthlyBaseMicros % 1_000_000 !== 0
-      : !positive(value.minimumMicros)) ||
+      : !threshold && !positive(value.minimumMicros)) ||
     !identifier(value.priceVersion)
   )
     return false;
@@ -154,18 +191,19 @@ export function validCheckoutTerms(
         "maximumAmount",
         ...(Object.hasOwn(a, "renewal") ? ["renewal"] : []),
       ]) ||
-      (Object.hasOwn(a, "renewal") && (!yen || a.renewal !== "monthly-usage-v1")) ||
+      (Object.hasOwn(a, "renewal") && (!(yen || threshold) || a.renewal !== "monthly-usage-v1")) ||
+      (threshold && a.renewal !== "monthly-usage-v1") ||
       typeof a.method !== "string" ||
       !a.method.length ||
       a.method.length > 2048 ||
       a.asset !== value.currency ||
       !decimal(a.maximumAmount) ||
-      (yen && Number(a.maximumAmount) <= 0)
+      ((yen || threshold) && Number(a.maximumAmount) <= 0)
     )
       return false;
   }
   if (legacy) {
-    if (yen) return false;
+    if (yen || threshold) return false;
     const prices = value.prices;
     return (
       object(prices) &&
@@ -179,7 +217,10 @@ export function validCheckoutTerms(
     object(rates) &&
     exact(rates, services) &&
     (!services.includes("management") || management(rates.management)) &&
-    (!services.includes("runtime") || sorted(rates.runtime, offer))
+    (!services.includes("runtime") ||
+      (sorted(rates.runtime, offer) &&
+        (!threshold || rates.runtime.length > 0) &&
+        rates.runtime.every((o) => o.billingPrecision === (threshold ? 8 : 6))))
   );
 }
 
@@ -190,6 +231,7 @@ export function validCheckoutAgreement(
 ): boolean {
   if (!validCheckoutTerms(terms, services) || !object(consent)) return false;
   const yen = terms.currency === "JPY";
+  const threshold = isThreshold(terms);
   if (
     !exact(consent, [
       "currency",
@@ -198,7 +240,8 @@ export function validCheckoutAgreement(
       "maximumMicros",
       "priceVersion",
       "paymentMethodId",
-      ...(yen ? ["monthlyBaseMicros"] : []),
+      ...(yen || threshold ? ["monthlyBaseMicros"] : []),
+      ...(threshold ? ["collectionMode", "thresholdMicros"] : []),
     ]) ||
     consent.currency !== terms.currency ||
     consent.taxMode !== terms.taxMode ||
@@ -206,16 +249,17 @@ export function validCheckoutAgreement(
     consent.priceVersion !== terms.priceVersion ||
     !identifier(consent.paymentMethodId) ||
     !positive(consent.maximumMicros) ||
-    (yen
+    (threshold && (!isThreshold(consent) || terms.thresholdMicros !== consent.thresholdMicros)) ||
+    (yen || threshold
       ? consent.monthlyBaseMicros !== terms.monthlyBaseMicros ||
-        consent.maximumMicros % 1_000_000 !== 0 ||
+        consent.maximumMicros % (yen ? 1_000_000 : 10_000) !== 0 ||
         consent.maximumMicros < terms.monthlyBaseMicros
       : consent.maximumMicros < terms.minimumMicros)
   )
     return false;
-  if (yen && services.includes("runtime") && !terms.runtimeAllowance) return false;
+  if ((yen || threshold) && services.includes("runtime") && !terms.runtimeAllowance) return false;
   if (terms.runtimeAllowance) {
-    const headroom = consent.maximumMicros - (yen ? terms.monthlyBaseMicros : 0);
+    const headroom = consent.maximumMicros - (yen || threshold ? terms.monthlyBaseMicros : 0);
     if (
       headroom <= 0 ||
       terms.runtimeAllowance.maximumAmount !== moneyDecimal(BigInt(headroom) * 100n)
@@ -239,14 +283,14 @@ export function runtimeRate(offering: Offering, currency: "USD" | "JPY" = "USD")
     offering.pricing !== "metered" ||
     offering.asset !== currency ||
     offering.taxMode !== "inclusive" ||
-    offering.billingPrecision !== 6
+    (offering.billingPrecision !== 6 && !(currency === "USD" && offering.billingPrecision === 8))
   )
     invalid();
   const rate = {
     id: offering.id,
     revision: offering.revision,
     form: offering.form,
-    billingPrecision: 6 as const,
+    billingPrecision: offering.billingPrecision as 6 | 8,
     components: structuredClone(offering.components).sort((a, b) =>
       a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
     ),

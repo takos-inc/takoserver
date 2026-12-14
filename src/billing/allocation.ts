@@ -16,6 +16,7 @@ import {
   type Reservation,
 } from "./ledger.ts";
 import { ATTRIBUTION, type Attribution } from "./attribution.ts";
+import { atoms, split } from "./fraction.ts";
 
 const ALLOCATION = "billing-meter-allocation";
 const RANGE = "billing-meter-range";
@@ -39,6 +40,7 @@ type RuntimeGrant = {
   precision: number;
   priceVersion: string;
   reservedMicros: number;
+  reservedSubmicros?: number;
 };
 export type RuntimeMeterResult = {
   usage: UsageRecord;
@@ -46,10 +48,9 @@ export type RuntimeMeterResult = {
   absorbedAmount: string;
 };
 
-function microAmount(value: bigint): number {
-  if (value <= 0n || value % 100n !== 0n || value / 100n > BigInt(Number.MAX_SAFE_INTEGER))
-    invalidSpec();
-  return Number(value / 100n);
+function moneyParts(value: bigint) {
+  if (value <= 0n) invalidSpec();
+  return split(value);
 }
 function billingId(id: string): string {
   const value = `meter_${id}`;
@@ -57,7 +58,8 @@ function billingId(id: string): string {
   return value;
 }
 function originalRate(id: string, grant: RuntimeGrant, hold: StoredMeteredHold) {
-  const { request, meter, unitQuantity, unitPrice, precision, reservedMicros } = grant;
+  const { request, meter, unitQuantity, unitPrice, precision, reservedMicros, reservedSubmicros } =
+    grant;
   const rate = {
     componentId: request.componentId,
     meter,
@@ -79,8 +81,9 @@ function originalRate(id: string, grant: RuntimeGrant, hold: StoredMeteredHold) 
     hold.reservedAt !== request.reservedAt ||
     (hold.status === "held" && (hold.reading !== null || hold.record !== null)) ||
     !meter ||
-    precision !== 6 ||
-    amount(hold.amount) !== BigInt(reservedMicros) * 100n ||
+    (precision !== 6 && precision !== 8) ||
+    (precision === 6 && reservedSubmicros !== undefined) ||
+    amount(hold.amount) !== atoms(reservedMicros, reservedSubmicros) ||
     ceilCharge(request.maxQuantity, unitPrice, unitQuantity, precision) !== amount(hold.amount)
   )
     throw new Error("Legacy metered hold does not match allocation");
@@ -100,7 +103,7 @@ function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
 // A prior allocation is a readback. Never recreate a missing half of the
 // reservation pair or evaluate a later price catalog to replay its receipt.
 function* replayAllocation(grant: RuntimeGrant): Transaction<Reservation> {
-  const { request, appId, reservedMicros, priceVersion } = grant;
+  const { request, appId, reservedMicros, reservedSubmicros, priceVersion } = grant;
   const id = billingId(request.id);
   const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", request.id);
   const reservation = yield* get<Reservation>("billing-reservation", id);
@@ -118,6 +121,7 @@ function* replayAllocation(grant: RuntimeGrant): Transaction<Reservation> {
     reservation.priceVersion !== priceVersion ||
     reservation.reservedAt !== request.periodStart ||
     reservation.reservedMicros !== reservedMicros ||
+    reservation.reservedSubmicros !== reservedSubmicros ||
     attribution.allowanceId !== request.allowanceId ||
     attribution.uid !== request.resourceUid ||
     !(
@@ -210,14 +214,19 @@ export class RuntimeMeterAllocator {
     if (
       offering.pricing !== "metered" ||
       offering.asset !== (this.settlement.config.currency ?? "USD") ||
-      offering.billingPrecision !== 6
+      (offering.billingPrecision !== 6 &&
+        !(
+          this.settlement.config.collectionMode === "threshold-v1" &&
+          offering.asset === "USD" &&
+          offering.billingPrecision === 8
+        ))
     )
       invalidSpec();
     const component = offering.components.find(
       (c) => c.kind === "metered" && c.id === request.componentId,
     );
     if (component?.kind !== "metered" || amount(component.unitPrice) === 0n) invalidSpec();
-    const reservedMicros = microAmount(
+    const reserved = moneyParts(
       ceilCharge(
         request.maxQuantity,
         component.unitPrice,
@@ -233,7 +242,8 @@ export class RuntimeMeterAllocator {
       unitQuantity: component.unitQuantity,
       precision: offering.billingPrecision,
       priceVersion: this.priceVersion,
-      reservedMicros,
+      reservedMicros: reserved.micros,
+      ...(reserved.submicros ? { reservedSubmicros: reserved.submicros } : {}),
     };
     yield* requireRuntimeRate(organization, this.priceVersion, request.allowanceId, offering);
     const reservation = yield* this.ledger.reserveMeteredWindow(
@@ -246,7 +256,8 @@ export class RuntimeMeterAllocator {
         appId,
         at: request.periodStart,
         priceVersion: this.priceVersion,
-        amountMicros: reservedMicros,
+        amountMicros: reserved.micros,
+        ...(reserved.submicros ? { amountSubmicros: reserved.submicros } : {}),
       },
       request.reservedAt,
     );
@@ -256,7 +267,7 @@ export class RuntimeMeterAllocator {
     yield* this.settlement.reserveMeteredHold(
       request.id,
       request.allowanceId,
-      decimal(BigInt(reservedMicros) * 100n),
+      decimal(atoms(reserved.micros, reserved.submicros)),
       request.resourceUid,
       request.componentId,
       request.offering,
@@ -344,12 +355,12 @@ export class RuntimeMeterAllocator {
     )
       throw new Error("Metered attribution invariant");
     const charge = amount(usage.amount);
-    if (charge % 100n !== 0n || charge / 100n > BigInt(Number.MAX_SAFE_INTEGER))
-      throw new Error("Metered precision invariant");
+    const charged = split(charge);
     const reservation = yield* finishMeasurement(
       billingId(id),
-      Number(charge / 100n),
+      charged.micros,
       trustedReading.recordedAt,
+      charged.submicros,
     );
     if (trustedReading.periodEnd < grant.request.periodEnd)
       yield* put(RANGE, rangeKey(grant.request), {
@@ -362,7 +373,7 @@ export class RuntimeMeterAllocator {
       grant.unitQuantity,
       grant.precision,
     );
-    const cap = BigInt(grant.reservedMicros) * 100n;
+    const cap = atoms(grant.reservedMicros, grant.reservedSubmicros);
     if (charge !== (measured < cap ? measured : cap)) throw new Error("Metered charge invariant");
     return { usage, reservation, absorbedAmount: decimal(measured - charge) };
   }

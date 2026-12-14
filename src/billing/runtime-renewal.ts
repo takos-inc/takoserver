@@ -5,6 +5,7 @@ import { amount, decimal, MAX_CAP } from "../settlement/money.ts";
 import { get, put, type Transaction } from "../storage/transaction.ts";
 import type { CheckoutOptions, CheckoutOrder } from "./checkout.ts";
 import type { CheckoutTerms } from "./rates.ts";
+import { atoms } from "./fraction.ts";
 
 export const BINDING = "billing-runtime-grant";
 export const MONTHLY_USAGE = "monthly-usage-v1" as const;
@@ -31,7 +32,7 @@ function conflict(): never {
   throw new Problem(409, "billing-conflict");
 }
 function money(text: string) {
-  if (typeof text !== "string" || !/^(?:0|[1-9][0-9]{0,25})(?:\.[0-9]{0,5}[1-9])?$/.test(text))
+  if (typeof text !== "string" || !/^(?:0|[1-9][0-9]{0,25})(?:\.[0-9]{0,7}[1-9])?$/.test(text))
     conflict();
   const n = amount(text);
   if (n > MAX_CAP) conflict();
@@ -63,15 +64,21 @@ function roll(state: Monthly, periodStart: string) {
 export function initialCycle(start: string): Monthly {
   return { periodStart: start, earlier: "0", current: "0", replenishedAmount: "0" };
 }
-// Advance only when the wallet actually paid an attributed runtime charge.
+// Advance only for a finalized attributed runtime charge. The JPY wallet
+// consumes funds in the same transaction; USD collection may happen later.
 // Keep delayed work in its original period even after a later month opens.
-export function* postRuntimeCharge(id: string, period: string, micros: number): Transaction<void> {
+export function* postRuntimeCharge(
+  id: string,
+  period: string,
+  micros: number,
+  submicros = 0,
+): Transaction<void> {
   const binding = yield* get<Grant>(BINDING, "current");
   if (!binding?.monthly || binding.allowanceId !== id) return;
   const state = binding.monthly;
   roll(state, period);
   const k = period < state.periodStart ? "earlier" : "current";
-  state[k] = decimal(money(state[k]) + BigInt(micros) * 100n);
+  state[k] = decimal(money(state[k]) + atoms(micros, submicros));
   checked(state);
   yield* put(BINDING, "current", binding);
 }
@@ -88,8 +95,8 @@ export function matchesRuntimeCeiling(grant: Grant, terms: Terms, a: Allowance) 
   if (!grant.monthly) return !terms.renewal && a.maxAmount === terms.maximumAmount;
   if (
     terms.renewal !== MONTHLY_USAGE ||
-    terms.asset !== "JPY" ||
-    a.asset !== "JPY" ||
+    (terms.asset !== "JPY" && terms.asset !== "USD") ||
+    a.asset !== terms.asset ||
     a.id !== grant.allowanceId ||
     a.method !== terms.method ||
     a.billingModel !== "postpaid" ||
@@ -107,7 +114,7 @@ export function matchesRuntimeCeiling(grant: Grant, terms: Terms, a: Allowance) 
   );
 }
 
-// Only the issuer's clock and an already funded wallet period can call this.
+// Only the issuer's clock and an authorized current billing period can call this.
 // One Store transaction covers both the Settlement replay and the new ceiling.
 export function* replenishRuntime(
   runtime: CheckoutOptions["runtime"],
@@ -118,6 +125,20 @@ export function* replenishRuntime(
 ): Transaction<boolean> {
   const terms = order.terms.runtimeAllowance;
   if (!terms?.renewal) return true;
+  if (
+    terms.asset === "USD" &&
+    (!("collectionMode" in order.terms) ||
+      order.terms.collectionMode !== "threshold-v1" ||
+      order.consent.currency !== "USD" ||
+      !("monthlyBaseMicros" in order.terms) ||
+      !Number.isSafeInteger(order.terms.monthlyBaseMicros) ||
+      order.terms.monthlyBaseMicros <= 0 ||
+      order.consent.monthlyBaseMicros !== order.terms.monthlyBaseMicros ||
+      order.consent.maximumMicros <= order.terms.monthlyBaseMicros ||
+      money(terms.maximumAmount) !==
+        atoms(order.consent.maximumMicros - order.terms.monthlyBaseMicros))
+  )
+    conflict();
   const grant = yield* get<Grant>(BINDING, "current");
   if (
     terms.renewal !== MONTHLY_USAGE ||
@@ -165,7 +186,7 @@ export function* replenishRuntime(
   )
     return defer();
   // Never round up or exceed a method limit. Small amounts accumulate
-  // until another paid period supplies the exact minimum increment.
+  // until another finalized prior period supplies the exact minimum increment.
   if (add < amount(method.minAmount)) return blockedAtRenewal ? defer() : true;
   const next = money(a.maxAmount) + add;
   if (

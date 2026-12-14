@@ -4,23 +4,29 @@ import { get, put, scan, type Transaction } from "../storage/transaction.ts";
 import type { Allowance } from "../settlement/model.ts";
 import { amount, decimal } from "../settlement/money.ts";
 import { ATTRIBUTION, type Attribution } from "./attribution.ts";
+import { atoms, split } from "./fraction.ts";
 // Aggregate only attribution-backed charges inside the same transaction as a final measurement.
 // Closing a period need not read every execution or retain every operation in a single row.
 const CHARGES = "billing-period-charge";
+type StandingCharge = number | { micros: number; submicros: number };
+function chargeAtoms(value: StandingCharge): bigint {
+  return typeof value === "number" ? atoms(value) : atoms(value.micros, value.submicros);
+}
 export function* accrueStanding(
   period: string,
   operationId: string,
   micros: number,
   currency: "JPY" | "USD" = "USD",
+  submicros = 0,
 ): Transaction<void> {
   const usage = yield* get<Attribution>(ATTRIBUTION, operationId);
   if (!usage) return;
   const key = period + ":" + usage.allowanceId;
-  const prior = (yield* get<number>(CHARGES, key)) ?? 0;
-  const next = prior + micros;
-  if (!Number.isSafeInteger(next)) throw new Error("Invalid period charge");
-  yield* put(CHARGES, key, next);
-  if (currency === "JPY") yield* postRuntimeCharge(usage.allowanceId, period, micros);
+  const prior = (yield* get<StandingCharge>(CHARGES, key)) ?? 0;
+  if (currency === "JPY" && submicros !== 0) throw new Error("Invalid JPY period charge");
+  const next = split(chargeAtoms(prior) + atoms(micros, submicros));
+  yield* put(CHARGES, key, next.submicros ? next : next.micros);
+  yield* postRuntimeCharge(usage.allowanceId, period, micros, submicros);
 }
 // A standing authorization spans periods. Invoice only this period's attributed charges.
 export function* issueStanding(
@@ -34,10 +40,10 @@ export function* issueStanding(
   const prefix = invoice.periodStart + ":";
   const receiptId = "inv_" + Date.parse(invoice.periodStart);
   for (;;) {
-    const rows: { key: string; value: number }[] = yield* scan(CHARGES, prefix, after, 128);
+    const rows: { key: string; value: StandingCharge }[] = yield* scan(CHARGES, prefix, after, 128);
     for (const row of rows) {
       const id = row.key.slice(prefix.length);
-      const charge = BigInt(row.value) * 100n;
+      const charge = chargeAtoms(row.value);
       total += charge;
       const a = yield* get<Allowance>("allowance", id);
       if (a?.billingModel !== "postpaid" || a.asset !== currency || a.status === "closed")
@@ -52,7 +58,7 @@ export function* issueStanding(
     after = rows.at(-1)?.key ?? null;
   }
   if (total === 0n) return;
-  if (total > BigInt(invoice.usageMicros) * 100n)
+  if (total > atoms(invoice.usageMicros, invoice.usageSubmicros))
     throw new Error("Standing charge exceeds invoice");
   const value = decimal(total);
   const ordered = (999999999999999 - Date.parse(at)).toString().padStart(15, "0");

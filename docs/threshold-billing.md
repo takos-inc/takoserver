@@ -1,0 +1,119 @@
+# USD collection by confirmed usage
+
+This optional contract is identified by `currency: "USD"` and
+`collectionMode: "threshold-v1"` together. It requires an operator-supplied
+payment adapter and an organization scheduler. No processor or tariff is
+enabled by default. Existing USD minimum contracts and [prepaid JPY](yen-contract.md)
+keep their original approvals, arithmetic and collection paths.
+
+## What a buyer approves
+
+The [account API](account-api.md) transmits a versioned, inclusive-tax offer,
+the full rates for the selected services and the exact consent. Set
+`minimumMicros: 0` and include positive `monthlyBaseMicros` and
+`thresholdMicros` in both terms and consent. These amounts and the buyer's
+`maximumMicros` are integer millionths of a dollar in whole cents. The
+maximum covers the shared base, confirmed usage and pending reservations.
+Collecting a payment does not reset the maximum. The base includes no usage.
+
+For example, with a $2 base and a $10 threshold, the first approved purchase
+requires $2. Adding the second service that month costs no additional base.
+If combined confirmed usage reaches $23.40, two $10 payments leave $3.40.
+Renewal collects $5.40, including one new base. Ending both services before
+renewal leaves only $3.40. The customer never has to purchase a stored balance.
+
+A quote, a GET or a login cannot collect money. Echo the approved terms
+exactly, including the selected services, payment method, price version and
+limit. The first approval durably records the agreement and an intent. The
+order stays `pending` while its response state is `collecting` or
+`payment-failed`. Do not admit work on either state. Poll the same order or
+read the account status. The initial period begins when the paid service can
+be activated. A second approval of an already funded service period can
+complete locally. Keep the service-specific cancellation controls separate.
+
+## Reading status and usage
+
+`GET /account/status` includes `collection` for this offer or agreement.
+It holds the mode, base and threshold, `basePaidMicros`, `collectedUsage`,
+`uncollectedUsage`, `pendingAmount` and up to 20 recent attempts, newest first.
+The three amount strings are canonical USD decimals with at most eight
+fractional digits. They describe usage in the period being settled and the
+amount awaiting confirmation. Pending usage is part of uncollected usage.
+A paid attempt may still be applying locally with a zero pending amount.
+Do not add the attempt history to usage or infer authority from a receipt.
+
+| State | Meaning |
+| --- | --- |
+| `unstarted` | No period is currently funded or awaiting collection. |
+| `current` | The current period has funding. Check service authorization separately. |
+| `due` | Collection or period close is due. |
+| `pending` | A transfer or its local effect is unresolved. |
+| `action-required` | The provider needs customer action on the same attempt. |
+| `failed` | A definitive decline requires recovery. |
+
+Each attempt contains `sequence`, `kind` (activation, threshold, renewal or
+final), `status` (pending, action-required, paid, failed or voided), `amount`,
+`usageAmount`, `baseMicros`, nullable `usagePeriodStart` and `basePeriodStart`,
+`createdAt` and nullable `settledAt`. The last timestamp is set on a terminal
+result, including failure. A renewal voided before submission has no payment.
+No processor key, method ID or receipt ID belongs
+in this view.
+
+`GET /account/usage` shows the current calendar window for the billing
+anniversary. While renewal is pending, the collection summary may still be
+settling the preceding window. Read `collectionMode` and `baseChargeMicros`
+on the usage response. As for existing USD usage, `currency` is omitted.
+To recover an exact amount, compute `BigInt(usageMicros) * 100n +
+BigInt(usageSubmicros ?? 0)` in units of $0.00000001. The same rule applies
+to reserved and projected amounts, and to usage and reservations in service
+and application breakdowns. Remainders are integers from 1 through 99 when
+present. Preserve all digits and sum before display rounding.
+
+## Operator contract
+
+1. Supply `CheckoutOptions.collection.maximumUncollectedMicros` at least as
+   large as the threshold. Size it for the risk the operator accepts.
+   Outstanding usage and the maximum cost of admitted work share this limit.
+   Reserve enough for the interval until execution can actually stop.
+   Decline work outside either limit before execution.
+2. Use the same trusted management catalog for quote and measurement. For
+   runtime, use the matching USD Settlement mode, eight-place rates, a
+   standing method and explicit `monthly-usage-v1` backing. The starting
+   grant excludes the base. At renewal only confirmed prior usage may be
+   restored, after operator verification. Recheck the cumulative grant
+   against `runtimeRenewal.replenishedAmount` using exact arithmetic.
+3. Arm a durable wake before committing a change that can create work.
+   Call `checkout.advanceCollection(organization, rail)` from a trusted
+   scheduler. Its local, read-only `collectionDueInMs(organization)` method
+   returns the delay until work is due, zero for immediate work or null for
+   no scheduled work. Run the transfer outside any local write barrier.
+   `advanceCollection` drives at most one intent, returning the next UTC time in
+   epoch milliseconds or null for no timer. Preserve the wake on a crash,
+   error or concurrent new work. Continue closing existing reservations even
+   while admission is suspended. A late wake skips unused intervening months.
+   The last service cancellation voids an unsubmitted renewal. Once submission
+   is authorized its result must be reconciled before any further transfer.
+4. Implement `CollectionRail.lookup(externalKey)` with authoritative readback.
+   Only confirmed absence returns null. Throw on uncertainty. The adapter's
+   `collect` must be atomically idempotent for the full lifetime of the key,
+   including concurrent calls. Return the exact key, organization, method,
+   USD currency and amount with a unique immutable event ID and outcome.
+   Never round a request. Unknown results keep the same attempt. Reconcile
+   a challenge through the same key. A terminal decline stops automatic
+   collection. Only a trusted operator can call
+   `retryCollection(organization, sequence)` for that exact failed attempt.
+5. A verified payment is committed before service activation or renewal.
+   Retry the local effect without a second capture. Keep invoice reporting
+   separate from charging. The legacy invoice collector cannot collect
+   these periods.
+
+Before real sales, qualify processor minimums and currency precision, final
+residuals, challenge handling, reversals, recovery and the operator's credit
+limit. An adapter that cannot honor an amount exactly must leave it unresolved
+and prevent new work. The local fixture can transfer eight-place amounts.
+It is not evidence of real card support.
+
+The [restart contract](../tests/threshold-contract.ts) exercises identical
+outcomes in memory, PostgreSQL and Durable Objects. [Web checkout](../tests/threshold-web.test.ts)
+and [exact runtime usage](../tests/usd-collection-precision.test.ts) cover the
+corresponding customer views and grant changes.

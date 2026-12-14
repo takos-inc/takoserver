@@ -7,6 +7,7 @@ import type { Settlement } from "../settlement/domain.ts";
 import type { ManagementPriceCatalog } from "./management.ts";
 import {
   managementRates,
+  isThreshold,
   runtimeRate,
   validCheckoutAgreement,
   validCheckoutTerms,
@@ -25,6 +26,7 @@ import { amount, decimal } from "../settlement/money.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
 import {
   activateCheckout,
+  prepareThresholdPurchase,
   activeOrderId,
   renewActiveWallet,
   purchaseRevision,
@@ -49,6 +51,15 @@ import {
 } from "./serving.ts";
 
 import { ORDER } from "./approved-rates.ts";
+import {
+  collectionEnrollment,
+  collectionSummary,
+  collectionBlocked,
+  retryDeclined,
+  type ThresholdSummary,
+  type CollectionRail,
+} from "./collection.ts";
+import { advanceThreshold, thresholdDueInMs } from "./collection-cycle.ts";
 import {
   BINDING,
   MONTHLY_USAGE,
@@ -109,10 +120,11 @@ export type CheckoutApproval = {
 };
 export type CheckoutStatus = {
   order: CheckoutOrder;
-  state: "pending" | "expired" | "approved";
+  state: "pending" | "expired" | "approved" | "collecting" | "payment-failed";
   active: Record<Service, boolean>;
 };
 export type CheckoutCurrent = {
+  collection?: ThresholdSummary;
   consent: Consent | null;
   active: Record<Service, boolean>;
   anchor: string | null;
@@ -128,6 +140,9 @@ export type CheckoutContext = {
 export type CheckoutOptions = {
   // These callbacks are trusted, synchronous/local inputs. They must not perform I/O.
   terms: (organization: string) => CheckoutCatalog;
+  // Explicit operator opt-in. Bound exposure separately from the customer's
+  // monthly cap and the customer-visible collection interval.
+  collection?: { maximumUncollectedMicros: number };
   management?: (organization: string) => ManagementPriceCatalog;
   paymentMethodUsable: (
     principal: Principal,
@@ -186,6 +201,14 @@ function purchaseTerms(
   maximumMicros: number,
   base = options.terms(organization),
 ): CheckoutTerms {
+  const threshold = isThreshold(base);
+  if (
+    threshold &&
+    (!options.collection ||
+      !Number.isSafeInteger(options.collection.maximumUncollectedMicros) ||
+      options.collection.maximumUncollectedMicros < base.thresholdMicros)
+  )
+    invalid();
   const rates: CheckoutRates = {};
   if (services.includes("management")) {
     const catalog = options.management?.(organization);
@@ -225,7 +248,16 @@ function purchaseTerms(
   const entry = runtime.domain.methods.find(
     (m) => m.method === runtime.method && m.asset === base.currency,
   );
-  const runtimeMicros = maximumMicros - (base.currency === "JPY" ? base.monthlyBaseMicros : 0);
+  if (
+    threshold &&
+    (runtime.domain.config.collectionMode !== "threshold-v1" ||
+      runtime.domain.config.currency !== "USD" ||
+      !entry?.supportsTopUp ||
+      !runtime.replenishmentConfirmed)
+  )
+    invalid();
+  const runtimeMicros =
+    maximumMicros - (base.currency === "JPY" || threshold ? base.monthlyBaseMicros : 0);
   const cap = BigInt(runtimeMicros) * 100n;
   if (
     runtimeMicros <= 0 ||
@@ -243,7 +275,7 @@ function purchaseTerms(
       method: runtime.method,
       asset: base.currency,
       maximumAmount: decimal(cap),
-      ...(base.currency === "JPY" &&
+      ...((base.currency === "JPY" || threshold) &&
       entry.supportsTopUp &&
       typeof runtime.replenishmentConfirmed === "function"
         ? { renewal: MONTHLY_USAGE }
@@ -369,6 +401,101 @@ function* runtimeGrant(
   };
 }
 
+function* recurringOrder(
+  organization: string,
+  consent: Consent,
+  active: Record<Service, boolean>,
+  now: string,
+  runtime: CheckoutOptions["runtime"],
+): Transaction<CheckoutOrder | undefined> {
+  let recurring: CheckoutOrder | undefined;
+  for (const service of SERVICES) {
+    if (!active[service]) continue;
+    const id = yield* activeOrderId(service);
+    if (!id) conflict();
+    const order = yield* get<CheckoutOrder>(ORDER, id);
+    if (!order?.services.includes(service)) conflict();
+    if (
+      order.id !== id ||
+      order.organization !== organization ||
+      order.status !== "approved" ||
+      !order.approvedAt ||
+      !isInstant(order.approvedAt) ||
+      order.approvedAt > now ||
+      canonical(order.consent) !== canonical(consent) ||
+      !validCheckoutAgreement(order.terms, order.consent, order.services) ||
+      order.approval !==
+        canonical({
+          orderId: id,
+          accepted: true,
+          services: order.services,
+          terms: order.terms,
+          consent: order.consent,
+        })
+    )
+      conflict();
+    if (service === "runtime" && order.terms.runtimeAllowance?.renewal) {
+      if (!runtime || (yield* get<string>(ORIGIN, order.id)) !== runtime.hostOrigin) conflict();
+      recurring = order;
+    }
+  }
+  return recurring;
+}
+
+function* activateOrder(
+  order: CheckoutOrder,
+  encoded: string,
+  now: string,
+  options: CheckoutOptions,
+  allowanceId: string,
+  openKey: string,
+): Transaction<CheckoutStatus> {
+  const organization = order.organization;
+  yield* activateCheckout(
+    order.consent,
+    order.services,
+    now,
+    order.accountRevision,
+    order.id,
+    organization,
+  );
+  const terms = order.terms.runtimeAllowance;
+  if (terms) {
+    const config = options.runtime;
+    if (
+      !config ||
+      (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
+      (yield* get(BINDING, "current"))
+    )
+      conflict();
+    if (!(yield* config.backingConfirmed(organization, structuredClone(order))))
+      throw new Problem(402, "payment-failed");
+    const opened = yield* config.domain.open(
+      true,
+      openKey,
+      encoded,
+      allowanceId,
+      { method: terms.method, asset: terms.asset, maxAmount: terms.maximumAmount },
+      now,
+      true,
+    );
+    if (opened.id !== allowanceId || opened.status !== "active") conflict();
+    const binding: Grant = { orderId: order.id, allowanceId };
+    if (terms.renewal === MONTHLY_USAGE) {
+      const { anchor } = yield* checkoutState(now);
+      if (!anchor) conflict();
+      binding.monthly = initialCycle(periodBounds(anchor, now).start);
+    }
+    yield* put(BINDING, "current", binding);
+    yield* put(BINDING, `order.${order.id}`, { allowanceId });
+  }
+  order.status = "approved";
+  order.approvedAt = now;
+  order.approval = encoded;
+  yield* put(ORDER, order.id, order);
+  return { order, state: "approved", active: (yield* checkoutState(now)).active };
+}
+
 export class SubscriptionCheckout {
   private readonly now: () => string;
   private readonly newOrderId: () => string;
@@ -424,6 +551,7 @@ export class SubscriptionCheckout {
           return existing;
         }
       }
+      if (yield* collectionBlocked()) conflict();
       const terms = purchaseTerms(options, organization, services, request.maximumMicros);
       if (request.maximumMicros < terms.minimumMicros) invalid();
       if (
@@ -435,7 +563,12 @@ export class SubscriptionCheckout {
         currency: terms.currency,
         taxMode: terms.taxMode,
         minimumMicros: terms.minimumMicros,
-        ...(terms.currency === "JPY" ? { monthlyBaseMicros: terms.monthlyBaseMicros } : {}),
+        ...(terms.currency === "JPY" || isThreshold(terms)
+          ? { monthlyBaseMicros: terms.monthlyBaseMicros }
+          : {}),
+        ...(isThreshold(terms)
+          ? { collectionMode: terms.collectionMode, thresholdMicros: terms.thresholdMicros }
+          : {}),
         maximumMicros: request.maximumMicros,
         priceVersion: terms.priceVersion,
         paymentMethodId: request.paymentMethodId,
@@ -516,6 +649,9 @@ export class SubscriptionCheckout {
         if (order.approval !== encoded) conflict();
         return { order, state: "approved", active: (yield* checkoutState(now)).active };
       }
+      const collecting = yield* collectionEnrollment(order.id, encoded);
+      if (collecting)
+        return { order, state: collecting, active: (yield* checkoutState(now)).active };
       if (now < order.createdAt || stateOf(order, now) !== "pending") conflict();
       if (!(yield* termsStillOffered(options, order))) conflict();
       if (
@@ -526,54 +662,41 @@ export class SubscriptionCheckout {
         ))
       )
         throw new Problem(403, "payment-method-forbidden");
-      yield* activateCheckout(
-        order.consent,
-        order.services,
-        now,
-        order.accountRevision,
-        order.id,
-        organization,
-      );
-      const terms = order.terms.runtimeAllowance;
-      if (terms) {
-        const config = options.runtime;
-        if (
-          !config ||
-          (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
-          (yield* get(BINDING, "current"))
-        )
-          conflict();
-        if (!(yield* config.backingConfirmed(organization, structuredClone(order))))
-          throw new Problem(402, "payment-failed");
-        const opened = yield* config.domain.open(
-          true,
-          openKey,
-          encoded,
-          allowanceId,
-          { method: terms.method, asset: terms.asset, maxAmount: terms.maximumAmount },
-          now,
-          true,
-        );
-        if (opened.id !== allowanceId || opened.status !== "active") conflict();
-        const binding: Grant = { orderId: order.id, allowanceId };
-        if (terms.renewal === MONTHLY_USAGE) {
-          const { anchor } = yield* checkoutState(now);
-          if (!anchor) conflict();
-          binding.monthly = initialCycle(periodBounds(anchor, now).start);
+      if (isThreshold(order.consent)) {
+        const policy = options.collection;
+        if (!policy) conflict();
+        // Require backing and coverage before asking the payment rail.
+        if (order.terms.runtimeAllowance) {
+          const runtime = options.runtime;
+          if (
+            !runtime ||
+            (yield* get<string>(ORIGIN, order.id)) !== runtime.hostOrigin ||
+            (yield* get(BINDING, "current")) ||
+            (yield* runtime.backingConfirmed(organization, structuredClone(order))) !== true
+          )
+            throw new Problem(402, "payment-failed");
         }
-        yield* put(BINDING, "current", binding);
-        yield* put(BINDING, "order." + order.id, { allowanceId });
+        if (
+          yield* prepareThresholdPurchase(
+            organization,
+            order.consent,
+            order.services,
+            now,
+            order.accountRevision,
+            order.id,
+            encoded,
+            policy.maximumUncollectedMicros,
+          )
+        ) {
+          return { order, state: "collecting", active: (yield* checkoutState(now)).active };
+        }
       }
-      order.status = "approved";
-      order.approvedAt = now;
-      order.approval = encoded;
-      yield* put(ORDER, order.id, order);
-      return { order, state: "approved", active: (yield* checkoutState(now)).active };
+      return yield* activateOrder(order, encoded, now, options, allowanceId, openKey);
     });
   }
 
   /**
-   * Organization-local scheduler only. No remote call, catalog substitution,
+   * Organization-local scheduler for JPY. No remote call, catalog substitution,
    * card collection or customer-supplied amount is allowed during renewal.
    */
   async renewWalletPeriod(organization: string): Promise<string | null> {
@@ -589,37 +712,7 @@ export class SubscriptionCheckout {
       if (consent?.currency !== "JPY" || (!active.management && !active.runtime))
         return { end: null, retry: false };
       if (!anchor) conflict();
-      let recurring: CheckoutOrder | undefined;
-      for (const service of SERVICES) {
-        if (!active[service]) continue;
-        const id = yield* activeOrderId(service);
-        if (!id) conflict();
-        const order = yield* get<CheckoutOrder>(ORDER, id);
-        if (!order || !order.services.includes(service)) conflict();
-        if (
-          order.id !== id ||
-          order.organization !== organization ||
-          order.status !== "approved" ||
-          !order.approvedAt ||
-          !isInstant(order.approvedAt) ||
-          order.approvedAt > now ||
-          canonical(order.consent) !== canonical(consent) ||
-          !validCheckoutAgreement(order.terms, order.consent, order.services) ||
-          order.approval !==
-            canonical({
-              orderId: id,
-              accepted: true,
-              services: order.services,
-              terms: order.terms,
-              consent: order.consent,
-            })
-        )
-          conflict();
-        if (service === "runtime" && order.terms.runtimeAllowance?.renewal) {
-          if (!runtime || (yield* get<string>(ORIGIN, order.id)) !== runtime.hostOrigin) conflict();
-          recurring = order;
-        }
-      }
+      const recurring = yield* recurringOrder(organization, consent, active, now, runtime);
       const end = yield* renewActiveWallet(organization, now);
       const retry = Boolean(
         end &&
@@ -633,6 +726,41 @@ export class SubscriptionCheckout {
           )),
       );
       return { end, retry };
+    });
+  }
+
+  /** Read-only scheduling hint. No payment call or durable writes. */
+  async collectionDueInMs(organization: string): Promise<number | null> {
+    validId(organization);
+    if (!this.options.collection) conflict();
+    return thresholdDueInMs(this.store, organization, this.now);
+  }
+
+  /** Trusted organization scheduler only. At most one transfer after lookup.
+   * Never runs on public HTTP paths or inside a local write barrier. */
+  async advanceCollection(organization: string, rail: CollectionRail): Promise<number | null> {
+    validId(organization);
+    if (!this.options.collection) conflict();
+    const options = this.options;
+    return advanceThreshold(this.store, organization, this.now, rail, {
+      recurring: (consent, active, at) =>
+        recurringOrder(organization, consent, active, at, options.runtime),
+      activate: (order, approval, at) =>
+        activateOrder(order, approval, at, options, crypto.randomUUID(), crypto.randomUUID()),
+      runtime: options.runtime,
+    });
+  }
+
+  /** A trusted operator may retry a specific, definitively declined charge.
+   * The amount, method and order cannot be changed by the caller. */
+  async retryCollection(organization: string, sequence: number): Promise<void> {
+    validId(organization);
+    if (!this.options.collection) conflict();
+    const at = this.now();
+    if (!isInstant(at)) invalid();
+    await this.store.transact(organization, function* () {
+      const { active } = yield* checkoutState(at);
+      yield* retryDeclined(organization, sequence, at, active.management || active.runtime);
     });
   }
 
@@ -746,7 +874,7 @@ export class SubscriptionCheckout {
       if (!order || order.organization !== organization) notFound();
       yield* checkOrderScope(order, resumeKey(principal, resumeScope));
       const { active, revision } = yield* checkoutState(now);
-      let state = stateOf(order, now);
+      let state = (yield* collectionEnrollment(order.id)) ?? stateOf(order, now);
       if (
         state === "pending" &&
         (revision !== order.accountRevision || !(yield* termsStillOffered(options, order)))
@@ -782,6 +910,8 @@ export class SubscriptionCheckout {
         consent !== null &&
         (consent.currency !== catalog.currency ||
           consent.minimumMicros !== catalog.minimumMicros ||
+          consent.collectionMode !== catalog.collectionMode ||
+          consent.thresholdMicros !== catalog.thresholdMicros ||
           consent.monthlyBaseMicros !== catalog.monthlyBaseMicros ||
           ((active.management || active.runtime) && consent.priceVersion !== catalog.priceVersion));
       const state = {
@@ -791,6 +921,14 @@ export class SubscriptionCheckout {
         ...(changed ? { quoteUnavailable: true as const } : {}),
       };
       const terms = consent ?? catalog;
+      if (isThreshold(terms)) {
+        const runtimeRenewal = active.runtime ? yield* renewalStatus() : undefined;
+        return {
+          ...state,
+          ...(runtimeRenewal ? { runtimeRenewal } : {}),
+          collection: yield* collectionSummary(organization, terms, now),
+        };
+      }
       if (terms.currency === "JPY") {
         if (!wholeYen(terms.monthlyBaseMicros)) invalid();
         const runtimeRenewal = active.runtime ? yield* renewalStatus() : undefined;
@@ -831,9 +969,10 @@ export class SubscriptionCheckout {
           order.organization === organization &&
           (yield* get<string>(ORDER_SCOPE, order.id)) === key &&
           order.status === "pending" &&
-          stateOf(order, now) === "pending" &&
-          order.accountRevision === current.revision &&
-          (yield* termsStillOffered(options, order))
+          ((yield* collectionEnrollment(order.id)) ||
+            (stateOf(order, now) === "pending" &&
+              order.accountRevision === current.revision &&
+              (yield* termsStillOffered(options, order))))
         )
           pendingOrderId = order.id;
       }

@@ -143,6 +143,11 @@ export class Settlement {
     const currency = config.currency ?? "USD";
     if (currency !== "USD" && currency !== "JPY") throw new Error("Invalid settlement currency");
     if (
+      config.collectionMode !== undefined &&
+      (currency !== "USD" || config.collectionMode !== "threshold-v1")
+    )
+      throw new Error("Invalid settlement collection mode");
+    if (
       !Number.isInteger(config.reconcileLimitSeconds) ||
       config.reconcileLimitSeconds < 1 ||
       !Number.isInteger(config.usageDelayLimitSeconds) ||
@@ -171,7 +176,12 @@ export class Settlement {
         o.taxMode !== config.taxMode ||
         o.asset !== currency ||
         !Number.isInteger(o.billingPrecision) ||
-        o.billingPrecision !== 6 ||
+        (o.billingPrecision !== 6 &&
+          !(
+            currency === "USD" &&
+            config.collectionMode === "threshold-v1" &&
+            o.billingPrecision === 8
+          )) ||
         !Number.isSafeInteger(o.exitGraceSeconds) ||
         o.exitGraceSeconds < 1
       )
@@ -378,7 +388,7 @@ export class Settlement {
       return publicMeteredHold(prior);
     }
     const cost = validAmount(holdAmount);
-    if (cost <= 0n || cost % 100n !== 0n) invalidSpec();
+    if (cost <= 0n) invalidSpec();
     const resource = yield* get<RecordState>("resource", resourceUid);
     const binding = yield* get<Binding>("settlement_binding", resourceUid);
     if (
@@ -410,7 +420,8 @@ export class Settlement {
     if (
       published.pricing !== "metered" ||
       component?.kind !== "metered" ||
-      amount(component.unitPrice) <= 0n
+      amount(component.unitPrice) <= 0n ||
+      cost % 10n ** BigInt(8 - published.billingPrecision) !== 0n
     )
       invalidSpec();
     const heldRate: HeldMeterRate = {
@@ -1449,6 +1460,14 @@ export class Settlement {
     timestamp(now);
     const a = fromRow(yield* get<Allowance>("allowance", id));
     if (a.status !== "closing" || !drained || !confirmed || amount(a.heldAmount) !== 0n)
+      problem(409, "allowance-state-conflict");
+    // The threshold collector owns the standing statement for this lane.
+    // Closing early would either drop or double-apply an attributed charge.
+    if (
+      this.config.collectionMode === "threshold-v1" &&
+      (amount(a.billedAmount) !== amount(a.chargedAmount) ||
+        amount(billedAmount) !== amount(a.billedAmount))
+    )
       problem(409, "allowance-state-conflict");
     if (amount(billedAmount) > amount(a.chargedAmount)) invalidSpec();
     const newlyBilled = amount(billedAmount) - amount(a.billedAmount);

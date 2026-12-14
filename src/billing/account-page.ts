@@ -2,7 +2,7 @@ import { validWalletHistory } from "./wallet-history.ts";
 import { identifier, object } from "../core/json.ts";
 import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
-import { type RuntimeRate, validCheckoutTerms } from "./rates.ts";
+import { type RuntimeRate, validCheckoutAgreement, validCheckoutTerms } from "./rates.ts";
 
 export type AccountPageSession =
   | {
@@ -26,17 +26,35 @@ export type AccountPageOptions = {
 
 type Status = {
   consent:
-    | { currency: "USD"; minimumMicros: number; maximumMicros: number }
+    | {
+        currency: "USD";
+        minimumMicros: number;
+        maximumMicros: number;
+        collectionMode?: never;
+        monthlyBaseMicros?: never;
+        thresholdMicros?: never;
+      }
+    | {
+        collectionMode: "threshold-v1";
+        currency: "USD";
+        minimumMicros: 0;
+        monthlyBaseMicros: number;
+        thresholdMicros: number;
+        maximumMicros: number;
+      }
     | {
         currency: "JPY";
         minimumMicros: 0;
         monthlyBaseMicros: number;
         maximumMicros: number;
+        collectionMode?: never;
+        thresholdMicros?: never;
       }
     | null;
   active: Record<Service, boolean>;
   anchor: string | null;
   quoteUnavailable?: true;
+  collection?: ThresholdSummary;
   wallet?: {
     currency: "JPY";
     monthlyBaseMicros: number | null;
@@ -51,6 +69,33 @@ type Status = {
 type AccountUsage = UsageBreakdown & {
   currency?: "USD" | "JPY";
   baseChargeMicros?: number;
+  collectionMode?: "threshold-v1";
+  usageSubmicros?: number;
+  reservedSubmicros?: number;
+  projectedSubmicros?: number;
+};
+type CollectionItem = {
+  sequence: number;
+  kind: "activation" | "threshold" | "renewal" | "final";
+  status: "pending" | "paid" | "failed" | "action-required" | "voided";
+  amount: string;
+  usageAmount: string;
+  baseMicros: number;
+  usagePeriodStart: string | null;
+  basePeriodStart: string | null;
+  createdAt: string;
+  settledAt: string | null;
+};
+type ThresholdSummary = {
+  collectionMode: "threshold-v1";
+  monthlyBaseMicros: number;
+  thresholdMicros: number;
+  state: "unstarted" | "current" | "pending" | "failed" | "action-required" | "due";
+  basePaidMicros: number;
+  collectedUsage: string;
+  uncollectedUsage: string;
+  pendingAmount: string;
+  recent: CollectionItem[];
 };
 type View = {
   status: Status;
@@ -87,6 +132,98 @@ function money(micros: number, currency: "USD" | "JPY"): string {
     .padStart(6, "0")
     .replace(/0+$/, "");
   return `¥${whole.toLocaleString("ja-JP")}${fraction ? `.${fraction}` : ""}`;
+}
+function exactDollars(micros: number, submicros = 0): string {
+  if (
+    !Number.isSafeInteger(micros) ||
+    micros < 0 ||
+    !Number.isInteger(submicros) ||
+    submicros < 0 ||
+    submicros > 99
+  )
+    throw new TypeError("Invalid money");
+  const units = BigInt(micros) * 100n + BigInt(submicros);
+  const whole = units / 100_000_000n;
+  const fraction = String(units % 100_000_000n)
+    .padStart(8, "0")
+    .replace(/0+$/, "")
+    .padEnd(2, "0");
+  return `$${whole.toLocaleString("en-US")}.${fraction}`;
+}
+function remainingDollars(maximumMicros: number, usedMicros: number, usedSubmicros = 0): string {
+  const remaining =
+    BigInt(maximumMicros) * 100n - BigInt(usedMicros) * 100n - BigInt(usedSubmicros);
+  const bounded = remaining > 0n ? remaining : 0n;
+  return exactDollars(Number(bounded / 100n), Number(bounded % 100n));
+}
+function canonicalUsd(value: unknown): value is string {
+  return typeof value === "string" && /^(?:0|[1-9][0-9]{0,25})(?:\.[0-9]{0,7}[1-9])?$/.test(value);
+}
+function usdUnits(value: string): bigint {
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole ?? "0") * 100_000_000n + BigInt(fraction.padEnd(8, "0"));
+}
+function usdText(value: string): string {
+  const [whole, fraction = ""] = value.split(".");
+  return `$${BigInt(whole ?? "0").toLocaleString("en-US")}.${fraction.padEnd(2, "0")}`;
+}
+function positiveCent(value: unknown): value is number {
+  return safeInteger(value) && value > 0 && value % 10_000 === 0;
+}
+function instant(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value
+  );
+}
+function validCollection(value: unknown): value is ThresholdSummary {
+  if (
+    !object(value) ||
+    value.collectionMode !== "threshold-v1" ||
+    !positiveCent(value.monthlyBaseMicros) ||
+    !positiveCent(value.thresholdMicros) ||
+    !["unstarted", "current", "pending", "failed", "action-required", "due"].includes(
+      String(value.state),
+    ) ||
+    !safeInteger(value.basePaidMicros) ||
+    value.basePaidMicros < 0 ||
+    value.basePaidMicros > value.monthlyBaseMicros ||
+    !canonicalUsd(value.collectedUsage) ||
+    !canonicalUsd(value.uncollectedUsage) ||
+    !canonicalUsd(value.pendingAmount) ||
+    !Array.isArray(value.recent) ||
+    value.recent.length > 20
+  )
+    return false;
+  const sequences = new Set<number>();
+  for (const item of value.recent) {
+    if (
+      !object(item) ||
+      !safeInteger(item.sequence) ||
+      item.sequence < 1 ||
+      sequences.has(item.sequence) ||
+      !["activation", "threshold", "renewal", "final"].includes(String(item.kind)) ||
+      !["pending", "paid", "failed", "action-required", "voided"].includes(String(item.status)) ||
+      (item.status === "voided" && item.kind !== "renewal") ||
+      !canonicalUsd(item.amount) ||
+      !canonicalUsd(item.usageAmount) ||
+      !safeInteger(item.baseMicros) ||
+      item.baseMicros < 0 ||
+      item.baseMicros > value.monthlyBaseMicros ||
+      usdUnits(item.amount) !== usdUnits(item.usageAmount) + BigInt(item.baseMicros) * 100n ||
+      (item.usagePeriodStart !== null && !instant(item.usagePeriodStart)) ||
+      (item.basePeriodStart !== null && !instant(item.basePeriodStart)) ||
+      !instant(item.createdAt) ||
+      (item.settledAt !== null && !instant(item.settledAt)) ||
+      (item.status === "paid" || item.status === "failed" || item.status === "voided") !==
+        (item.settledAt !== null) ||
+      (item.settledAt !== null && item.settledAt < item.createdAt)
+    )
+      return false;
+    sequences.add(item.sequence);
+  }
+  return true;
 }
 function decimalPrice(value: string, currency: "USD" | "JPY"): string {
   return `${currency === "JPY" ? "JPY ¥" : "USD "}${esc(value)}`;
@@ -160,11 +297,26 @@ function validStatus(value: unknown): value is Status {
   )
     return false;
   if (Object.hasOwn(value, "quoteUnavailable") && value.quoteUnavailable !== true) return false;
+  if (Object.hasOwn(value, "collection") && !validCollection(value.collection)) return false;
   if (value.consent !== null) {
     const consent = value.consent;
     if (!object(consent) || !safeInteger(consent.maximumMicros)) return false;
     if (consent.currency === "USD") {
-      if (
+      if (consent.collectionMode === "threshold-v1") {
+        if (
+          consent.minimumMicros !== 0 ||
+          !positiveCent(consent.monthlyBaseMicros) ||
+          !positiveCent(consent.thresholdMicros) ||
+          !positiveCent(consent.maximumMicros) ||
+          consent.maximumMicros < consent.monthlyBaseMicros ||
+          !object(value.collection) ||
+          value.collection.monthlyBaseMicros !== consent.monthlyBaseMicros ||
+          value.collection.thresholdMicros !== consent.thresholdMicros
+        )
+          return false;
+      } else if (
+        Object.hasOwn(consent, "collectionMode") ||
+        Object.hasOwn(consent, "thresholdMicros") ||
         !safeInteger(consent.minimumMicros) ||
         consent.minimumMicros <= 0 ||
         consent.maximumMicros < consent.minimumMicros ||
@@ -182,6 +334,12 @@ function validStatus(value: unknown): value is Status {
     )
       return false;
   }
+  if (
+    object(value.collection) &&
+    object(value.consent) &&
+    value.consent.collectionMode !== "threshold-v1"
+  )
+    return false;
   if (Object.hasOwn(value, "wallet")) {
     const wallet = value.wallet;
     if (!object(wallet) || wallet.currency !== "JPY") return false;
@@ -256,7 +414,23 @@ function validUsage(value: unknown): value is AccountUsage {
     return false;
   const byService = value.byService,
     byApp = value.byApp;
+  const threshold = value.collectionMode === "threshold-v1";
+  const sub = (row: Record<string, unknown>, key: string) =>
+    !Object.hasOwn(row, key) ||
+    (safeInteger(row[key]) && Number(row[key]) >= 1 && Number(row[key]) <= 99);
   if (
+    (Object.hasOwn(value, "collectionMode") && !threshold) ||
+    (threshold &&
+      (value.currency !== undefined ||
+        !safeInteger(value.baseChargeMicros) ||
+        value.minimumAdjustmentMicros !== 0)) ||
+    (!threshold &&
+      ["usageSubmicros", "reservedSubmicros", "projectedSubmicros"].some((key) =>
+        Object.hasOwn(value, key),
+      )) ||
+    !["usageSubmicros", "reservedSubmicros", "projectedSubmicros"].every((key) =>
+      sub(value, key),
+    ) ||
     (value.currency !== undefined && value.currency !== "USD" && value.currency !== "JPY") ||
     (value.baseChargeMicros !== undefined &&
       (!safeInteger(value.baseChargeMicros) || value.baseChargeMicros < 0))
@@ -278,7 +452,10 @@ function validUsage(value: unknown): value is AccountUsage {
         Number.isSafeInteger(row.usageMicros) &&
         Number(row.usageMicros) >= 0 &&
         Number.isSafeInteger(row.reservedMicros) &&
-        Number(row.reservedMicros) >= 0
+        Number(row.reservedMicros) >= 0 &&
+        (threshold
+          ? sub(row, "usageSubmicros") && sub(row, "reservedSubmicros")
+          : !Object.hasOwn(row, "usageSubmicros") && !Object.hasOwn(row, "reservedSubmicros"))
       );
     }) &&
     Object.values(byApp).every(
@@ -287,7 +464,10 @@ function validUsage(value: unknown): value is AccountUsage {
         Number.isSafeInteger(row.usageMicros) &&
         Number(row.usageMicros) >= 0 &&
         Number.isSafeInteger(row.reservedMicros) &&
-        Number(row.reservedMicros) >= 0,
+        Number(row.reservedMicros) >= 0 &&
+        (threshold
+          ? sub(row, "usageSubmicros") && sub(row, "reservedSubmicros")
+          : !Object.hasOwn(row, "usageSubmicros") && !Object.hasOwn(row, "reservedSubmicros")),
     )
   );
 }
@@ -295,7 +475,9 @@ function validOrder(value: unknown): value is CheckoutStatus {
   if (
     !object(value) ||
     !object(value.order) ||
-    !["pending", "expired", "approved"].includes(String(value.state)) ||
+    !["pending", "expired", "approved", "collecting", "payment-failed"].includes(
+      String(value.state),
+    ) ||
     !safeId(value.order.id) ||
     !Array.isArray(value.order.services) ||
     !value.order.services.every((s) => s === "management" || s === "runtime") ||
@@ -311,24 +493,30 @@ function validOrder(value: unknown): value is CheckoutStatus {
     consent.taxMode === terms.taxMode &&
     consent.priceVersion === terms.priceVersion &&
     consent.minimumMicros === terms.minimumMicros &&
-    (terms.currency !== "JPY" ||
-      ("monthlyBaseMicros" in consent && consent.monthlyBaseMicros === terms.monthlyBaseMicros)) &&
-    (terms.currency !== "USD" || !("monthlyBaseMicros" in consent)) &&
-    typeof consent.maximumMicros === "number" &&
-    Number.isSafeInteger(consent.maximumMicros) &&
-    (terms.currency === "JPY"
-      ? "monthlyBaseMicros" in terms &&
-        consent.maximumMicros >= terms.monthlyBaseMicros &&
-        consent.maximumMicros % 1_000_000 === 0 &&
-        (!value.order.services.includes("runtime") ||
-          (!!terms.runtimeAllowance &&
-            terms.runtimeAllowance.asset === "JPY" &&
-            Number(terms.runtimeAllowance.maximumAmount) > 0 &&
-            Number(terms.runtimeAllowance.maximumAmount) ===
-              (consent.maximumMicros - terms.monthlyBaseMicros) / 1_000_000))
-      : consent.maximumMicros >= terms.minimumMicros) &&
+    (terms.collectionMode === "threshold-v1"
+      ? validCheckoutAgreement(terms, consent, value.order.services)
+      : terms.currency === "JPY"
+        ? consent.monthlyBaseMicros === terms.monthlyBaseMicros &&
+          safeInteger(consent.maximumMicros) &&
+          consent.maximumMicros >= terms.monthlyBaseMicros &&
+          consent.maximumMicros % 1_000_000 === 0 &&
+          (!value.order.services.includes("runtime") ||
+            (!!terms.runtimeAllowance &&
+              terms.runtimeAllowance.asset === "JPY" &&
+              Number(terms.runtimeAllowance.maximumAmount) > 0 &&
+              Number(terms.runtimeAllowance.maximumAmount) ===
+                (consent.maximumMicros - terms.monthlyBaseMicros) / 1_000_000))
+        : !Object.hasOwn(consent, "monthlyBaseMicros") &&
+          safeInteger(consent.maximumMicros) &&
+          consent.maximumMicros >= terms.minimumMicros) &&
     safeId(consent.paymentMethodId) &&
-    typeof value.order.expiresAt === "string"
+    instant(value.order.expiresAt) &&
+    ((value.state !== "collecting" && value.state !== "payment-failed") ||
+      terms.collectionMode === "threshold-v1") &&
+    ((value.state !== "collecting" && value.state !== "payment-failed") ||
+      (value.order.status === "pending" &&
+        value.order.approvedAt === null &&
+        value.order.approval === null))
   );
 }
 function headers(): Headers {
@@ -447,17 +635,22 @@ function formFields(action: string, csrf: string, extra: string): string {
 function usageCard(view: View): string {
   const { status, usage } = view;
   const currency = status.consent?.currency ?? status.wallet?.currency ?? usage.currency ?? "USD";
+  const threshold =
+    (status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1") ||
+    (status.consent === null && !!status.collection);
+  const shown = (micros: number, submicros = 0) =>
+    threshold ? exactDollars(micros, submicros) : money(micros, currency);
   const maximum = status.consent?.maximumMicros ?? 0;
   const limit =
     maximum > 0
-      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="月間上限に対する請求見込み"></meter><p class="small muted">合意した月間上限 ${money(maximum, currency)}。超過する新しい有料処理は停止します。</p>`
+      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="月間上限に対する請求見込み"></meter><p class="small muted">合意した月間上限 ${money(maximum, currency)}。超過する新しい有料処理は停止します。</p>${threshold ? `<div class="row"><span>今期の残り上限</span><span>${remainingDollars(maximum, usage.projectedMicros, usage.projectedSubmicros)}</span></div>` : ""}`
       : '<p class="muted">有料契約はありません。</p>';
   const baseCharge =
     usage.baseChargeMicros === undefined ? "—" : money(usage.baseChargeMicros, currency);
   const products = (["management", "runtime"] as const)
     .map(
       (name) =>
-        `<div class="row"><span>${serviceNames[name]} <span class="pill ${status.active[name] ? "" : "off"}">${status.active[name] ? "利用中" : "停止"}</span></span><span>${money(usage.byService[name].usageMicros, currency)}<br><small class="muted">予約 ${money(usage.byService[name].reservedMicros, currency)}</small></span></div>`,
+        `<div class="row"><span>${serviceNames[name]} <span class="pill ${status.active[name] ? "" : "off"}">${status.active[name] ? "利用中" : "停止"}</span></span><span>${shown(usage.byService[name].usageMicros, usage.byService[name].usageSubmicros)}<br><small class="muted">予約 ${shown(usage.byService[name].reservedMicros, usage.byService[name].reservedSubmicros)}</small></span></div>`,
     )
     .join("");
   const apps =
@@ -465,16 +658,54 @@ function usageCard(view: View): string {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(
         ([name, amounts]) =>
-          `<div class="row"><span>${esc(name)}</span><span>${money(amounts.usageMicros, currency)}<br><small class="muted">予約 ${money(amounts.reservedMicros, currency)}</small></span></div>`,
+          `<div class="row"><span>${esc(name)}</span><span>${shown(amounts.usageMicros, amounts.usageSubmicros)}<br><small class="muted">予約 ${shown(amounts.reservedMicros, amounts.reservedSubmicros)}</small></span></div>`,
       )
       .join("") || '<p class="muted">この期間のアプリ別利用はありません。</p>';
-  return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${money(usage.projectedMicros, currency)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${money(usage.usageMicros, currency)} ・予約中 ${money(usage.reservedMicros, currency)}${currency === "USD" ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${esc(usage.asOf)} UTC</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">アプリ別の内訳</h2>${apps}</section></div>`;
+  return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${shown(usage.projectedMicros, usage.projectedSubmicros)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${shown(usage.usageMicros, usage.usageSubmicros)} ・予約中 ${shown(usage.reservedMicros, usage.reservedSubmicros)}${currency === "USD" && !threshold ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${esc(usage.asOf)} UTC</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">アプリ別の内訳</h2>${apps}</section></div>`;
+}
+function collectionCard(summary: ThresholdSummary): string {
+  const labels = {
+    unstarted: "未契約",
+    current: "利用中",
+    pending: "決済中",
+    failed: "支払い失敗",
+    "action-required": "追加確認が必要",
+    due: "精算待ち",
+  };
+  const kinds = {
+    activation: "利用開始",
+    threshold: "従量料金の自動精算",
+    renewal: "月次更新",
+    final: "終了時の精算",
+  };
+  const states = {
+    pending: "決済中",
+    paid: "支払い済み",
+    voided: "請求取り消し",
+    failed: "失敗",
+    "action-required": "追加確認が必要",
+  };
+  const recent = summary.recent
+    .map(
+      (item) =>
+        `<div class="row"><span>${kinds[item.kind]} · ${states[item.status]}<br><small class="muted">${esc(item.createdAt)} UTC${item.settledAt ? ` · ${item.status === "paid" ? "支払い" : "結果確定"} ${esc(item.settledAt)} UTC` : ""}</small></span><span>${usdText(item.amount)}<br><small class="muted">従量 ${usdText(item.usageAmount)} · 基本料 ${money(item.baseMicros, "USD")}</small></span></div>`,
+    )
+    .join("");
+  const warning =
+    summary.state === "failed"
+      ? "支払いに失敗しました。支払い方法を確認してください。新しい有料処理は停止しています。"
+      : summary.state === "action-required"
+        ? "支払いに追加確認が必要です。確認が終わるまで新しい有料処理は停止しています。"
+        : summary.state === "pending"
+          ? "決済を処理中です。完了まで同じ料金を再度支払わないでください。"
+          : "";
+  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2><p class="small muted">${labels[summary.state]}。月額基本料 ${money(summary.monthlyBaseMicros, "USD")}。未精算の利用料が ${money(summary.thresholdMicros, "USD")} に達するたびに請求します。月次更新時は残額を精算します。</p>${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
 }
 function walletHistoryCard(usage: AccountUsage): string {
   const history = usage.walletHistory;
   if (!history || (!history.statements.length && !history.funding.length)) return "";
   const yen = (value: number) => money(value, "JPY");
-  const date = (value: string) => esc(value.slice(0, 16).replace("T", " ")) + " UTC";
+  const date = (value: string) => `${esc(value.slice(0, 16).replace("T", " "))} UTC`;
   const statements = history.statements
     .map(
       (line) =>
@@ -527,18 +758,30 @@ function walletCard(view: View, session: AccountPageSession): string {
 }
 function quoteForm(view: View, session: Extract<AccountPageSession, { audience: "web" }>): string {
   const consent = view.status.consent;
+  const threshold = consent?.currency === "USD" && consent.collectionMode === "threshold-v1";
+  const newThreshold = threshold || (!consent && !!view.status.collection);
+  const baseMicros = threshold
+    ? consent.monthlyBaseMicros
+    : view.status.collection?.monthlyBaseMicros;
+  const thresholdMicros = threshold
+    ? consent.thresholdMicros
+    : view.status.collection?.thresholdMicros;
   const baseOnly =
-    consent?.currency === "JPY" && consent.maximumMicros === consent.monthlyBaseMicros;
+    !!consent &&
+    (consent.currency === "JPY" || threshold) &&
+    consent.maximumMicros === consent.monthlyBaseMicros;
   const available = (["management", "runtime"] as const).filter(
     (name) => !view.status.active[name] && !(baseOnly && name === "runtime"),
   );
-  if (view.status.wallet?.suspended) return "";
+  if (view.status.wallet?.suspended || view.usage.blocked) return "";
+  if (["pending", "failed", "action-required"].includes(view.status.collection?.state ?? ""))
+    return '<p class="notice">支払いの確認が終わるまで新しい申込みを停止しています。明細と契約の終了は引き続き利用できます。</p>';
   if (view.status.active.management && view.status.active.runtime) return "";
   if (view.status.quoteUnavailable)
     return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
   if (!available.length) return baseOnlyNotice;
   if (!session.paymentMethod || !view.paymentMethodAvailable)
-    return `<section class="card"><h2>サービスの追加</h2><p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
+    return `<section class="card"><h2>サービスの追加</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
     .map(
       (name) =>
@@ -551,14 +794,18 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     ? `value="${currency === "JPY" ? String(consent.maximumMicros / 1_000_000) : dollars(consent.maximumMicros).slice(1).replaceAll(",", "")}" readonly`
     : currency === "JPY"
       ? `placeholder="例: ${view.status.wallet?.monthlyBaseMicros ? view.status.wallet.monthlyBaseMicros / 1_000_000 : "1"} 以上" required`
-      : 'placeholder="例: 10.00" required';
+      : `placeholder="例: ${newThreshold && baseMicros ? dollars(baseMicros).slice(1) : "10.00"}" required`;
   const hint = consent
     ? currency === "JPY"
-      ? `月額基本料 ${money("monthlyBaseMicros" in consent ? consent.monthlyBaseMicros : 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
-      : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
+      ? `月額基本料 ${money(consent.monthlyBaseMicros ?? 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
+      : threshold
+        ? `月額基本料 ${money(consent.monthlyBaseMicros, "USD")}、${money(consent.thresholdMicros, "USD")} ごとの自動請求、月間上限、支払い方法、請求期間を引き継ぎます。`
+        : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
     : currency === "JPY"
       ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。Runner などの従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
-      : "追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。";
+      : newThreshold && baseMicros !== undefined && thresholdMicros !== undefined
+        ? `月額基本料 ${money(baseMicros, "USD")} に利用分を加えます。未精算の利用料 ${money(thresholdMicros, "USD")} ごとに請求し、残額は月次更新時に精算します。上限には基本料を含めます。`
+        : "追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。";
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
     <input id="maximum" name="maximum" type="text" inputmode="${currency === "JPY" ? "numeric" : "decimal"}" autocomplete="off" ${limit}>
@@ -568,7 +815,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   return `<section class="card" aria-labelledby="quote-title">
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
-    <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" ? "基本料" : "最低額"}、上限を確認します。`}</p>
+    <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
     <form method="post">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
@@ -607,8 +854,16 @@ function orderPrices(order: CheckoutOrder): string {
     for (const key of ["runner", "state"] as const) {
       const { unit, unitMicros } = management[key];
       const label = key === "runner" ? "Runner の実行" : "管理データの保存";
-      const quantity = unit === "minute" ? "1分" : `1 ${esc(unit)}`;
-      parts.push(row(`${label} · ${quantity}あたり`, money(unitMicros, currency)));
+      const stateMonthly = key === "state" && unit === "state-86400000000000-byte-ms";
+      const quantity =
+        unit === "runner-minute" || unit === "minute"
+          ? "1分"
+          : stateMonthly
+            ? "1 GB・30日"
+            : `1 ${esc(unit)}`;
+      const displayed = stateMonthly ? unitMicros * 30_000 : unitMicros;
+      if (!Number.isSafeInteger(displayed)) throw new TypeError("Invalid display price");
+      parts.push(row(`${label} · ${quantity}あたり`, money(displayed, currency)));
     }
   }
   if (runtime) {
@@ -650,7 +905,7 @@ function orderPrices(order: CheckoutOrder): string {
     }
     if (metered)
       parts.push(
-        `<p class="small muted">従量料金は計測区間ごとに${currency === "JPY" ? "円" : "米ドル"}の小数点以下6桁に切り上げます。</p>`,
+        `<p class="small muted">従量料金は計測区間ごとに${currency === "JPY" ? "円" : "米ドル"}の小数点以下${terms.collectionMode === "threshold-v1" ? "8" : "6"}桁に切り上げます。</p>`,
       );
   }
   return parts.join("");
@@ -664,6 +919,10 @@ function orderNotice(
   view: View,
 ): string | { depositMicros: number } | null {
   if (state === "approved") return "この注文は承認済みです。";
+  if (String(state) === "collecting")
+    return "基本料の決済を処理中です。支払いの成功を確認してから利用を開始します。";
+  if (String(state) === "payment-failed")
+    return "基本料の支払いを確認できませんでした。支払い方法を確認してください。この注文はまだ有効化されていません。";
   if (view.status.quoteUnavailable) return "現在の料金表ではこの見積もりを承認できません。";
   if ("prices" in order.terms)
     return "この旧見積もりは承認できません。現在の単価で新しい見積もりを作成してください。";
@@ -674,7 +933,10 @@ function orderNotice(
   const currency = view.status.consent?.currency ?? wallet?.currency;
   if (
     (currency && terms.currency !== currency) ||
-    (terms.currency === "JPY" && terms.monthlyBaseMicros !== wallet?.monthlyBaseMicros)
+    (terms.currency === "JPY" && terms.monthlyBaseMicros !== wallet?.monthlyBaseMicros) ||
+    (terms.collectionMode === "threshold-v1" &&
+      (terms.monthlyBaseMicros !== view.status.collection?.monthlyBaseMicros ||
+        terms.thresholdMicros !== view.status.collection?.thresholdMicros))
   )
     return "通貨または月額基本料が変わりました。現在の条件で見積もりを作り直してください。";
   if (session.paymentMethod?.id !== consent.paymentMethodId)
@@ -698,11 +960,12 @@ function orderCard(
   const { order, state } = orderStatus;
   const labels = order.services.map((name) => serviceNames[name]).join("、");
   const terms = order.terms;
+  const threshold = terms.collectionMode === "threshold-v1";
   const prices = orderPrices(order);
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
-      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。" : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
+      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
       : "";
   const notice = orderNotice(orderStatus, session, view);
   const message =
@@ -713,21 +976,21 @@ function orderCard(
         : `<div class="notice"><strong>基本料の支払いに必要な入金額は ${money(notice.depositMicros, "JPY")} です</strong><p class="small">この契約はまだ有効化されていません。入金だけでは契約は始まりません。入金後にこの見積もりを確認し、承認してください。</p>${session.fundingPath ? `<a class="fund" href="${esc(session.fundingPath)}">入金額を選ぶ</a>` : ""}</div>`;
   const confirmation =
     notice === null
-      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" ? "基本料" : "最低月額"}、上限と更新条件を確認して申し込みます。</label><button type="submit">選んだサービスを有効にする</button>`)}</form>`
+      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件を確認して申し込みます。</label><button type="submit">${threshold ? "基本料の支払いに進む" : "選んだサービスを有効にする"}</button>`)}</form>`
       : "";
   const meteredLimit =
-    terms.currency === "JPY" && "monthlyBaseMicros" in terms
-      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, "JPY")}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice : ""}`
+    (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
+      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice : ""}`
       : "";
   const orderTime =
     state === "approved" && order.approvedAt
       ? `承認日時 ${esc(order.approvedAt)}`
       : `見積もりの有効期限 ${esc(order.expiresAt)}`;
   const baseRow =
-    terms.currency === "JPY" && "monthlyBaseMicros" in terms
-      ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, "JPY")} / 月</span></div>`
+    (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
+      ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, terms.currency)} / 月</span></div>`
       : `<div class="row"><span>最低月額</span><span>${money(terms.minimumMicros, terms.currency)}</span></div>`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? "初回は基本料の支払いが成功してから利用を開始します。継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,
@@ -743,7 +1006,7 @@ function cancelCards(
           : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
         ? `終了後も ${serviceNames[other]} は利用中です。`
-        : view.status.wallet
+        : view.status.wallet || view.status.consent?.collectionMode === "threshold-v1"
           ? "両方の有料サービスが終了すると、次の期間から月額基本料はかかりません。"
           : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
       return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${serviceNames[name]}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${serviceNames[name]}を終了する</button>`)}</form></section>`;
@@ -787,7 +1050,7 @@ function render(
     : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${signup ? "" : purchase}${walletHistoryCard(view.usage)}`,
+    `${heading}${banner}${blocked}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}`,
   );
 }
 
@@ -863,6 +1126,37 @@ export function createAccountPage(
     const [status, usage] = await Promise.all([json(statusResponse), json(usageResponse)]);
     if (!validStatus(status) || !validUsage(usage)) throw new TypeError("Invalid account data");
     const currency = status.consent?.currency ?? status.wallet?.currency ?? usage.currency;
+    const threshold =
+      status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1";
+    const units = (micros: number, submicros = 0) => BigInt(micros) * 100n + BigInt(submicros);
+    if (threshold) {
+      const service = Object.values(usage.byService);
+      const sum = (field: "usage" | "reserved") =>
+        service.reduce(
+          (total, row) => total + units(row[`${field}Micros`], row[`${field}Submicros`]),
+          0n,
+        );
+      if (
+        usage.collectionMode !== "threshold-v1" ||
+        usage.baseChargeMicros === undefined ||
+        sum("usage") !== units(usage.usageMicros, usage.usageSubmicros) ||
+        sum("reserved") !== units(usage.reservedMicros, usage.reservedSubmicros) ||
+        units(usage.projectedMicros, usage.projectedSubmicros) !==
+          units(usage.baseChargeMicros) +
+            units(usage.usageMicros, usage.usageSubmicros) +
+            units(usage.reservedMicros, usage.reservedSubmicros) ||
+        Object.values(usage.byApp).reduce(
+          (total, row) => total + units(row.usageMicros, row.usageSubmicros),
+          0n,
+        ) > units(usage.usageMicros, usage.usageSubmicros) ||
+        Object.values(usage.byApp).reduce(
+          (total, row) => total + units(row.reservedMicros, row.reservedSubmicros),
+          0n,
+        ) > units(usage.reservedMicros, usage.reservedSubmicros)
+      )
+        throw new TypeError("Inconsistent threshold usage");
+    } else if (usage.collectionMode === "threshold-v1")
+      throw new TypeError("Inconsistent usage mode");
     if (
       (status.wallet && usage.currency !== "JPY") ||
       (status.consent?.currency === "JPY" &&
@@ -1005,22 +1299,34 @@ export function createAccountPage(
         const current = statusResponse.ok ? await json(statusResponse) : null;
         if (!validStatus(current)) throw new TypeError("Invalid current status");
         const currency = current.consent?.currency ?? current.wallet?.currency ?? "USD";
+        const thresholdBase =
+          current.consent?.currency === "USD" && current.consent.collectionMode === "threshold-v1"
+            ? current.consent.monthlyBaseMicros
+            : current.consent === null
+              ? current.collection?.monthlyBaseMicros
+              : undefined;
         if (current.quoteUnavailable)
           return error("現在の料金表では新しい申込みを受け付けていません。", 409);
         amount = amountMicros(maximum, currency);
         if (
           amount === null ||
+          (thresholdBase !== undefined && (amount < thresholdBase || amount % 10_000 !== 0)) ||
           (currency === "JPY" &&
             (!current.wallet ||
               current.wallet.monthlyBaseMicros === null ||
               amount < current.wallet.monthlyBaseMicros ||
               amount % 1_000_000 !== 0))
         )
-          return error("月間上限は基本料以上の整数円で入力してください。", 400);
+          return error(
+            thresholdBase !== undefined
+              ? "月間上限は基本料以上のセント単位で入力してください。"
+              : "月間上限は基本料以上の整数円で入力してください。",
+            400,
+          );
         if (
-          currency === "JPY" &&
+          (currency === "JPY" || thresholdBase !== undefined) &&
           selected.includes("runtime") &&
-          amount === current.wallet?.monthlyBaseMicros
+          amount === (currency === "JPY" ? current.wallet?.monthlyBaseMicros : thresholdBase)
         )
           return error("Takoserver の稼働を選ぶ場合は、基本料を超える月間上限が必要です。", 400);
         if (response.status === 403) return error("この操作の権限を確認できません。", 403);

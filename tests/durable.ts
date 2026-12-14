@@ -168,9 +168,17 @@ try {
   assert.equal(recovery.response.status, 200);
   const operationId = recovery.payload.result;
   assert.equal(typeof operationId, "string");
+  const pending = await request(mf, { organization: "usd-collections", method: "seedCollection" });
+  assert.equal(pending.response.status, 200, JSON.stringify(pending.payload));
   await mf.dispose();
 
   mf = createMiniflare();
+  const collected = await request(mf, {
+    organization: "usd-collections",
+    method: "resumeCollection",
+  });
+  assert.equal(collected.response.status, 200, JSON.stringify(collected.payload));
+  console.log("USD collection and lost-payment recovery passed on SQLite Durable Objects");
   const afterRestart = await request(mf, { organization: "kv-recovery", method: "resumeKv" });
   assert.equal(afterRestart.response.status, 200, afterRestart.payload.error);
   console.log("ObjectBucket DO/R2 streaming, range, multipart, restart and retirement passed");

@@ -18,7 +18,7 @@ Web mutations require an exact `Origin` in `webOrigins` (or the API origin) and 
 
 ## Routes
 
-Every response is JSON. JSON writes require `Content-Type: application/json`, a single object body, exact documented members, and at most 16 KiB by default. The exact approval echo may use up to 64 KiB. An explicit `maxRequestBytes` overrides both limits. If the approval would exceed its bound, quoting fails before creating an order. Unknown members are rejected. Monthly amounts are nonnegative integer millionths of the selected currency. For [JPY checkout](yen-contract.md), the monthly maximum and base are whole yen. A maximum must be positive. `Idempotency-Key` is 16–128 identifier characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `-`) and is scoped to the authenticated organization.
+Every response is JSON. JSON writes require `Content-Type: application/json`, a single object body, exact documented members, and at most 16 KiB by default. The exact approval echo may use up to 64 KiB. An explicit `maxRequestBytes` overrides both limits. If the approval would exceed its bound, quoting fails before creating an order. Unknown members are rejected. Monthly amounts are nonnegative integer millionths of the selected currency. For [USD threshold checkout](threshold-billing.md), the monthly maximum, base and recurring threshold are whole cents. For [JPY checkout](yen-contract.md), the monthly maximum and base are whole yen. A maximum must be positive. `Idempotency-Key` is 16–128 identifier characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `-`) and is scoped to the authenticated organization.
 
 | Method and path | Request | Result |
 | --- | --- | --- |
@@ -29,12 +29,21 @@ Every response is JSON. JSON writes require `Content-Type: application/json`, a 
 | `GET /account/usage` | No body | Current period, as-of time, settled and reserved totals, projected total, minimum adjustment, management/runtime breakdown, and runtime app breakdown. This is a local organization snapshot; it does not trigger measurement or processor action. |
 | `POST /account/quotes` | `Idempotency-Key`; `{ "services": ["management", "runtime"], "maximumMicros": 10000000, "paymentMethodId": "..." }` | `201` with a pending order, explicit terms, and consent. The request creates no paid service. Exact replay returns the same order; changed payload under the same key fails. Only selected services can later activate. |
 | `GET /account/orders/{id}` | No body | Pending, expired, or approved order and current active services. Scoped orders require the same authenticated actor and originating scope to read or approve. A scoped buyer cannot open an older unscoped pending quote, which should be quoted again. Existing unscoped approved history remains readable under the original organization rules. |
-| `POST /account/orders/{id}/approve` | `{ "orderId": "...", "accepted": true, "services": [...], "terms": {...}, "consent": {...} }` | `200` with approved status. The body must echo the exact quoted services, prices, tax mode, currency, minimum, maximum, and payment method. Checkout rechecks current membership, payment method, price version, expiry, and account revision inside the organization transaction. An identical retry returns the same approval. |
+| `POST /account/orders/{id}/approve` | `{ "orderId": "...", "accepted": true, "services": [...], "terms": {...}, "consent": {...} }` | `200` with approved status or a [USD collection state](threshold-billing.md#what-a-buyer-approves) while awaiting initial funding. The body must echo the exact quoted services, prices, tax mode, currency, minimum, maximum, and payment method. Checkout rechecks current membership, payment method, price version, expiry, and account revision inside the organization transaction. An identical retry returns the same approval. |
 | `POST /account/cancellations` | `Idempotency-Key`; `{ "service": "management" }` or `{ "service": "runtime" }` | `200` with the stopped service and time. Only that service stops; data deletion and connection removal are separate actions. Exact replay returns the same result; reusing the key for the other service conflicts. |
 
-The account UI should show both services, the shared minimum and maximum, and the remaining service before asking the user to approve or cancel. The approved purchase is the only action here that starts a service. A quote, login, account read, or mobile read never creates a paid contract. Both services in one organization share one minimum and one limit. An existing service is not silently repurchased when adding the other.
+The account UI should show both services, the shared base or minimum, the maximum and the remaining service before asking the user to approve or cancel. The approved purchase is the only action here that starts a service. A quote, login, account read, or mobile read never creates a paid contract. Both services in one organization share one base or minimum and one limit. An existing service is not silently repurchased when adding the other.
 
 The service authenticator may attach an opaque `checkoutScope` from a verified server-side Workspace selection. The Account API separates these scopes from standalone cookie sessions. Session renewal can recover a new order without knowing its ID. Neither a form nor a query string changes the scope. The quote transaction stores the latest pending order for actor and scope within the organization. A later account GET may read that ID after a lost quote response, including after a client restart. Expired, approved, superseded, changed-price, and changed-revision orders are not auto-restored. A buyer can create a new quote with a new idempotency key while reviewing a pending one. Quote and approval still require their normal explicit steps; this read never approves spending.
+
+### USD threshold collection
+
+[USD collection by confirmed usage](threshold-billing.md) defines the
+`collectionMode: "threshold-v1"` discriminator, the `collection` status
+summary, pending and failed approval states, and the optional remainders
+on usage amounts. The price review shows both the monthly base and the
+repeating collection threshold. A processing payment cannot authorize work.
+A USD agreement without this discriminator retains its inclusive minimum.
 
 ### Reviewing the monthly cap and deposit
 
@@ -95,7 +104,7 @@ funds. Neither list infers a balance or renews a contract.
 
 ## Which prices the customer approves
 
-`CheckoutOptions.terms(organization)` supplies `currency`, `taxMode`, `minimumMicros`, `priceVersion` and `billingPeriod`. A JPY catalog also supplies `monthlyBaseMicros` and sets `minimumMicros` to zero. The operator provides the same local management catalog to `CheckoutOptions.management` and [management metering](management.md). Runtime rates come directly from the configured Settlement domain for the selected payment method. The buyer cannot supply either catalog.
+`CheckoutOptions.terms(organization)` supplies `currency`, `taxMode`, `minimumMicros`, `priceVersion` and `billingPeriod`. JPY and threshold USD catalogs also supply `monthlyBaseMicros` and set `minimumMicros` to zero. Threshold USD requires `collectionMode` and `thresholdMicros`. The operator provides the same local management catalog to `CheckoutOptions.management` and [management metering](management.md). Runtime rates come directly from the configured Settlement domain for the selected payment method. The buyer cannot supply either catalog.
 
 Each new order stores a `terms.rates` object with exactly the selected service keys. An example for a combined order follows. All values are synthetic.
 
@@ -120,7 +129,7 @@ Each new order stores a `terms.rates` object with exactly the selected service k
 }
 ```
 
-Management units have positive integer prices in millionths of the contract currency. The runtime list contains active metered Offerings that accept the selected method, ordered by ID. Components are also ordered by ID. An empty list means no usage-based runtime rates are offered. Preserve `price`, `unitPrice` and `unitQuantity` as their original strings. Meter amounts round up to six decimal places per interval. A small quoted unit price can therefore have more digits than the amount on the invoice. The optional runtime Allowance remains inside the organization's monthly cap.
+Management units have positive integer prices in millionths of the contract currency. The runtime list contains active metered Offerings that accept the selected method, ordered by ID. Components are also ordered by ID. An empty list means no usage-based runtime rates are offered. Preserve `price`, `unitPrice` and `unitQuantity` as their original strings. The interval precision is eight decimal places for threshold USD and six for other contracts. Round up at the quoted precision. A small quoted unit price can therefore have more digits than the amount on the invoice. The optional runtime Allowance remains inside the organization's monthly cap.
 
 Both the review and the approval use the immutable order. Pending orders become ineligible when the account revision or selected terms change. An exact replay of a previously approved order returns its history and current service status, even after cancellation. A replay never starts another service or opens another Allowance. Legacy orders have `terms.prices` in place of `terms.rates`. Retain their original bytes and approval history. A pending legacy order reports `expired`, cannot be approved, and requires a new quote key. A retry with its old key still identifies the original order.
 
@@ -136,7 +145,7 @@ The handler only calls `SubscriptionCheckout` and the ledger's read-only `usageB
 
 ## Delegating the approved spending limit
 
-For a runtime purchase, configure `runtime` with a canonical HTTPS Host origin, a published standing, autonomous postpaid method and the same Settlement instance used by the Host. The quote includes `terms.runtimeAllowance`. Its `maximumAmount` is a decimal string in the contract currency. A new JPY runtime order requires this grant and excludes the monthly base from its cap. Display the method, currency and cap with the proposed services and echo the exact terms. The origin is pinned to the order on the server. A management-only order carries no delegation.
+For a runtime purchase, configure `runtime` with a canonical HTTPS Host origin, a published standing, autonomous postpaid method and the same Settlement instance used by the Host. The quote includes `terms.runtimeAllowance`. Its `maximumAmount` is a decimal string in the contract currency. New JPY and threshold USD runtime orders require this grant and exclude the monthly base from its cap. Display the method, currency and cap with the proposed services and echo the exact terms. The origin is pinned to the order on the server. A management-only order carries no delegation.
 
 The operator's synchronous `backingConfirmed` reads trusted approval evidence for this organization, payment method, order and amount. Recheck it for approval and delegation. Network calls belong outside these transactions. Activation, opening the allowance and recording the receipt commit together. Failure rolls all three back. An exact retry returns the original order and the current services. The authorized service reads the active binding after approval and the consuming Host checks each use. Never copy an ID from a browser field. A plan without this adapter grants no allowance.
 
