@@ -15,6 +15,10 @@ function fixture(
     fundedThrough?: string;
     balanceMicros?: number;
     noPrice?: boolean;
+    baseOnly?: "quote" | "active" | "ended";
+    activeCap?: number;
+    wrongBase?: boolean;
+    methodUnavailable?: boolean;
     audience?: "web" | "mobile-read";
     fundingPath?: string;
   } = {},
@@ -31,17 +35,28 @@ function fixture(
           ...(options.fundingPath === undefined ? {} : { fundingPath: options.fundingPath }),
         }
       : { audience, organizationLabel: "組織 A" };
+  const existing =
+    options.activeCap !== undefined ||
+    options.baseOnly === "active" ||
+    options.baseOnly === "ended";
   const status = {
     ...(options.noPrice ? { quoteUnavailable: true } : {}),
-    consent: null,
-    active: { management: false, runtime: false },
-    anchor: null,
+    consent: existing
+      ? {
+          currency: "JPY",
+          minimumMicros: 0,
+          monthlyBaseMicros: baseMicros,
+          maximumMicros: options.activeCap ?? baseMicros,
+        }
+      : null,
+    active: { management: existing && options.baseOnly !== "ended", runtime: false },
+    anchor: existing ? "2026-12-14T02:00:00.000Z" : null,
     wallet: {
       currency: "JPY",
       monthlyBaseMicros: options.noPrice ? null : baseMicros,
       balanceMicros,
       reservedMicros: options.reservedMicros ?? 0,
-      availableMicros: options.suspended ? 0 : balanceMicros,
+      availableMicros: options.suspended ? 0 : balanceMicros - (options.reservedMicros ?? 0),
       deficitMicros: options.deficitMicros ?? 0,
       fundedThrough: options.fundedThrough ?? null,
       suspended: options.suspended ?? false,
@@ -52,19 +67,24 @@ function fixture(
     currency: "JPY",
     asOf: "2026-12-14T03:00:00.000Z",
     period: null,
-    active: { management: false, runtime: false },
+    active: status.active,
+    baseChargeMicros: status.consent ? baseMicros : 0,
     usageMicros: 0,
-    reservedMicros: 0,
-    projectedMicros: 0,
+    reservedMicros: existing ? (options.reservedMicros ?? 0) : 0,
+    projectedMicros: existing ? baseMicros + (options.reservedMicros ?? 0) : 0,
     minimumAdjustmentMicros: 0,
     byService: {
-      management: { usageMicros: 0, reservedMicros: 0 },
+      management: { usageMicros: 0, reservedMicros: existing ? (options.reservedMicros ?? 0) : 0 },
       runtime: { usageMicros: 0, reservedMicros: 0 },
     },
     byApp: {},
     blocked: false,
   };
-  const context = { paymentMethodId: null, paymentMethodUnavailable: false, pendingOrderId: null };
+  const context = {
+    paymentMethodId: status.consent && !options.methodUnavailable ? "method-private-id" : null,
+    paymentMethodUnavailable: options.methodUnavailable ?? false,
+    pendingOrderId: null,
+  };
   const terms = {
     currency: "JPY",
     taxMode: "inclusive",
@@ -97,14 +117,23 @@ function fixture(
   const order = {
     id: orderId,
     organization: "org-safe",
-    services: ["management", "runtime"],
-    terms,
+    services: options.baseOnly ? ["management"] : ["management", "runtime"],
+    terms: options.baseOnly
+      ? { ...terms, runtimeAllowance: undefined, rates: { management: terms.rates.management } }
+      : {
+          ...terms,
+          monthlyBaseMicros: options.wrongBase ? 90_000_000 : baseMicros,
+          runtimeAllowance: {
+            ...terms.runtimeAllowance,
+            maximumAmount: options.wrongBase ? "210" : "200",
+          },
+        },
     consent: {
       currency: "JPY",
       taxMode: "inclusive",
       minimumMicros: 0,
-      monthlyBaseMicros: baseMicros,
-      maximumMicros: 300_000_000,
+      monthlyBaseMicros: options.wrongBase ? 90_000_000 : baseMicros,
+      maximumMicros: options.baseOnly ? baseMicros : 300_000_000,
       priceVersion: "yen-rates-1",
       paymentMethodId: "method-private-id",
     },
@@ -125,7 +154,13 @@ function fixture(
       if (path.endsWith("/checkout-context"))
         return Response.json({
           ...context,
-          pendingOrderId: audience === "web" && !options.noPrice ? orderId : null,
+          pendingOrderId:
+            audience === "web" &&
+            !options.noPrice &&
+            options.baseOnly !== "active" &&
+            options.baseOnly !== "ended"
+              ? orderId
+              : null,
         });
       if (path.endsWith("/quotes") && request.method === "POST") {
         submissions.push((await request.json()) as Record<string, unknown>);
@@ -195,6 +230,7 @@ describe("JPY account wallet page", () => {
     expect(html).toContain("JPY / 税込み");
     expect(html).toContain("組織共通の月額基本料</span><span>¥100 / 月");
     expect(html).toContain("同意する月間総額上限</span><span>¥300");
+    expect(html).toContain("従量料金の月間上限</span><span>¥200");
     expect(html).toContain("JPY ¥2.500000");
     expect(html).toContain("JPY ¥200");
     expect(html).toContain("上限と更新条件を確認して申し込みます");
@@ -253,6 +289,78 @@ describe("JPY account wallet page", () => {
     expect(html).toContain('name="action" value="quote"');
   });
 
+  test("a funding shortfall uses spendable funds and rounds up only the required deposit", async () => {
+    for (const [balanceMicros, reservedMicros, missing] of [
+      [0, 0, "¥100"],
+      [50_000_000, 0, "¥50"],
+      [baseMicros - 1, 0, "¥1"],
+      [baseMicros, 1_000_001, "¥2"],
+    ] as const) {
+      const f = fixture({ balanceMicros, reservedMicros, fundingPath: "/account/funding" });
+      const html = await (await f.page(new Request("https://host.example/account"))).text();
+      expect(html).toContain(`基本料の支払いに必要な入金額は ${missing} です`);
+      expect(html).not.toContain("不足額");
+      expect(html).toContain("入金だけでは契約は始まりません");
+      const funding = html.indexOf('href="/account/funding"');
+      expect(funding).toBeGreaterThan(html.indexOf("必要な入金額"));
+      expect(funding).toBeLessThan(html.indexOf("組織の共通ウォレット"));
+      expect(html.indexOf("必要な入金額")).toBeLessThan(html.indexOf("JPY ¥2.500000"));
+      expect(html).not.toContain('name="action" value="approve"');
+      expect(html).toContain('href="/account/funding"');
+      expect(f.submissions).toEqual([]);
+    }
+  });
+
+  test("a covered period, missing method, suspended wallet or changed price never prompts for an additional deposit", async () => {
+    for (const [options, canApprove] of [
+      [{ fundedThrough: "2027-01-14T02:00:00.000Z" }, true],
+      [{ methodUnavailable: true }, false],
+      [{ suspended: true, deficitMicros: 1_000_000 }, false],
+      [{ wrongBase: true }, false],
+      [{ wrongBase: true, balanceMicros: 500_000_000 }, false],
+    ] as const) {
+      const f = fixture({ balanceMicros: 0, ...options });
+      const html = await (await f.page(new Request("https://host.example/account"))).text();
+      expect(html).toContain("見積もりと承認");
+      expect(html).not.toContain("必要な入金額");
+      if ("suspended" in options) expect(html).toContain("入金取消による不足額</span><span>¥1");
+      expect(html.includes('name="action" value="approve"')).toBe(canApprove);
+    }
+  });
+
+  test("a base-only cap discloses zero usage before consent and does not offer an impossible runtime add-on", async () => {
+    for (const baseOnly of ["quote", "active", "ended"] as const) {
+      const f = fixture({
+        baseOnly,
+        fundedThrough: baseOnly === "active" ? "2027-01-14T02:00:00.000Z" : undefined,
+      });
+      const html = await (await f.page(new Request("https://host.example/account"))).text();
+      expect(html).toContain("従量利用や稼働契約の追加はできません");
+      expect(html).toContain("入金や再契約で上限は変わりません");
+      expect(html.includes('type="checkbox" name="service" value="runtime"')).toBe(
+        baseOnly === "quote",
+      );
+      expect(html.includes('type="checkbox" name="service" value="management"')).toBe(
+        baseOnly !== "active",
+      );
+      if (baseOnly === "quote") {
+        expect(html).toContain("従量料金の月間上限</span><span>¥0");
+        expect(html.indexOf("従量利用や稼働契約")).toBeLessThan(
+          html.indexOf('name="action" value="approve"'),
+        );
+        expect(html).not.toContain("単価、最低額");
+      }
+      if (baseOnly === "ended") {
+        expect(html).toContain("サービスの再開");
+        expect(html.indexOf("サービスの再開")).toBeLessThan(html.indexOf("組織の共通ウォレット"));
+      }
+      if (baseOnly === "active") {
+        expect(html).toContain('name="action" value="cancel"');
+        expect(html).not.toContain('name="action" value="quote"');
+      }
+    }
+  });
+
   test("converts a whole-yen cap to micros and rejects fractional yen", async () => {
     const f = fixture();
     const post = (maximum: string) =>
@@ -275,6 +383,27 @@ describe("JPY account wallet page", () => {
     const rejected = await post("150.5");
     expect(rejected.status).toBe(400);
     expect(f.submissions).toHaveLength(1);
+  });
+
+  test("mobile separates wallet funds from this period's cap after the base and holds", async () => {
+    for (const [balanceMicros, remaining, reason] of [
+      [400_000_000, "¥0", "今期の月間上限に達した"],
+      [20_000_000, "¥80", "利用可能な残高がない"],
+      [400_000_000, "¥80", null],
+    ] as const) {
+      const f = fixture({
+        audience: "mobile-read",
+        balanceMicros,
+        reservedMicros: 20_000_000,
+        activeCap: remaining === "¥0" ? 120_000_000 : 200_000_000,
+        fundedThrough: "2027-01-14T02:00:00.000Z",
+      });
+      const html = await (await f.page(new Request("https://host.example/account"))).text();
+      expect(html).toContain(`今期の残り上限</span><span>${remaining}</span>`);
+      expect(html.includes("新しい従量利用を停止しています")).toBe(reason !== null);
+      if (reason) expect(html).toContain(reason);
+      expect(html).not.toMatch(/<form|href=/);
+    }
   });
 
   test("keeps the mobile view read-only and omits the configured funding link", async () => {

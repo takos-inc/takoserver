@@ -36,6 +36,24 @@ The account UI should show both services, the shared minimum and maximum, and th
 
 The service authenticator may attach an opaque `checkoutScope` from a verified server-side Workspace selection. The Account API separates these scopes from standalone cookie sessions. Session renewal can recover a new order without knowing its ID. Neither a form nor a query string changes the scope. The quote transaction stores the latest pending order for actor and scope within the organization. A later account GET may read that ID after a lost quote response, including after a client restart. Expired, approved, superseded, changed-price, and changed-revision orders are not auto-restored. A buyer can create a new quote with a new idempotency key while reviewing a pending one. Quote and approval still require their normal explicit steps; this read never approves spending.
 
+### Reviewing the monthly cap and deposit
+
+A JPY quote shows the total monthly cap and the portion for metered work
+after deducting the shared base once. They are limits, not balances.
+A management-only quote may have a cap equal to its base. Warn the buyer
+before approval that such a cap leaves no room for metered usage or a
+runtime subscription. With that cap in force, keep cancellation and
+management reactivation available. Do not present a runtime choice that
+the Host would reject. Neither a deposit nor restarting changes the cap.
+
+For a pending Web order, show the minimum whole-yen deposit required to
+cover the base only when its currency, price and payment method still
+match. Subtract available funds after holds, then round the positive
+shortfall up to whole yen. A covered period needs no second base. A
+reversal deficit has a separate label and cannot authorize a deposit.
+The Account API and approval transaction decide whether a service can
+start. No mobile purchase flow is added.
+
 ### Catalog and organization currency
 
 `GET /account/status` uses the approved currency and monthly base while

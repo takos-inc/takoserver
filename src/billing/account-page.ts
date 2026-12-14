@@ -347,7 +347,7 @@ function html(title: string, main: string, status = 200, extra?: HeadersInit): R
   const h = headers();
   if (extra) for (const [key, value] of new Headers(extra)) h.set(key, value);
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light;--ink:#172d3d;--sub:#526777;--line:#d9e2e7;--sky:#eef5f8;--blue:#0956a4;--navy:#123d5d;--red:#9b3434}*{box-sizing:border-box}body{margin:0;background:#f7fafb;color:var(--ink);font:16px/1.6 system-ui,sans-serif}header{background:var(--navy);color:white;padding:1rem max(1.25rem,calc((100vw - 70rem)/2))}header strong{font-size:1.1rem;letter-spacing:.02em}main{max-width:70rem;margin:auto;padding:clamp(1rem,3vw,2rem)}h1,h2,h3{line-height:1.3}h1{font-size:clamp(1.8rem,4vw,2.5rem);margin:.3rem 0 1.5rem}h2{font-size:1.25rem;margin:0 0 .7rem}.eyebrow{font-size:.8rem;letter-spacing:.08em;font-weight:700;color:var(--sub);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:white;border:1px solid var(--line);border-radius:1rem;padding:1.3rem;box-shadow:0 3px 14px #1731450a;margin-bottom:1rem;overflow-wrap:anywhere}.hero{background:linear-gradient(130deg,#e8f3f8,#fff)}.amount{font-size:clamp(2rem,5vw,3rem);font-weight:750;line-height:1.1;letter-spacing:-.03em}.muted{color:var(--sub)}.pill{display:inline-block;border-radius:99px;background:#e4f2ec;color:#17634a;padding:.15rem .65rem;font-size:.8rem;font-weight:700}.off{background:#edf1f3;color:#526777}.notice{border-left:4px solid var(--blue);padding:.8rem 1rem;background:#eaf3fc;border-radius:.35rem;margin-bottom:1rem}.error{border-left-color:var(--red);background:#fff0ee}label{display:block;font-weight:650;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.8rem;border:1px solid #778c98;border-radius:.5rem;padding:.5rem;background:white}input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle;margin-right:.5rem}button{font:inherit;font-weight:700;border:0;border-radius:.55rem;background:var(--blue);color:white;min-height:2.8rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%}button.secondary{background:white;color:var(--navy);border:1px solid var(--navy)}button.danger{background:#8a3333}button:focus-visible,input:focus-visible{outline:3px solid #ffbb48;outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.5rem 0}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:650;flex-shrink:0;max-width:50%}.small{font-size:.9rem}meter{width:100%;height:1rem}ul{padding-left:1.3rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.85rem}.rate-refs li{padding:.15rem .45rem;background:var(--sky);border-radius:.3rem;max-width:100%}.warning{background:#fff7e9;border:1px solid #eed7a2;border-radius:.7rem;padding:1rem}form{margin-top:.8rem}footer{color:var(--sub);font-size:.85rem;margin:2rem 0}@media(max-width:39rem){header{padding:1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong> <span aria-hidden="true">/</span> アカウント</header><main>${main}<footer>表示通貨は契約により USD または JPY。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light;--ink:#172d3d;--sub:#526777;--line:#d9e2e7;--sky:#eef5f8;--blue:#0956a4;--navy:#123d5d;--red:#9b3434}*{box-sizing:border-box}body{margin:0;background:#f7fafb;color:var(--ink);font:16px/1.6 system-ui,sans-serif}header{background:var(--navy);color:white;padding:1rem max(1.25rem,calc((100vw - 70rem)/2))}header strong{font-size:1.1rem;letter-spacing:.02em}main{max-width:70rem;margin:auto;padding:clamp(1rem,3vw,2rem)}h1,h2,h3{line-height:1.3}h1{font-size:clamp(1.8rem,4vw,2.5rem);margin:.3rem 0 1.5rem}h2{font-size:1.25rem;margin:0 0 .7rem}.eyebrow{font-size:.8rem;letter-spacing:.08em;font-weight:700;color:var(--sub);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:white;border:1px solid var(--line);border-radius:1rem;padding:1.3rem;box-shadow:0 3px 14px #1731450a;margin-bottom:1rem;overflow-wrap:anywhere}.hero{background:linear-gradient(130deg,#e8f3f8,#fff)}.amount{font-size:clamp(2rem,5vw,3rem);font-weight:750;line-height:1.1;letter-spacing:-.03em}.muted{color:var(--sub)}.pill{display:inline-block;border-radius:99px;background:#e4f2ec;color:#17634a;padding:.15rem .65rem;font-size:.8rem;font-weight:700}.off{background:#edf1f3;color:#526777}.fund{display:inline-flex;align-items:center;justify-content:center;min-height:2.8rem;padding:.45rem 1rem;border-radius:.55rem;background:var(--blue);color:#fff;font-weight:700;text-decoration:none}.fund:focus-visible{outline:3px solid #ffbb48;outline-offset:2px}.notice{border-left:4px solid var(--blue);padding:.8rem 1rem;background:#eaf3fc;border-radius:.35rem;margin-bottom:1rem}.error{border-left-color:var(--red);background:#fff0ee}label{display:block;font-weight:650;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.8rem;border:1px solid #778c98;border-radius:.5rem;padding:.5rem;background:white}input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle;margin-right:.5rem}button{font:inherit;font-weight:700;border:0;border-radius:.55rem;background:var(--blue);color:white;min-height:2.8rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%}button.secondary{background:white;color:var(--navy);border:1px solid var(--navy)}button.danger{background:#8a3333}button:focus-visible,input:focus-visible{outline:3px solid #ffbb48;outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.5rem 0}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:650;flex-shrink:0;max-width:50%}.small{font-size:.9rem}meter{width:100%;height:1rem}ul{padding-left:1.3rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.85rem}.rate-refs li{padding:.15rem .45rem;background:var(--sky);border-radius:.3rem;max-width:100%}.warning{background:#fff7e9;border:1px solid #eed7a2;border-radius:.7rem;padding:1rem}form{margin-top:.8rem}footer{color:var(--sub);font-size:.85rem;margin:2rem 0}@media(max-width:39rem){header{padding:1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong> <span aria-hidden="true">/</span> アカウント</header><main>${main}<footer>表示通貨は契約により USD または JPY。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
     { status, headers: h },
   );
 }
@@ -489,6 +489,28 @@ function walletHistoryCard(usage: AccountUsage): string {
     .join("");
   return `<details class="card"><summary>確定明細と入金履歴</summary>${statements ? `<h3>確定した利用料</h3><p class="small muted">直近6期間まで表示します。予約を解除した金額は利用料に含みません。</p>${statements}` : ""}${funding ? `<h3>入金と取消</h3><p class="small muted">直近6件まで表示します。入金は利用料とは別に記録します。</p>${funding}` : ""}</details>`;
 }
+function remainingBudget({ status, usage }: View): string {
+  const { wallet, consent } = status;
+  if (!wallet || consent?.currency !== "JPY") return "";
+  // The monthly projection already includes the base and this period's
+  // outstanding holds. Wallet funds can span several billing periods.
+  const remaining = Math.max(0, consent.maximumMicros - usage.projectedMicros);
+  const active = status.active.management || status.active.runtime;
+  const canSpend =
+    active &&
+    !usage.blocked &&
+    !wallet.suspended &&
+    wallet.fundedThrough !== null &&
+    Date.parse(wallet.fundedThrough) > Date.parse(usage.asOf);
+  const reason = !canSpend
+    ? ""
+    : remaining === 0
+      ? "今期の月間上限に達したため、新しい従量利用を停止しています。"
+      : wallet.availableMicros === 0
+        ? "利用可能な残高がないため、新しい従量利用を停止しています。"
+        : "";
+  return `<div class="row"><span>今期の残り上限</span><span>${money(remaining, "JPY")}</span></div>${reason ? `<p class="notice">${reason}</p>` : ""}`;
+}
 function walletCard(view: View, session: AccountPageSession): string {
   const wallet = view.status.wallet;
   if (!wallet) return "";
@@ -501,15 +523,20 @@ function walletCard(view: View, session: AccountPageSession): string {
     session.audience === "web" && wallet.monthlyBaseMicros !== null
       ? session.fundingPath
       : undefined;
-  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div><div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div><div class="row"><span>不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div><p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
+  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div>${remainingBudget(view)}<div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div>${wallet.deficitMicros ? `<div class="row"><span>入金取消による不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div>` : ""}<p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。今期の利用には月間上限も適用します。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
 }
 function quoteForm(view: View, session: Extract<AccountPageSession, { audience: "web" }>): string {
+  const consent = view.status.consent;
+  const baseOnly =
+    consent?.currency === "JPY" && consent.maximumMicros === consent.monthlyBaseMicros;
   const available = (["management", "runtime"] as const).filter(
-    (name) => !view.status.active[name],
+    (name) => !view.status.active[name] && !(baseOnly && name === "runtime"),
   );
-  if (!available.length || view.status.wallet?.suspended) return "";
+  if (view.status.wallet?.suspended) return "";
+  if (view.status.active.management && view.status.active.runtime) return "";
   if (view.status.quoteUnavailable)
     return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
+  if (!available.length) return baseOnlyNotice;
   if (!session.paymentMethod || !view.paymentMethodAvailable)
     return `<section class="card"><h2>サービスの追加</h2><p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
@@ -518,9 +545,8 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
         `<label><input type="checkbox" name="service" value="${name}">${serviceNames[name]}</label>`,
     )
     .join("");
-  const consent = view.status.consent;
   const currency = consent?.currency ?? view.status.wallet?.currency ?? "USD";
-  const restarting = consent && available.length === 2;
+  const restarting = consent && !view.status.active.management && !view.status.active.runtime;
   const limit = consent
     ? `value="${currency === "JPY" ? String(consent.maximumMicros / 1_000_000) : dollars(consent.maximumMicros).slice(1).replaceAll(",", "")}" readonly`
     : currency === "JPY"
@@ -531,18 +557,18 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
       ? `月額基本料 ${money("monthlyBaseMicros" in consent ? consent.monthlyBaseMicros : 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
       : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
     : currency === "JPY"
-      ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。稼働を選ぶ場合は基本料を超える上限を設定してください。`
+      ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。Runner などの従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
       : "追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。";
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
     <input id="maximum" name="maximum" type="text" inputmode="${currency === "JPY" ? "numeric" : "decimal"}" autocomplete="off" ${limit}>
-    <p class="small muted">${hint}</p>
+    <p class="small muted">${hint}</p>${baseOnly ? baseOnlyNotice : ""}
     <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
     <button type="submit">選択したサービスの見積もりへ</button>`;
   return `<section class="card" aria-labelledby="quote-title">
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
-    <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : "見積もりだけでは料金は発生しません。次の画面で単価、最低額、上限を確認します。"}</p>
+    <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" ? "基本料" : "最低額"}、上限を確認します。`}</p>
     <form method="post">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
@@ -629,6 +655,41 @@ function orderPrices(order: CheckoutOrder): string {
   }
   return parts.join("");
 }
+const baseOnlyNotice =
+  '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。入金や再契約で上限は変わりません。</p>';
+
+function orderNotice(
+  { order, state }: CheckoutStatus,
+  session: Extract<AccountPageSession, { audience: "web" }>,
+  view: View,
+): string | { depositMicros: number } | null {
+  if (state === "approved") return "この注文は承認済みです。";
+  if (view.status.quoteUnavailable) return "現在の料金表ではこの見積もりを承認できません。";
+  if ("prices" in order.terms)
+    return "この旧見積もりは承認できません。現在の単価で新しい見積もりを作成してください。";
+  if (state !== "pending")
+    return "この見積もりの期限が切れました。必要なら新しい見積もりを作成してください。";
+  const { terms, consent } = order;
+  const { wallet } = view.status;
+  const currency = view.status.consent?.currency ?? wallet?.currency;
+  if (
+    (currency && terms.currency !== currency) ||
+    (terms.currency === "JPY" && terms.monthlyBaseMicros !== wallet?.monthlyBaseMicros)
+  )
+    return "通貨または月額基本料が変わりました。現在の条件で見積もりを作り直してください。";
+  if (session.paymentMethod?.id !== consent.paymentMethodId)
+    return "支払い方法が変わりました。現在の方法で見積もりを作り直してください。";
+  if (terms.currency !== "JPY") return null;
+  if (!wallet || wallet.suspended || wallet.deficitMicros > 0)
+    return "支払い状態を確認するまで新しい申込みを停止しています。契約の終了は引き続きできます。";
+  if (wallet.fundedThrough && Date.parse(wallet.fundedThrough) > Date.parse(view.usage.asOf))
+    return null;
+  const gap = terms.monthlyBaseMicros - wallet.availableMicros;
+  if (gap <= 0) return null;
+  // Only deposits require whole yen. Keep all usage, holds and balances exact.
+  return { depositMicros: Math.ceil(gap / 1_000_000) * 1_000_000 };
+}
+
 function orderCard(
   orderStatus: CheckoutStatus,
   session: Extract<AccountPageSession, { audience: "web" }>,
@@ -643,31 +704,21 @@ function orderCard(
     order.services.includes("runtime") && allowance
       ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。" : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
       : "";
-  const canApprove = state === "pending" && "rates" in terms && !view.status.quoteUnavailable;
-  const wallet = view.status.wallet;
-  const walletReady =
-    terms.currency !== "JPY" ||
-    (!!wallet &&
-      wallet.monthlyBaseMicros !== null &&
-      !wallet.suspended &&
-      wallet.deficitMicros === 0 &&
-      ((wallet.fundedThrough !== null &&
-        Date.parse(wallet.fundedThrough) > Date.parse(view.usage.asOf)) ||
-        wallet.availableMicros >= wallet.monthlyBaseMicros));
+  const notice = orderNotice(orderStatus, session, view);
+  const message =
+    notice === null
+      ? ""
+      : typeof notice === "string"
+        ? `<p class="notice${state === "approved" ? "" : " error"}">${esc(notice)}</p>`
+        : `<div class="notice"><strong>基本料の支払いに必要な入金額は ${money(notice.depositMicros, "JPY")} です</strong><p class="small">この契約はまだ有効化されていません。入金だけでは契約は始まりません。入金後にこの見積もりを確認し、承認してください。</p>${session.fundingPath ? `<a class="fund" href="${esc(session.fundingPath)}">入金額を選ぶ</a>` : ""}</div>`;
   const confirmation =
-    state === "approved"
-      ? '<p class="notice">この注文は承認済みです。</p>'
-      : view.status.quoteUnavailable
-        ? '<p class="notice">現在の料金表ではこの見積もりを承認できません。</p>'
-        : "prices" in terms
-          ? '<p class="notice error">この旧見積もりは承認できません。現在の単価で新しい見積もりを作成してください。</p>'
-          : canApprove && session.paymentMethod?.id === order.consent.paymentMethodId && walletReady
-            ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、基本料、上限と更新条件を確認して申し込みます。</label><button type="submit">選んだサービスを有効にする</button>`)}</form>`
-            : canApprove && !walletReady
-              ? '<p class="notice error">この契約はまだ有効化されていません。必要な入金を確認してから、見積もりを開き直してください。契約の終了は引き続きできます。</p>'
-              : state === "pending"
-                ? '<p class="notice error">支払い方法が変わりました。現在の方法で見積もりを作り直してください。</p>'
-                : '<p class="notice">この見積もりの期限が切れました。必要なら新しい見積もりを作成してください。</p>';
+    notice === null
+      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" ? "基本料" : "最低月額"}、上限と更新条件を確認して申し込みます。</label><button type="submit">選んだサービスを有効にする</button>`)}</form>`
+      : "";
+  const meteredLimit =
+    terms.currency === "JPY" && "monthlyBaseMicros" in terms
+      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, "JPY")}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice : ""}`
+      : "";
   const orderTime =
     state === "approved" && order.approvedAt
       ? `承認日時 ${esc(order.approvedAt)}`
@@ -676,7 +727,7 @@ function orderCard(
     terms.currency === "JPY" && "monthlyBaseMicros" in terms
       ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, "JPY")} / 月</span></div>`
       : `<div class="row"><span>最低月額</span><span>${money(terms.minimumMicros, terms.currency)}</span></div>`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2><p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,
@@ -711,8 +762,24 @@ function render(
       ? `<div class="notice" role="status">${esc(notice)}</div>`
       : "";
   const web = session.audience === "web" && view.canManage;
+  // A returning payer should see the order or the next choice before
+  // the billing history. Orders still require review of every rate.
+  const order =
+    web && view.order
+      ? orderCard(
+          view.order,
+          view.paymentMethodAvailable ? session : { ...session, paymentMethod: null },
+          view,
+        )
+      : "";
+  const signup =
+    !order &&
+    !view.status.active.management &&
+    !view.status.active.runtime &&
+    !view.usage.blocked &&
+    !view.status.wallet?.suspended;
   const purchase = web
-    ? `${view.order ? orderCard(view.order, view.paymentMethodAvailable ? session : { ...session, paymentMethod: null }, view) : ""}<div class="grid">${quoteForm(view, session)}${cancelCards(view, session)}</div>`
+    ? `<div class="grid">${quoteForm(view, session)}${cancelCards(view, session)}</div>`
     : "";
   const heading = `<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
   const blocked = view.usage.blocked
@@ -720,7 +787,7 @@ function render(
     : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${walletCard(view, session)}${usageCard(view)}${walletHistoryCard(view.usage)}${purchase}`,
+    `${heading}${banner}${blocked}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${signup ? "" : purchase}${walletHistoryCard(view.usage)}`,
   );
 }
 
