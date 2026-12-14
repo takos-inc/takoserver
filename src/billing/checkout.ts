@@ -125,6 +125,7 @@ export type CheckoutStatus = {
 };
 export type CheckoutCurrent = {
   collection?: ThresholdSummary;
+  availableServices?: Service[];
   consent: Consent | null;
   active: Record<Service, boolean>;
   anchor: string | null;
@@ -142,7 +143,11 @@ export type CheckoutOptions = {
   terms: (organization: string) => CheckoutCatalog;
   // Explicit operator opt-in. Bound exposure separately from the customer's
   // monthly cap and the customer-visible collection interval.
-  collection?: { maximumUncollectedMicros: number };
+  collection?: {
+    maximumUncollectedMicros: number;
+    /** Local sales review for new quotes and approvals only. */
+    availableServices?: (organization: string, at: string) => readonly Service[];
+  };
   management?: (organization: string) => ManagementPriceCatalog;
   paymentMethodUsable: (
     principal: Principal,
@@ -194,6 +199,62 @@ function selected(services: Service[]): Service[] {
     invalid();
   return SERVICES.filter((service) => services.includes(service));
 }
+// New sales are an operator decision. Losing price, capacity or supply
+// evidence cannot hide paid history or disable an existing service.
+function availableForPurchase(
+  options: CheckoutOptions,
+  organization: string,
+  catalog: CheckoutCatalog,
+  at: string,
+): Service[] {
+  if (!isThreshold(catalog)) return SERVICES;
+  const policy = options.collection;
+  if (
+    !policy ||
+    !Number.isSafeInteger(policy.maximumUncollectedMicros) ||
+    policy.maximumUncollectedMicros < catalog.thresholdMicros
+  )
+    return [];
+  let allowed: readonly Service[];
+  try {
+    allowed = policy.availableServices ? policy.availableServices(organization, at) : SERVICES;
+    if (
+      !Array.isArray(allowed) ||
+      new Set(allowed).size !== allowed.length ||
+      allowed.some((s) => !SERVICES.includes(s))
+    )
+      return [];
+  } catch {
+    return [];
+  }
+  const available: Service[] = [];
+  if (allowed.includes("management") && options.management) available.push("management");
+  const runtime = options.runtime;
+  if (
+    allowed.includes("runtime") &&
+    runtime &&
+    runtime.replenishmentConfirmed &&
+    runtime.domain.config.collectionMode === "threshold-v1" &&
+    runtime.domain.config.currency === "USD"
+  ) {
+    const method = runtime.domain.methods.find(
+      (m) => m.method === runtime.method && m.asset === "USD",
+    );
+    if (
+      method?.autonomous &&
+      method.supportsStanding &&
+      method.supportsTopUp &&
+      method.billingModel === "postpaid"
+    ) {
+      const rates = runtime.domain
+        .listing({ pricing: "metered", asset: "USD" })
+        .filter((o) => o.acceptedMethods.includes(runtime.method));
+      if (rates.length && rates.every((o) => o.billingPrecision === 8)) available.push("runtime");
+    }
+  }
+  return available;
+}
+
 function purchaseTerms(
   options: CheckoutOptions,
   organization: string,
@@ -287,9 +348,15 @@ function purchaseTerms(
 // A pending quote may predate both a catalog change and the first
 // confirmed wallet instruction. Never apply a limit in the old unit
 // to the new catalog. Approved history bypasses this purchase-only check.
-function* termsStillOffered(options: CheckoutOptions, order: CheckoutOrder): Transaction<boolean> {
+function* termsStillOffered(
+  options: CheckoutOptions,
+  order: CheckoutOrder,
+  now: string,
+): Transaction<boolean> {
   const catalog = options.terms(order.organization);
+  const available = availableForPurchase(options, order.organization, catalog, now);
   if (
+    order.services.some((service) => !available.includes(service)) ||
     catalog.currency !== order.consent.currency ||
     catalog.priceVersion !== order.consent.priceVersion
   )
@@ -552,7 +619,10 @@ export class SubscriptionCheckout {
         }
       }
       if (yield* collectionBlocked()) conflict();
-      const terms = purchaseTerms(options, organization, services, request.maximumMicros);
+      const catalog = options.terms(organization);
+      const available = availableForPurchase(options, organization, catalog, now);
+      if (services.some((service) => !available.includes(service))) conflict();
+      const terms = purchaseTerms(options, organization, services, request.maximumMicros, catalog);
       if (request.maximumMicros < terms.minimumMicros) invalid();
       if (
         terms.currency === "JPY" &&
@@ -653,7 +723,7 @@ export class SubscriptionCheckout {
       if (collecting)
         return { order, state: collecting, active: (yield* checkoutState(now)).active };
       if (now < order.createdAt || stateOf(order, now) !== "pending") conflict();
-      if (!(yield* termsStillOffered(options, order))) conflict();
+      if (!(yield* termsStillOffered(options, order, now))) conflict();
       if (
         !(yield* options.paymentMethodUsable(
           principal,
@@ -877,7 +947,7 @@ export class SubscriptionCheckout {
       let state = (yield* collectionEnrollment(order.id)) ?? stateOf(order, now);
       if (
         state === "pending" &&
-        (revision !== order.accountRevision || !(yield* termsStillOffered(options, order)))
+        (revision !== order.accountRevision || !(yield* termsStillOffered(options, order, now)))
       )
         state = "expired";
       return { order, state, active };
@@ -926,6 +996,9 @@ export class SubscriptionCheckout {
         return {
           ...state,
           ...(runtimeRenewal ? { runtimeRenewal } : {}),
+          availableServices: changed
+            ? []
+            : availableForPurchase(options, organization, catalog, now),
           collection: yield* collectionSummary(organization, terms, now),
         };
       }
@@ -972,7 +1045,7 @@ export class SubscriptionCheckout {
           ((yield* collectionEnrollment(order.id)) ||
             (stateOf(order, now) === "pending" &&
               order.accountRevision === current.revision &&
-              (yield* termsStillOffered(options, order))))
+              (yield* termsStillOffered(options, order, now))))
         )
           pendingOrderId = order.id;
       }

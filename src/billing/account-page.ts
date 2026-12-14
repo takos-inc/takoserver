@@ -55,6 +55,7 @@ type Status = {
   active: Record<Service, boolean>;
   anchor: string | null;
   quoteUnavailable?: true;
+  availableServices?: Service[];
   collection?: ThresholdSummary;
   wallet?: {
     currency: "JPY";
@@ -305,6 +306,17 @@ function validStatus(value: unknown): value is Status {
     return false;
   if (Object.hasOwn(value, "quoteUnavailable") && value.quoteUnavailable !== true) return false;
   if (Object.hasOwn(value, "collection") && !validCollection(value.collection)) return false;
+  if (Object.hasOwn(value, "availableServices")) {
+    const services = value.availableServices;
+    if (
+      !value.collection ||
+      !Array.isArray(services) ||
+      services.length > 2 ||
+      services.some((s) => s !== "management" && s !== "runtime") ||
+      (services.length === 2 && (services[0] !== "management" || services[1] !== "runtime"))
+    )
+      return false;
+  }
   if (value.consent !== null) {
     const consent = value.consent;
     if (!object(consent) || !safeInteger(consent.maximumMicros)) return false;
@@ -872,7 +884,10 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     (consent.currency === "JPY" || threshold) &&
     consent.maximumMicros === consent.monthlyBaseMicros;
   const available = (["management", "runtime"] as const).filter(
-    (name) => !view.status.active[name] && !(baseOnly && name === "runtime"),
+    (name) =>
+      !view.status.active[name] &&
+      !(baseOnly && name === "runtime") &&
+      (view.status.availableServices?.includes(name) ?? true),
   );
   if (view.status.wallet?.suspended || view.usage.blocked) return "";
   if (["pending", "failed", "action-required"].includes(view.status.collection?.state ?? ""))
@@ -880,7 +895,11 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   if (view.status.active.management && view.status.active.runtime) return "";
   if (view.status.quoteUnavailable)
     return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
-  if (!available.length) return baseOnlyNotice;
+  if (!available.length) {
+    if (baseOnly && view.status.availableServices?.includes("runtime") !== false)
+      return baseOnlyNotice;
+    return '<p class="notice">現在、新たに申し込めるサービスはありません。明細の確認や契約の終了は引き続き行えます。</p>';
+  }
   if (!session.paymentMethod || !view.paymentMethodAvailable)
     return `<section class="card"><h2>サービスの追加</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
@@ -1024,7 +1043,11 @@ function orderNotice(
     return "基本料の決済を処理中です。支払いの成功を確認してから利用を開始します。";
   if (String(state) === "payment-failed")
     return "基本料の支払いを確認できませんでした。支払い方法を確認してください。この注文はまだ有効化されていません。";
-  if (view.status.quoteUnavailable) return "現在の料金表ではこの見積もりを承認できません。";
+  if (
+    view.status.quoteUnavailable ||
+    order.services.some((service) => view.status.availableServices?.includes(service) === false)
+  )
+    return "現在の料金表ではこの見積もりを承認できません。";
   if ("prices" in order.terms)
     return "この旧見積もりは承認できません。現在の単価で新しい見積もりを作成してください。";
   if (state !== "pending")
@@ -1448,7 +1471,14 @@ export function createAccountPage(
             : current.consent === null
               ? current.collection?.monthlyBaseMicros
               : undefined;
-        if (current.quoteUnavailable)
+        if (
+          current.quoteUnavailable ||
+          selected.some(
+            (name) =>
+              current.availableServices &&
+              !current.availableServices.some((service) => service === name),
+          )
+        )
           return error("現在の料金表では新しい申込みを受け付けていません。", 409);
         amount = amountMicros(maximum, currency);
         if (

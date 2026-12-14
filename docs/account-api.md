@@ -41,7 +41,8 @@ The service authenticator may attach an opaque `checkoutScope` from a verified s
 
 [USD collection by confirmed usage](threshold-billing.md) defines the
 `collectionMode: "threshold-v1"` discriminator, the `collection` status
-summary, pending and failed approval states, and the optional remainders
+summary, eligible new services in `availableServices`, pending and failed
+approval states, and the optional remainders
 on usage amounts. The price review shows both the monthly base and the
 repeating collection threshold. A processing payment cannot authorize work.
 A USD agreement without this discriminator retains its inclusive minimum.

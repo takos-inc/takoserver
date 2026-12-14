@@ -1,0 +1,91 @@
+import { expect, test } from "bun:test";
+import { SubscriptionCheckout, type CheckoutOptions, type CollectionRail } from "../src/index.ts";
+import { agreement, fixture, first, next } from "./threshold-contract.ts";
+import { memoryStore } from "./memory.ts";
+
+test("new sales depend on a current review, independently of existing subscriptions", async () => {
+  const f = fixture(memoryStore());
+  const seen: string[] = [];
+  let enabled = true;
+  const policy: NonNullable<CheckoutOptions["collection"]> = {
+    maximumUncollectedMicros: 12_000_000,
+    availableServices(organization, at) {
+      seen.push(organization, at);
+      if (!enabled) throw new Error("Review expired");
+      return ["runtime", "management"];
+    },
+  };
+  const checkout = new SubscriptionCheckout(f.store, f.auth, { ...f.options, collection: policy });
+  const current = () => checkout.current(f.who, "org");
+  const quote = () =>
+    checkout.quote(f.who, "org", {
+      services: ["management"],
+      paymentMethodId: "mock",
+      maximumMicros: 25_000_000,
+    });
+  // No approved runtime catalog exists here, even if the operator requests it.
+  expect((await current()).availableServices).toEqual(["management"]);
+  expect(seen).toEqual(["org", first]);
+  const pending = await quote();
+  enabled = false;
+  expect((await current()).availableServices).toEqual([]);
+  expect((await checkout.status(f.who, "org", pending.id)).state).toBe("expired");
+  await expect(quote()).rejects.toMatchObject({ code: "billing-conflict" });
+  await expect(checkout.approve(f.who, "org", agreement(pending))).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  expect((await current()).collection?.state).toBe("unstarted");
+
+  enabled = true;
+  const order = await quote();
+  const approve = () => checkout.approve(f.who, "org", agreement(order));
+  expect((await approve()).state).toBe("collecting");
+  enabled = false;
+  const charges: string[] = [];
+  const rail: CollectionRail = {
+    async lookup() {
+      return null;
+    },
+    async collect(request) {
+      charges.push(request.amount);
+      return { ...request, eventId: crypto.randomUUID(), outcome: "paid" };
+    },
+  };
+  await checkout.advanceCollection("org", rail);
+  expect((await current()).availableServices).toEqual([]);
+  expect((await current()).active.management).toBe(true);
+  expect((await approve()).state).toBe("approved");
+  f.clock.at = next;
+  await checkout.advanceCollection("org", rail);
+  expect(charges).toEqual(["2", "2"]);
+  expect(await f.funded()).toBe(true);
+  await checkout.cancel(f.who, "org", { service: "management", operationId: "stop" });
+  expect((await current()).active.management).toBe(false);
+  expect((await current()).collection?.recent).toHaveLength(2);
+});
+
+test("missing risk allowance or malformed sales selections can only disable new sales", async () => {
+  const f = fixture(memoryStore());
+  for (const policy of [
+    undefined,
+    { maximumUncollectedMicros: 9_000_000 },
+    { maximumUncollectedMicros: 10_000_000, availableServices: () => [] as const },
+    {
+      maximumUncollectedMicros: 10_000_000,
+      availableServices: () => ["management", "management"] as const,
+    },
+  ]) {
+    const checkout = new SubscriptionCheckout(f.store, f.auth, {
+      ...f.options,
+      collection: policy,
+    });
+    expect((await checkout.current(f.who, "org")).availableServices).toEqual([]);
+    await expect(
+      checkout.quote(f.who, "org", {
+        services: ["management"],
+        paymentMethodId: "mock",
+        maximumMicros: 3_000_000,
+      }),
+    ).rejects.toMatchObject({ code: "billing-conflict" });
+  }
+});

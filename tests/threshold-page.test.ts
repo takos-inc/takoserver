@@ -50,6 +50,7 @@ function fixture(
     corrupt?: string;
     runtime?: boolean;
     history?: boolean;
+    availableServices?: string[];
   } = {},
 ) {
   const session: AccountPageSession = options.mobile
@@ -107,6 +108,7 @@ function fixture(
   };
   const status = {
     consent: options.enrolled ? consent : null,
+    availableServices: options.availableServices,
     active: { management: !!options.enrolled, runtime: false },
     anchor: options.enrolled ? "2026-12-14T00:00:00.000Z" : null,
     collection: options.enrolled
@@ -342,6 +344,28 @@ describe("threshold account page", () => {
     expect(detailHtml).toContain("$3.40");
     expect(detailHtml).not.toContain("<form");
     expect(detailHtml).not.toContain("paymentMethodId");
+  });
+  test("the management-only offer never solicits a runtime purchase and a closed offer keeps cancellation", async () => {
+    const managed = fixture({ availableServices: ["management"] });
+    const html = await (await managed.get()).text();
+    expect(html).toContain('name="service" value="management"');
+    expect(html).not.toContain('name="service" value="runtime"');
+    const refused = await managed.post({
+      action: "quote",
+      csrf,
+      service: "runtime",
+      requestId: "a".repeat(32),
+      maximum: "10",
+    });
+    expect(refused.status).toBe(409);
+    expect(managed.sent).toEqual([]);
+    const paused = fixture({ enrolled: true, availableServices: [] });
+    const prior = await (await paused.get()).text();
+    expect(prior).toContain("現在、新たに申し込めるサービスはありません");
+    expect(prior).toContain('value="cancel"');
+    expect(prior).not.toContain('value="quote"');
+    for (const services of [["runtime", "management"], ["bad"], ["management", "management"]])
+      expect((await fixture({ availableServices: services }).get()).status).toBe(503);
   });
   test("invalid server values and invalid caps cannot purchase", async () => {
     for (const corrupt of ["status", "usage"]) {

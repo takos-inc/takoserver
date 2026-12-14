@@ -69,6 +69,24 @@ to reserved and projected amounts, and to usage and reservations in service
 and application breakdowns. Remainders are integers from 1 through 99 when
 present. Preserve all digits and sum before display rounding.
 
+### New purchases
+
+`GET /account/status` also exposes `availableServices` in management,
+runtime order. It is the subset currently on sale, independent of active
+subscriptions. An empty list disables new orders. A page reading an older
+response may omit this check if the field is absent. The issuer checks
+again on each quote and approval. A pending offer that loses eligibility
+cannot be approved. Confirmed orders, in-progress payments, history,
+cancellations and contracted usage retain their existing paths.
+
+An operator can supply the local, synchronous
+`CheckoutOptions.collection.availableServices(organization, at)` callback.
+Reject missing or expired review evidence in this callback. Malformed output
+or a failed read closes new sales. Runtime also requires an active, metered
+eight-place Offering and a compatible standing method. A customer using a
+different cloud can therefore buy only management without approving an
+application grant.
+
 ## Operator contract
 
 1. Supply `CheckoutOptions.collection.maximumUncollectedMicros` at least as
