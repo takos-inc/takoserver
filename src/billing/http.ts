@@ -298,6 +298,11 @@ export function createAccountApi(
             url.pathname.slice(orderPath.length),
           )
         : null;
+      const statementMatch = /^\/([0-9]+)\/([0-9]+)$/.exec(
+        url.pathname.startsWith(`${root}/statements`)
+          ? url.pathname.slice(`${root}/statements`.length)
+          : "",
+      );
       const route =
         url.pathname === `${root}/management-authorization`
           ? "management-authorization"
@@ -309,20 +314,23 @@ export function createAccountApi(
                 ? "checkout-context"
                 : url.pathname === `${root}/usage`
                   ? "usage"
-                  : url.pathname === `${root}/quotes`
-                    ? "quote"
-                    : url.pathname === `${root}/cancellations`
-                      ? "cancel"
-                      : match?.[2] === "approve"
-                        ? "approve"
-                        : match
-                          ? "order"
-                          : null;
+                  : statementMatch
+                    ? "statement"
+                    : url.pathname === `${root}/quotes`
+                      ? "quote"
+                      : url.pathname === `${root}/cancellations`
+                        ? "cancel"
+                        : match?.[2] === "approve"
+                          ? "approve"
+                          : match
+                            ? "order"
+                            : null;
       if (url.search || url.hash || !route) return fail(404, "not-found");
       const expected = [
         "status",
         "checkout-context",
         "usage",
+        "statement",
         "order",
         "runtime-authorization",
         "management-authorization",
@@ -353,7 +361,7 @@ export function createAccountApi(
       } else return fail(401, "unauthenticated");
       if (
         auth.audience === "mobile-read" &&
-        !["status", "usage", "management-authorization"].includes(route)
+        !["status", "usage", "statement", "management-authorization"].includes(route)
       )
         return fail(403, "forbidden");
       if (expected === "GET") {
@@ -440,6 +448,18 @@ export function createAccountApi(
             );
         }
         return respond(200, usage, origin, allowed);
+      }
+      if (route === "statement") {
+        const startMs = Number(statementMatch?.[1]);
+        const after = Number(statementMatch?.[2]);
+        if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(after))
+          return fail(400, "invalid-request");
+        return respond(
+          200,
+          await options.ledger.statementPage(principal, organization, startMs, after),
+          origin,
+          allowed,
+        );
       }
       if (route === "order")
         return respond(

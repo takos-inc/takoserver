@@ -172,6 +172,28 @@ export async function thresholdContract(
       invoice.minimumAdjustmentMicros === 0,
     "Bad statement",
   );
+  const statements = (await f.usage()).thresholdStatements;
+  check(statements?.length === 1, "Missing closed threshold statement");
+  const statement = statements[0];
+  check(
+    statement?.start === first &&
+      statement.end === next &&
+      statement.baseMicros === 2_000_000 &&
+      statement.managementAmount === "23.4" &&
+      statement.runtimeAmount === "0" &&
+      statement.total === "25.4" &&
+      statement.paymentCount === 4,
+    "Incorrect threshold statement totals",
+  );
+  const detail = await f.ledger.statementPage(f.who, organization, Date.parse(first), 0);
+  check(
+    detail.after === 0 &&
+      detail.nextAfter === null &&
+      detail.payments
+        .map((p) => `${p.sequence}:${p.component}:${p.amount}:${p.appliedAmount}`)
+        .join(",") === "1:base:2:2,2:usage:10:10,3:usage:10:10,4:usage:5.4:3.4",
+    "Incorrect threshold payment allocations",
+  );
   const current = (await f.current()).collection;
   check(
     current?.basePaidMicros === 2_000_000 &&

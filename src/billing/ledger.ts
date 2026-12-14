@@ -9,6 +9,12 @@ import { issueStanding, accrueStanding } from "./invoice.ts";
 import { atoms, split } from "./fraction.ts";
 import { isThreshold, wholeCents } from "./rates.ts";
 import {
+  recentThresholdStatements,
+  sealThresholdStatement,
+  thresholdStatementPage,
+  type ThresholdStatement,
+} from "./threshold-statements.ts";
+import {
   checkExposure,
   collectionBlocked,
   collectionHead,
@@ -86,6 +92,7 @@ export type UsageBreakdown = {
   reservedSubmicros?: number;
   projectedSubmicros?: number;
   walletHistory?: WalletHistory;
+  thresholdStatements?: ThresholdStatement[];
   currency?: "JPY";
   baseChargeMicros?: number;
   asOf: string;
@@ -747,6 +754,7 @@ export function* closePeriod(
     invalid();
   yield* issueStanding(invoice, at, url);
   if (wallet && base > 0) yield* issueWalletStatement(p, invoice);
+  if (threshold) yield* sealThresholdStatement(p);
   yield* put(PERIOD, periodStart, p);
   yield* put(INVOICE, periodStart, invoice);
   return invoice;
@@ -1176,7 +1184,11 @@ export class BillingLedger {
         usageMicros,
         reservedMicros,
         ...(isThreshold(a.consent)
-          ? { collectionMode: "threshold-v1" as const, baseChargeMicros: p?.baseChargeMicros ?? 0 }
+          ? {
+              collectionMode: "threshold-v1" as const,
+              baseChargeMicros: p?.baseChargeMicros ?? 0,
+              thresholdStatements: yield* recentThresholdStatements(),
+            }
           : {}),
         ...(p?.usageSubmicros ? { usageSubmicros: p.usageSubmicros } : {}),
         ...(p?.reservedSubmicros ? { reservedSubmicros: p.reservedSubmicros } : {}),
@@ -1196,6 +1208,14 @@ export class BillingLedger {
           (yield* blocked()) ||
           (!!p && (active.management || active.runtime) && !(yield* periodFunded(a, p, at))),
       };
+    });
+  }
+
+  async statementPage(principal: Principal, organization: string, startMs: number, after: number) {
+    const authorize = this.authorize;
+    return this.store.transact(organization, function* () {
+      yield* auth(authorize, principal, organization, true, true);
+      return yield* thresholdStatementPage(startMs, after);
     });
   }
 

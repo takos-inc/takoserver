@@ -10,6 +10,7 @@ import {
   collectPostpaidInvoice,
 } from "../src/index.ts";
 import { openYenWallet } from "../src/billing/wallet.ts";
+import type { StatementPayment, ThresholdStatement } from "../src/billing/threshold-statements.ts";
 import { agreement, fixture, first, next, later, thresholdContract } from "./threshold-contract.ts";
 import { memoryStore } from "./memory.ts";
 const moment = "2026-01-31T12:01:00.000Z";
@@ -394,6 +395,103 @@ test("status and mobile reads expose no rail ID or payment method and do not ini
   for (const key of ["paymentMethodId", "mock", "externalKey", "eventId", "approval"])
     expect(text).not.toContain(key);
   expect(JSON.parse(text).collection.recent).toHaveLength(1);
+});
+
+test("mobile reads a closed USD statement and split renewal without making a payment", async () => {
+  const f = rig();
+  const account = createAccountApi({
+    baseUrl: "https://api.example/v1",
+    checkout: f.checkout,
+    ledger: f.ledger,
+    now: () => f.clock.at,
+    authenticate: async () => ({ principal: f.who, audience: "mobile-read", credential: "bearer" }),
+  });
+  const read = async (path: string) => {
+    const response = await account(
+      new Request(`https://api.example/v1/account${path}`, {
+        headers: { Authorization: "Bearer local" },
+      }),
+    );
+    return {
+      status: response.status,
+      body: (await response.json()) as {
+        thresholdStatements: ThresholdStatement[];
+        statement: ThresholdStatement;
+        after: number;
+        nextAfter: number | null;
+        payments: StatementPayment[];
+      },
+    };
+  };
+  await f.activate();
+  expect((await read("/usage")).body.thresholdStatements).toEqual([]);
+  await f.spend("old-usage", 3_400_000);
+  f.clock.at = next;
+  await f.advance(f.rail);
+  const before = f.debits.length;
+  const usage = await read("/usage");
+  expect(usage.status).toBe(200);
+  expect(usage.body.thresholdStatements).toEqual([
+    {
+      start: first,
+      end: next,
+      baseMicros: 2_000_000,
+      managementAmount: "3.4",
+      runtimeAmount: "0",
+      total: "5.4",
+      paymentCount: 2,
+    },
+  ]);
+  const detail = await read(`/statements/${Date.parse(first)}/0`);
+  expect(detail.status).toBe(200);
+  expect(detail.body as unknown).toEqual({
+    statement: usage.body.thresholdStatements[0]!,
+    after: 0,
+    nextAfter: null,
+    payments: [
+      {
+        sequence: 1,
+        kind: "activation",
+        settledAt: first,
+        amount: "2",
+        appliedAmount: "2",
+        component: "base",
+      },
+      {
+        sequence: 2,
+        kind: "renewal",
+        settledAt: next,
+        amount: "5.4",
+        appliedAmount: "3.4",
+        component: "usage",
+      },
+    ],
+  });
+  expect((await read(`/statements/${Date.parse(first)}/1`)).body.payments).toEqual([
+    detail.body.payments[1]!,
+  ]);
+  expect((await read(`/statements/${Date.parse(first)}/3`)).status).toBe(400);
+  expect((await read(`/statements/${Date.parse(first)}/0?extra=1`)).status).toBe(404);
+  expect(JSON.stringify(detail.body)).not.toMatch(/collect_|paymentMethodId|eventId|externalKey/);
+  expect(f.debits).toHaveLength(before);
+});
+
+test("statement payment pagination keeps a stable oldest-first offset", async () => {
+  const f = rig();
+  await f.activate(250_000_000);
+  for (let i = 0; i < 21; i++) {
+    await f.spend(`meter-${i}`, 10_000_000);
+    await f.advance(f.rail);
+  }
+  f.clock.at = next;
+  await f.advance(f.rail);
+  const firstPage = await f.ledger.statementPage(f.who, "org", Date.parse(first), 0);
+  const lastPage = await f.ledger.statementPage(f.who, "org", Date.parse(first), 20);
+  expect(firstPage.statement.paymentCount).toBe(22);
+  expect(firstPage.payments).toHaveLength(20);
+  expect(firstPage.nextAfter).toBe(20);
+  expect(lastPage.payments.map((payment) => payment.sequence)).toEqual([21, 22]);
+  expect(lastPage.nextAfter).toBeNull();
 });
 
 test("a delayed initial payment starts a new month on actual activation, not on the consent date", async () => {

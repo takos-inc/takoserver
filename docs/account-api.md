@@ -12,7 +12,7 @@ The required `authenticate(request)` callback returns a verified `Principal` and
 | --- | --- | --- |
 | `web` | Cookie session plus server-held CSRF token | Read and purchase actions |
 | `service` | Bearer credential, with no Cookie header | Read and purchase actions |
-| `mobile-read` | Bearer credential, with no Cookie header | Status and usage. An origin-free server call may also read the management decision. |
+| `mobile-read` | Bearer credential, with no Cookie header | Status, usage and closed USD statements. An origin-free server call may also read the management decision. |
 
 Web mutations require an exact `Origin` in `webOrigins` (or the API origin) and an `X-CSRF-Token` matching the nonempty, server-held session token. The API never accepts a client-provided organization or audience field. Cross-origin responses allow credentials only for explicitly configured origins and carry `Vary: Origin`; preflight permits only the documented methods and headers. Responses use `Cache-Control: no-store`. Browser session creation, issuing the CSRF token to the authenticated page, bearer validation, and any gateway rate limiting remain the responsibility of the operator integration. Mobile clients must not expose these purchase routes or link into purchase UI until store distribution conditions are separately verified.
 
@@ -27,6 +27,7 @@ Every response is JSON. JSON writes require `Content-Type: application/json`, a 
 | `GET /account/management-authorization` | Trusted `mobile-read` bearer with no Origin, Cookie, body or parameters | Returns exactly `{organization, management}`. The caller must check the organization and literal boolean. The decision uses current membership, funded period and management interval at the server clock. It grants no spending or runtime rights and never renews a contract. |
 | `GET /account/runtime-authorization` | Trusted service bearer, no browser origin | A current grant with `hostOrigin`, `principal`, `id`, `asset`, `method`, `maximumAmount` and `chargeAllowed: true`. Missing or inactive grants return 404. Browser and mobile callers get 403. |
 | `GET /account/usage` | No body | Current period, as-of time, settled and reserved totals, projected total, minimum adjustment, management/runtime breakdown, and runtime app breakdown. This is a local organization snapshot; it does not trigger measurement or processor action. |
+| `GET /account/statements/{startMs}/{after}` | No body or query. `startMs` is decimal `Date.parse(start)`; `after` is a nonnegative decimal zero-based payment offset. | Closed threshold USD statement and up to 20 applied payments, oldest first. Same billing read authorization as usage, including mobile read. No collection occurs. |
 | `POST /account/quotes` | `Idempotency-Key`; `{ "services": ["management", "runtime"], "maximumMicros": 10000000, "paymentMethodId": "..." }` | `201` with a pending order, explicit terms, and consent. The request creates no paid service. Exact replay returns the same order; changed payload under the same key fails. Only selected services can later activate. |
 | `GET /account/orders/{id}` | No body | Pending, expired, or approved order and current active services. Scoped orders require the same authenticated actor and originating scope to read or approve. A scoped buyer cannot open an older unscoped pending quote, which should be quoted again. Existing unscoped approved history remains readable under the original organization rules. |
 | `POST /account/orders/{id}/approve` | `{ "orderId": "...", "accepted": true, "services": [...], "terms": {...}, "consent": {...} }` | `200` with approved status or a [USD collection state](threshold-billing.md#what-a-buyer-approves) while awaiting initial funding. The body must echo the exact quoted services, prices, tax mode, currency, minimum, maximum, and payment method. Checkout rechecks current membership, payment method, price version, expiry, and account revision inside the organization transaction. An identical retry returns the same approval. |
@@ -101,6 +102,34 @@ to the same billing readers on Web and mobile, including after cancellation.
 This summary contains no processor, payment method, operation, order, or
 actor identifiers. It is a partial view. Use the current wallet for available
 funds. Neither list infers a balance or renews a contract.
+
+### USD threshold statements
+
+For `collectionMode: "threshold-v1"`, usage includes `thresholdStatements`, an array
+of up to six fully closed periods, newest first. It is `[]` when none have
+closed. Other collection modes omit the member. Each row has exactly `start`,
+`end`, `baseMicros`, `managementAmount`, `runtimeAmount`, `total`, and
+`paymentCount`. Times are canonical UTC ISO instants; the amount strings are
+canonical USD decimals with up to eight fractional places. `total` is the
+base plus management and runtime usage. A period pending final measurement or
+payment is absent.
+
+The detail route returns exactly `{statement, after, nextAfter, payments}`.
+`statement` is the same row. `nextAfter` is the next offset or null. Each
+payment contains exactly `sequence`, `kind` (`activation`, `threshold`,
+`renewal`, `final`), `settledAt`, `amount`, `appliedAmount`, and `component`
+(`base` or `usage`). All allocations are positive and successful. `amount`
+is the full payment; `appliedAmount` is the part belonging to this period.
+A renewal that settles old usage and the new base appears in each affected
+period with the same sequence and its respective applied amount. Neither
+route exposes payment method, processor, receipt, or order IDs. Reads never
+initiate payment.
+
+An already funded period from before statement indexing may close without a
+statement because its earlier payment allocations are unavailable. New
+periods index allocations when payment is applied, then seal and reconcile
+the statement on close. Existing orders and period closure do not depend on
+historical statement availability.
 
 ## Which prices the customer approves
 

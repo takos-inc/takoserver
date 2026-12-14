@@ -49,6 +49,7 @@ function fixture(
     orderState?: string;
     corrupt?: string;
     runtime?: boolean;
+    history?: boolean;
   } = {},
 ) {
   const session: AccountPageSession = options.mobile
@@ -199,8 +200,57 @@ function fixture(
         );
       if (path.endsWith("/usage"))
         return Response.json(
-          options.corrupt === "usage" ? { ...usage, usageSubmicros: 100 } : usage,
+          options.corrupt === "usage"
+            ? { ...usage, usageSubmicros: 100 }
+            : options.history
+              ? {
+                  ...usage,
+                  thresholdStatements: [
+                    {
+                      start: "2026-11-14T00:00:00.000Z",
+                      end: "2026-12-14T00:00:00.000Z",
+                      baseMicros: 2_000_000,
+                      managementAmount: "3.4",
+                      runtimeAmount: "0",
+                      total: "5.4",
+                      paymentCount: 2,
+                    },
+                  ],
+                }
+              : usage,
         );
+      if (path.endsWith(`/statements/${Date.parse("2026-11-14T00:00:00.000Z")}/0`))
+        return Response.json({
+          statement: {
+            start: "2026-11-14T00:00:00.000Z",
+            end: "2026-12-14T00:00:00.000Z",
+            baseMicros: 2_000_000,
+            managementAmount: "3.4",
+            runtimeAmount: "0",
+            total: "5.4",
+            paymentCount: 2,
+          },
+          after: 0,
+          nextAfter: null,
+          payments: [
+            {
+              sequence: 1,
+              kind: "activation",
+              settledAt: "2026-11-14T00:00:00.000Z",
+              amount: "2",
+              appliedAmount: "2",
+              component: "base",
+            },
+            {
+              sequence: 2,
+              kind: "renewal",
+              settledAt: "2026-12-14T00:00:00.000Z",
+              amount: "5.4",
+              appliedAmount: "3.4",
+              component: "usage",
+            },
+          ],
+        });
       if (path.endsWith("/checkout-context"))
         return Response.json({
           paymentMethodId: options.enrolled ? "method-opaque" : null,
@@ -276,6 +326,22 @@ describe("threshold account page", () => {
     expect(html).toContain("$0.00000001");
     expect(html).toContain("最近の支払い");
     expect(html).not.toContain("<form");
+  });
+  test("mobile page shows a closed statement and its redacted allocations", async () => {
+    const f = fixture({ enrolled: true, mobile: true, history: true });
+    const startMs = Date.parse("2026-11-14T00:00:00.000Z");
+    const summary = await f.get();
+    const summaryHtml = await summary.text();
+    expect(summary.status).toBe(200);
+    expect(summaryHtml).toContain("確定した月次明細");
+    expect(summaryHtml).toContain(`?statement=${startMs}&amp;after=0`);
+    const detail = await f.get(`${pageUrl}?statement=${startMs}&after=0`);
+    const detailHtml = await detail.text();
+    expect(detail.status).toBe(200);
+    expect(detailHtml).toContain("決済全体 $5.40");
+    expect(detailHtml).toContain("$3.40");
+    expect(detailHtml).not.toContain("<form");
+    expect(detailHtml).not.toContain("paymentMethodId");
   });
   test("invalid server values and invalid caps cannot purchase", async () => {
     for (const corrupt of ["status", "usage"]) {

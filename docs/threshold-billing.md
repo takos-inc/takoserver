@@ -107,6 +107,22 @@ present. Preserve all digits and sum before display rounding.
    separate from charging. The legacy invoice collector cannot collect
    these periods.
 
+## Closed monthly statements
+
+`GET /account/usage` includes `thresholdStatements` for this collection mode:
+up to six fully closed periods, newest first, or `[]`. Each redacted row
+contains canonical UTC `start` and `end`, `baseMicros`, exact USD decimal
+`managementAmount`, `runtimeAmount`, `total`, and `paymentCount`. The total
+equals base plus both usage components. `GET /account/statements/{startMs}/{after}`
+pages the positive successful payment allocations for one closed period, at
+most 20 oldest-first per call. The `startMs` path member is `Date.parse(start)`;
+`after` is a zero-based offset. A renewal payment covering old usage and the
+new base appears in each period with the same sequence, full payment amount,
+and the amount applied to that period. Both routes use the same billing read
+authorization, including mobile read, and never collect money. Pre-index
+periods with incomplete payment history are not represented as complete
+statements; they can still close and existing pending orders can recover.
+
 Before real sales, qualify processor minimums and currency precision, final
 residuals, challenge handling, reversals, recovery and the operator's credit
 limit. An adapter that cannot honor an amount exactly must leave it unresolved

@@ -2,6 +2,7 @@ import { validWalletHistory } from "./wallet-history.ts";
 import { identifier, object } from "../core/json.ts";
 import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
+import type { StatementPayment, ThresholdStatement } from "./threshold-statements.ts";
 import { type RuntimeRate, validCheckoutAgreement, validCheckoutTerms } from "./rates.ts";
 
 export type AccountPageSession =
@@ -103,6 +104,12 @@ type View = {
   order: CheckoutStatus | null;
   canManage: boolean;
   paymentMethodAvailable: boolean;
+  statementPage: {
+    statement: ThresholdStatement;
+    after: number;
+    nextAfter: number | null;
+    payments: StatementPayment[];
+  } | null;
 };
 const serviceNames: Record<Service, string> = {
   management: "Takosumi の管理",
@@ -415,6 +422,19 @@ function validUsage(value: unknown): value is AccountUsage {
   const byService = value.byService,
     byApp = value.byApp;
   const threshold = value.collectionMode === "threshold-v1";
+  const statements = value.thresholdStatements;
+  if (
+    Object.hasOwn(value, "thresholdStatements") &&
+    (!threshold ||
+      !Array.isArray(statements) ||
+      statements.length > 6 ||
+      !statements.every(validThresholdStatement) ||
+      statements.some(
+        (statement: ThresholdStatement, index: number) =>
+          index > 0 && statement.start >= (statements[index - 1]?.start ?? ""),
+      ))
+  )
+    return false;
   const sub = (row: Record<string, unknown>, key: string) =>
     !Object.hasOwn(row, key) ||
     (safeInteger(row[key]) && Number(row[key]) >= 1 && Number(row[key]) <= 99);
@@ -469,6 +489,64 @@ function validUsage(value: unknown): value is AccountUsage {
           ? sub(row, "usageSubmicros") && sub(row, "reservedSubmicros")
           : !Object.hasOwn(row, "usageSubmicros") && !Object.hasOwn(row, "reservedSubmicros")),
     )
+  );
+}
+function validThresholdStatement(value: unknown): value is ThresholdStatement {
+  if (!object(value) || !instant(value.start) || !instant(value.end)) return false;
+  return (
+    Object.keys(value).sort().join(",") ===
+      "baseMicros,end,managementAmount,paymentCount,runtimeAmount,start,total" &&
+    value.start < value.end &&
+    positiveCent(value.baseMicros) &&
+    safeInteger(value.paymentCount) &&
+    value.paymentCount >= 1 &&
+    canonicalUsd(value.managementAmount) &&
+    canonicalUsd(value.runtimeAmount) &&
+    canonicalUsd(value.total) &&
+    usdUnits(value.total) ===
+      BigInt(value.baseMicros) * 100n +
+        usdUnits(value.managementAmount) +
+        usdUnits(value.runtimeAmount)
+  );
+}
+function validStatementPage(
+  value: unknown,
+  statement: ThresholdStatement,
+  after: number,
+): value is View["statementPage"] {
+  if (!object(value) || !object(value.statement) || !Array.isArray(value.payments)) return false;
+  if (
+    Object.keys(value).sort().join(",") !== "after,nextAfter,payments,statement" ||
+    !validThresholdStatement(value.statement) ||
+    value.statement.start !== statement.start ||
+    value.statement.end !== statement.end ||
+    value.statement.baseMicros !== statement.baseMicros ||
+    value.statement.managementAmount !== statement.managementAmount ||
+    value.statement.runtimeAmount !== statement.runtimeAmount ||
+    value.statement.total !== statement.total ||
+    value.statement.paymentCount !== statement.paymentCount ||
+    value.after !== after ||
+    value.payments.length !== Math.min(20, statement.paymentCount - after) ||
+    value.nextAfter !==
+      (after + value.payments.length < statement.paymentCount
+        ? after + value.payments.length
+        : null)
+  )
+    return false;
+  return value.payments.every(
+    (payment) =>
+      object(payment) &&
+      Object.keys(payment).sort().join(",") ===
+        "amount,appliedAmount,component,kind,sequence,settledAt" &&
+      safeInteger(payment.sequence) &&
+      payment.sequence > 0 &&
+      ["activation", "threshold", "renewal", "final"].includes(String(payment.kind)) &&
+      instant(payment.settledAt) &&
+      canonicalUsd(payment.amount) &&
+      canonicalUsd(payment.appliedAmount) &&
+      usdUnits(payment.appliedAmount) > 0n &&
+      usdUnits(payment.appliedAmount) <= usdUnits(payment.amount) &&
+      ["base", "usage"].includes(String(payment.component)),
   );
 }
 function validOrder(value: unknown): value is CheckoutStatus {
@@ -719,6 +797,29 @@ function walletHistoryCard(usage: AccountUsage): string {
     )
     .join("");
   return `<details class="card"><summary>確定明細と入金履歴</summary>${statements ? `<h3>確定した利用料</h3><p class="small muted">直近6期間まで表示します。予約を解除した金額は利用料に含みません。</p>${statements}` : ""}${funding ? `<h3>入金と取消</h3><p class="small muted">直近6件まで表示します。入金は利用料とは別に記録します。</p>${funding}` : ""}</details>`;
+}
+function thresholdStatementCard(view: View): string {
+  const statements = view.usage.thresholdStatements;
+  if (!statements) return "";
+  const date = (value: string) => `${esc(value.slice(0, 16).replace("T", " "))} UTC`;
+  const summaries = statements
+    .map((statement) => {
+      const selected = view.statementPage?.statement.start === statement.start;
+      const detail = selected && view.statementPage;
+      const payments = detail
+        ? `<h4>支払いの内訳</h4>${detail.payments
+            .map(
+              (payment) =>
+                `<div class="row"><span>${date(payment.settledAt)} · ${payment.component === "base" ? "基本料" : "従量料金"} · #${payment.sequence}</span><span>${usdText(payment.appliedAmount)}<br><small class="muted">決済全体 ${usdText(payment.amount)}</small></span></div>`,
+            )
+            .join(
+              "",
+            )}${detail.nextAfter !== null ? `<p><a href="?statement=${Date.parse(statement.start)}&amp;after=${detail.nextAfter}">次の支払いを見る</a></p>` : ""}`
+        : "";
+      return `<div class="row"><span>${date(statement.start)} から<br>${date(statement.end)} まで</span><strong>${usdText(statement.total)}</strong></div><p class="small">基本料 ${money(statement.baseMicros, "USD")} · 管理 ${usdText(statement.managementAmount)} · 稼働 ${usdText(statement.runtimeAmount)}</p><p class="small muted">支払い配賦 ${statement.paymentCount} 件 · <a href="?statement=${Date.parse(statement.start)}&amp;after=0">内訳を見る</a></p>${payments}`;
+    })
+    .join("");
+  return `<section class="card"><h2>確定した月次明細</h2><p class="small muted">直近6期間の利用料と支払いを表示します。決済全体の金額と、この期間へ充当した金額を分けています。</p>${summaries || '<p class="muted">確定した明細はまだありません。</p>'}</section>`;
 }
 function remainingBudget({ status, usage }: View): string {
   const { wallet, consent } = status;
@@ -1050,7 +1151,7 @@ function render(
     : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}`,
+    `${heading}${banner}${blocked}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
   );
 }
 
@@ -1111,6 +1212,7 @@ export function createAccountPage(
     browser: Request,
     session: AccountPageSession,
     orderId: string | null,
+    statementRequest: { startMs: number; after: number } | null,
   ): Promise<View> {
     const [statusResponse, usageResponse, contextResponse] = await Promise.all([
       call(browser, "/status"),
@@ -1184,10 +1286,29 @@ export function createAccountPage(
         throw new TypeError("Invalid order data");
       order = decoded;
     }
+    let statementPage: View["statementPage"] = null;
+    if (statementRequest) {
+      const statement = usage.thresholdStatements?.find(
+        (item) => Date.parse(item.start) === statementRequest.startMs,
+      );
+      if (!statement || statementRequest.after > statement.paymentCount)
+        throw new RangeError("Statement not found");
+      const response = await call(
+        browser,
+        `/statements/${statementRequest.startMs}/${statementRequest.after}`,
+      );
+      if (response.status === 404) throw new RangeError("Statement not found");
+      if (!response.ok) throw new TypeError("Statement unavailable");
+      const decoded = await json(response);
+      if (!validStatementPage(decoded, statement, statementRequest.after))
+        throw new TypeError("Invalid statement data");
+      statementPage = decoded;
+    }
     return {
       status,
       usage,
       order,
+      statementPage,
       canManage: purchase !== null,
       paymentMethodAvailable:
         session.audience === "web" &&
@@ -1236,17 +1357,39 @@ export function createAccountPage(
     if (!validSession(session)) return error("認証を確認できません。", 503);
     if (request.method === "GET") {
       if (
-        [...url.searchParams.keys()].some((key) => key !== "order") ||
-        url.searchParams.getAll("order").length > 1
+        [...url.searchParams.keys()].some(
+          (key) => !["order", "statement", "after"].includes(key),
+        ) ||
+        ["order", "statement", "after"].some((key) => url.searchParams.getAll(key).length > 1)
       )
         return error("表示内容を確認できません。", 400);
       const order = url.searchParams.get("order");
       if (order !== null && !safeId(order)) return error("注文を確認できません。", 400);
+      const statement = url.searchParams.get("statement");
+      const after = url.searchParams.get("after");
+      if (
+        (statement === null) !== (after === null) ||
+        (statement !== null && order !== null) ||
+        (statement !== null &&
+          (!/^(?:0|[1-9][0-9]*)$/.test(statement) ||
+            !/^(?:0|[1-9][0-9]*)$/.test(after ?? "") ||
+            !Number.isSafeInteger(Number(statement)) ||
+            !Number.isSafeInteger(Number(after))))
+      )
+        return error("明細を確認できません。", 400);
       try {
-        return render(await load(request, session, order), session);
+        return render(
+          await load(
+            request,
+            session,
+            order,
+            statement === null ? null : { startMs: Number(statement), after: Number(after) },
+          ),
+          session,
+        );
       } catch (reason) {
         return reason instanceof RangeError
-          ? error("この注文は見つかりません。", 404)
+          ? error("この注文または明細は見つかりません。", 404)
           : error("現在の利用状況を確認できません。", 503);
       }
     }
@@ -1417,7 +1560,7 @@ export function createAccountPage(
             : response.status === 403
               ? "この操作の権限を確認できません。"
               : "操作を完了できませんでした。";
-        return render(await load(request, session, null), session, undefined, message);
+        return render(await load(request, session, null, null), session, undefined, message);
       }
       const data = await json(response);
       const target = new URL(page.toString());

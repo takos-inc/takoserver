@@ -5,6 +5,7 @@ import { get, put, scan, type Transaction } from "../storage/transaction.ts";
 import { atoms } from "./fraction.ts";
 import type { Consent, Period } from "./ledger.ts";
 import { isThreshold, wholeCents, type ThresholdTerms } from "./rates.ts";
+import { indexStatementPayment } from "./threshold-statements.ts";
 
 export type CollectionItem = {
   sequence: number;
@@ -554,6 +555,8 @@ export function* applyConfirmed(
     if (total > periodUsage(p)) conflict();
     funding.paidUsage = decimal(total);
     yield* put(FUNDING, p.start, funding);
+    if (amount(item.usageAmount) > 0n)
+      yield* indexStatementPayment(p.start, item, "usage", amount(item.usageAmount));
     h.due = periodUsage(p) - total >= atoms(row.consent.thresholdMicros);
   }
   const enrollment = h.enrollment;
@@ -568,6 +571,7 @@ export function* applyConfirmed(
       baseSequence: item.sequence,
       paidUsage: "0",
     } satisfies Funding);
+    yield* indexStatementPayment(start, item, "base", atoms(item.baseMicros));
     h.currentStart = start;
   }
   h.outstanding = null;
