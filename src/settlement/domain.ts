@@ -140,6 +140,8 @@ export class Settlement {
   private readonly revisions = new Map<string, Offering>();
   private readonly active = new Map<string, Offering>();
   constructor(readonly config: SettlementConfig) {
+    const currency = config.currency ?? "USD";
+    if (currency !== "USD" && currency !== "JPY") throw new Error("Invalid settlement currency");
     if (
       !Number.isInteger(config.reconcileLimitSeconds) ||
       config.reconcileLimitSeconds < 1 ||
@@ -153,9 +155,11 @@ export class Settlement {
     for (const m of this.methods) {
       if (
         m.billingModel !== "postpaid" ||
-        m.asset !== "USD" ||
+        m.asset !== currency ||
         methods.has(`${m.method}/${m.asset}`) ||
-        validAmount(m.minAmount) > validAmount(m.maxAmount)
+        validAmount(m.minAmount) > validAmount(m.maxAmount) ||
+        (currency === "JPY" &&
+          (amount(m.minAmount) % 100n !== 0n || amount(m.maxAmount) % 100n !== 0n))
       )
         throw new Error("Invalid payment method");
       methods.add(`${m.method}/${m.asset}`);
@@ -165,7 +169,7 @@ export class Settlement {
       if (
         this.revisions.has(key) ||
         o.taxMode !== config.taxMode ||
-        o.asset !== "USD" ||
+        o.asset !== currency ||
         !Number.isInteger(o.billingPrecision) ||
         o.billingPrecision !== 6 ||
         !Number.isSafeInteger(o.exitGraceSeconds) ||
@@ -182,6 +186,8 @@ export class Settlement {
           if (actions.has(c.action)) throw new Error("Duplicate action");
           actions.add(c.action);
           amount(c.price);
+          if (currency === "JPY" && amount(c.price) % 100n !== 0n)
+            throw new Error("Invalid JPY action precision");
           if (o.pricing !== "metered" && amount(c.price) !== 0n)
             throw new Error("Priced free or included Offering");
         } else {
@@ -1223,6 +1229,7 @@ export class Settlement {
     const m = this.methods.find((m) => m.method === body.method && m.asset === body.asset);
     if (!m) invalidSpec();
     const cap = validAmount(body.maxAmount);
+    if (body.asset === "JPY" && cap % 100n !== 0n) invalidSpec();
     if (cap < amount(m.minAmount) || cap > amount(m.maxAmount)) invalidSpec();
     const duration = body.windowSeconds ?? null;
     if (
@@ -1294,6 +1301,7 @@ export class Settlement {
     )
       problem(409, "allowance-state-conflict");
     const add = body.addAmount === undefined ? 0n : validAmount(body.addAmount);
+    if (a.asset === "JPY" && add % 100n !== 0n) invalidSpec();
     const extend = body.extendSeconds ?? 0;
     if ((add === 0n && extend === 0) || !Number.isSafeInteger(extend) || extend < 0) invalidSpec();
     const m = this.methods.find((m) => m.method === a.method && m.asset === a.asset);
@@ -1512,6 +1520,7 @@ export class Settlement {
   }> {
     ensureBilling(billing);
     const { first, end } = period(now);
+    const currency = this.config.currency ?? "USD";
     let available = 0n,
       estimated = 0n,
       billed = 0n,
@@ -1525,7 +1534,7 @@ export class Settlement {
         256,
       );
       for (const row of rows) {
-        if (row.value.status === "active") {
+        if (row.value.asset === currency && row.value.status === "active") {
           available += amount(row.value.availableAmount);
           active++;
         }
@@ -1542,7 +1551,11 @@ export class Settlement {
         256,
       );
       for (const row of rows) {
-        if (row.value.recordedAt >= first && row.value.recordedAt < end)
+        if (
+          row.value.asset === currency &&
+          row.value.recordedAt >= first &&
+          row.value.recordedAt < end
+        )
           estimated += amount(row.value.amount);
       }
       if (rows.length < 256) break;
@@ -1553,7 +1566,7 @@ export class Settlement {
       const rows: { key: string; value: { issuedAt: string; asset: string; amount: string } }[] =
         yield* scan("settlement_billed", "", after, 256);
       for (const row of rows) {
-        if (row.value.issuedAt >= first && row.value.issuedAt < end)
+        if (row.value.asset === currency && row.value.issuedAt >= first && row.value.issuedAt < end)
           billed += amount(row.value.amount);
       }
       if (rows.length < 256) break;
@@ -1561,9 +1574,22 @@ export class Settlement {
     }
     if (available > MAX_CAP || estimated > MAX_CAP || billed > MAX_CAP)
       throw new Error("Summary bound exceeded");
-    const latestReceipts = (yield* scan<ReceiptSummary>("settlement_receipt", "", null, 10)).map(
-      (r) => r.value,
-    );
+    const latestReceipts: ReceiptSummary[] = [];
+    after = null;
+    while (latestReceipts.length < 10) {
+      const rows: { key: string; value: ReceiptSummary }[] = yield* scan<ReceiptSummary>(
+        "settlement_receipt",
+        "",
+        after,
+        100,
+      );
+      for (const row of rows) {
+        if (row.value.asset === currency) latestReceipts.push(row.value);
+        if (latestReceipts.length === 10) break;
+      }
+      if (rows.length < 100) break;
+      after = rows.at(-1)?.key ?? null;
+    }
     return {
       principal,
       periodStart: first,
@@ -1573,7 +1599,7 @@ export class Settlement {
         active || estimated || billed
           ? [
               {
-                asset: "USD",
+                asset: currency,
                 estimatedSpend: decimal(estimated),
                 billedSpend: decimal(billed),
                 availableBalance: decimal(available),

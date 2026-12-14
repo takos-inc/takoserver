@@ -5,7 +5,7 @@ import { get, type Transaction } from "../storage/transaction.ts";
 import type { CheckoutOrder } from "./checkout.ts";
 import { activeOrderId, type Service } from "./ledger.ts";
 import type { ManagementPriceCatalog } from "./management.ts";
-import { managementRates, runtimeRate, validCheckoutTerms } from "./rates.ts";
+import { managementRates, runtimeRate, validCheckoutAgreement } from "./rates.ts";
 
 export const ORDER = "billing-checkout-order";
 export const BINDING = "billing-runtime-grant";
@@ -30,7 +30,7 @@ function* approved(organization: string, service: Service, priceVersion: string)
     order.consent.priceVersion !== priceVersion ||
     order.terms.priceVersion !== priceVersion ||
     !("rates" in order.terms) ||
-    !validCheckoutTerms(order.terms, order.services)
+    !validCheckoutAgreement(order.terms, order.consent, order.services)
   )
     conflict();
   return { id, terms: order.terms };
@@ -42,7 +42,10 @@ export function* requireManagementRates(
 ): Transaction<void> {
   const purchase = yield* approved(organization, "management", catalog.priceVersion);
   if (!purchase) return;
-  if (canonical(purchase.terms.rates.management) !== canonical(managementRates(catalog)))
+  if (
+    purchase.terms.currency !== (catalog.currency ?? "USD") ||
+    canonical(purchase.terms.rates.management) !== canonical(managementRates(catalog))
+  )
     conflict();
 }
 
@@ -67,9 +70,11 @@ export function* requireRuntimeRate(
     grant.orderId !== purchase.id ||
     grant.allowanceId !== allowanceId ||
     !allowance ||
+    allowance.asset !== purchase.terms.currency ||
+    offering.asset !== purchase.terms.currency ||
     !offering.acceptedMethods.includes(allowance.method) ||
     !expected ||
-    canonical(expected) !== canonical(runtimeRate(offering))
+    canonical(expected) !== canonical(runtimeRate(offering, purchase.terms.currency))
   )
     conflict();
 }

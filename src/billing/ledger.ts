@@ -1,4 +1,13 @@
 import { issueStanding, accrueStanding } from "./invoice.ts";
+import {
+  finishWallet,
+  fundWalletPeriod,
+  hasWallet,
+  requireBaseReceipt,
+  reserveWallet,
+  walletStatus,
+  wholeYen,
+} from "./wallet.ts";
 import type { Authorize, Principal } from "../core/access.ts";
 import { canonical, identifier } from "../core/json.ts";
 import { Problem, invalid, notFound } from "../core/problem.ts";
@@ -7,7 +16,8 @@ import { get, put, remove, scan, type Store, type Transaction } from "../storage
 export type Service = "management" | "runtime";
 export type Meter = "hosted-runner" | "hosted-state" | "resource";
 export type Consent = {
-  currency: "USD";
+  currency: "USD" | "JPY";
+  monthlyBaseMicros?: number;
   taxMode: "inclusive";
   minimumMicros: number;
   maximumMicros: number;
@@ -25,6 +35,7 @@ type Account = {
   latestReservation: Record<Service, string | null>;
 };
 export type Period = {
+  baseChargeMicros?: number;
   start: string;
   end: string;
   closed: boolean;
@@ -36,6 +47,8 @@ export type Period = {
 };
 export type UsageAmounts = { usageMicros: number; reservedMicros: number };
 export type UsageBreakdown = {
+  currency?: "JPY";
+  baseChargeMicros?: number;
   asOf: string;
   period: { start: string; end: string } | null;
   active: Record<Service, boolean>;
@@ -48,6 +61,7 @@ export type UsageBreakdown = {
   blocked: boolean;
 };
 export type Reservation = {
+  currency?: "JPY";
   id: string;
   periodStart: string;
   reservedAt: string;
@@ -71,6 +85,8 @@ export type ReservationRequest = {
   amountMicros: number;
 };
 export type Invoice = {
+  currency?: "JPY";
+  baseChargeMicros?: number;
   periodStart: string;
   periodEnd: string;
   usageMicros: number;
@@ -151,6 +167,57 @@ function billable(account: Account, start: string, end: string): boolean {
     intervals.some((i) => i.start < end && (i.stop === null || i.stop > start)),
   );
 }
+function validateConsent(consent: Consent) {
+  requiredId(consent.priceVersion);
+  requiredId(consent.paymentMethodId);
+  micros(consent.maximumMicros, true);
+  if (consent.taxMode !== "inclusive") invalid();
+  if (consent.currency === "JPY") {
+    if (
+      consent.minimumMicros !== 0 ||
+      !wholeYen(consent.monthlyBaseMicros) ||
+      !wholeYen(consent.maximumMicros) ||
+      consent.maximumMicros < consent.monthlyBaseMicros
+    )
+      invalid();
+    return;
+  }
+  if (consent.currency !== "USD" || Object.hasOwn(consent, "monthlyBaseMicros")) invalid();
+  micros(consent.minimumMicros, true);
+  if (consent.maximumMicros < consent.minimumMicros) invalid();
+}
+
+function baseOf(consent: Consent): number {
+  if (consent.currency !== "JPY" || !wholeYen(consent.monthlyBaseMicros)) conflict();
+  return consent.monthlyBaseMicros;
+}
+function projected(a: Account, p: Period, amount: number) {
+  return a.consent.currency === "JPY"
+    ? add(p.baseChargeMicros ?? 0, amount)
+    : Math.max(a.consent.minimumMicros, amount);
+}
+function* activatePeriod(a: Account, p: Period, organization?: string): Transaction<void> {
+  if (a.consent.currency !== "JPY") {
+    if (yield* hasWallet()) conflict();
+    return;
+  }
+  if (!organization) conflict();
+  yield* fundWalletPeriod(organization, p, baseOf(a.consent));
+  yield* put(PERIOD, p.start, p);
+}
+
+// A read never renews a subscription. An operator must debit the next base
+// before admitting a new period, even when the organization uses no Runner.
+function* periodFunded(a: Account, p: Period, at: string): Transaction<boolean> {
+  if (a.consent.currency !== "JPY") return true;
+  const fee = baseOf(a.consent);
+  if (p.baseChargeMicros !== fee || at < p.start || at >= p.end) return false;
+  const wallet = yield* walletStatus(fee, at);
+  if (wallet.suspended || wallet.fundedThrough !== p.end) return false;
+  yield* requireBaseReceipt(p, fee);
+  return true;
+}
+
 function ensureService(value: Service): void {
   if (value !== "management" && value !== "runtime") invalid();
 }
@@ -317,7 +384,11 @@ export function* runtimeAvailable(at: string, version: string): Transaction<bool
   )
     return false;
   const period = yield* loadPeriod(a, at);
-  return !period.closed && add(period.usageMicros, period.reservedMicros) < a.consent.maximumMicros;
+  if (period.closed || !(yield* periodFunded(a, period, at))) return false;
+  const used = add(period.usageMicros, period.reservedMicros);
+  return (
+    (a.consent.currency === "JPY" ? projected(a, period, used) : used) < a.consent.maximumMicros
+  );
 }
 
 export function* activeOrderId(service: Service): Transaction<string | null> {
@@ -364,21 +435,13 @@ export function* activateCheckout(
   at: string,
   expectedRevision: number,
   orderId: string,
+  organization?: string,
 ): Transaction<void> {
   requiredId(orderId);
   instant(at);
   if (!services.length || new Set(services).size !== services.length) invalid();
   for (const service of services) ensureService(service);
-  requiredId(consent.priceVersion);
-  requiredId(consent.paymentMethodId);
-  micros(consent.minimumMicros, true);
-  micros(consent.maximumMicros, true);
-  if (
-    consent.currency !== "USD" ||
-    consent.taxMode !== "inclusive" ||
-    consent.maximumMicros < consent.minimumMicros
-  )
-    invalid();
+  validateConsent(consent);
   let a = yield* purchaseAccount(consent, services, at);
   if ((a?.revision ?? 0) !== expectedRevision) conflict();
   if (!a) {
@@ -398,6 +461,7 @@ export function* activateCheckout(
   // Keep the anchor, usage, reservations and previous order links. Only an
   // exact approval in this transaction may adopt a replacement price version.
   a.consent = consent;
+  yield* activatePeriod(a, p, organization);
   for (const service of services) a.intervals[service].push({ start: at, stop: null, orderId });
   a.revision = expectedRevision + 1;
   yield* put(ACCOUNT, "current", a);
@@ -420,6 +484,24 @@ export function* cancelCheckout(service: Service, at: string): Transaction<void>
   interval.stop = at;
   a.revision = (a.revision ?? 0) + 1;
   yield* put(ACCOUNT, "current", a);
+}
+
+// Internal scheduling primitive. The checkout re-reads the signed-off orders
+// in this transaction. Only a current open interval can authorize a debit.
+export function* renewActiveWallet(organization: string, at: string): Transaction<string | null> {
+  instant(at);
+  const a = yield* account();
+  if (a.consent.currency !== "JPY" || !a.anchor || at < a.anchor) conflict();
+  const open = Object.values(a.intervals).some((history) => {
+    const last = history.at(-1);
+    return last && last.stop === null && last.orderId && last.start <= at;
+  });
+  if (!open) return null;
+  if (yield* blocked()) throw new Problem(409, "payment-delinquent");
+  const p = yield* loadPeriod(a, at);
+  if (p.closed) conflict();
+  if (!(yield* periodFunded(a, p, at))) yield* activatePeriod(a, p, organization);
+  return p.end;
 }
 
 export class BillingLedger {
@@ -446,16 +528,9 @@ export class BillingLedger {
     const authorize = this.authorize;
     return this.store.transact(organization, function* () {
       yield* auth(authorize, principal, organization, true);
-      requiredId(value.priceVersion);
-      requiredId(value.paymentMethodId);
-      micros(value.minimumMicros, true);
-      micros(value.maximumMicros, true);
-      if (
-        value.currency !== "USD" ||
-        value.taxMode !== "inclusive" ||
-        value.maximumMicros < value.minimumMicros
-      )
-        invalid();
+      validateConsent(value);
+      // A JPY subscription must be authorized by an exact priced order.
+      if (value.currency !== "USD" || (yield* hasWallet())) conflict();
       const prior = yield* get<Account>(ACCOUNT, "current");
       if (prior) {
         if (canonical(prior.consent) !== canonical(value)) conflict();
@@ -488,6 +563,7 @@ export class BillingLedger {
       instant(at);
       const a = yield* account();
       if (yield* idem(operationId, { type: "start", service, at })) return;
+      if (a.consent.currency === "JPY") conflict();
       if (
         activeAt(a.intervals[service], at) ||
         a.intervals[service].some((i) => i.start > at || (i.stop !== null && i.stop > at))
@@ -530,6 +606,20 @@ export class BillingLedger {
       interval.stop = at;
       a.revision = (a.revision ?? 0) + 1;
       yield* put(ACCOUNT, "current", a);
+    });
+  }
+
+  async serviceFunded(principal: Principal, organization: string, service: Service, at: string) {
+    const authorize = this.authorize;
+    return this.store.transact(organization, function* () {
+      yield* auth(authorize, principal, organization, false, true);
+      ensureService(service);
+      instant(at);
+      const a = yield* get<Account>(ACCOUNT, "current");
+      if (!a?.anchor || at < a.anchor || !activeAt(a.intervals[service], at) || (yield* blocked()))
+        return false;
+      const p = yield* loadPeriod(a, at);
+      return !p.closed && (yield* periodFunded(a, p, at));
     });
   }
 
@@ -601,13 +691,16 @@ export class BillingLedger {
     const p = yield* loadPeriod(a, input.at);
     if (p.closed) conflict();
     if (
-      Math.max(
-        a.consent.minimumMicros,
-        add(add(p.usageMicros, p.reservedMicros), input.amountMicros),
-      ) > a.consent.maximumMicros
+      projected(a, p, add(add(p.usageMicros, p.reservedMicros), input.amountMicros)) >
+      a.consent.maximumMicros
     )
       budget();
+    if (a.consent.currency === "JPY") {
+      if (admittedAt < p.start) throw new Problem(409, "wallet-renewal-required");
+      yield* reserveWallet(organization, p, baseOf(a.consent), input.amountMicros);
+    }
     const reservation: Reservation = {
+      ...(a.consent.currency === "JPY" ? { currency: "JPY" as const } : {}),
       id: input.id,
       periodStart: p.start,
       reservedAt: input.at,
@@ -687,9 +780,11 @@ export class BillingLedger {
         period: p,
         projectedMicros:
           p && billable(a, p.start, p.end)
-            ? Math.max(a.consent.minimumMicros, add(p.usageMicros, p.reservedMicros))
+            ? projected(a, p, add(p.usageMicros, p.reservedMicros))
             : 0,
-        blocked: yield* blocked(),
+        blocked:
+          (yield* blocked()) ||
+          (!!p && (active.management || active.runtime) && !(yield* periodFunded(a, p, at))),
       };
     });
   }
@@ -733,11 +828,16 @@ export class BillingLedger {
         active,
         usageMicros,
         reservedMicros,
-        projectedMicros: billablePeriod ? Math.max(a.consent.minimumMicros, sum) : 0,
+        ...(a.consent.currency === "JPY"
+          ? { currency: "JPY" as const, baseChargeMicros: p?.baseChargeMicros ?? 0 }
+          : {}),
+        projectedMicros: billablePeriod && p ? projected(a, p, sum) : 0,
         minimumAdjustmentMicros: billablePeriod ? Math.max(0, a.consent.minimumMicros - sum) : 0,
         byService: p?.byService ?? emptyServiceAmounts(),
         byApp: p?.byApp ?? {},
-        blocked: yield* blocked(),
+        blocked:
+          (yield* blocked()) ||
+          (!!p && (active.management || active.runtime) && !(yield* periodFunded(a, p, at))),
       };
     });
   }
@@ -768,16 +868,22 @@ export class BillingLedger {
         add(p.byService.management.usageMicros, p.byService.runtime.usageMicros) !== p.usageMicros
       )
         conflict();
+      const wallet = a.consent.currency === "JPY";
+      const base = p.baseChargeMicros ?? 0;
+      if (wallet && (base || p.usageMicros || p.lineCount))
+        yield* requireBaseReceipt(p, baseOf(a.consent));
+      if (!wallet && base !== 0) conflict();
       const first = yield* readLines(p.start, 0, p.lineCount, 64);
       const invoice: Invoice = {
+        ...(wallet ? { currency: "JPY" as const, baseChargeMicros: base } : {}),
         periodStart: p.start,
         periodEnd: p.end,
         usageMicros: p.usageMicros,
         minimumAdjustmentMicros: adjustment,
-        totalMicros: add(p.usageMicros, adjustment),
+        totalMicros: add(add(p.usageMicros, adjustment), base),
         ...first,
         lineCount: p.lineCount,
-        payment: "unprepared",
+        payment: wallet ? "paid" : "unprepared",
         paymentIntentKey: null,
       };
       if (invoice.totalMicros > a.consent.maximumMicros) conflict();
@@ -807,6 +913,10 @@ export class BillingLedger {
       instant(periodStart);
       const invoice = yield* get<Invoice>(INVOICE, periodStart);
       if (!invoice) notFound();
+      if (invoice.currency === "JPY") {
+        if (invoice.payment !== "paid" || invoice.paymentIntentKey !== null) conflict();
+        return invoice;
+      }
       if (invoice.paymentIntentKey && invoice.paymentIntentKey !== intentKey) conflict();
       if (!invoice.paymentIntentKey) {
         if (yield* get("billing-intent", intentKey)) conflict();
@@ -836,7 +946,12 @@ export class BillingLedger {
       if (outcome !== "paid" && outcome !== "failed") invalid();
       const invoice = yield* get<Invoice>(INVOICE, periodStart);
       if (!invoice) notFound();
-      if (invoice.paymentIntentKey !== intentKey || invoice.totalMicros === 0) conflict();
+      if (
+        invoice.currency === "JPY" ||
+        invoice.paymentIntentKey !== intentKey ||
+        invoice.totalMicros === 0
+      )
+        conflict();
       const prior = yield* get<string>(PAYMENT_EVENT, eventId);
       const event = canonical({ periodStart, intentKey, outcome });
       if (prior !== null && prior !== event) conflict();
@@ -887,6 +1002,8 @@ export function* releaseReservation(id: string): Transaction<Reservation> {
   if (r.status !== "reserved") conflict();
   const p = yield* get<Period>(PERIOD, r.periodStart);
   if (!p || p.closed) conflict();
+  if ((r.currency === "JPY") !== (p.baseChargeMicros !== undefined)) conflict();
+  if (r.currency === "JPY") yield* finishWallet(r.reservedMicros, 0);
   p.reservedMicros -= r.reservedMicros;
   bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);
   r.status = "released";
@@ -918,6 +1035,8 @@ export function* finishMeasurement(
   r.settlementRequest = request;
   r.settledMicros = Math.min(r.reservedMicros, measuredMicros);
   r.absorbedMicros = measuredMicros - r.settledMicros;
+  if ((r.currency === "JPY") !== (p.baseChargeMicros !== undefined)) conflict();
+  if (r.currency === "JPY") yield* finishWallet(r.reservedMicros, r.settledMicros);
   p.reservedMicros -= r.reservedMicros;
   p.usageMicros = add(p.usageMicros, r.settledMicros);
   bumpBreakdown(p, r.service, r.appId, "reservedMicros", -r.reservedMicros);

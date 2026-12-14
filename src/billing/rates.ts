@@ -1,16 +1,20 @@
 import { identifier, object } from "../core/json.ts";
 import { invalid } from "../core/problem.ts";
 import type { Component, Offering } from "../settlement/model.ts";
+import { decimal as moneyDecimal } from "../settlement/money.ts";
 import type { Service } from "./ledger.ts";
 import type { ManagementPriceCatalog } from "./management.ts";
 
-export type CheckoutCatalog = {
-  currency: "USD";
+type CatalogCommon = {
   taxMode: "inclusive";
-  minimumMicros: number;
   priceVersion: string;
   billingPeriod: "utc-monthly-anniversary";
 };
+export type CheckoutCatalog = CatalogCommon &
+  (
+    | { currency: "USD"; minimumMicros: number; monthlyBaseMicros?: never }
+    | { currency: "JPY"; minimumMicros: 0; monthlyBaseMicros: number }
+  );
 type UnitPrice = { unit: string; unitMicros: number };
 export type ManagementRates = { runner: UnitPrice; state: UnitPrice };
 export type RuntimeRate = {
@@ -22,7 +26,7 @@ export type RuntimeRate = {
 };
 export type CheckoutRates = { management?: ManagementRates; runtime?: RuntimeRate[] };
 export type CheckoutTerms = CheckoutCatalog & {
-  runtimeAllowance?: { method: string; asset: "USD"; maximumAmount: string };
+  runtimeAllowance?: { method: string; asset: "USD" | "JPY"; maximumAmount: string };
 } & ({ rates: CheckoutRates } | { prices: Record<Service, UnitPrice> });
 
 const common = ["currency", "taxMode", "minimumMicros", "priceVersion", "billingPeriod"];
@@ -115,16 +119,22 @@ export function validCheckoutTerms(
     return false;
   const legacy = Object.hasOwn(value, "prices");
   const hasAllowance = Object.hasOwn(value, "runtimeAllowance");
+  const yen = value.currency === "JPY";
   if (
     !exact(value, [
       ...common,
+      ...(yen ? ["monthlyBaseMicros"] : []),
       legacy ? "prices" : "rates",
       ...(hasAllowance ? ["runtimeAllowance"] : []),
     ]) ||
-    value.currency !== "USD" ||
+    (value.currency !== "USD" && !yen) ||
     value.taxMode !== "inclusive" ||
     value.billingPeriod !== "utc-monthly-anniversary" ||
-    !positive(value.minimumMicros) ||
+    (yen
+      ? value.minimumMicros !== 0 ||
+        !positive(value.monthlyBaseMicros) ||
+        value.monthlyBaseMicros % 1_000_000 !== 0
+      : !positive(value.minimumMicros)) ||
     !identifier(value.priceVersion)
   )
     return false;
@@ -137,12 +147,14 @@ export function validCheckoutTerms(
       typeof a.method !== "string" ||
       !a.method.length ||
       a.method.length > 2048 ||
-      a.asset !== "USD" ||
-      !decimal(a.maximumAmount)
+      a.asset !== value.currency ||
+      !decimal(a.maximumAmount) ||
+      (yen && Number(a.maximumAmount) <= 0)
     )
       return false;
   }
   if (legacy) {
+    if (yen) return false;
     const prices = value.prices;
     return (
       object(prices) &&
@@ -160,6 +172,48 @@ export function validCheckoutTerms(
   );
 }
 
+export function validCheckoutAgreement(
+  terms: unknown,
+  consent: unknown,
+  services: readonly string[],
+): boolean {
+  if (!validCheckoutTerms(terms, services) || !object(consent)) return false;
+  const yen = terms.currency === "JPY";
+  if (
+    !exact(consent, [
+      "currency",
+      "taxMode",
+      "minimumMicros",
+      "maximumMicros",
+      "priceVersion",
+      "paymentMethodId",
+      ...(yen ? ["monthlyBaseMicros"] : []),
+    ]) ||
+    consent.currency !== terms.currency ||
+    consent.taxMode !== terms.taxMode ||
+    consent.minimumMicros !== terms.minimumMicros ||
+    consent.priceVersion !== terms.priceVersion ||
+    !identifier(consent.paymentMethodId) ||
+    !positive(consent.maximumMicros) ||
+    (yen
+      ? consent.monthlyBaseMicros !== terms.monthlyBaseMicros ||
+        consent.maximumMicros % 1_000_000 !== 0 ||
+        consent.maximumMicros < terms.monthlyBaseMicros
+      : consent.maximumMicros < terms.minimumMicros)
+  )
+    return false;
+  if (yen && services.includes("runtime") && !terms.runtimeAllowance) return false;
+  if (terms.runtimeAllowance) {
+    const headroom = consent.maximumMicros - (yen ? terms.monthlyBaseMicros : 0);
+    if (
+      headroom <= 0 ||
+      terms.runtimeAllowance.maximumAmount !== moneyDecimal(BigInt(headroom) * 100n)
+    )
+      return false;
+  }
+  return true;
+}
+
 export function managementRates(catalog: ManagementPriceCatalog): ManagementRates {
   const rates = {
     runner: { unit: catalog.runnerUnit, unitMicros: catalog.runnerUnitMicros },
@@ -169,10 +223,10 @@ export function managementRates(catalog: ManagementPriceCatalog): ManagementRate
   return rates;
 }
 
-export function runtimeRate(offering: Offering): RuntimeRate {
+export function runtimeRate(offering: Offering, currency: "USD" | "JPY" = "USD"): RuntimeRate {
   if (
     offering.pricing !== "metered" ||
-    offering.asset !== "USD" ||
+    offering.asset !== currency ||
     offering.taxMode !== "inclusive" ||
     offering.billingPrecision !== 6
   )

@@ -105,6 +105,7 @@ export type BindingSegment = {
   end?: string;
 };
 export type SettlementConfig = {
+  currency?: "USD" | "JPY";
   offerings: Offering[];
   active: OfferingRef[];
   methods: PaymentMethod[];

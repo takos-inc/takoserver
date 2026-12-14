@@ -155,6 +155,10 @@ try {
   );
   assert.equal(Math.max(...increments), 24);
 
+  const wallet = await request(mf, { organization: "yen-wallet", method: "runWalletContract" });
+  assert.equal(wallet.response.status, 200, JSON.stringify(wallet.payload));
+  assert.equal(wallet.payload.result, null);
+  console.log("Shared JPY wallet contract passed on SQLite Durable Objects");
   const supplemental = await request(mf, { organization: "supplemental", method: "supplemental" });
   assert.equal(supplemental.response.status, 200, JSON.stringify(supplemental.payload));
   assert.equal(supplemental.payload.result, null);

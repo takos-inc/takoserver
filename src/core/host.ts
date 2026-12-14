@@ -59,6 +59,11 @@ export class Host {
     this.time = options.clock ?? Date.now;
     if (options.accounting && !options.profile)
       throw new Error("Runtime accounting requires Settlement");
+    if (
+      options.accounting &&
+      (options.accounting.currency ?? "USD") !== (options.profile?.config.currency ?? "USD")
+    )
+      throw new Error("Runtime accounting and Settlement currency mismatch");
     for (const seconds of [options.operationTimeoutSeconds, options.temporaryInputSeconds]) {
       if (
         seconds !== undefined &&

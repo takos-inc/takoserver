@@ -18,6 +18,7 @@ export type MachineIdentity = {
   sourceId: string;
 };
 export type ManagementPriceCatalog = {
+  currency?: "USD" | "JPY";
   priceVersion: string;
   runnerUnit: string;
   stateUnit: string;
@@ -30,7 +31,7 @@ export type ManagementQuote = ManagementWork & {
   organization: string;
   sourceId: string;
   priceVersion: string;
-  currency: "USD";
+  currency: "USD" | "JPY";
   taxMode: "inclusive";
   maxUnits: number;
   unitMicros: number;
@@ -82,6 +83,8 @@ function integer(value: unknown, positive = false): asserts value is number {
     fail(400, "invalid-request");
 }
 function priceFor(catalog: ManagementPriceCatalog, meter: ManagementMeter): number {
+  if (catalog.currency !== undefined && catalog.currency !== "USD" && catalog.currency !== "JPY")
+    fail(422, "invalid-spec");
   validId(catalog.priceVersion);
   integer(catalog.runnerUnitMicros, true);
   integer(catalog.stateUnitMicros, true);
@@ -174,6 +177,7 @@ function* quote(
     !current.consent ||
     !current.active.management ||
     current.consent.priceVersion !== catalog.priceVersion ||
+    current.consent.currency !== (catalog.currency ?? "USD") ||
     (yield* blocked())
   )
     fail(409, "billing-conflict");
@@ -194,7 +198,7 @@ function* quote(
     organization: identity.principal.organization,
     sourceId: identity.sourceId,
     priceVersion: catalog.priceVersion,
-    currency: "USD",
+    currency: catalog.currency ?? "USD",
     taxMode: "inclusive",
     unitMicros,
     maximumMicros,
@@ -226,7 +230,9 @@ function* reserve(
     !current.consent ||
     !current.active.management ||
     current.consent.priceVersion !== q.priceVersion ||
+    current.consent.currency !== q.currency ||
     catalog.priceVersion !== q.priceVersion ||
+    (catalog.currency ?? "USD") !== q.currency ||
     priceFor(catalog, q.meter) !== q.unitMicros
   )
     fail(409, "billing-conflict");

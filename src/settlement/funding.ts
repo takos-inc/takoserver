@@ -188,6 +188,7 @@ export function* beginOpen(
   if (yield* get("replay", key)) problem(409, "idempotency-conflict");
   const method = methodFor(methods, request.method, request.asset);
   const cap = validAmount(maxAmount);
+  if (request.asset === "JPY" && cap % 100n !== 0n) invalidSpec();
   if (
     cap < validAmount(method.minAmount) ||
     cap > validAmount(method.maxAmount) ||
@@ -266,6 +267,7 @@ export function* beginFund(
     problem(409, "allowance-state-conflict");
   if (allowance.method !== request.method || allowance.asset !== request.asset) invalidSpec();
   const add = addAmount === undefined ? 0n : validAmount(addAmount);
+  if (request.asset === "JPY" && add % 100n !== 0n) invalidSpec();
   const extend = extendSeconds ?? 0;
   if ((add === 0n && extend === 0) || !Number.isSafeInteger(extend) || extend < 0) invalidSpec();
   const method = methodFor(methods, allowance.method, allowance.asset);

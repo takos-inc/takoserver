@@ -14,6 +14,7 @@ export type SelfHostAccountAuthentication =
   | (Extract<AccountAuthentication, { audience: "web" }> & {
       organizationLabel: string;
       paymentMethod: { id: string; label: string } | null;
+      fundingPath?: string;
     })
   | (Extract<AccountAuthentication, { credential: "bearer" }> & {
       audience: "mobile-read";
@@ -56,10 +57,24 @@ export async function createSelfHost(connection: postgres.Sql, options: SelfHost
     throw new TypeError("Account API and page paths overlap; use a non-root API base URL");
   if (account?.checkout.runtime && account.checkout.runtime.domain !== options.settlement?.domain)
     throw new TypeError("Runtime checkout must use the Host Settlement domain");
+  if (
+    account?.checkout.runtime &&
+    options.settlement?.domain.config.currency === "JPY" &&
+    !options.accounting
+  )
+    throw new TypeError("Prepaid runtime checkout requires organization accounting");
   const store = await postgresStore(connection);
   const identity = createIdentity(store, { ...options.identity, baseUrl: options.baseUrl });
   const ledger = new BillingLedger(store, identity.authorize, options.accounting?.receiptUrl);
-  const accounting = options.accounting ? { ...options.accounting, ledger } : undefined;
+  const accounting = options.accounting
+    ? {
+        ...(options.settlement?.domain.config.currency === "JPY"
+          ? { currency: "JPY" as const }
+          : {}),
+        ...options.accounting,
+        ledger,
+      }
+    : undefined;
   const { fetch: hostFetch, host } = createApi({
     ...options,
     accounting,
@@ -104,6 +119,7 @@ export async function createSelfHost(connection: postgres.Sql, options: SelfHost
                 organizationLabel: auth.organizationLabel,
                 csrfToken: auth.csrfToken,
                 paymentMethod: auth.paymentMethod,
+                ...(auth.fundingPath ? { fundingPath: auth.fundingPath } : {}),
               };
             }
             if (request.headers.has("Cookie") || !request.headers.has("Authorization")) return null;

@@ -25,6 +25,7 @@ export function* issueStanding(
   at: string,
   url: string | null,
 ): Transaction<void> {
+  const currency = invoice.currency ?? "USD";
   let total = 0n,
     after: string | null = null;
   const prefix = invoice.periodStart + ":";
@@ -36,7 +37,7 @@ export function* issueStanding(
       const charge = BigInt(row.value) * 100n;
       total += charge;
       const a = yield* get<Allowance>("allowance", id);
-      if (a?.billingModel !== "postpaid" || a.asset !== "USD" || a.status === "closed")
+      if (a?.billingModel !== "postpaid" || a.asset !== currency || a.status === "closed")
         throw new Error("Allowance unavailable for invoicing");
       const next = amount(a.billedAmount) + charge;
       if (next > amount(a.chargedAmount)) throw new Error("Billed amount exceeds charges");
@@ -53,7 +54,7 @@ export function* issueStanding(
   const value = decimal(total);
   const ordered = (999999999999999 - Date.parse(at)).toString().padStart(15, "0");
   yield* put("settlement_billed", at + ":" + receiptId, {
-    asset: "USD",
+    asset: currency,
     issuedAt: at,
     amount: value,
   });
@@ -61,7 +62,7 @@ export function* issueStanding(
     id: receiptId,
     kind: "invoice",
     issuedAt: at,
-    asset: "USD",
+    asset: currency,
     subtotal: value,
     taxAmount: "0",
     total: value,

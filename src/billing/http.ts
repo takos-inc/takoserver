@@ -50,20 +50,30 @@ function serviceList(value: unknown): value is Service[] {
   );
 }
 function consent(value: unknown): value is Consent {
+  if (!object(value)) return false;
+  const yen = value.currency === "JPY";
+  const monthlyBase = value.monthlyBaseMicros;
+  const maximum = value.maximumMicros;
+  const yenMoney =
+    value.minimumMicros === 0 &&
+    money(monthlyBase, true) &&
+    monthlyBase % 1_000_000 === 0 &&
+    money(maximum, true) &&
+    maximum % 1_000_000 === 0 &&
+    maximum >= monthlyBase;
   return (
-    object(value) &&
     exact(value, [
       "currency",
       "taxMode",
       "minimumMicros",
+      ...(yen ? ["monthlyBaseMicros"] : []),
       "maximumMicros",
       "priceVersion",
       "paymentMethodId",
     ]) &&
-    value.currency === "USD" &&
+    (value.currency === "USD" || yen) &&
     value.taxMode === "inclusive" &&
-    money(value.minimumMicros, true) &&
-    money(value.maximumMicros, true) &&
+    (yen ? yenMoney : money(value.minimumMicros, true) && money(maximum, true)) &&
     identifier(value.priceVersion) &&
     identifier(value.paymentMethodId)
   );
@@ -91,7 +101,10 @@ function approvalBody(value: unknown, id: string): CheckoutApproval {
     value.accepted !== true ||
     !serviceList(value.services) ||
     !validCheckoutTerms(value.terms, value.services) ||
-    !consent(value.consent)
+    !consent(value.consent) ||
+    // A well-shaped echo with altered amounts is an order conflict. The
+    // checkout compares the entire agreement after checking membership.
+    value.terms.currency !== value.consent.currency
   )
     return fail(400, "invalid-request");
   return {
@@ -280,23 +293,25 @@ export function createAccountApi(
           )
         : null;
       const route =
-        url.pathname === `${root}/runtime-authorization`
-          ? "runtime-authorization"
-          : url.pathname === `${root}/status`
-            ? "status"
-            : url.pathname === `${root}/checkout-context`
-              ? "checkout-context"
-              : url.pathname === `${root}/usage`
-                ? "usage"
-                : url.pathname === `${root}/quotes`
-                  ? "quote"
-                  : url.pathname === `${root}/cancellations`
-                    ? "cancel"
-                    : match?.[2] === "approve"
-                      ? "approve"
-                      : match
-                        ? "order"
-                        : null;
+        url.pathname === `${root}/management-authorization`
+          ? "management-authorization"
+          : url.pathname === `${root}/runtime-authorization`
+            ? "runtime-authorization"
+            : url.pathname === `${root}/status`
+              ? "status"
+              : url.pathname === `${root}/checkout-context`
+                ? "checkout-context"
+                : url.pathname === `${root}/usage`
+                  ? "usage"
+                  : url.pathname === `${root}/quotes`
+                    ? "quote"
+                    : url.pathname === `${root}/cancellations`
+                      ? "cancel"
+                      : match?.[2] === "approve"
+                        ? "approve"
+                        : match
+                          ? "order"
+                          : null;
       if (url.search || url.hash || !route) return fail(404, "not-found");
       const expected = [
         "status",
@@ -304,6 +319,7 @@ export function createAccountApi(
         "usage",
         "order",
         "runtime-authorization",
+        "management-authorization",
       ].includes(route)
         ? "GET"
         : "POST";
@@ -329,7 +345,10 @@ export function createAccountApi(
         )
           return fail(401, "unauthenticated");
       } else return fail(401, "unauthenticated");
-      if (auth.audience === "mobile-read" && !["status", "usage"].includes(route))
+      if (
+        auth.audience === "mobile-read" &&
+        !["status", "usage", "management-authorization"].includes(route)
+      )
         return fail(403, "forbidden");
       if (expected === "GET") {
         if (
@@ -362,6 +381,18 @@ export function createAccountApi(
           : selected === undefined
             ? undefined
             : `service:${selected}`;
+      if (route === "management-authorization") {
+        // A server-to-server membership read. Never grant checkout, expose a
+        // payment method, or use the caller's clock to evaluate entitlement.
+        if (auth.audience !== "mobile-read" || origin !== null) return fail(403, "forbidden");
+        const management = await options.ledger.serviceFunded(
+          principal,
+          organization,
+          "management",
+          clock(),
+        );
+        return respond(200, { organization, management }, origin, allowed);
+      }
       if (route === "runtime-authorization") {
         if (auth.audience !== "service" || origin !== null) return fail(403, "forbidden");
         return respond(
@@ -388,13 +419,22 @@ export function createAccountApi(
           allowed,
         );
       }
-      if (route === "usage")
-        return respond(
-          200,
-          await options.ledger.usageBreakdown(principal, organization, clock()),
-          origin,
-          allowed,
-        );
+      if (route === "usage") {
+        const usage = await options.ledger.usageBreakdown(principal, organization, clock());
+        // Before the first approval the ledger has no currency. Let the
+        // installed catalog label this empty period without creating consent.
+        if (!usage.period && usage.currency === undefined) {
+          const current = await options.checkout.current(principal, organization);
+          if (current.wallet && !current.consent)
+            return respond(
+              200,
+              { ...usage, currency: "JPY", baseChargeMicros: 0 },
+              origin,
+              allowed,
+            );
+        }
+        return respond(200, usage, origin, allowed);
+      }
       if (route === "order")
         return respond(
           200,

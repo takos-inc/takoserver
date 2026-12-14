@@ -209,7 +209,7 @@ export class RuntimeMeterAllocator {
     const offering = this.settlement.offering(request.offering);
     if (
       offering.pricing !== "metered" ||
-      offering.asset !== "USD" ||
+      offering.asset !== (this.settlement.config.currency ?? "USD") ||
       offering.billingPrecision !== 6
     )
       invalidSpec();
@@ -250,6 +250,7 @@ export class RuntimeMeterAllocator {
       },
       request.reservedAt,
     );
+    if ((reservation.currency ?? "USD") !== offering.asset) invalidSpec();
     const period = yield* get<Period>("billing-period", reservation.periodStart);
     if (!period || request.periodEnd > period.end) invalidSpec(); // Meter must split at the exact monthly boundary.
     yield* this.settlement.reserveMeteredHold(

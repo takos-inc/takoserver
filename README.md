@@ -26,7 +26,7 @@ A deployment must supply a trusted identity source, verified access to execution
 
 ## Local integration paths
 
-- The [account API](docs/account-api.md) and [server-rendered account page](docs/account-page.md) show both contracts, the shared minimum and the organization limit. Verified mobile sessions can read usage. A server-side grant can be requested only after a backed purchase. The [billing test](tests/billing-contract.ts) covers loss of approval acknowledgement and service-specific cancellation.
+- The [account API](docs/account-api.md) and [server-rendered account page](docs/account-page.md) show both contracts and the organization limit. The [new JPY contract](docs/yen-contract.md) uses a shared monthly base plus prepaid usage. Legacy USD contracts retain their inclusive minimum. Verified mobile sessions can read usage. A server-side grant can be requested only after a backed purchase. The [billing test](tests/billing-contract.ts) covers loss of approval acknowledgement and service-specific cancellation.
 - A [static site journey](tests/static-journey.ts) runs against the file store and a separate selector. The [R2 adapter](docs/r2.md) runs a separate persistent workerd test. It covers corrupted updates, recovery from a lost receipt and ingress during management loss. The TLS and remote source are fixtures. These Forms remain unlisted.
 - The [native database adapter](docs/sqlite.md) uses a separate Node.js runtime. The organization ledger and application data have different owners and storage.
 - `confirmFunding` accepts a correlated outcome after operator verification. No payment callback route is installed. The operator must verify the processor and retain reconciliation evidence.

@@ -1,3 +1,4 @@
+import { walletContract } from "./wallet-contract.ts";
 import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
@@ -124,6 +125,8 @@ await withPostgres(async (store, restart) => {
   console.log('QUALIFICATION_PASS {"id":"CORE-RES-07","source":"tests/fault-contract.ts"}');
   console.log('QUALIFICATION_PASS {"id":"CORE-PRIV-02","source":"tests/fault-contract.ts"}');
   await billingContract(currentStore, "billing");
+  await walletContract(currentStore, "yen-wallet");
+  console.log("Shared JPY wallet contract passed on PostgreSQL");
   await supplementalContract(currentStore, "supplemental");
   console.log('QUALIFICATION_PASS {"id":"SETT-ALW-05","source":"tests/supplemental-contract.ts"}');
   console.log(

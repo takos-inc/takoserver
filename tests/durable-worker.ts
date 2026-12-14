@@ -1,3 +1,4 @@
+import { walletContract } from "./wallet-contract.ts";
 import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
@@ -57,6 +58,10 @@ export class DurableStoreHarness extends DurableObject<Env> {
       throw new Error("Unexpected bucket contents");
   }
 
+  async runWalletContract(organization: string): Promise<void> {
+    await walletContract(this.store, organization);
+  }
+
   async supplemental(organization: string): Promise<void> {
     await supplementalContract(this.store, organization);
   }
@@ -78,6 +83,7 @@ interface RequestBody {
     | "run"
     | "supplemental"
     | "runHostContract"
+    | "runWalletContract"
     | "seedRecovery"
     | "finishRecovery";
   commands?: Command[];
@@ -100,6 +106,10 @@ export default {
           break;
         case "run":
           result = await stub.run(body.organization, body.commands ?? []);
+          break;
+        case "runWalletContract":
+          await stub.runWalletContract(body.organization);
+          result = null;
           break;
         case "runHostContract":
           await stub.runHostContract(body.organization);
