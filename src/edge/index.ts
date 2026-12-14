@@ -89,6 +89,7 @@ export {
   type WorkflowSelection,
   type WorkflowTargetOptions,
   type WorkflowBudget,
+  type WorkflowBudgetFor,
 } from "./workflow-target.ts";
 export {
   WORKFLOW_STEPS_METER,

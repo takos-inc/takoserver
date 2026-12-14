@@ -18,6 +18,37 @@ export type WorkflowBudget = {
     kind: WorkflowMeterKind,
   ) => Transaction<WorkflowPermit | null>;
 };
+export type WorkflowBudgetMode = "paid" | "free";
+/** A trusted, synchronous local decision for one Workflow UID. */
+export type WorkflowBudgetFor = (
+  organization: string,
+  workflowUid: string,
+) => WorkflowBudget | null;
+
+export function selectWorkflowBudget(
+  organization: string,
+  uid: string,
+  defaultBudget: WorkflowBudget | undefined,
+  budgetFor: WorkflowBudgetFor | undefined,
+  savedMode?: WorkflowBudgetMode,
+): { mode: WorkflowBudgetMode; budget?: WorkflowBudget } | null {
+  let selected: WorkflowBudget | null;
+  if (budgetFor) {
+    selected = budgetFor(organization, uid);
+    if (
+      selected !== null &&
+      (!selected ||
+        typeof selected.available !== "function" ||
+        typeof selected.consume !== "function")
+    )
+      throw new TypeError("Invalid Workflow budget selection");
+  } else {
+    selected = savedMode === "free" ? null : (defaultBudget ?? null);
+  }
+  const mode = selected ? "paid" : "free";
+  if (savedMode && mode !== savedMode) return null;
+  return selected ? { mode, budget: selected } : { mode };
+}
 
 export class WorkflowBudgetUnavailable extends Error {}
 export function validPermit(

@@ -7,16 +7,22 @@ import test from "node:test";
 import { ACTOR_NAMESPACE_FORM } from "../src/edge/actor-form.ts";
 import {
   closeActorMeter,
+  closeFundedActorRequests,
   completeActorMeasurement,
+  consumeActorRequest,
+  preflightActorRequest,
+  registerActorRequestWindow,
   readActorMeter,
+  type ActorRequestBudget,
 } from "../src/edge/actor-meter.ts";
 import {
   claimActorExecution,
+  noActorSelected,
   stageActorCompletion,
   recordActorStop,
 } from "../src/edge/actor-execution.ts";
 import { createActorTarget } from "../src/edge/actor-target.ts";
-import { put, type Store, type Transaction } from "../src/storage/transaction.ts";
+import { get, put, type Store, type Transaction } from "../src/storage/transaction.ts";
 import {
   LocalActorRuntime,
   type ActorContext,
@@ -45,6 +51,10 @@ const broker: ActorSocketBroker = {
   },
   async settleTerminal() {},
 };
+function* immediate<T>(value: T): Transaction<T> {
+  yield* [];
+  return value;
+}
 const spec = { worker: { resourceUid: "worker-a" }, className: "Counter" };
 const job = (action: "create" | "update" | "delete", generation: number) => ({
   organization: "org-a",
@@ -572,6 +582,30 @@ test("Actor meter counts a broker-committed connection separately from its fetch
   const store = memoryStore();
   let target!: ReturnType<typeof createActorTarget>;
   let committed = 0;
+  let now = 123_456;
+  await store.transact("org-a", () =>
+    registerActorRequestWindow("namespace-a", {
+      holdId: "upgrade-hold",
+      from: 120_000,
+      to: 180_000,
+      maxQuantity: "3",
+    }),
+  );
+  let slot = 0;
+  const requestBudget: ActorRequestBudget = {
+    available() {
+      return immediate(true);
+    },
+    consume(_organization, _uid, at) {
+      slot++;
+      return immediate({
+        holdId: "upgrade-hold",
+        slot: String(slot),
+        admittedAt: at,
+        expiresAt: 180_000,
+      });
+    },
+  };
   let reserved: Response | null = null;
   const socketBroker: ActorSocketBroker = {
     ...broker,
@@ -610,7 +644,8 @@ test("Actor meter counts a broker-committed connection separately from its fetch
     root,
     store,
     broker: socketBroker,
-    now: () => 123_456,
+    now: () => now,
+    requestBudgetFor: () => requestBudget,
     select: async () => ({
       constructor: Upgrading as never,
       env: {},
@@ -663,6 +698,20 @@ test("Actor meter counts a broker-committed connection separately from its fetch
       }
     }
     assert.equal(requests, "3");
+    assert.equal(slot, 3);
+    now = 180_000;
+    assert.equal(
+      (
+        await runtime.closeFundedRequests(
+          "namespace-a",
+          minute,
+          minute + 60_000,
+          "upgrade-hold",
+          "3",
+        )
+      ).requests,
+      "3",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1356,4 +1405,442 @@ test("trusted CPU exhaustion, caller cancellation and a broken stream keep disti
   await assert.rejects((await send("/error")).text(), { name: "response_aborted" });
   assert.equal(await runtime.deliverAlarm("ns", "id"), false);
   assert.equal(physical, 4);
+});
+
+test("Actor paid requests consume before guest entry; free UID and paid fence survive restart", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-paid-budget-"));
+  const store = memoryStore();
+  await store.transact("org-a", function* (): Transaction<void> {
+    yield* put("actor-namespace-state-v1", "paid", { phase: "ready" });
+    yield* registerActorRequestWindow("paid", {
+      holdId: "hold-a",
+      from: 0,
+      to: 60_000,
+      maxQuantity: "1",
+    });
+    yield* put("actor-namespace-state-v1", "free", { phase: "ready" });
+  });
+  let now = 59_999;
+  let capacity = 1;
+  let entered = 0;
+  let terminated = 0;
+  let waitSelection = false;
+  const selected = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const budget: ActorRequestBudget = {
+    available(_organization, _uid, at) {
+      return immediate(at < 60_000);
+    },
+    *consume(_organization, uid, at) {
+      const used = (yield* get<number>("test-actor-budget", uid)) ?? 0;
+      if (at >= 60_000 || used >= capacity) return null;
+      yield* put("test-actor-budget", uid, used + 1);
+      return { holdId: "hold-a", slot: String(used + 1), admittedAt: at, expiresAt: 60_000 };
+    },
+  };
+  class PaidActor extends Counter {
+    constructor(context: ActorContext) {
+      super(context);
+      entered++;
+    }
+    override async start() {}
+    override async fetch() {
+      return new Response(null);
+    }
+  }
+  const make = (funded: boolean) =>
+    new LocalActorRuntime({
+      organization: "org-a",
+      root,
+      store,
+      broker,
+      now: () => now,
+      ...(funded
+        ? {
+            requestBudgetFor: (_organization: string, uid: string) =>
+              uid === "paid" ? budget : null,
+          }
+        : {}),
+      authorize: async () => {},
+      select: async () => {
+        if (waitSelection) {
+          selected.resolve();
+          await release.promise;
+          waitSelection = false;
+        }
+        return {
+          constructor: PaidActor as never,
+          env: {},
+          versionUid: "version-a",
+          namespaceEpoch: 1,
+          isCurrent: async () => true,
+          async terminate() {
+            terminated++;
+          },
+        };
+      },
+    });
+  const runtime = make(true);
+  const request = () => new Request("https://example.test/");
+  try {
+    assert.equal((await runtime.fetch("paid", "one", request())).status, 200);
+    assert.equal(await runtime.deliverAlarm("paid", "one"), false);
+    assert.equal(entered, 1);
+    await assert.rejects(runtime.fetch("paid", "two", request()), { name: "backend_unavailable" });
+    assert.equal(entered, 1);
+    capacity = 2;
+    waitSelection = true;
+    const queued = runtime.fetch("paid", "queued", request());
+    await selected.promise;
+    now = 60_000;
+    release.resolve();
+    await assert.rejects(queued, { name: "backend_unavailable" });
+    assert.equal(entered, 1);
+    assert.ok(terminated >= 3);
+    assert.equal((await runtime.fetch("free", "one", request())).status, 200);
+    const restarted = make(false);
+    await assert.rejects(restarted.fetch("paid", "restart", request()), {
+      name: "backend_unavailable",
+    });
+    assert.equal((await restarted.fetch("free", "restart", request())).status, 200);
+    const unresolved = await claimActorExecution(
+      store,
+      "org-a",
+      "paid",
+      "unresolved",
+      () => 59_999,
+    );
+    now = 120_000;
+    await assert.rejects(
+      restarted.closeFundedRequests("paid", 0, 60_000, "hold-a", "1"),
+      /unresolved turn/,
+    );
+    await noActorSelected(store, unresolved, now);
+    assert.deepEqual(await restarted.closeFundedRequests("paid", 0, 60_000, "hold-a", "1"), {
+      requests: "1",
+      durationMs: "0",
+      requestHoldId: "hold-a",
+    });
+    await assert.rejects(restarted.closeFundedRequests("paid", 0, 60_000, "other", "1"));
+    await assert.rejects(restarted.closeFundedRequests("paid", 0, 60_000, "hold-a", "0"));
+  } finally {
+    release.resolve();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor upgrade refuses the connection when its second slot is unavailable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-paid-upgrade-"));
+  const store = memoryStore();
+  await store.transact("org-a", () =>
+    registerActorRequestWindow("ns", { holdId: "one-slot", from: 0, to: 60_000, maxQuantity: "1" }),
+  );
+  await store.transact("org-a", function* (): Transaction<void> {
+    yield* put("actor-namespace-state-v1", "ns", { phase: "ready" });
+  });
+  let used = 0;
+  let committed = 0;
+  let now = 1_000;
+  let reserved: Response | null = null;
+  const budget: ActorRequestBudget = {
+    available() {
+      return immediate(true);
+    },
+    consume(_organization, _uid, at) {
+      if (used === 1) return immediate(null);
+      used++;
+      return immediate({ holdId: "one-slot", slot: "1", admittedAt: at, expiresAt: 60_000 });
+    },
+  };
+  const socketBroker: ActorSocketBroker = {
+    ...broker,
+    reserve() {
+      reserved = new Response(null);
+      return {
+        response: reserved,
+        socket: {
+          id: "socket-a",
+          send() {},
+          close() {},
+          getAttachment() {
+            return null;
+          },
+          setAttachment() {},
+        },
+      };
+    },
+    isReserved(response) {
+      return response === reserved;
+    },
+    async commit() {
+      committed++;
+    },
+  };
+  class Upgrade extends Counter {
+    override async start() {}
+    override async fetch(request: Request) {
+      return this.context.sockets.accept(request).response;
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker: socketBroker,
+    now: () => now,
+    requestBudgetFor: () => budget,
+    authorize: async () => {},
+    select: async () => ({
+      constructor: Upgrade as never,
+      env: {},
+      versionUid: "v",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {},
+    }),
+  });
+  try {
+    const response = await runtime.fetch(
+      "ns",
+      "id",
+      new Request("https://example.test/", {
+        headers: { upgrade: "websocket" },
+      }),
+      true,
+    );
+    assert.equal(response.status, 500);
+    await response.text();
+    assert.equal(await runtime.deliverAlarm("ns", "id"), false);
+    assert.equal(committed, 0);
+    assert.equal(used, 1);
+    now = 60_000;
+    assert.deepEqual(await runtime.closeFundedRequests("ns", 0, 60_000, "one-slot", "1"), {
+      requests: "1",
+      durationMs: "0",
+      requestHoldId: "one-slot",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor request slots cannot be consumed twice, even by another execution", async () => {
+  const store = memoryStore();
+  await assert.rejects(
+    preflightActorRequest(
+      store,
+      "org-a",
+      "undefined-mode",
+      () => 1_000,
+      () => undefined as never,
+    ),
+    { name: "backend_unavailable" },
+  );
+  const stopped: ActorRequestBudget = {
+    available() {
+      return immediate(false);
+    },
+    consume() {
+      return immediate(null);
+    },
+  };
+  await assert.rejects(
+    preflightActorRequest(
+      store,
+      "org-a",
+      "stopped",
+      () => 1_000,
+      () => stopped,
+    ),
+    { name: "backend_unavailable" },
+  );
+  await assert.rejects(
+    preflightActorRequest(store, "org-a", "stopped", () => 1_001),
+    {
+      name: "backend_unavailable",
+    },
+  );
+  const budget: ActorRequestBudget = {
+    available() {
+      return immediate(true);
+    },
+    consume(_organization, _uid, at) {
+      return immediate({ holdId: "same", slot: "1", admittedAt: at, expiresAt: 60_000 });
+    },
+  };
+  const budgetFor = () => budget;
+  assert.deepEqual(
+    await consumeActorRequest(store, "org-a", "ns", "execution-a", "fetch", () => 1_000, budgetFor),
+    { holdId: "same", slot: "1", admittedAt: 1_000, expiresAt: 60_000 },
+  );
+  await assert.rejects(
+    consumeActorRequest(store, "org-a", "ns", "execution-b", "fetch", () => 1_001, budgetFor),
+    { name: "backend_unavailable" },
+  );
+});
+
+test("Actor rechecks the original hold after start before entering a paid callback", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-revoked-budget-"));
+  const store = memoryStore();
+  let revoked = false;
+  let entered = 0;
+  let invoked = 0;
+  let now = 1_000;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const budget: ActorRequestBudget = {
+    available(_organization, _uid, _at, holdId) {
+      return immediate(!holdId || !revoked);
+    },
+    consume(_organization, _uid, at) {
+      return immediate({ holdId: "revocable", slot: "1", admittedAt: at, expiresAt: 60_000 });
+    },
+  };
+  class Revocable extends Counter {
+    constructor(context: ActorContext) {
+      super(context);
+      entered++;
+    }
+    override async start() {
+      started.resolve();
+      await release.promise;
+    }
+    override async fetch() {
+      invoked++;
+      return new Response(null);
+    }
+  }
+  const runtime = new LocalActorRuntime({
+    organization: "org-a",
+    root,
+    store,
+    broker,
+    now: () => now,
+    requestBudgetFor: () => budget,
+    authorize: async () => {},
+    select: async () => ({
+      constructor: Revocable as never,
+      env: {},
+      versionUid: "v",
+      namespaceEpoch: 1,
+      isCurrent: async () => true,
+      async terminate() {},
+    }),
+  });
+  try {
+    const pending = runtime.fetch("ns", "id", new Request("https://example.test/"));
+    await started.promise;
+    assert.equal(entered, 1);
+    revoked = true;
+    release.resolve();
+    await assert.rejects(pending, { name: "backend_unavailable" });
+    assert.equal(invoked, 0);
+    now = 60_000;
+    assert.deepEqual(await runtime.meter("ns", 0, 60_000), { requests: "0", durationMs: "0" });
+  } finally {
+    release.resolve();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Actor never closes a request whose original permit expired at the event", async () => {
+  const store = memoryStore();
+  await store.transact("org-a", function* (): Transaction<void> {
+    yield* put("actor-namespace-state-v1", "ns", { phase: "ready" });
+  });
+  const budget: ActorRequestBudget = {
+    available() {
+      return immediate(true);
+    },
+    consume(_organization, _uid, at) {
+      return immediate({ holdId: "expired", slot: "1", admittedAt: at, expiresAt: 2_000 });
+    },
+  };
+  const ticket = await claimActorExecution(store, "org-a", "ns", "id", () => 1_000);
+  const permit = await consumeActorRequest(
+    store,
+    "org-a",
+    "ns",
+    ticket.executionId,
+    "fetch",
+    () => 1_000,
+    () => budget,
+  );
+  assert.ok(permit);
+  await stageActorCompletion(store, ticket, {
+    startedAt: 1_000,
+    events: [{ kind: "fetch", at: 2_000, permit }],
+  });
+  await assert.rejects(recordActorStop(store, ticket, 2_001, 2_001), {
+    name: "backend_unavailable",
+  });
+  await assert.rejects(
+    closeFundedActorRequests(store, "org-a", "ns", 0, 60_000, "expired", "1", () => 60_000),
+    /unresolved turn/,
+  );
+});
+
+test("a delivered idle Actor window can close after restart without claiming an unrelated zero", async () => {
+  const store = memoryStore();
+  const grant = { holdId: "unused", from: 0, to: 60_000, maxQuantity: "7" };
+  const close = (id = "unused", capacity = "7", from = 0, to = 60_000) =>
+    closeFundedActorRequests(store, "org-a", "ns", from, to, id, capacity, () => 60_000);
+  await store.transact("org-a", () => put("actor-namespace-state-v1", "ns", { phase: "ready" }));
+  await assert.rejects(close());
+  await store.transact("org-a", () => registerActorRequestWindow("ns", grant));
+  await store.transact("org-a", () => registerActorRequestWindow("ns", grant));
+  await assert.rejects(
+    store.transact("org-a", () => registerActorRequestWindow("ns", { ...grant, maxQuantity: "8" })),
+  );
+  await assert.rejects(close("unissued"));
+  await assert.rejects(close("unused", "8"));
+  await assert.rejects(close("unused", "7", 1));
+  assert.deepEqual(await close(), { requests: "0", durationMs: "0", requestHoldId: "unused" });
+  assert.deepEqual(await close(), { requests: "0", durationMs: "0", requestHoldId: "unused" });
+  await assert.rejects(
+    store.transact("org-a", () => registerActorRequestWindow("ns", { ...grant, holdId: "late" })),
+  );
+});
+
+test("a free Actor UID cannot be silently switched to paid by a restarted selector", async () => {
+  const store = memoryStore();
+  await preflightActorRequest(
+    store,
+    "org-a",
+    "free",
+    () => 1_000,
+    () => null,
+  );
+  const budget: ActorRequestBudget = {
+    available: () => immediate(true),
+    consume: () => immediate(null),
+  };
+  await assert.rejects(
+    preflightActorRequest(
+      store,
+      "org-a",
+      "free",
+      () => 1_001,
+      () => budget,
+    ),
+    { name: "backend_unavailable" },
+  );
+  await assert.rejects(
+    store.transact("org-a", () =>
+      registerActorRequestWindow("free", {
+        holdId: "paid",
+        from: 0,
+        to: 60_000,
+        maxQuantity: "3",
+      }),
+    ),
+    { name: "backend_unavailable" },
+  );
+  await preflightActorRequest(
+    store,
+    "org-a",
+    "free",
+    () => 1_002,
+    () => null,
+  );
 });

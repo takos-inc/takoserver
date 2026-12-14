@@ -22,6 +22,23 @@ An operator can call `runtime.closeMeter(namespaceUid, from, to)` for a finished
 
 An active namespace proves initialization. The `everReady` marker retains this proof after deletion. An unknown namespace, a deletion still in progress or a retired namespace without this proof cannot supply a final zero. `meter()` remains available for diagnostic reads without closing a range. Both calls require trusted operator access to this specific organization.
 
+For the isolated request-funded trial, the trusted Node adapter may provide `requestBudgetFor(organization, namespaceUid)`. A returned `ActorRequestBudget` opts that UID into paid request admission; explicit `null` keeps it free. A configured resolver returning `undefined` fails closed. The decision is stored per UID. Once paid, a missing or null port cannot silently turn it free after restart. Before opening a guest, the runtime checks `available`; before constructing the instance it calls `consume` for each fetch, delivered frame or alarm attempt. After `start` and authorization waits it rechecks `available` against the same hold immediately before callback entry, even if no new slots remain. A failed, revoked or expired permit prevents callback entry. A committed socket upgrade needs a second permit before broker commit; an absent second slot leaves the connection uncommitted. Terminal socket close/error cleanup does not consume a request slot. No new HTTP wall deadline or duration cap is imposed.
+
+The first free or paid decision is fixed for that UID. A conflicting
+selection blocks execution. The isolated trial does not migrate an existing
+namespace between pricing modes. The trusted recipient calls
+`registerActorRequestWindow` in the same Store transaction that installs a
+grant. This records its ID, interval and maximum so an unused reservation
+can be closed with a verified zero. Missing registration or a mismatch keeps
+it unresolved. The final cutoff may shorten the registered period.
+
+If a broker accepts an upgrade and returns after the original permit has
+expired, the local runtime cannot establish a matching in-window completion.
+It leaves that turn unresolved. Production support requires a broker that
+can establish the exact acceptance time and enforce the deadline.
+
+Each spent permit has a durable organization-scoped row keyed by its original hold and positive decimal slot. The row binds the execution ID, event kind and admission interval; reusing a slot fails. Only an actual callback or committed connection produces an event, and finalization links that event to its spent permit. An unused spent slot is not an inferred request. `runtime.closeFundedRequests(namespaceUid, from, to, holdId, maxQuantity)` returns `{ requests, durationMs, requestHoldId }` after checking the same source closure conditions plus a unique matching slot within `1..maxQuantity` and the original event timestamp inside the permit interval for every request event. Unknown, mixed-hold, expired or legacy unpermitted events leave that page pending instead of being reassigned to a new hold. It does not settle money or expose a public usage API.
+
 The caller must split at each 60-second UTC boundary and at billing, `stoppedAt`, and DELETE cutoffs before settlement, and must avoid assigning post-cutoff usage to an Allowance. This local candidate has no settlement writer or public usage API. `actor-storage-byte-seconds/1.0.0` is unsupported: SQLite file sizes or snapshots do not prove the exact time integral of durable bytes, so no value is estimated or emitted. The frozen Edge Meters 1.0.0 reference is Takoform Forms commit `fda21a944123654a533a15865d69a72231ec7298`, `spec/meters/1.0.0/index.md`.
 
 The socket broker is a required trusted port. It owns handshake reservation and branded 101 responses, socket identity, attachment persistence, transport queues, close codes and hibernation. The runtime loads the broker's live socket list before `start`, forwards socket callbacks serially, validates portable frame/attachment/close bounds at its facade, and settles terminal callbacks once. The broker must ensure only a direct client upgrade reaches `runtime.fetch(..., allowUpgrade: true)`; Caller Binding calls use `false`.

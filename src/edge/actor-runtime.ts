@@ -31,9 +31,15 @@ export type {
 } from "./actor-execution.ts";
 import {
   closeActorMeter,
+  closeFundedActorRequests,
+  consumeActorRequest,
+  preflightActorRequest,
+  recheckActorRequest,
   readActorMeter,
   type ActorMeasurement,
   type ActorMeterKind,
+  type ActorRequestBudgetFor,
+  type ActorRequestPermit,
 } from "./actor-meter.ts";
 
 export type ActorTurn = Readonly<{ signal: AbortSignal }>;
@@ -132,6 +138,7 @@ export type ActorRuntimeOptions = {
   authorize: (namespaceUid: string, actorId: string, expectedEpoch?: number) => Promise<void>;
   broker: ActorSocketBroker;
   now?: () => number;
+  requestBudgetFor?: ActorRequestBudgetFor;
 };
 export type ActorRuntimeObservation = {
   activeActorCount: number;
@@ -411,8 +418,12 @@ export class LocalActorRuntime {
     event: (
       instance: ActorInstance,
       turn: ActorTurn,
-      reservation: { response: Response | null },
-      record: (kind: ActorMeterKind) => void,
+      reservation: {
+        response: Response | null;
+        executionId: string;
+        primaryPermit?: ActorRequestPermit | null;
+      },
+      record: (kind: ActorMeterKind, permit?: ActorRequestPermit | null) => void,
     ) => Promise<T>,
     upgradeRequest?: Request,
     eventKind?: ActorMeterKind,
@@ -426,6 +437,14 @@ export class LocalActorRuntime {
     let ticket: ActorExecution;
     try {
       await this.options.authorize(namespaceUid, actorId);
+      if (eventKind)
+        await preflightActorRequest(
+          store,
+          organization,
+          namespaceUid,
+          this.now,
+          this.options.requestBudgetFor,
+        );
       ticket = await claimActorExecution(
         store,
         organization,
@@ -460,7 +479,11 @@ export class LocalActorRuntime {
       selection.cpuExhausted,
       caller?.timeout,
     );
-    const reservation = { response: null as Response | null };
+    const reservation: {
+      response: Response | null;
+      executionId: string;
+      primaryPermit?: ActorRequestPermit | null;
+    } = { response: null, executionId: ticket.executionId };
     const { promise: done, resolve: resolveDone } = Promise.withResolvers<void>();
     let stop: Promise<number> | undefined;
     const terminate = () =>
@@ -514,6 +537,23 @@ export class LocalActorRuntime {
       await this.options.authorize(namespaceUid, actorId, selection.namespaceEpoch);
       if (controller.signal.aborted || this.retiring.has(namespaceUid))
         throw err("backend_unavailable");
+      const primaryPermit = eventKind
+        ? await consumeActorRequest(
+            store,
+            organization,
+            namespaceUid,
+            ticket.executionId,
+            eventKind,
+            this.now,
+            this.options.requestBudgetFor,
+          )
+        : null;
+      reservation.primaryPermit = primaryPermit;
+      if (
+        primaryPermit &&
+        (this.now() < primaryPermit.admittedAt || this.now() >= primaryPermit.expiresAt)
+      )
+        throw err("backend_unavailable");
       const events: ActorMeasurement["events"] = [];
       measurement = { startedAt: this.now(), events };
       const context = opened.context;
@@ -530,14 +570,34 @@ export class LocalActorRuntime {
         throw err("backend_unavailable");
       // No storage await between the final grant and invocation. Retain the
       // exact event times and publish them with the completed duration.
-      const record = (kind: ActorMeterKind) => {
-        events.push({ kind, at: this.now() });
+      const record = (kind: ActorMeterKind, permit?: ActorRequestPermit | null) => {
+        events.push({ kind, at: this.now(), ...(permit ? { permit } : {}) });
       };
+      if (eventKind && primaryPermit)
+        await recheckActorRequest(
+          store,
+          organization,
+          namespaceUid,
+          ticket.executionId,
+          eventKind,
+          primaryPermit,
+          this.now,
+          this.options.requestBudgetFor,
+        );
       return await runActorPhase(
         controller,
         eventKind === "fetch" ? null : ACTOR_CALLBACK_MS,
         async () => {
-          if (eventKind) record(eventKind);
+          if (eventKind) {
+            const at = this.now();
+            if (primaryPermit && (at < primaryPermit.admittedAt || at >= primaryPermit.expiresAt))
+              throw err("backend_unavailable");
+            events.push({
+              kind: eventKind,
+              at,
+              ...(primaryPermit ? { permit: primaryPermit } : {}),
+            });
+          }
           return event(instance, turn, reservation, record);
         },
       );
@@ -600,10 +660,41 @@ export class LocalActorRuntime {
               if (reservation.response) {
                 if (!this.options.broker.isReserved(response, namespaceUid, actorId))
                   throw new TypeError("invalid upgrade response");
+                if (reservation.primaryPermit)
+                  await recheckActorRequest(
+                    this.options.store,
+                    this.options.organization,
+                    namespaceUid,
+                    reservation.executionId,
+                    "fetch",
+                    reservation.primaryPermit,
+                    this.now,
+                    this.options.requestBudgetFor,
+                  );
+                const connectionPermit = await consumeActorRequest(
+                  this.options.store,
+                  this.options.organization,
+                  namespaceUid,
+                  reservation.executionId,
+                  "connection",
+                  this.now,
+                  this.options.requestBudgetFor,
+                );
+                if (
+                  reservation.primaryPermit &&
+                  connectionPermit?.holdId !== reservation.primaryPermit.holdId
+                )
+                  throw err("backend_unavailable");
+                if (
+                  connectionPermit &&
+                  (this.now() < connectionPermit.admittedAt ||
+                    this.now() >= connectionPermit.expiresAt)
+                )
+                  throw err("backend_unavailable");
                 await this.options.broker.commit(response);
                 turn.signal.throwIfAborted();
                 reservation.response = null;
-                record("connection");
+                record("connection", connectionPermit);
               }
             } catch {
               turn.signal.throwIfAborted();
@@ -856,6 +947,24 @@ export class LocalActorRuntime {
       namespaceUid,
       from,
       to,
+      this.now,
+    );
+  }
+  closeFundedRequests(
+    namespaceUid: string,
+    from: number,
+    to: number,
+    holdId: string,
+    maxQuantity: string,
+  ) {
+    return closeFundedActorRequests(
+      this.options.store,
+      this.options.organization,
+      namespaceUid,
+      from,
+      to,
+      holdId,
+      maxQuantity,
       this.now,
     );
   }

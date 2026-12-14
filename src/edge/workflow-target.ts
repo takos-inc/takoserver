@@ -4,6 +4,9 @@ import {
   validPermit,
   workflowAdmission,
   type WorkflowBudget,
+  type WorkflowBudgetFor,
+  type WorkflowBudgetMode,
+  selectWorkflowBudget,
 } from "./workflow-admission.ts";
 import type { Evidence, Job, Resource, Target } from "../core/model.ts";
 import { canonical, identifier } from "../core/json.ts";
@@ -81,13 +84,14 @@ export type WorkflowSelectionRequest = {
   instanceId: string;
 };
 export type WorkflowAuthority = () => void | Transaction<void>;
-export type { WorkflowBudget } from "./workflow-admission.ts";
+export type { WorkflowBudget, WorkflowBudgetFor } from "./workflow-admission.ts";
 export type WorkflowTargetOptions = {
   store: Store;
   organization: string;
   now?: () => number;
   select: (request: WorkflowSelectionRequest) => Promise<WorkflowSelection | null>;
   budget?: WorkflowBudget;
+  budgetFor?: WorkflowBudgetFor;
   /** Proves an owner from a previous process has stopped before recovery. */
   retireOwner?: (
     workflowUid: string,
@@ -158,6 +162,7 @@ type Instance = {
 type State = {
   // Absence on an old owner or a delete-only tombstone cannot prove a zero.
   meter?: WorkflowMeterBoundary;
+  budgetMode?: WorkflowBudgetMode;
   generation: number;
   phase: "ready" | "deleting" | "retired";
   spec: WorkflowSpec;
@@ -245,7 +250,8 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     now = Date.now,
     select,
     retireOwner,
-    budget,
+    budget: defaultBudget,
+    budgetFor,
     cleanupRows = 64,
   } = options;
   if (!identifier(organization) || !validSeconds(cleanupRows, 1, 256))
@@ -256,7 +262,49 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
   >();
   const activeKey = (uid: string, id: string) => JSON.stringify([uid, id]);
   const transact = <T>(run: () => Transaction<T>) => store.transact(organization, run);
-  const { available, consume } = workflowAdmission(organization, budget);
+  if (defaultBudget && budgetFor) throw new TypeError("Ambiguous Workflow budget selection");
+  function* modeFor(uid: string, state: State): Transaction<WorkflowBudgetMode | null> {
+    if (state.budgetMode) return state.budgetMode;
+    // Old namespace: one bounded page proves either zero or one instance.
+    // More rows require an explicit operator decision; never guess from one row.
+    const rows = yield* scan<Instance>(INSTANCE(uid), "", null, 2);
+    const explicit = budgetFor
+      ? selectWorkflowBudget(organization, uid, defaultBudget, budgetFor)?.mode
+      : undefined;
+    if (rows.length !== 1 && !budgetFor) return null;
+    const only = rows.length === 1 ? rows[0]?.value : undefined;
+    const evidence =
+      typeof only?.budgetRequired === "boolean"
+        ? only.budgetRequired
+          ? "paid"
+          : "free"
+        : undefined;
+    if (explicit && evidence && explicit !== evidence) return null;
+    if (
+      rows.length > 1 &&
+      rows.some(
+        (row) =>
+          typeof row.value.budgetRequired === "boolean" &&
+          (row.value.budgetRequired ? "paid" : "free") !== explicit,
+      )
+    )
+      return null;
+    const mode = explicit ?? evidence;
+    if (!mode) return null;
+    yield* put(STATE, uid, { ...state, budgetMode: mode } satisfies State);
+    return mode;
+  }
+  async function policy(uid: string, authorize?: WorkflowAuthority) {
+    const mode = await transact(function* () {
+      if (authorize) {
+        const grant = authorize();
+        if (grant !== undefined) yield* grant;
+      }
+      const state = yield* get<State>(STATE, uid);
+      return state?.phase === "ready" ? yield* modeFor(uid, state) : null;
+    });
+    return mode ? selectWorkflowBudget(organization, uid, defaultBudget, budgetFor, mode) : null;
+  }
   function checkScope(owner: string, uid: string) {
     if (owner !== organization || !identifier(uid)) throw workflowError("backend_unavailable");
   }
@@ -365,11 +413,19 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const spec = job.spec as WorkflowSpec;
         if (!identifier(spec.worker?.resourceUid) || typeof spec.className !== "string")
           return yield* record(failed);
+        let selected: ReturnType<typeof selectWorkflowBudget>;
+        try {
+          selected = selectWorkflowBudget(organization, uid, defaultBudget, budgetFor);
+        } catch {
+          return yield* record(failed);
+        }
+        if (!selected) return yield* record(failed);
         yield* put(STATE, uid, {
           generation,
           phase: "ready",
           spec,
           meter: { since: acceptedAt, through: acceptedAt },
+          budgetMode: selected.mode,
         } satisfies State);
         return yield* record({
           status: "succeeded",
@@ -386,13 +442,22 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             generation > state.generation &&
             canonical(state.spec) === canonical(job.spec)))
       ) {
-        yield* put(
-          STATE,
-          uid,
-          state
-            ? { ...state, generation }
-            : ({ phase: "ready", generation, spec: job.spec as WorkflowSpec } satisfies State),
-        );
+        if (state) yield* put(STATE, uid, { ...state, generation } satisfies State);
+        else {
+          let selected: ReturnType<typeof selectWorkflowBudget>;
+          try {
+            selected = selectWorkflowBudget(organization, uid, defaultBudget, budgetFor);
+          } catch {
+            return yield* record(failed);
+          }
+          if (!selected) return yield* record(failed);
+          yield* put(STATE, uid, {
+            phase: "ready",
+            generation,
+            spec: job.spec as WorkflowSpec,
+            budgetMode: selected.mode,
+          } satisfies State);
+        }
         return yield* record({
           status: "succeeded",
           observation: {
@@ -605,9 +670,22 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const params = dataDocument(input.params, true);
         const id = (input.id as string | undefined) ?? crypto.randomUUID();
         const meterId = crypto.randomUUID();
+        let funding: Awaited<ReturnType<typeof policy>>;
+        try {
+          funding = await policy(uid, authorize);
+        } catch (error) {
+          if (
+            error instanceof TypeError ||
+            (error instanceof Error && Object.hasOwn(error, "name") && error.name !== "Error")
+          )
+            throw error;
+          throw workflowError("backend_unavailable");
+        }
+        if (!funding) throw workflowError("workflow_not_ready");
         const snapshot = await access(function* () {
           const state = yield* get<State>(STATE, uid);
-          if (state?.phase !== "ready") throw workflowError("workflow_not_ready");
+          if (state?.phase !== "ready" || state.budgetMode !== funding.mode)
+            throw workflowError("workflow_not_ready");
           if (yield* get<Instance>(INSTANCE(uid), instanceKey(id)))
             throw workflowError("instance_exists");
           return state;
@@ -623,7 +701,12 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         if (!(await currentSelection(selection))) throw workflowError("workflow_not_ready");
         await access(function* () {
           const state = yield* get<State>(STATE, uid);
-          if (state?.phase !== "ready") throw workflowError("workflow_not_ready");
+          if (
+            state?.phase !== "ready" ||
+            state.budgetMode !== funding.mode ||
+            !selectWorkflowBudget(organization, uid, defaultBudget, budgetFor, state.budgetMode)
+          )
+            throw workflowError("workflow_not_ready");
           if (yield* get<Instance>(INSTANCE(uid), instanceKey(id)))
             throw workflowError("instance_exists");
           yield* put(INSTANCE(uid), instanceKey(id), {
@@ -631,7 +714,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             meterId,
             meterSequence: 0,
             meterStarted: false,
-            budgetRequired: Boolean(budget),
+            budgetRequired: funding.mode === "paid",
             status: "queued",
             createdAt: now(),
             epoch: 0,
@@ -765,6 +848,18 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     checkScope(owner, uid);
     if (!scalarString(id)) throw new TypeError("Invalid instance ID");
     if (active.has(activeKey(uid, id))) return false;
+    const funding = await policy(uid).catch(() => null);
+    if (!funding) return false;
+    const fundingMode = funding.mode;
+    const budget = funding.budget;
+    const { available, consume } = workflowAdmission(organization, budget);
+    const stillSelected = () => {
+      try {
+        return !!selectWorkflowBudget(organization, uid, defaultBudget, budgetFor, fundingMode);
+      } catch {
+        return false;
+      }
+    };
     let snapshot = await transact(function* () {
       return {
         state: yield* get<State>(STATE, uid),
@@ -775,7 +870,9 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     let instance = snapshot.instance;
     if (
       state?.phase !== "ready" ||
+      state.budgetMode !== fundingMode ||
       !instance ||
+      instance.budgetRequired !== (fundingMode === "paid") ||
       terminal(instance.status) ||
       instance.stopRequested
     )
@@ -799,7 +896,13 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         };
       });
       instance = snapshot.instance;
-      if (!instance || snapshot.state?.phase !== "ready") return false;
+      if (
+        !instance ||
+        snapshot.state?.phase !== "ready" ||
+        snapshot.state.budgetMode !== fundingMode ||
+        instance.budgetRequired !== (fundingMode === "paid")
+      )
+        return false;
     }
     if (now() - instance.createdAt >= 31_536_000_000) {
       await end(uid, id, instance.epoch, "errored", undefined, { reason: "lifetime_exceeded" });
@@ -816,6 +919,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     });
     if (!selection || !identifier(selection.versionUid)) return false;
     if (!(await currentSelection(selection))) return false;
+    if (!stillSelected()) return false;
     // A denial before the claim must leave both the instance and budget untouched.
     const preclaimAt = now();
     if (!budget && (instance.budgetRequired || instance.budgetAttempt)) return false;
@@ -827,6 +931,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
           if (
             currentState?.phase !== "ready" ||
+            currentState.budgetMode !== fundingMode ||
             !current ||
             current.epoch !== instance.epoch ||
             current.stopRequested ||
@@ -866,6 +971,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
       if (
         currentState?.phase !== "ready" ||
+        currentState.budgetMode !== fundingMode ||
         !current ||
         current.epoch !== epoch - 1 ||
         terminal(current.status) ||
@@ -905,7 +1011,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
       });
     // Selection can become stale after its pre-claim check while the durable
     // execution claim is being written. Recheck before opening application code.
-    if (!(await currentSelection(selection))) {
+    if (!(await currentSelection(selection)) || !stillSelected()) {
       await releaseClaim();
       return false;
     }
@@ -918,6 +1024,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
           if (
             state?.phase !== "ready" ||
+            state.budgetMode !== fundingMode ||
             !current ||
             current.epoch !== epoch ||
             current.status !== "running" ||
@@ -966,6 +1073,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const current = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
         const valid =
           state?.phase === "ready" &&
+          state.budgetMode === fundingMode &&
           current?.epoch === epoch &&
           current.status === "running" &&
           !current.stopRequested;
@@ -1046,7 +1154,8 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
         const current = await transact(() => get<Instance>(INSTANCE(uid), instanceKey(id)));
         if (!current || current.epoch !== epoch || current.stopRequested) return interrupt();
         const state = await transact(() => get<State>(STATE, uid));
-        if (state?.phase !== "ready") return interrupt();
+        if (state?.phase !== "ready" || state.budgetMode !== fundingMode || !stillSelected())
+          return interrupt();
         if (fatal) throw workflowError(fatal);
         checkLife(current);
         const record = stepOf(current, name);
@@ -1089,6 +1198,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                     latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
                   if (
                     state?.phase !== "ready" ||
+                    state.budgetMode !== fundingMode ||
                     !latest ||
                     latest.epoch !== epoch ||
                     latest.stopRequested ||
@@ -1119,6 +1229,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                     latest = yield* get<Instance>(INSTANCE(uid), instanceKey(id));
                   if (
                     state?.phase !== "ready" ||
+                    state.budgetMode !== fundingMode ||
                     !latest ||
                     latest.epoch !== epoch ||
                     latest.stopRequested ||
@@ -1208,6 +1319,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 state = yield* get<State>(STATE, uid);
               if (
                 state?.phase !== "ready" ||
+                state.budgetMode !== fundingMode ||
                 !latest ||
                 latest.epoch !== epoch ||
                 latest.stopRequested
@@ -1266,6 +1378,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                     due: startedAt + validated * 1000,
                   },
                   startedAt,
+                  budget,
                 ))
               )
                 return interrupt();
@@ -1279,6 +1392,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 name,
                 { kind: "sleep", state: "success" },
                 record ? undefined : now(),
+                budget,
               ))
             )
               return interrupt();
@@ -1318,6 +1432,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                   state = yield* get<State>(STATE, uid);
                 if (
                   state?.phase !== "ready" ||
+                  state.budgetMode !== fundingMode ||
                   !latest ||
                   latest.epoch !== epoch ||
                   latest.stopRequested
@@ -1349,11 +1464,19 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
             }
             if (record && now() >= due) {
               if (
-                !(await saveStep(uid, id, epoch, name, {
-                  kind: "wait",
-                  state: "failure",
-                  error: "wait_timeout",
-                }))
+                !(await saveStep(
+                  uid,
+                  id,
+                  epoch,
+                  name,
+                  {
+                    kind: "wait",
+                    state: "failure",
+                    error: "wait_timeout",
+                  },
+                  undefined,
+                  budget,
+                ))
               )
                 return interrupt();
               throw hostError("wait_timeout");
@@ -1367,6 +1490,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
                 name,
                 { kind: "wait", state: "pending", due, type },
                 now(),
+                budget,
               ))
             )
               return interrupt();
@@ -1377,7 +1501,7 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     };
     const outcome = Promise.resolve()
       .then(async () => {
-        if (abort.signal.aborted) return interrupt();
+        if (abort.signal.aborted || !stillSelected()) return interrupt();
         let permitted = false;
         try {
           permitted = await owned(true);
@@ -1457,23 +1581,32 @@ export function localWorkflowTarget(options: WorkflowTargetOptions) {
     name: string,
     record: StepRecord,
     meterAt?: number,
+    selectedBudget?: WorkflowBudget,
   ) {
+    const { consume } = workflowAdmission(organization, selectedBudget);
     return transact(function* () {
       const current = yield* get<Instance>(INSTANCE(uid), instanceKey(id)),
         state = yield* get<State>(STATE, uid);
-      if (state?.phase !== "ready" || !current || current.epoch !== epoch || current.stopRequested)
+      if (
+        state?.phase !== "ready" ||
+        state.budgetMode !== (selectedBudget ? "paid" : "free") ||
+        !current ||
+        current.budgetRequired !== Boolean(selectedBudget) ||
+        current.epoch !== epoch ||
+        current.stopRequested
+      )
         return false;
       if (current.budgetAttempt) return false;
       if (meterAt !== undefined && stepOf(current, name)) return false;
       let permit: WorkflowPermit | undefined;
       if (meterAt !== undefined) {
         if (current.budgetRequired === true) {
-          if (!budget) return false;
+          if (!selectedBudget) return false;
           permit =
             (yield* consume(uid, meterAt, record.kind === "wait" ? "waitForEvent" : "sleep")) ??
             undefined;
           if (!permit) return false;
-        } else if (budget) return false;
+        } else if (selectedBudget) return false;
       }
       setStep(current, name, record);
       if (meterAt !== undefined)

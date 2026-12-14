@@ -11,6 +11,7 @@ import {
 } from "./actor-runtime.ts";
 import { createActorTarget } from "./actor-target.ts";
 import type { FetchIdentity } from "./fetch-plan.ts";
+import type { ActorRequestBudgetFor } from "./actor-meter.ts";
 import { checkHandlerVersions, selectHandler, type HandlerSelection } from "./ingress.ts";
 import { INSTALLED, type Installed } from "./selector-state.ts";
 import type { StaticPlane } from "./static-runtime.ts";
@@ -43,6 +44,7 @@ export type ActorServiceOptions = {
   root: string;
   broker: ActorSocketBroker;
   execution: ActorExecutionPort;
+  requestBudgetFor?: ActorRequestBudgetFor;
 };
 const unavailable = () =>
   Object.assign(new Error("Actor service unavailable"), { name: "backend_unavailable" });
@@ -59,6 +61,7 @@ export function createActorService(options: ActorServiceOptions) {
     store,
     broker,
     now: plane.now,
+    ...(options.requestBudgetFor ? { requestBudgetFor: options.requestBudgetFor } : {}),
     authorize: async (namespaceUid, _actorId, expectedEpoch) => {
       await target.assertActive(namespaceUid, expectedEpoch);
     },

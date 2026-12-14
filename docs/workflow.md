@@ -115,6 +115,28 @@ funding decision. A missing port on an instance created for paid execution
 blocks new execution. An instance created without the port cannot silently
 switch to paid execution.
 
+For mixed prices in one organization, the executor instead supplies the
+synchronous, side-effect-free `workflowBudgetFor(organization, workflowUid)`
+selector. It must return a paid port or explicit `null` for each UID; an
+exception or missing result is not a free decision. The single `workflowBudget`
+port remains the default for environments that do not use the selector. The
+initial paid/free decision is saved on each new Workflow namespace. Subsequent
+instance creation and execution require the selected mode to match the saved
+one. A saved free namespace stays free when another UID gains a paid port;
+it is not accidentally charged. A saved paid namespace cannot become free
+because its port is missing or a restart selector returns `null`. An
+incorrect paid selection for a saved free namespace is rejected as well.
+Reads, instance export, termination, and DELETE do not require a functioning
+pricing selector.
+
+Older namespaces without a saved decision are not guessed from the current
+single port. One bounded page can establish a mode from exactly one instance
+with an explicit persisted paid/free flag. An empty or larger unclassified
+namespace requires an explicit trusted UID selector; a conflicting observed
+instance flag still blocks adoption. Unknown legacy instances cannot execute
+until an operator resolves their classification. This is a local migration
+boundary, not a Form or HTTP contract change.
+
 The first start reserves one slot after selection is confirmed and before
 opening the guest. An unopened start may reuse its still-valid permit; if its
 failure proves that no guest ran and the permit expires, a new funded window

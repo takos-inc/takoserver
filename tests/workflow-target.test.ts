@@ -3,6 +3,7 @@ import type { Job } from "../src/core/model.ts";
 import {
   localWorkflowTarget,
   type WorkflowBudget,
+  type WorkflowBudgetFor,
   type WorkflowContext,
   type WorkflowSelectionRequest,
   type WorkflowStep,
@@ -40,6 +41,7 @@ function harness(
     current?: (request: WorkflowSelectionRequest) => Promise<boolean>;
     openError?: (request: WorkflowSelectionRequest) => boolean;
     budget?: WorkflowBudget;
+    budgetFor?: WorkflowBudgetFor;
   },
 ) {
   const store = memoryStore();
@@ -52,6 +54,7 @@ function harness(
       store,
       organization,
       budget: options?.budget,
+      budgetFor: options?.budgetFor,
       now: () => now,
       select: async (request) => {
         selections.push(request);
@@ -1448,4 +1451,258 @@ test("a failed paid checkpoint rolls back its permit and pauses outside guest co
   expect(await instance.status()).toEqual({ status: "complete", output: { ok: true } });
   const page = await a.meterEvents(organization, uid, 900_000, 1_010_000, null, 256, () => {});
   expect(page.events.map((e) => e.permit?.slot)).toEqual(["1", "2"]);
+});
+
+test("one organization runs free and paid Workflow UIDs with independent funding", async () => {
+  const store = memoryStore();
+  const paidUid = "workflow-paid",
+    freeUid = "workflow-free";
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "paid-only", limit: 1 }]);
+  const budgetFor: WorkflowBudgetFor = (owner, workflowUid) => {
+    expect(owner).toBe(organization);
+    if (workflowUid === paidUid) return funded.budget;
+    if (workflowUid === freeUid) return null;
+    throw new Error("Unknown Workflow UID");
+  };
+  const make = () =>
+    localWorkflowTarget({
+      store,
+      organization,
+      now: () => 1_000_000,
+      budgetFor,
+      select: async () => ({
+        versionUid: "v-1",
+        open: () => ({
+          run: async () => ({ ok: true }),
+          retire: async () => true,
+        }),
+      }),
+    });
+  const a = make();
+  await a.target.execute({ ...job, resourceUid: paidUid, operationId: "paid-create" }, {});
+  await a.target.execute({ ...job, resourceUid: freeUid, operationId: "free-create" }, {});
+  const paid = await a.binding(organization, paidUid, () => {}).create({ id: "paid" });
+  const free = await a.binding(organization, freeUid, () => {}).create({ id: "free" });
+  expect(await a.advance(organization, paidUid, paid.id)).toBe(true);
+  expect(await a.advance(organization, freeUid, free.id)).toBe(true);
+  expect(await paid.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(await free.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted.map(({ kind }) => kind)).toEqual(["start"]);
+  const restarted = make();
+  const secondFree = await restarted
+    .binding(organization, freeUid, () => {})
+    .create({ id: "free-2" });
+  expect(await restarted.advance(organization, freeUid, secondFree.id)).toBe(true);
+  expect(funded.admitted).toHaveLength(1);
+  expect(
+    (
+      await restarted.meterEvents(organization, freeUid, 900_000, 1_100_000, null, 256, () => {})
+    ).events.every((event) => event.permit === undefined),
+  ).toBe(true);
+  expect(
+    (
+      await restarted.meterEvents(organization, paidUid, 900_000, 1_100_000, null, 256, () => {})
+    ).events.map((event) => event.permit?.holdId),
+  ).toEqual(["paid-only"]);
+});
+
+test("saved paid and free modes reject wrong restart selectors while preserving reads and DELETE", async () => {
+  const store = memoryStore();
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "paid", limit: 2 }]);
+  const make = (budgetFor: WorkflowBudgetFor) =>
+    localWorkflowTarget({
+      store,
+      organization,
+      now: () => 1_000_000,
+      budgetFor,
+      select: async () => ({
+        versionUid: "v-1",
+        open: () => ({
+          run: async () => ({ ok: true }),
+          retire: async () => true,
+        }),
+      }),
+    });
+  const paidUid = "restart-paid",
+    freeUid = "restart-free",
+    emptyPaidUid = "empty-paid";
+  const right = make((_owner, uid) =>
+    uid === paidUid || uid === emptyPaidUid ? funded.budget : null,
+  );
+  await right.target.execute({ ...job, resourceUid: paidUid, operationId: "paid-create" }, {});
+  await right.target.execute({ ...job, resourceUid: freeUid, operationId: "free-create" }, {});
+  await right.target.execute(
+    { ...job, resourceUid: emptyPaidUid, operationId: "empty-paid-create" },
+    {},
+  );
+  const paid = await right.binding(organization, paidUid, () => {}).create({ id: "held-paid" });
+  const free = await right.binding(organization, freeUid, () => {}).create({ id: "held-free" });
+  const wrong = make((_owner, uid) =>
+    uid === paidUid || uid === emptyPaidUid ? null : funded.budget,
+  );
+  await expect(
+    wrong.binding(organization, emptyPaidUid, () => {}).create({ id: "before-first-instance" }),
+  ).rejects.toMatchObject(error("workflow_not_ready"));
+  await expect(
+    wrong.binding(organization, paidUid, () => {}).create({ id: "unfunded" }),
+  ).rejects.toMatchObject(error("workflow_not_ready"));
+  await expect(
+    wrong.binding(organization, freeUid, () => {}).create({ id: "wrongly-paid" }),
+  ).rejects.toMatchObject(error("workflow_not_ready"));
+  expect(await wrong.advance(organization, paidUid, paid.id)).toBe(false);
+  expect(await wrong.advance(organization, freeUid, free.id)).toBe(false);
+  const throwing = make(() => {
+    throw new Error("pricing decision unavailable");
+  });
+  await expect(
+    throwing.binding(organization, paidUid, () => {}).create({ id: "blocked" }),
+  ).rejects.toMatchObject(error("backend_unavailable"));
+  expect(await throwing.advance(organization, paidUid, paid.id)).toBe(false);
+  expect(
+    await (await wrong.binding(organization, paidUid, () => {}).get(paid.id)).status(),
+  ).toEqual({ status: "queued" });
+  expect((await throwing.exportInstance(organization, paidUid, paid.id, () => {})).id).toBe(
+    paid.id,
+  );
+  expect(await right.advance(organization, paidUid, paid.id)).toBe(true);
+  expect(await right.advance(organization, freeUid, free.id)).toBe(true);
+  expect(
+    await throwing.target.execute(
+      { ...job, resourceUid: paidUid, operationId: "paid-delete", action: "delete", generation: 2 },
+      {},
+    ),
+  ).toMatchObject({ status: "succeeded" });
+  expect(
+    await wrong.target.execute(
+      { ...job, resourceUid: freeUid, operationId: "free-delete", action: "delete", generation: 2 },
+      {},
+    ),
+  ).toMatchObject({ status: "succeeded" });
+});
+
+test("a saved free namespace stays free when a single paid port is later configured", async () => {
+  const store = memoryStore();
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "other-uid", limit: 2 }]);
+  const options = {
+    store,
+    organization,
+    now: () => 1_000_000,
+    select: async () => ({
+      versionUid: "v-1",
+      open: () => ({
+        run: async () => ({ ok: true }),
+        retire: async () => true,
+      }),
+    }),
+  };
+  const free = localWorkflowTarget(options);
+  await free.target.execute(job, {});
+  const first = await free.binding(organization, uid, () => {}).create({ id: "first-free" });
+  const withSinglePort = localWorkflowTarget({ ...options, budget: funded.budget });
+  const second = await withSinglePort
+    .binding(organization, uid, () => {})
+    .create({ id: "second-free" });
+  expect(await withSinglePort.advance(organization, uid, first.id)).toBe(true);
+  expect(await withSinglePort.advance(organization, uid, second.id)).toBe(true);
+  expect(await second.status()).toEqual({ status: "complete", output: { ok: true } });
+  expect(funded.admitted).toEqual([]);
+  expect(
+    (
+      await free.meterEvents(organization, uid, 900_000, 1_100_000, null, 256, () => {})
+    ).events.every((event) => event.permit === undefined),
+  ).toBe(true);
+});
+
+test("unclassified legacy namespace needs bounded evidence or an explicit UID decision", async () => {
+  const store = memoryStore();
+  const options = {
+    store,
+    organization,
+    now: () => 1_000_000,
+    select: async () => ({
+      versionUid: "v-1",
+      open: () => ({
+        run: async () => ({ ok: true }),
+        retire: async () => true,
+      }),
+    }),
+  };
+  const original = localWorkflowTarget(options);
+  await original.target.execute(job, {});
+  const strip = async () =>
+    store.transact(organization, function* () {
+      const state = yield* get<Record<string, unknown>>("workflow-state", uid);
+      if (!state) throw new Error("Missing state");
+      delete state.budgetMode;
+      yield* put("workflow-state", uid, state);
+    });
+  await strip();
+  await expect(
+    original
+      .binding(organization, uid, () => {
+        throw Object.assign(new Error("denied"), { name: "forbidden" });
+      })
+      .create({ id: "unauthorized" }),
+  ).rejects.toMatchObject(error("forbidden"));
+  expect(
+    (await store.transact(organization, () => get<Record<string, unknown>>("workflow-state", uid)))
+      ?.budgetMode,
+  ).toBeUndefined();
+  await expect(
+    original.binding(organization, uid, () => {}).create({ id: "unclassified" }),
+  ).rejects.toMatchObject(error("workflow_not_ready"));
+  const explicitFree = localWorkflowTarget({ ...options, budgetFor: () => null });
+  const first = await explicitFree.binding(organization, uid, () => {}).create({ id: "first" });
+  expect(await explicitFree.advance(organization, uid, first.id)).toBe(true);
+  await strip();
+  // One old instance with a persisted free flag is sufficient bounded evidence.
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "unrelated", limit: 1 }]);
+  const single = localWorkflowTarget({ ...options, budget: funded.budget });
+  const second = await single.binding(organization, uid, () => {}).create({ id: "second" });
+  expect(await single.advance(organization, uid, second.id)).toBe(true);
+  expect(funded.admitted).toEqual([]);
+  await strip();
+  // Two rows do not prove the complete namespace from one bounded page.
+  await expect(
+    single.binding(organization, uid, () => {}).create({ id: "third" }),
+  ).rejects.toMatchObject(error("workflow_not_ready"));
+  const third = await explicitFree.binding(organization, uid, () => {}).create({ id: "third" });
+  expect(await explicitFree.advance(organization, uid, third.id)).toBe(true);
+});
+
+test("legacy paid instance evidence cannot be reclassified as free", async () => {
+  const funded = fundedBudget([{ from: 900_000, to: 1_100_000, holdId: "legacy-paid", limit: 1 }]);
+  const h = harness(async () => ({ ok: true }), { budget: funded.budget });
+  const paid = h.make();
+  await paid.target.execute(job, {});
+  const instance = await paid.binding(organization, uid, () => {}).create({ id: "paid-legacy" });
+  await h.store.transact(organization, function* () {
+    const state = yield* get<Record<string, unknown>>("workflow-state", uid);
+    if (!state) throw new Error("Missing state");
+    delete state.budgetMode;
+    yield* put("workflow-state", uid, state);
+  });
+  const wrong = localWorkflowTarget({
+    store: h.store,
+    organization,
+    now: () => 1_000_000,
+    budgetFor: () => null,
+    select: async () => ({
+      versionUid: "v-1",
+      open: () => ({
+        run: async () => ({}),
+        retire: async () => true,
+      }),
+    }),
+  });
+  await expect(
+    wrong.binding(organization, uid, () => {}).create({ id: "free-by-mistake" }),
+  ).rejects.toMatchObject(error("workflow_not_ready"));
+  expect(await wrong.advance(organization, uid, instance.id)).toBe(false);
+  expect(
+    await (await wrong.binding(organization, uid, () => {}).get(instance.id)).status(),
+  ).toEqual({ status: "queued" });
+  const resumed = await paid.binding(organization, uid, () => {}).create({ id: "still-paid" });
+  expect(resumed.id).toBe("still-paid");
+  expect(funded.admitted).toEqual([]);
 });
