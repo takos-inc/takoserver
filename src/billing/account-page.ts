@@ -202,8 +202,12 @@ function validStatus(value: unknown): value is Status {
       (wallet.fundedThrough !== null &&
         (!Number.isFinite(Date.parse(wallet.fundedThrough)) ||
           new Date(wallet.fundedThrough).toISOString() !== wallet.fundedThrough)) ||
-      wallet.availableMicros !== Math.max(0, wallet.balanceMicros - wallet.reservedMicros) ||
-      wallet.deficitMicros !== Math.max(0, wallet.reservedMicros - wallet.balanceMicros)
+      // A reversal can produce a deficit after all holds have settled.
+      // Held funds still belong to their original execution receipts.
+      (wallet.suspended
+        ? wallet.availableMicros !== 0 || (wallet.deficitMicros > 0 && wallet.balanceMicros !== 0)
+        : wallet.deficitMicros !== 0 ||
+          wallet.availableMicros !== wallet.balanceMicros - wallet.reservedMicros)
     )
       return false;
     if (object(value.consent)) {
@@ -455,13 +459,13 @@ function walletCard(view: View, session: AccountPageSession): string {
     Number.isFinite(Date.parse(wallet.fundedThrough)) &&
     Date.parse(wallet.fundedThrough) <= Date.parse(view.usage.asOf);
   const fundingLink = session.audience === "web" ? session.fundingPath : undefined;
-  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div><div class="row"><span>月額基本料</span><span>${money(wallet.monthlyBaseMicros, "JPY")} / 月</span></div><div class="row"><span>不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div><p class="small muted">利用可能額は残高から確保中の金額を引いた額です。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">確保中の金額に対して残高が不足しています。回復するまで新しい有料処理は停止しています。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。登録・入金または回復の確認が必要です。停止中も契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
+  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div><div class="row"><span>月額基本料</span><span>${money(wallet.monthlyBaseMicros, "JPY")} / 月</span></div><div class="row"><span>不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div><p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
 }
 function quoteForm(view: View, session: Extract<AccountPageSession, { audience: "web" }>): string {
   const available = (["management", "runtime"] as const).filter(
     (name) => !view.status.active[name],
   );
-  if (!available.length) return "";
+  if (!available.length || view.status.wallet?.suspended) return "";
   if (!session.paymentMethod || !view.paymentMethodAvailable)
     return `<section class="card"><h2>サービスの追加</h2><p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
   const choices = available
@@ -641,7 +645,9 @@ function cancelCards(
           : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
         ? `終了後も ${serviceNames[other]} は利用中です。`
-        : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
+        : view.status.wallet
+          ? "両方の有料サービスが終了すると、次の期間から月額基本料はかかりません。"
+          : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
       return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${serviceNames[name]}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${serviceNames[name]}を終了する</button>`)}</form></section>`;
     })
     .join("");

@@ -29,3 +29,7 @@ Each active service has its own cancellation card. The warning names what contin
 All POSTs require the exact page `Origin`, a bounded UTF-8 form, and the session's CSRF token. Service choices, amounts, IDs, and actions are validated server-side; the API rechecks organization permissions and price/payment state in its own transaction. The HTML escapes all labels and API strings, has no executable script, uses a restrictive CSP, and sends `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 
 Local tests cover Web quote/approve/replay, selected-service cancellation, USD compatibility, JPY base and shared-wallet display, funding-link containment, blocked activation on insufficient funds, runtime cap display, unsafe labels, invalid forms, and the mobile read-only branch. They do not prove a real IdP session, payment eligibility, browser store policy, or production serving.
+
+A payment reversal can leave a deficit even after the last hold settles.
+The page keeps the wallet state and cancellation controls visible during
+review and shows zero spendable funds until the issuer clears the suspension.

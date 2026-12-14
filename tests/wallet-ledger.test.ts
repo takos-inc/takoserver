@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { creditWallet, walletStatus, YEN } from "../src/billing/wallet.ts";
+import { creditWallet, resolveWalletReversal, walletStatus, YEN } from "../src/billing/wallet.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
 import { ORDER } from "../src/billing/approved-rates.ts";
 import { createAccountApi } from "../src/billing/http.ts";
@@ -250,4 +250,57 @@ test("a cancellation at the anniversary shows exactly the debit committed before
     expect((await ledger.view(owner, org, at)).projectedMicros).toBe(due);
     expect((await ledger.close(owner, org, at, end)).totalMicros).toBe(due);
   }
+});
+
+test("each reversed deposit needs independent resolution and full hold coverage without recreating credit", async () => {
+  const store = memoryStore(),
+    org = "reconciliation";
+  const { fund, reverse, activate, wallet, reserve, access } = walletFixture(store, org);
+  const at = "2026-02-02T00:00:00.000Z";
+  const resolve = (name: string, reviewId: string, allowed = true) =>
+    store.transact(org, () =>
+      resolveWalletReversal(
+        {
+          organization: org,
+          operationId: "fund-" + name,
+          paymentId: "payment-" + name,
+          reviewId,
+        },
+        function* () {
+          yield* [];
+          return allowed;
+        },
+      ),
+    );
+  await fund(300, "first");
+  await fund(100, "second");
+  await activate(["management"]);
+  await reserve("held", "management", 25);
+  await reverse(300, "first");
+  await reverse(100, "second");
+  expect(await wallet()).toMatchObject({
+    suspended: true,
+    deficitMicros: 100 * YEN,
+    reservedMicros: 25 * YEN,
+  });
+  await expect(resolve("first", "review-a")).rejects.toThrow("wallet-unavailable");
+  await fund(120, "new");
+  await expect(resolve("first", "review-a")).rejects.toThrow("wallet-unavailable");
+  await fund(80, "more");
+  expect((await wallet()).availableMicros).toBe(0);
+  await expect(resolve("first", "review-a", false)).rejects.toThrow("forbidden");
+  await resolve("first", "review-a");
+  await resolve("first", "review-a");
+  expect(await access("management", at)).toBe(false);
+  await expect(resolve("second", "review-a")).rejects.toThrow("wallet-conflict");
+  await resolve("second", "review-b");
+  expect(await access("management", at)).toBe(true);
+  expect(await wallet()).toMatchObject({
+    suspended: false,
+    availableMicros: 75 * YEN,
+    balanceMicros: 100 * YEN,
+  });
+  await reverse(80, "more");
+  await resolve("second", "review-b");
+  expect((await wallet()).suspended).toBe(true);
 });

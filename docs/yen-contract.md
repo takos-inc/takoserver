@@ -15,3 +15,14 @@ Schedule `SubscriptionCheckout.renewWalletPeriod(organization)` on the issuer cl
 Check `GET /account/management-authorization` for every official management admission after independent Workspace authorization. This read admits paid management even with no Runner use or with a customer-owned Runner. It exposes only the organization and a boolean. An inactive subscription, expired paid period, or suspended wallet cannot supply a positive decision. Runtime permission and actual usage reservations remain independent.
 
 Legacy USD checkout objects keep their original shape, minimum inclusive postpaid billing, approved order replay, and historical pricing. JPY does not convert or migrate USD obligations. The implementation is unactivated Next source; deployment, provider settlement, production funds, and store policy qualification remain separate work.
+
+## Reversal review
+
+The displayed balance and deficit represent the positive and negative parts
+of posted funds. A pending hold is separate. During suspension the spendable
+amount is zero, even after a new deposit. Each reversed payment requires its
+own trusted operator review via `resolveWalletReversal`. Resolve only after
+the replacement balance covers all outstanding holds. A replay cannot clear
+a newer dispute. The operation credits nothing and does not renew a cancelled
+contract. Unversioned legacy suspensions without a count require separate
+reconciliation. No public wallet release route is installed.

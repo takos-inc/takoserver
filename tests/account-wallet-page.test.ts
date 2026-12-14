@@ -7,6 +7,9 @@ const csrf = "a".repeat(48);
 
 function fixture(
   options: {
+    suspended?: boolean;
+    deficitMicros?: number;
+    reservedMicros?: number;
     fundedThrough?: string;
     balanceMicros?: number;
     audience?: "web" | "mobile-read";
@@ -33,11 +36,11 @@ function fixture(
       currency: "JPY",
       monthlyBaseMicros: baseMicros,
       balanceMicros,
-      reservedMicros: 0,
-      availableMicros: balanceMicros,
-      deficitMicros: 0,
+      reservedMicros: options.reservedMicros ?? 0,
+      availableMicros: options.suspended ? 0 : balanceMicros,
+      deficitMicros: options.deficitMicros ?? 0,
       fundedThrough: options.fundedThrough ?? null,
-      suspended: false,
+      suspended: options.suspended ?? false,
     },
   };
   const usage = {
@@ -159,6 +162,21 @@ describe("JPY account wallet page", () => {
     expect(response.status).toBe(200);
     expect(html).toContain('name="action" value="approve"');
     expect(html).not.toContain("入金済み期間が終了しています");
+  });
+  test("a reversed deposit keeps the account page readable without offering new paid service", async () => {
+    for (const [balanceMicros, deficitMicros, reservedMicros] of [
+      [0, 137_000_000, 0],
+      [20_000_000, 0, 60_000_000],
+      [50_000_000, 0, 0],
+    ] as const) {
+      const f = fixture({ suspended: true, balanceMicros, deficitMicros, reservedMicros });
+      const r = await f.page(new Request("https://host.example/account"));
+      expect(r.status).toBe(200);
+      const html = await r.text();
+      expect(html).toContain("ウォレットは停止中です");
+      expect(html).not.toContain('name="action" value="approve"');
+      expect(html).not.toContain('name="action" value="quote"');
+    }
   });
   test("does not offer activation when available funds are below the base", async () => {
     const f = fixture({ balanceMicros: 50_000_000 });

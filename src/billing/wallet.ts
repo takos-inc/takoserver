@@ -6,6 +6,7 @@ const STATE = "billing-wallet-jpy-v1";
 const CREDITS = "billing-wallet-credits-v1";
 const PAYMENTS = "billing-wallet-payments-v1";
 const FEES = "billing-wallet-base-v1";
+const REVIEWS = "billing-wallet-reviews-v1";
 export const YEN = 1_000_000;
 
 export type WalletCredit = {
@@ -15,12 +16,13 @@ export type WalletCredit = {
   currency: "JPY";
   amountMicros: number;
 };
-type PostedCredit = { credit: WalletCredit; reversed: boolean };
+type PostedCredit = { credit: WalletCredit; reversed: boolean; reviewId?: string };
 type Balance = {
   organization: string;
   // Net may become negative only after a confirmed reversal, never on admission.
   net: number;
   reserved: number;
+  openReversals?: number;
   fundedThrough: string | null;
   suspended: boolean;
 };
@@ -58,6 +60,10 @@ function verify(state: Balance) {
     !Number.isSafeInteger(state.reserved) ||
     state.reserved < 0 ||
     typeof state.suspended !== "boolean" ||
+    (state.openReversals !== undefined &&
+      (!Number.isSafeInteger(state.openReversals) ||
+        state.openReversals < 0 ||
+        state.suspended !== state.openReversals > 0)) ||
     (!state.suspended && state.net < state.reserved)
   )
     conflict();
@@ -94,7 +100,7 @@ export function* walletStatus(
     monthlyBaseMicros,
     balanceMicros: Math.max(0, net),
     reservedMicros: reserved,
-    availableMicros: Math.max(0, net - reserved),
+    availableMicros: state?.suspended ? 0 : Math.max(0, net - reserved),
     deficitMicros: Math.max(0, -net),
     fundedThrough: state?.fundedThrough ?? null,
     suspended: state?.suspended ?? false,
@@ -158,8 +164,65 @@ export function* reverseWallet(input: WalletCredit): Transaction<void> {
   // Preserve every outstanding hold. Recovery of incurred costs must still
   // be possible, but a dispute is never new spending authority.
   state.net = money(state.net - credit.amountMicros);
+  // A legacy suspension without a count needs independent reconciliation.
+  if (!state.suspended || state.openReversals !== undefined)
+    state.openReversals = money((state.openReversals ?? 0) + 1);
   state.suspended = true;
   yield* put(CREDITS, credit.operationId, { credit, reversed: true } satisfies PostedCredit);
+  yield* write(state);
+}
+
+export type ReversalReview = {
+  organization: string;
+  operationId: string;
+  paymentId: string;
+  reviewId: string;
+};
+
+/**
+ * Issuer-only recovery after independent local review. A payment reversal
+ * stays final. The review restores no money, methods, contracts or budgets.
+ */
+export function* resolveWalletReversal(
+  review: ReversalReview,
+  authorize: (review: Readonly<ReversalReview>) => Transaction<boolean>,
+): Transaction<void> {
+  const proof = structuredClone(review);
+  if (
+    Object.keys(proof).length !== 4 ||
+    !identifier(proof.reviewId) ||
+    !identifier(proof.organization) ||
+    !identifier(proof.operationId) ||
+    !identifier(proof.paymentId)
+  )
+    invalid();
+  const state = yield* required();
+  const old = yield* get<PostedCredit>(CREDITS, proof.operationId);
+  if (
+    state.organization !== proof.organization ||
+    !old?.reversed ||
+    old.credit.operationId !== proof.operationId ||
+    old.credit.paymentId !== proof.paymentId ||
+    old.credit.organization !== proof.organization ||
+    (yield* get<string>(PAYMENTS, proof.paymentId)) !== proof.operationId
+  )
+    conflict();
+  if ((yield* authorize(Object.freeze(proof))) !== true) throw new Problem(403, "forbidden");
+  const previous = yield* get<ReversalReview>(REVIEWS, proof.reviewId);
+  if (old.reviewId !== undefined || previous) {
+    if (old.reviewId !== proof.reviewId || !previous || canonical(previous) !== canonical(proof))
+      conflict();
+    return;
+  }
+  if (!state.suspended || !state.openReversals || state.net < state.reserved)
+    throw new Problem(409, "wallet-unavailable");
+  state.openReversals--;
+  state.suspended = state.openReversals !== 0;
+  yield* put(CREDITS, proof.operationId, {
+    ...old,
+    reviewId: proof.reviewId,
+  } satisfies PostedCredit);
+  yield* put(REVIEWS, proof.reviewId, proof);
   yield* write(state);
 }
 
