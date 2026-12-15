@@ -85,7 +85,11 @@ in this view.
 
 `GET /account/usage` shows the current calendar window for the billing
 anniversary. While renewal is pending, the collection summary may still be
-settling the preceding window. Read `collectionMode` and `baseChargeMicros`
+settling the preceding window. In that case `collection.closingPeriod`
+contains the earlier `start` and `end` in UTC. Its base and transfers belong
+to that window. The new usage window has no base or spend until activation.
+Keep payment status and cancellation available during reconciliation.
+Read `collectionMode` and `baseChargeMicros`
 on the usage response. As for existing USD usage, `currency` is omitted.
 To recover an exact amount, compute `BigInt(usageMicros) * 100n +
 BigInt(usageSubmicros ?? 0)` in units of $0.00000001. The same rule applies

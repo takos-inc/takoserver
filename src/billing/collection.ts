@@ -25,6 +25,8 @@ export type ThresholdSummary = {
   thresholdMicros: number;
   cardMinimumMicros?: number;
   state: "unstarted" | "current" | "pending" | "failed" | "action-required" | "due";
+  /** Prior funded window whose payments or final measurements remain open. */
+  closingPeriod?: { start: string; end: string };
   basePaidMicros: number;
   collectedUsage: string;
   uncollectedUsage: string;
@@ -614,6 +616,7 @@ export function* collectionSummary(
     const p = yield* get<Period>("billing-period", h.currentStart);
     if (!p) conflict();
     const f = yield* fundingFor(p, terms);
+    if (now >= p.end) summary.closingPeriod = { start: p.start, end: p.end };
     summary.basePaidMicros = terms.monthlyBaseMicros;
     summary.collectedUsage = f.paidUsage;
     summary.uncollectedUsage = decimal(periodUsage(p) - amount(f.paidUsage));

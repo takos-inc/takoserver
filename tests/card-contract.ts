@@ -85,6 +85,10 @@ export async function cardContract(store: Store, organization: string, phase: "s
     await f.advance(rail);
     const summary = (await f.current()).collection;
     check(summary?.state === "pending" && summary.pendingAmount === "0.5", "Missing pending final");
+    check(
+      summary.closingPeriod?.start === first && summary.closingPeriod.end === next,
+      "Pending payment not bound to old window",
+    );
     check((await f.usage()).thresholdStatements?.length === 0, "Unconfirmed close");
     return;
   }

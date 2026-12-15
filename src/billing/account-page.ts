@@ -96,6 +96,7 @@ type ThresholdSummary = {
   thresholdMicros: number;
   cardMinimumMicros?: number;
   state: "unstarted" | "current" | "pending" | "failed" | "action-required" | "due";
+  closingPeriod?: { start: string; end: string };
   basePaidMicros: number;
   collectedUsage: string;
   uncollectedUsage: string;
@@ -201,6 +202,15 @@ function validCollection(value: unknown): value is ThresholdSummary {
     !["unstarted", "current", "pending", "failed", "action-required", "due"].includes(
       String(value.state),
     ) ||
+    (Object.hasOwn(value, "closingPeriod") &&
+      (!object(value.closingPeriod) ||
+        Object.keys(value.closingPeriod).length !== 2 ||
+        !instant(value.closingPeriod.start) ||
+        !instant(value.closingPeriod.end) ||
+        value.closingPeriod.start >= value.closingPeriod.end ||
+        value.basePaidMicros !== value.monthlyBaseMicros ||
+        value.state === "unstarted" ||
+        value.state === "current")) ||
     !safeInteger(value.basePaidMicros) ||
     value.basePaidMicros < 0 ||
     value.basePaidMicros > value.monthlyBaseMicros ||
@@ -819,11 +829,15 @@ function collectionCard(summary: ThresholdSummary): string {
         : summary.state === "pending"
           ? "決済を処理中です。完了まで同じ料金を再度支払わないでください。"
           : "";
+  const period = summary.closingPeriod;
+  const closing = period
+    ? `<p class="notice">前の請求期間を精算中です。下の支払い状況は ${esc(period.start)} から ${esc(period.end)} までの分です。</p>`
+    : "";
   const cardTerms =
     summary.cardMinimumMicros === undefined
       ? ""
       : `<div class="row"><span>カード決済の最低額</span><span>${money(summary.cardMinimumMicros, "USD")}</span></div><p class="small muted">月次締めでは利用額を組織単位で合算し、1セント未満を切り捨てて翌月へ持ち越しません。両サービスの契約がなく、締め日の残額がこの最低額未満なら運営が負担します。</p>`;
-  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2><p class="small muted">${labels[summary.state]}。月額基本料 ${money(summary.monthlyBaseMicros, "USD")}。未精算の利用料が ${money(summary.thresholdMicros, "USD")} に達するたびに請求します。月次更新時は残額を精算します。</p>${cardTerms}${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
+  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2>${closing}<p class="small muted">${labels[summary.state]}。月額基本料 ${money(summary.monthlyBaseMicros, "USD")}。未精算の利用料が ${money(summary.thresholdMicros, "USD")} に達するたびに請求します。月次更新時は残額を精算します。</p>${cardTerms}${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
 }
 function walletHistoryCard(usage: AccountUsage): string {
   const history = usage.walletHistory;
@@ -934,7 +948,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
       (view.status.availableServices?.includes(name) ?? true),
   );
   if (view.status.wallet?.suspended || view.usage.blocked) return "";
-  if (["pending", "failed", "action-required"].includes(view.status.collection?.state ?? ""))
+  if (["pending", "failed", "action-required", "due"].includes(view.status.collection?.state ?? ""))
     return '<p class="notice">支払いの確認が終わるまで新しい申込みを停止しています。明細と契約の終了は引き続き利用できます。</p>';
   if (view.status.active.management && view.status.active.runtime) return "";
   if (view.status.quoteUnavailable)
@@ -1305,6 +1319,16 @@ export function createAccountPage(
       status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1";
     const units = (micros: number, submicros = 0) => BigInt(micros) * 100n + BigInt(submicros);
     if (threshold) {
+      const closing = status.collection?.closingPeriod;
+      if (
+        closing &&
+        (!usage.period ||
+          closing.end > usage.period.start ||
+          usage.projectedMicros !== 0 ||
+          usage.projectedSubmicros ||
+          usage.baseChargeMicros !== 0)
+      )
+        throw new TypeError("Inconsistent billing period");
       const service = Object.values(usage.byService);
       const sum = (field: "usage" | "reserved") =>
         service.reduce(
