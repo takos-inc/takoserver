@@ -56,6 +56,11 @@ async function fixture() {
       stateUnitMicros: 20_000,
     }),
     terms: () => catalog,
+    get collection() {
+      return catalog.collectionMode === "threshold-v1"
+        ? { maximumUncollectedMicros: 15_000_000 }
+        : undefined;
+    },
     paymentMethodUsable: function* (_p, _org, id) {
       yield* get("test-payment", id);
       return eligible && id === "mock-pm";
@@ -226,6 +231,19 @@ async function fixture() {
       store.transact("acme", function* () {
         yield* put("test-grants", "owner", { write: false, billing: true });
       }),
+    sellCard() {
+      catalog = {
+        currency: "USD",
+        taxMode: "inclusive",
+        billingPeriod: "utc-monthly-anniversary",
+        priceVersion: "usd-card-1",
+        collectionMode: "threshold-v1",
+        minimumMicros: 0,
+        monthlyBaseMicros: 2_000_000,
+        thresholdMicros: 10_000_000,
+        cardMinimumMicros: 500_000,
+      };
+    },
     sellYen() {
       catalog = {
         currency: "JPY",
@@ -432,6 +450,46 @@ describe("server-rendered account page", () => {
       quoteUnavailable: true,
     });
   });
+
+  for (const legacyServices of [["management"], ["management", "runtime"]])
+    test(`a card-enabled operator preserves approved minimum invoices, replay and cancellation for ${legacyServices.join("+")}`, async () => {
+      const f = await fixture();
+      const quoted = await quote(f, legacyServices);
+      const approved = await approve(f, quoted.url);
+      f.sellCard();
+      f.setSession({
+        audience: "web",
+        organizationLabel: "Acme",
+        csrfToken,
+        paymentMethod: { id: "mock-pm", label: "Previous method" },
+        paymentMethodPath: "/account/payment-method",
+      });
+      const status = await f.get();
+      expect(status.status).toBe(200);
+      const html = await status.text();
+      if (legacyServices.length === 1) expect(html).toContain("現在の料金表");
+      expect(html).not.toContain('href="/account/payment-method"');
+      expect(html).not.toContain('name="action" value="quote"');
+      const receipt = await (await f.get(quoted.url)).text();
+      expect(receipt).toContain("この注文は承認済みです。");
+      expect(receipt).toContain("$2.00");
+      expect((await f.post(approved.fields)).status).toBe(303);
+      const cancel = form(html, "cancel", "management");
+      f.setNow("2026-12-12T10:01:00.000Z");
+      const response = await f.post([
+        ["action", "cancel"],
+        ["csrf", hidden(cancel, "csrf")],
+        ["service", "management"],
+        ["requestId", hidden(cancel, "requestId")],
+        ["confirm", "yes"],
+      ]);
+      expect(response.status).toBe(303);
+      expect(await f.checkout.current(principal, "acme")).toMatchObject({
+        consent: { currency: "USD", minimumMicros: 2_000_000, priceVersion: "mock-1" },
+        active: { management: false, runtime: legacyServices.includes("runtime") },
+        quoteUnavailable: true,
+      });
+    });
 
   test("quote is inert, resume shows terms, explicit POST approves and replay is safe", async () => {
     const f = await fixture();

@@ -325,7 +325,14 @@ function validStatus(value: unknown): value is Status {
   )
     return false;
   if (Object.hasOwn(value, "quoteUnavailable") && value.quoteUnavailable !== true) return false;
-  if (Object.hasOwn(value, "collection") && !validCollection(value.collection)) return false;
+  if (
+    Object.hasOwn(value, "collection") &&
+    (!validCollection(value.collection) ||
+      Object.hasOwn(value, "wallet") ||
+      (value.consent === null &&
+        (value.collection.state === "current" || value.collection.state === "due")))
+  )
+    return false;
   if (Object.hasOwn(value, "availableServices")) {
     const services = value.availableServices;
     if (
@@ -1351,13 +1358,9 @@ export function createAccountPage(
       throw new TypeError("Account API unavailable");
     const [status, usage] = await Promise.all([json(statusResponse), json(usageResponse)]);
     if (!validStatus(status) || !validUsage(usage)) throw new TypeError("Invalid account data");
-    if (
-      session.audience === "web" &&
-      session.paymentMethodPath !== undefined &&
-      !(status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1") &&
-      !(status.consent === null && status.collection)
-    )
-      throw new TypeError("Payment method path is only valid for USD threshold billing");
+    // The operator's active catalog can have a new setup path while
+    // the payer keeps an older approved contract. Use the verified
+    // account profile for navigation, history, replay and cancellation.
     const currency = status.consent?.currency ?? status.wallet?.currency ?? usage.currency;
     const threshold =
       status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1";
@@ -1398,7 +1401,10 @@ export function createAccountPage(
         ) > units(usage.reservedMicros, usage.reservedSubmicros)
       )
         throw new TypeError("Inconsistent threshold usage");
-    } else if (usage.collectionMode === "threshold-v1")
+    } else if (
+      usage.collectionMode === "threshold-v1" ||
+      (status.collection && usage.currency === "JPY")
+    )
       throw new TypeError("Inconsistent usage mode");
     if (
       (status.wallet && usage.currency !== "JPY") ||

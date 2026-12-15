@@ -21,6 +21,7 @@ function fixture(
     methodUnavailable?: boolean;
     audience?: "web" | "mobile-read";
     fundingPath?: string;
+    mismatchedCollection?: boolean;
   } = {},
 ) {
   const balanceMicros = options.balanceMicros ?? 300_000_000;
@@ -40,6 +41,22 @@ function fixture(
     options.baseOnly === "active" ||
     options.baseOnly === "ended";
   const status = {
+    ...(options.mismatchedCollection
+      ? {
+          collection: {
+            collectionMode: "threshold-v1",
+            state: "unstarted",
+            monthlyBaseMicros: 2_000_000,
+            thresholdMicros: 10_000_000,
+            cardMinimumMicros: 500_000,
+            basePaidMicros: 0,
+            collectedUsage: "0",
+            uncollectedUsage: "0",
+            pendingAmount: "0",
+            recent: [],
+          },
+        }
+      : {}),
     ...(options.noPrice ? { quoteUnavailable: true } : {}),
     consent: existing
       ? {
@@ -175,6 +192,17 @@ function fixture(
 }
 
 describe("JPY account wallet page", () => {
+  test("rejects simultaneous card and wallet navigation even before the first approval", async () => {
+    for (const audience of ["web", "mobile-read"] as const) {
+      const f = fixture({ audience, mismatchedCollection: true, fundingPath: "/account/funding" });
+      const response = await f.page(new Request("https://host.example/account"));
+      expect(response.status).toBe(503);
+      const html = await response.text();
+      expect(html).not.toContain("/account/funding");
+      expect(html).not.toContain("/account/payment-method");
+      expect(f.submissions).toHaveLength(0);
+    }
+  });
   test("a wallet without a compatible plan stays readable on Web and mobile without a false price or quote", async () => {
     for (const audience of ["web", "mobile-read"] as const) {
       const f = fixture({ audience, noPrice: true, fundingPath: "/account/funding" });
