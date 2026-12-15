@@ -195,6 +195,73 @@ function* loadAttempt(sequence: number): Transaction<Attempt> {
   verifyAttempt(row, sequence);
   return row;
 }
+function* verifyPaidReceipt(row: Attempt): Transaction<void> {
+  if (
+    !identifier(row.paidEventId) ||
+    (yield* get<string>(EVENTS, row.paidEventId)) !==
+      canonical({
+        key: historyKey(row.item.sequence),
+        receipt: { ...row.request, eventId: row.paidEventId, outcome: "paid" },
+      })
+  )
+    conflict();
+}
+
+/** Internal offline read for a fenced organization. The caller must provide
+ * an independent pre-restore sequence and keep writes stopped across pages.
+ * Pass the last returned sequence as the exclusive cursor, stopping at 1. */
+export function* collectionRecoveryPage(
+  organization: string,
+  expectedSequence: number,
+  before?: number,
+): Transaction<Attempt[]> {
+  const limit = 64;
+  if (
+    !identifier(organization) ||
+    !Number.isSafeInteger(expectedSequence) ||
+    expectedSequence < 0 ||
+    (before !== undefined &&
+      (!Number.isSafeInteger(before) ||
+        before < 2 ||
+        before >= expectedSequence ||
+        (expectedSequence - before + 1) % limit !== 0))
+  )
+    conflict();
+
+  const head = yield* collectionHead();
+  if (
+    expectedSequence === 0
+      ? !!head
+      : !head || head.organization !== organization || head.sequence !== expectedSequence
+  )
+    conflict();
+  if (head && before === undefined) yield* currentAttempt(head);
+
+  const remaining = before === undefined ? expectedSequence : before - 1;
+  // Reading one extra key detects both gaps and trailing rows, even when
+  // the final page is full. The next page verifies its own receipts.
+  const rows = yield* scan<Attempt>(
+    HISTORY,
+    "",
+    before === undefined ? null : historyKey(before),
+    limit + 1,
+  );
+  if (rows.length !== Math.min(limit + 1, remaining)) conflict();
+  const attempts: Attempt[] = [];
+  for (const [i, { key, value }] of rows.entries()) {
+    const sequence = remaining - i;
+    if (key !== historyKey(sequence) || value.request.organization !== organization) conflict();
+    if (i === limit) break;
+    verifyAttempt(value, sequence);
+    const { status } = value.item;
+    if ((status === "pending" || status === "action-required") && head?.outstanding !== sequence)
+      conflict();
+    if (status === "paid") yield* verifyPaidReceipt(value);
+    attempts.push(value);
+  }
+  return attempts;
+}
+
 export function* currentAttempt(head: CollectionHead): Transaction<Attempt | null> {
   if (head.outstanding === null) return null;
   const a = yield* loadAttempt(head.outstanding);
@@ -545,17 +612,8 @@ export function* applyConfirmed(
   if (h.outstanding !== sequence) return null;
   const row = yield* currentAttempt(h);
   if (row?.item.status !== "paid") return null;
-  const item = row.item,
-    key = historyKey(sequence);
-  if (
-    !identifier(row.paidEventId) ||
-    (yield* get<string>(EVENTS, row.paidEventId)) !==
-      canonical({
-        key,
-        receipt: { ...row.request, eventId: row.paidEventId, outcome: "paid" },
-      })
-  )
-    conflict();
+  const item = row.item;
+  yield* verifyPaidReceipt(row);
   if (item.usagePeriodStart) {
     if (item.usagePeriodStart !== h.currentStart) conflict();
     const p = yield* get<Period>("billing-period", item.usagePeriodStart);
@@ -574,7 +632,7 @@ export function* applyConfirmed(
   if (item.basePeriodStart) {
     const start = yield* baseStart(item.kind);
     item.basePeriodStart = start;
-    yield* put(HISTORY, key, row);
+    yield* put(HISTORY, historyKey(sequence), row);
     if (h.due || (yield* get(FUNDING, start))) conflict();
     yield* put(FUNDING, start, {
       start,
