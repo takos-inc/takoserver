@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { RuntimeMeterAllocator, type RuntimeGrantRequest } from "../src/billing/allocation.ts";
-import { SubscriptionCheckout, type CheckoutOptions } from "../src/billing/checkout.ts";
-import { BINDING, type Grant } from "../src/billing/runtime-renewal.ts";
+import { type RuntimeGrantRequest, RuntimeMeterAllocator } from "../src/billing/allocation.ts";
+import { type CheckoutOptions, SubscriptionCheckout } from "../src/billing/checkout.ts";
 import { BillingLedger } from "../src/billing/ledger.ts";
+import { BINDING, type Grant } from "../src/billing/runtime-renewal.ts";
 import type { Authorize } from "../src/core/access.ts";
-import { Settlement, type MeterReading } from "../src/settlement/domain.ts";
+import { type MeterReading, Settlement } from "../src/settlement/domain.ts";
 import type { Offering } from "../src/settlement/model.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
@@ -49,168 +49,200 @@ const authorize: Authorize = function* () {
   return { write: true, billing: true };
 };
 
-for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
-  test(`exact USD metering, billing and allowance lifecycle: ${mode}`, async () => {
-    const store = memoryStore();
-    const ledger = new BillingLedger(store, authorize);
-    const settlement = new Settlement({
+async function meteredAccount(mode: "renew" | "end-after-both" | "recover-activation" | "card") {
+  const store = memoryStore();
+  const ledger = new BillingLedger(store, authorize);
+  const settlement = new Settlement({
+    currency: "USD",
+    collectionMode: "threshold-v1",
+    offerings: [offering],
+    active: [ref],
+    methods: [
+      {
+        method,
+        asset: "USD",
+        billingModel: "postpaid",
+        minAmount: "0",
+        maxAmount: "100",
+        supportsStanding: true,
+        maxWindowSeconds: null,
+        supportsTopUp: true,
+        refundPolicy: "none",
+        autonomous: true,
+      },
+    ],
+    taxMode: "inclusive",
+    reconcileLimitSeconds: 60,
+    usageDelayLimitSeconds: 60,
+  });
+  const clock = { at: first };
+  const replenishments: string[] = [];
+  const payments: string[] = [];
+  let backing = true,
+    orderCounter = 0;
+  const checkout = new SubscriptionCheckout(store, authorize, {
+    now: () => clock.at,
+    newOrderId: () => `order_${++orderCounter}`,
+    management: () => ({
+      priceVersion: "usd-v1",
+      runnerUnit: "runner-minute",
+      runnerUnitMicros: 10000,
+      stateUnit: "state-86400000000000-byte-ms",
+      stateUnitMicros: 1,
+    }),
+    terms: () => ({
       currency: "USD",
       collectionMode: "threshold-v1",
-      offerings: [offering],
-      active: [ref],
-      methods: [
-        {
-          method,
-          asset: "USD",
-          billingModel: "postpaid",
-          minAmount: "0",
-          maxAmount: "100",
-          supportsStanding: true,
-          maxWindowSeconds: null,
-          supportsTopUp: true,
-          refundPolicy: "none",
-          autonomous: true,
-        },
-      ],
       taxMode: "inclusive",
-      reconcileLimitSeconds: 60,
-      usageDelayLimitSeconds: 60,
-    });
-    let clock = first;
-    const replenishments: string[] = [];
-    const payments: string[] = [];
-    let backing = true,
-      orderCounter = 0;
-    const checkout = new SubscriptionCheckout(store, authorize, {
-      now: () => clock,
-      newOrderId: () => `order_${++orderCounter}`,
-      management: () => ({
-        priceVersion: "usd-v1",
-        runnerUnit: "runner-minute",
-        runnerUnitMicros: 10000,
-        stateUnit: "state-86400000000000-byte-ms",
-        stateUnitMicros: 1,
-      }),
-      terms: () => ({
-        currency: "USD",
-        collectionMode: "threshold-v1",
-        taxMode: "inclusive",
-        minimumMicros: 0,
-        monthlyBaseMicros: 2_000_000,
-        thresholdMicros: 10_000_000,
-        priceVersion: "usd-v1",
-        billingPeriod: "utc-monthly-anniversary",
-      }),
-      collection: { maximumUncollectedMicros: 20_000_000 },
-      paymentMethodUsable: function* () {
-        yield* get("test", "method");
+      minimumMicros: 0,
+      monthlyBaseMicros: 2_000_000,
+      thresholdMicros: 10_000_000,
+      ...(mode === "card" ? { cardMinimumMicros: 500_000 } : {}),
+      priceVersion: "usd-v1",
+      billingPeriod: "utc-monthly-anniversary",
+    }),
+    collection: { maximumUncollectedMicros: 20_000_000 },
+    paymentMethodUsable: function* () {
+      yield* get("test", "method");
+      return true;
+    },
+    runtime: {
+      domain: settlement,
+      method,
+      hostOrigin: "https://host.example.test",
+      backingConfirmed: function* () {
+        yield* get("test", "backing");
+        return backing;
+      },
+      replenishmentConfirmed: function* (_organization, _order, request) {
+        replenishments.push(request.addAmount);
+        yield* get("test", "replenishment");
         return true;
       },
-      runtime: {
-        domain: settlement,
-        method,
-        hostOrigin: "https://host.example.test",
-        backingConfirmed: function* () {
-          yield* get("test", "backing");
-          return backing;
-        },
-        replenishmentConfirmed: function* (_organization, _order, request) {
-          replenishments.push(request.addAmount);
-          yield* get("test", "replenishment");
-          return true;
-        },
-      },
-    } as CheckoutOptions);
-    const rail = {
-      async lookup() {
-        return null;
-      },
-      async collect(request: {
-        externalKey: string;
-        organization: string;
-        amount: string;
-        currency: "USD";
-        paymentMethodId: string;
-      }) {
-        payments.push(request.amount);
-        return { ...request, eventId: crypto.randomUUID(), outcome: "paid" as const };
-      },
-    };
-    const order = await checkout.quote(buyer, org, {
-      services: ["runtime"],
-      maximumMicros: 4_000_000,
-      paymentMethodId: "method_1",
+    },
+  } as CheckoutOptions);
+  const rail = {
+    async lookup() {
+      return null;
+    },
+    async collect(request: {
+      externalKey: string;
+      organization: string;
+      amount: string;
+      currency: "USD";
+      paymentMethodId: string;
+    }) {
+      payments.push(request.amount);
+      return { ...request, eventId: crypto.randomUUID(), outcome: "paid" as const };
+    },
+  };
+  const order = await checkout.quote(buyer, org, {
+    services: ["runtime"],
+    maximumMicros: mode === "card" ? 15_000_000 : 4_000_000,
+    paymentMethodId: "method_1",
+  });
+  expect(order.terms.runtimeAllowance).toMatchObject({
+    maximumAmount: mode === "card" ? "13" : "2",
+    renewal: "monthly-usage-v1",
+  });
+  const approved = await checkout.approve(buyer, org, {
+    orderId: order.id,
+    accepted: true,
+    services: order.services,
+    terms: order.terms,
+    consent: order.consent,
+  });
+  expect(approved.state).toBe("collecting");
+  if (mode === "recover-activation") {
+    backing = false;
+    await expect(checkout.advanceCollection(org, rail)).rejects.toMatchObject({
+      code: "payment-failed",
     });
-    expect(order.terms.runtimeAllowance).toMatchObject({
-      maximumAmount: "2",
-      renewal: "monthly-usage-v1",
+    expect(await ledger.serviceFunded(buyer, org, "runtime", first)).toBe(false);
+    const waiting = (await checkout.current(buyer, org)).collection;
+    expect(waiting?.recent[0]?.status).toBe("paid");
+    expect(waiting?.pendingAmount).toBe("0");
+    backing = true;
+  }
+  await checkout.advanceCollection(org, rail);
+  expect(payments).toEqual(["2"]);
+  const grant = await store.transact(org, () => get<Grant>(BINDING, "current"));
+  if (!grant) throw new Error("Expected approved runtime grant");
+  await store.transact(org, function* () {
+    const admitted = yield* settlement.preflight(
+      org,
+      offering.form,
+      { offering: ref, allowanceId: grant.allowanceId },
+      null,
+      "create",
+      false,
+      first,
+    );
+    yield* settlement.acceptBinding(
+      "res_1",
+      admitted.settlement,
+      first,
+      admitted.holdAmount,
+      "create_1",
+      "create",
+    );
+    yield* put("resource", "res_1", {
+      resource: { uid: "res_1", createdAt: first, confirmed: { generation: 1, spec: {} } },
     });
-    const approved = await checkout.approve(buyer, org, {
-      orderId: order.id,
-      accepted: true,
-      services: order.services,
-      terms: order.terms,
-      consent: order.consent,
-    });
-    expect(approved.state).toBe("collecting");
-    if (mode === "recover-activation") {
-      backing = false;
-      await expect(checkout.advanceCollection(org, rail)).rejects.toMatchObject({
-        code: "payment-failed",
-      });
-      expect(await ledger.serviceFunded(buyer, org, "runtime", first)).toBe(false);
-      const waiting = (await checkout.current(buyer, org)).collection;
-      expect(waiting?.recent[0]?.status).toBe("paid");
-      expect(waiting?.pendingAmount).toBe("0");
-      backing = true;
-    }
-    await checkout.advanceCollection(org, rail);
-    expect(payments).toEqual(["2"]);
-    const grant = await store.transact(org, () => get<Grant>(BINDING, "current"));
-    if (!grant) throw new Error("Expected approved runtime grant");
-    await store.transact(org, function* () {
-      const admitted = yield* settlement.preflight(
-        org,
-        offering.form,
-        { offering: ref, allowanceId: grant.allowanceId },
-        null,
-        "create",
-        false,
-        first,
-      );
-      yield* settlement.acceptBinding(
-        "res_1",
-        admitted.settlement,
-        first,
-        admitted.holdAmount,
-        "create_1",
-        "create",
-      );
-      yield* put("resource", "res_1", {
-        resource: { uid: "res_1", createdAt: first, confirmed: { generation: 1, spec: {} } },
-      });
-    });
-    const allocator = new RuntimeMeterAllocator(store, ledger, settlement, "usd-v1", () => "app_1");
-    const request = (id: string, componentId: string): RuntimeGrantRequest => ({
-      id,
-      resourceUid: "res_1",
-      allowanceId: grant.allowanceId,
-      offering: ref,
-      componentId,
-      maxQuantity: "1",
-      periodStart: start,
-      periodEnd: end,
-      reservedAt: first,
-    });
-    const reading = (id: string, componentId: string): MeterReading => ({
-      measurementId: `reading_${id}`,
-      resourceUid: "res_1",
-      componentId,
-      quantity: "1",
-      periodStart: start,
-      periodEnd: end,
-      recordedAt: end,
-    });
+  });
+  const allocator = new RuntimeMeterAllocator(store, ledger, settlement, "usd-v1", () => "app_1");
+  const request = (id: string, componentId: string): RuntimeGrantRequest => ({
+    id,
+    resourceUid: "res_1",
+    allowanceId: grant.allowanceId,
+    offering: ref,
+    componentId,
+    maxQuantity: "1",
+    periodStart: start,
+    periodEnd: end,
+    reservedAt: first,
+  });
+  const reading = (id: string, componentId: string): MeterReading => ({
+    measurementId: `reading_${id}`,
+    resourceUid: "res_1",
+    componentId,
+    quantity: "1",
+    periodStart: start,
+    periodEnd: end,
+    recordedAt: end,
+  });
+  return {
+    store,
+    ledger,
+    settlement,
+    clock,
+    replenishments,
+    payments,
+    checkout,
+    rail,
+    grant,
+    allocator,
+    request,
+    reading,
+  };
+}
+
+for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
+  test(`exact USD metering, billing and allowance lifecycle: ${mode}`, async () => {
+    const {
+      store,
+      ledger,
+      settlement,
+      clock,
+      replenishments,
+      payments,
+      checkout,
+      rail,
+      grant,
+      allocator,
+      request,
+      reading,
+    } = await meteredAccount(mode);
     const requestReservation = await allocator.reserve(buyer, org, request("req_1", "requests"));
     const cpuReservation = await allocator.reserve(buyer, org, request("cpu_1", "cpu"));
     expect(requestReservation).toMatchObject({ reservedMicros: 0, reservedSubmicros: 50 });
@@ -258,7 +290,7 @@ for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
     const period = (await ledger.view(buyer, org, end)).period;
     expect(period).toMatchObject({ usageMicros: 0, usageSubmicros: 53, reservedMicros: 0 });
     if (mode === "end-after-both") {
-      clock = "2026-01-14T00:02:00.000Z";
+      clock.at = "2026-01-14T00:02:00.000Z";
       const add = await checkout.quote(buyer, org, {
         services: ["management"],
         maximumMicros: 4000000,
@@ -281,25 +313,25 @@ for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
         meter: "hosted-runner",
         service: "management",
         priceVersion: "usd-v1",
-        at: clock,
+        at: clock.at,
         appId: "app_1",
         amountMicros: 10000,
       });
-      await ledger.settle(buyer, org, "runner", 10000, clock);
+      await ledger.settle(buyer, org, "runner", 10000, clock.at);
       await checkout.cancel(buyer, org, { service: "runtime", operationId: "stop_r" });
-      expect(await ledger.serviceFunded(buyer, org, "management", clock)).toBe(true);
+      expect(await ledger.serviceFunded(buyer, org, "management", clock.at)).toBe(true);
       await checkout.advanceCollection(org, rail);
       expect(payments).toEqual(["2"]);
-      clock = "2026-01-14T00:02:01.000Z";
+      clock.at = "2026-01-14T00:02:01.000Z";
       await checkout.cancel(buyer, org, { service: "management", operationId: "stop_m" });
       await checkout.advanceCollection(org, rail);
       expect(payments).toEqual(["2", "0.01000053"]);
       const confirm = () =>
         store.transact(org, () =>
-          settlement.confirmClose(grant.allowanceId, clock, true, true, "0.00000053", "0", null),
+          settlement.confirmClose(grant.allowanceId, clock.at, true, true, "0.00000053", "0", null),
         );
       await expect(confirm()).rejects.toMatchObject({ code: "allowance-state-conflict" });
-      clock = next;
+      clock.at = next;
       await checkout.advanceCollection(org, rail);
       expect((await ledger.invoice(buyer, org, first)).totalMicros).toBe(2010000);
       expect((await ledger.invoice(buyer, org, first)).totalSubmicros).toBe(53);
@@ -308,7 +340,7 @@ for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
       expect(replenishments).toEqual([]);
       return;
     }
-    clock = next;
+    clock.at = next;
     await checkout.advanceCollection(org, rail);
     const invoice = await ledger.invoice(buyer, org, first);
     expect(invoice).toMatchObject({
@@ -328,4 +360,140 @@ for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
     expect(replenishments).toEqual(["0.00000053"]);
     const renewed = await store.transact(org, () => get<Grant>(BINDING, "current"));
     expect(renewed?.monthly?.replenishedAmount).toBe("0.00000053");
+  });
+
+// The management charges are whole Runner minutes ($10.48, then $0.01).
+// Each request adds 50 hundredths of a microdollar and each CPU ms adds 3.
+// The last cent straddles the processor minimum by one stored unit.
+for (const sample of [
+  {
+    requests: "19998",
+    cpu: "33",
+    runtime: "0.00999999",
+    residual: "0.49999999",
+    subcent: "0.00999999",
+    belowMinimum: "0.49",
+    total: "12",
+  },
+  {
+    requests: "19997",
+    cpu: "50",
+    runtime: "0.01",
+    residual: "0.5",
+    subcent: "0",
+    belowMinimum: "0",
+    total: "12.5",
+  },
+  {
+    requests: "19999",
+    cpu: "17",
+    runtime: "0.01000001",
+    residual: "0.50000001",
+    subcent: "0.00000001",
+    belowMinimum: "0",
+    total: "12.5",
+  },
+] as const)
+  test(`combined card residual ${sample.residual} is rounded once after both services stop and management resumes`, async () => {
+    const {
+      clock,
+      checkout,
+      ledger,
+      rail,
+      payments,
+      allocator,
+      request,
+      reading,
+      settlement,
+      store,
+      grant,
+    } = await meteredAccount("card");
+    for (const component of ["requests", "cpu"] as const) {
+      const id = `combined_${component}`;
+      const quantity = sample[component];
+      const reserved = { ...request(id, component), maxQuantity: quantity };
+      await allocator.reserve(buyer, org, reserved);
+      const measured = { ...reading(id, component), quantity };
+      const settled = await allocator.record(org, id, measured, end);
+      expect(await allocator.record(org, id, measured, end)).toEqual(settled);
+    }
+    const startManagement = async (runtime: boolean) => {
+      const order = await checkout.quote(buyer, org, {
+        services: ["management"],
+        maximumMicros: 15_000_000,
+        paymentMethodId: "method_1",
+      });
+      expect(order.consent.cardMinimumMicros).toBe(500_000);
+      const approved = await checkout.approve(buyer, org, {
+        orderId: order.id,
+        accepted: true,
+        services: order.services,
+        terms: order.terms,
+        consent: order.consent,
+      });
+      expect(approved.active).toEqual({ management: true, runtime });
+    };
+    const spend = async (id: string, minutes: number) => {
+      const amountMicros = minutes * 10_000;
+      await ledger.reserve(buyer, org, {
+        id,
+        meter: "hosted-runner",
+        service: "management",
+        priceVersion: "usd-v1",
+        at: clock.at,
+        appId: "app_1",
+        amountMicros,
+      });
+      await ledger.settle(buyer, org, id, amountMicros, clock.at);
+    };
+
+    clock.at = "2026-01-14T00:02:00.000Z";
+    await startManagement(true);
+    await spend("before", 1048);
+    clock.at = "2026-01-15T00:00:00.000Z";
+    await checkout.advanceCollection(org, rail);
+    expect(payments).toEqual(["2", "10"]);
+    await checkout.cancel(buyer, org, { service: "runtime", operationId: "stop_runtime" });
+    await checkout.cancel(buyer, org, { service: "management", operationId: "stop_first" });
+    await checkout.advanceCollection(org, rail);
+    expect(payments).toEqual(["2", "10"]);
+    expect((await ledger.usageBreakdown(buyer, org, clock.at)).thresholdStatements).toEqual([]);
+
+    clock.at = "2026-01-19T00:00:00.000Z";
+    await startManagement(false);
+    await spend("after", 1);
+    clock.at = "2026-01-19T00:01:01.000Z";
+    await checkout.cancel(buyer, org, { service: "management", operationId: "stop_again" });
+    await checkout.advanceCollection(org, rail);
+    expect(payments).toEqual(["2", "10"]);
+    expect((await checkout.current(buyer, org)).collection?.uncollectedUsage).toBe(sample.residual);
+
+    clock.at = next;
+    await checkout.advanceCollection(org, rail);
+    await checkout.advanceCollection(org, rail);
+    const expected = sample.total === "12" ? ["2", "10"] : ["2", "10", "0.5"];
+    expect(payments).toEqual(expected);
+    const page = await ledger.statementPage(buyer, org, Date.parse(first), 0);
+    expect(page.statement).toMatchObject({
+      start: first,
+      end: next,
+      baseMicros: 2_000_000,
+      managementAmount: "10.49",
+      runtimeAmount: sample.runtime,
+      total: sample.total,
+      paymentCount: expected.length,
+      cardAdjustment: {
+        minimumMicros: 500_000,
+        thresholdMicros: 10_000_000,
+        final: true,
+        subcent: sample.subcent,
+        belowMinimum: sample.belowMinimum,
+      },
+    });
+    expect(page.payments.map((line) => line.appliedAmount)).toEqual(expected);
+    const closed = await store.transact(org, () =>
+      settlement.confirmClose(grant.allowanceId, clock.at, true, true, sample.runtime, "0", null),
+    );
+    expect(closed.status).toBe("closed");
+    expect(await ledger.statementPage(buyer, org, Date.parse(first), 0)).toEqual(page);
   });
