@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
-import { advanceWalletStatements } from "../src/billing/ledger.ts";
+import { type RuntimeGrantRequest, RuntimeMeterAllocator } from "../src/billing/allocation.ts";
+import { type CheckoutOptions, SubscriptionCheckout } from "../src/billing/checkout.ts";
+import { POLL_MS, type CollectionRail } from "../src/billing/collection.ts";
+import { advanceWalletStatements, BillingLedger, type Service } from "../src/billing/ledger.ts";
+import { BINDING, type Grant, postRuntimeCharge } from "../src/billing/runtime-renewal.ts";
 import { YEN } from "../src/billing/wallet.ts";
+import type { Authorize } from "../src/core/access.ts";
+import { type MeterReading, Settlement } from "../src/settlement/domain.ts";
+import type { Offering } from "../src/settlement/model.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 import {
@@ -303,4 +310,366 @@ test("management remains funded without replenishing a pending full runtime hold
   expect((await f.status()).wallet?.balanceMicros).toBe(200 * YEN);
   expect((await f.allowance(id)).maxAmount).toBe("200");
   expect(f.calls).toHaveLength(1);
+});
+
+function usdThresholdRenewalFixture(options: { minAmount?: string } = {}) {
+  const org = "usd-renew-org";
+  const who = { organization: org, actor: "owner", sessionId: null };
+  const startAt = "2026-01-14T00:00:00.000Z";
+  const meterStart = "2026-01-14T00:00:10.000Z";
+  const meterEnd = "2026-01-14T00:00:20.000Z";
+  const secondMonth = "2026-02-14T00:00:00.000Z";
+  const thirdMonth = "2026-03-14T00:00:00.000Z";
+  const ref = { id: "runtime", revision: "r1" };
+  const offering: Offering = {
+    ...ref,
+    form: "https://example.test/form/1.0.0",
+    pricing: "metered",
+    asset: "USD",
+    taxMode: "inclusive",
+    billingPrecision: 8,
+    components: [
+      {
+        id: "requests",
+        kind: "metered",
+        meter: "https://example.test/meter/requests",
+        unitQuantity: "1",
+        unitPrice: "1",
+      },
+    ],
+    exitGraceSeconds: 60,
+    acceptedMethods: [method],
+    termsUrl: "https://example.test/terms",
+  };
+  const store = memoryStore();
+  const auth: Authorize = function* () {
+    yield* get("test", "auth");
+    return { write: true, billing: true };
+  };
+  const ledger = new BillingLedger(store, auth);
+  const settlement = new Settlement({
+    currency: "USD",
+    collectionMode: "threshold-v1",
+    offerings: [offering],
+    active: [ref],
+    methods: [
+      {
+        method,
+        asset: "USD",
+        billingModel: "postpaid",
+        minAmount: options.minAmount ?? "0",
+        maxAmount: "100",
+        supportsStanding: true,
+        maxWindowSeconds: null,
+        supportsTopUp: true,
+        refundPolicy: "none",
+        autonomous: true,
+      },
+    ],
+    taxMode: "inclusive",
+    reconcileLimitSeconds: 60,
+    usageDelayLimitSeconds: 60,
+  });
+  const clock = { at: startAt };
+  let backing = true;
+  let replenishOk = true;
+  let orderCounter = 0;
+  let onCollect: (() => void) | null = null;
+  const payments: string[] = [];
+  const checkout = new SubscriptionCheckout(store, auth, {
+    now: () => clock.at,
+    newOrderId: () => `usd_order_${++orderCounter}`,
+    management: () => ({
+      priceVersion: "usd-v1",
+      runnerUnit: "runner-minute",
+      runnerUnitMicros: 10_000,
+      stateUnit: "state-86400000000000-byte-ms",
+      stateUnitMicros: 1,
+    }),
+    terms: () => ({
+      currency: "USD",
+      collectionMode: "threshold-v1",
+      taxMode: "inclusive",
+      minimumMicros: 0,
+      monthlyBaseMicros: 2_000_000,
+      thresholdMicros: 10_000_000,
+      priceVersion: "usd-v1",
+      billingPeriod: "utc-monthly-anniversary",
+    }),
+    collection: { maximumUncollectedMicros: 20_000_000 },
+    paymentMethodUsable: function* () {
+      yield* get("test", "method");
+      return true;
+    },
+    runtime: {
+      domain: settlement,
+      method,
+      hostOrigin: "https://host.example.test",
+      backingConfirmed: function* () {
+        yield* get("test", "backing");
+        return backing;
+      },
+      replenishmentConfirmed: function* () {
+        yield* get("test", "replenishment");
+        return replenishOk;
+      },
+    },
+  } satisfies CheckoutOptions);
+  const rail: CollectionRail = {
+    async lookup() {
+      return null;
+    },
+    async collect(request) {
+      payments.push(request.amount);
+      onCollect?.();
+      return { ...request, eventId: crypto.randomUUID(), outcome: "paid" };
+    },
+  };
+  const allocator = new RuntimeMeterAllocator(store, ledger, settlement, "usd-v1", () => "app_1");
+  async function startServices(services: Service[], maximumMicros = 4_000_000) {
+    const order = await checkout.quote(who, org, {
+      services,
+      maximumMicros,
+      paymentMethodId: "pm_usd",
+    });
+    await checkout.approve(who, org, {
+      orderId: order.id,
+      accepted: true,
+      services: order.services,
+      terms: order.terms,
+      consent: order.consent,
+    });
+    await checkout.advanceCollection(org, rail);
+    const grant = await store.transact(org, () => get<Grant>(BINDING, "current"));
+    if (!grant) throw new Error("Missing runtime grant");
+    await store.transact(org, function* () {
+      const admitted = yield* settlement.preflight(
+        org,
+        offering.form,
+        { offering: ref, allowanceId: grant.allowanceId },
+        null,
+        "create",
+        false,
+        startAt,
+      );
+      yield* settlement.acceptBinding(
+        "res_1",
+        admitted.settlement,
+        startAt,
+        admitted.holdAmount,
+        "create_1",
+        "create",
+      );
+      yield* put("resource", "res_1", {
+        resource: { uid: "res_1", createdAt: startAt, confirmed: { generation: 1, spec: {} } },
+      });
+    });
+    return grant;
+  }
+  async function spendRuntime(allowanceId: string, id: string, quantity: string) {
+    const req: RuntimeGrantRequest = {
+      id,
+      resourceUid: "res_1",
+      allowanceId,
+      offering: ref,
+      componentId: "requests",
+      maxQuantity: quantity,
+      periodStart: meterStart,
+      periodEnd: meterEnd,
+      reservedAt: startAt,
+    };
+    const reading: MeterReading = {
+      measurementId: `reading_${id}`,
+      resourceUid: "res_1",
+      componentId: "requests",
+      quantity,
+      periodStart: meterStart,
+      periodEnd: meterEnd,
+      recordedAt: meterEnd,
+    };
+    await allocator.reserve(who, org, req);
+    await allocator.record(org, id, reading, meterEnd);
+  }
+  return {
+    org,
+    who,
+    store,
+    ledger,
+    settlement,
+    checkout,
+    rail,
+    clock,
+    payments,
+    startAt,
+    secondMonth,
+    thirdMonth,
+    startServices,
+    spendRuntime,
+    allowance: (id: string) => store.transact(org, () => settlement.allowance(true, id)),
+    setBacking: (value: boolean) => {
+      backing = value;
+    },
+    setReplenishOk: (value: boolean) => {
+      replenishOk = value;
+    },
+    setOnCollect: (fn: (() => void) | null) => {
+      onCollect = fn;
+    },
+  };
+}
+
+test("USD threshold-v1 management+runtime paid renewal commits on deferred replenishment and completes on retry", async () => {
+  const f = usdThresholdRenewalFixture();
+  const grant = await f.startServices(["management", "runtime"]);
+  await f.spendRuntime(grant.allowanceId, "full", "2");
+  expect((await f.allowance(grant.allowanceId)).availableAmount).toBe("0");
+
+  f.clock.at = f.secondMonth;
+  f.setBacking(false);
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(0);
+
+  const retryAt = await f.checkout.advanceCollection(f.org, f.rail);
+  expect(retryAt).toBe(Date.parse(f.secondMonth) + POLL_MS);
+  expect(f.payments).toEqual(["2", "4"]);
+  // Management stays funded and Month 1 closes cleanly despite deferred runtime replenishment.
+  expect(await f.ledger.serviceFunded(f.who, f.org, "management", f.secondMonth)).toBe(true);
+  expect((await f.ledger.invoice(f.who, f.org, f.startAt)).totalMicros).toBe(4_000_000);
+  expect((await f.checkout.current(f.who, f.org)).collection?.state).toBe("current");
+  expect((await f.allowance(grant.allowanceId)).maxAmount).toBe("2");
+  expect((await f.allowance(grant.allowanceId)).availableAmount).toBe("0");
+  await expect(f.checkout.runtimeAuthorization(f.who, f.org)).rejects.toMatchObject({
+    status: 404,
+  });
+
+  // Alarm honors retry backoff, re-tries without charging, and completes once backing recovers.
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(POLL_MS);
+  f.clock.at = new Date(Date.parse(f.secondMonth) + 30_000).toISOString();
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(30_000);
+  f.clock.at = new Date(Date.parse(f.secondMonth) + POLL_MS).toISOString();
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(0);
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(Date.parse(f.clock.at) + POLL_MS);
+  expect(f.payments).toEqual(["2", "4"]);
+
+  // Early wake before retryAfter honors backoff deterministically without running replenishment.
+  f.setBacking(true);
+  const secondRetryAt = Date.parse(f.clock.at) + POLL_MS;
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(secondRetryAt);
+  expect((await f.allowance(grant.allowanceId)).maxAmount).toBe("2");
+
+  // Once retryAfter elapses, deferred replenishment completes without charging again.
+  f.clock.at = new Date(secondRetryAt).toISOString();
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(Date.parse(f.thirdMonth));
+  expect(f.payments).toEqual(["2", "4"]);
+  expect(await f.allowance(grant.allowanceId)).toMatchObject({
+    status: "active",
+    maxAmount: "4",
+    chargedAmount: "2",
+    availableAmount: "2",
+  });
+  expect((await f.checkout.runtimeAuthorization(f.who, f.org)).maximumAmount).toBe("4");
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(
+    Date.parse(f.thirdMonth) - Date.parse(f.clock.at),
+  );
+  // Repeating advanceCollection mid-period does not charge or replenish again.
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(Date.parse(f.thirdMonth));
+  expect(f.payments).toEqual(["2", "4"]);
+});
+
+test("USD threshold-v1 runtime-only renewal blocks before charging when availableAmount is 0 and replenishment cannot run", async () => {
+  const f = usdThresholdRenewalFixture();
+  const grant = await f.startServices(["runtime"]);
+  await f.spendRuntime(grant.allowanceId, "full", "2");
+  expect((await f.allowance(grant.allowanceId)).availableAmount).toBe("0");
+
+  f.clock.at = f.secondMonth;
+  f.setBacking(false);
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(POLL_MS);
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(
+    Date.parse(f.secondMonth) + POLL_MS,
+  );
+  expect(f.payments).toEqual(["2"]);
+  expect(await f.ledger.serviceFunded(f.who, f.org, "runtime", f.secondMonth)).toBe(false);
+  expect((await f.checkout.current(f.who, f.org)).collection).toMatchObject({
+    state: "due",
+    uncollectedUsage: "2",
+  });
+
+  // Also blocked when backing is true but replenishmentConfirmed returns false.
+  f.setBacking(true);
+  f.setReplenishOk(false);
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(POLL_MS);
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(
+    Date.parse(f.secondMonth) + POLL_MS,
+  );
+  expect(f.payments).toEqual(["2"]);
+
+  // Once replenishment authority is ready, renewal charges once and restores full headroom.
+  f.setReplenishOk(true);
+  expect(await f.checkout.collectionDueInMs(f.org)).toBe(0);
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(Date.parse(f.thirdMonth));
+  expect(f.payments).toEqual(["2", "4"]);
+  expect(await f.ledger.serviceFunded(f.who, f.org, "runtime", f.secondMonth)).toBe(true);
+  expect(await f.allowance(grant.allowanceId)).toMatchObject({
+    status: "active",
+    maxAmount: "4",
+    availableAmount: "2",
+  });
+  expect((await f.checkout.runtimeAuthorization(f.who, f.org)).maximumAmount).toBe("4");
+});
+
+test("USD threshold-v1 runtime-only paid renewal does not wedge if backing drops between prepare and commit", async () => {
+  const f = usdThresholdRenewalFixture();
+  const grant = await f.startServices(["runtime"]);
+  await f.spendRuntime(grant.allowanceId, "full", "2");
+
+  f.clock.at = f.secondMonth;
+  // Backing passes pre-check, then flips to false as the card capture confirms.
+  f.setOnCollect(() => f.setBacking(false));
+  const retryAt = await f.checkout.advanceCollection(f.org, f.rail);
+  f.setOnCollect(null);
+  expect(retryAt).toBe(Date.parse(f.secondMonth) + POLL_MS);
+  expect(f.payments).toEqual(["2", "4"]);
+  expect((await f.ledger.invoice(f.who, f.org, f.startAt)).totalMicros).toBe(4_000_000);
+  expect((await f.checkout.current(f.who, f.org)).collection?.state).toBe("current");
+  await expect(f.checkout.runtimeAuthorization(f.who, f.org)).rejects.toMatchObject({
+    status: 404,
+  });
+
+  // Recovery honors retryAfter backoff and completes replenishment without charging again.
+  f.setBacking(true);
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(
+    Date.parse(f.secondMonth) + POLL_MS,
+  );
+  f.clock.at = new Date(Date.parse(f.secondMonth) + POLL_MS).toISOString();
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(Date.parse(f.thirdMonth));
+  expect(f.payments).toEqual(["2", "4"]);
+  expect(await f.allowance(grant.allowanceId)).toMatchObject({
+    status: "active",
+    maxAmount: "4",
+    availableAmount: "2",
+  });
+  expect((await f.checkout.runtimeAuthorization(f.who, f.org)).maximumAmount).toBe("4");
+});
+
+test("roll clears stale retryAfter when postRuntimeCharge advances into a later period", async () => {
+  const f = usdThresholdRenewalFixture();
+  const grant = await f.startServices(["management", "runtime"]);
+  await f.spendRuntime(grant.allowanceId, "m1", "2");
+  f.clock.at = f.secondMonth;
+  f.setBacking(false);
+  expect(await f.checkout.advanceCollection(f.org, f.rail)).toBe(
+    Date.parse(f.secondMonth) + POLL_MS,
+  );
+  const deferred = await f.store.transact(f.org, () => get<Grant>(BINDING, "current"));
+  expect(deferred?.monthly?.retryAfter).toBe(Date.parse(f.secondMonth) + POLL_MS);
+
+  // Advancing into a later period via postRuntimeCharge clears the prior period's retryAfter.
+  await f.store.transact(f.org, () => postRuntimeCharge(grant.allowanceId, f.thirdMonth, 100_000));
+  const rolled = await f.store.transact(f.org, () => get<Grant>(BINDING, "current"));
+  expect(rolled?.monthly).toEqual({
+    periodStart: f.thirdMonth,
+    earlier: "2",
+    current: "0.1",
+    replenishedAmount: "0",
+  });
 });

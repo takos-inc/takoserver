@@ -1,7 +1,12 @@
+import { RuntimeMeterAllocator } from "../src/billing/allocation.ts";
+import { BINDING, type Grant } from "../src/billing/runtime-renewal.ts";
 import { get, put, remove } from "../src/storage/transaction.ts";
 import type { CheckoutOrder } from "../src/billing/checkout.ts";
+import { collectionRecoveryPage } from "../src/billing/collection.ts";
 import { expect, test } from "bun:test";
 import {
+  BillingLedger,
+  Settlement,
   SubscriptionCheckout,
   type CollectionReceipt,
   type CollectionRail,
@@ -673,4 +678,478 @@ test("cancellation cannot erase a submitted renewal with a lost success response
   await f.advance(f.rail);
   expect(f.debits.map((d) => d.amount)).toEqual(["2", "4.5"]);
   expect(await f.checkout.collectionDueInMs("org")).toBeNull();
+});
+
+test("abandonFailedActivation clears a declined initial activation so the org can leave or re-quote cleanly", async () => {
+  const f = rig();
+  f.options.paymentMethodUsable = function* (_p, _org, method) {
+    yield* get("test", "method");
+    return method === "mock" || method === "mock-2";
+  };
+  const order = await f.checkout.quote(
+    f.who,
+    "org",
+    { services: ["management"], paymentMethodId: "mock", maximumMicros: 50_000_000 },
+    undefined,
+    65_536,
+    "web",
+  );
+  await f.checkout.approve(f.who, "org", agreement(order), "web");
+
+  // Pending and action-required activations cannot be abandoned.
+  await expect(f.checkout.abandonFailedActivation("org", 1)).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  f.setOutcome("action-required");
+  await f.advance(f.rail);
+  await expect(f.checkout.abandonFailedActivation("org", 1)).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+
+  // Mark definitively failed.
+  const pending = Array.from(f.results.values())[0];
+  if (!pending) throw new Error("Missing pending activation");
+  f.results.set(pending.externalKey, { ...pending, eventId: "evt-declined", outcome: "failed" });
+  await f.advance(f.rail);
+  expect((await f.checkout.approve(f.who, "org", agreement(order), "web")).state).toBe(
+    "payment-failed",
+  );
+  await expect(f.quote()).rejects.toMatchObject({ code: "billing-conflict" });
+  await expect(f.cancel()).rejects.toMatchObject({ code: "billing-conflict" });
+
+  // Abandoning clears enrollment and resets the uncommitted account while preserving history.
+  expect(await f.checkout.abandonFailedActivation("org", 1)).toEqual({ orderId: order.id });
+  await expect(f.checkout.abandonFailedActivation("org", 1)).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  expect(await f.current()).toMatchObject({
+    consent: null,
+    anchor: null,
+    active: { management: false, runtime: false },
+    collection: {
+      state: "unstarted",
+      basePaidMicros: 0,
+      pendingAmount: "0",
+    },
+  });
+  expect((await f.current()).collection?.recent).toHaveLength(1);
+  expect((await f.checkout.status(f.who, "org", order.id, "web")).state).toBe("expired");
+  await expect(f.checkout.approve(f.who, "org", agreement(order), "web")).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  expect(await f.checkout.context(f.who, "org", "web")).toEqual({
+    paymentMethodId: null,
+    paymentMethodUnavailable: false,
+    pendingOrderId: null,
+  });
+  expect(await f.checkout.collectionDueInMs("org")).toBeNull();
+  expect(await f.advance(f.rail)).toBeNull();
+  expect(f.debits).toHaveLength(1);
+  expect(await f.store.transact("org", () => collectionRecoveryPage("org", 1))).toHaveLength(1);
+  // Currency exclusivity still holds after a USD collection attempt.
+  await expect(f.store.transact("org", () => openYenWallet("org"))).rejects.toMatchObject({
+    code: "wallet-conflict",
+  });
+  // Mode exclusivity also blocks legacy USD direct consent, legacy USD checkout, and JPY checkout.
+  await expect(
+    f.ledger.consent(f.who, "org", "legacy-consent", {
+      currency: "USD",
+      taxMode: "inclusive",
+      minimumMicros: 2_000_000,
+      maximumMicros: 10_000_000,
+      priceVersion: "legacy-v1",
+      paymentMethodId: "mock",
+    }),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  const legacyCheckout = new SubscriptionCheckout(f.store, f.auth, {
+    ...f.options,
+    terms: () => ({
+      currency: "USD",
+      minimumMicros: 2_000_000,
+      billingPeriod: "utc-monthly-anniversary",
+      taxMode: "inclusive",
+      priceVersion: "new-usd",
+    }),
+  });
+  await expect(
+    legacyCheckout.quote(f.who, "org", {
+      services: ["management"],
+      paymentMethodId: "mock",
+      maximumMicros: 10_000_000,
+    }),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  expect(await legacyCheckout.current(f.who, "org")).toMatchObject({
+    consent: null,
+    quoteUnavailable: true,
+    availableServices: [],
+    collection: { state: "unstarted", monthlyBaseMicros: 2_000_000 },
+  });
+  const yenCheckout = new SubscriptionCheckout(f.store, f.auth, {
+    ...f.options,
+    terms: () => ({
+      currency: "JPY",
+      minimumMicros: 0,
+      monthlyBaseMicros: 100_000_000,
+      billingPeriod: "utc-monthly-anniversary",
+      taxMode: "inclusive",
+      priceVersion: "yen-v1",
+    }),
+    management: () => ({
+      currency: "JPY",
+      priceVersion: "yen-v1",
+      runnerUnit: "runner-minute",
+      runnerUnitMicros: 10_000,
+      stateUnit: "state-86400000000000-byte-ms",
+      stateUnitMicros: 1,
+    }),
+  });
+  await expect(
+    yenCheckout.quote(f.who, "org", {
+      services: ["management"],
+      paymentMethodId: "mock",
+      maximumMicros: 200_000_000,
+    }),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  const yenView = await yenCheckout.current(f.who, "org");
+  expect(yenView).toMatchObject({
+    consent: null,
+    quoteUnavailable: true,
+    availableServices: [],
+    collection: { state: "unstarted", monthlyBaseMicros: 2_000_000 },
+  });
+  expect(yenView.wallet).toBeUndefined();
+
+  // Customer can now create a fresh quote with a new payment method and cap.
+  f.setOutcome("paid");
+  const fresh = await f.checkout.quote(
+    f.who,
+    "org",
+    { services: ["management"], paymentMethodId: "mock-2", maximumMicros: 20_000_000 },
+    undefined,
+    65_536,
+    "web",
+  );
+  expect((await f.checkout.approve(f.who, "org", agreement(fresh), "web")).state).toBe(
+    "collecting",
+  );
+  await f.advance(f.rail);
+  expect(await f.funded()).toBe(true);
+  expect((await f.current()).consent).toMatchObject({
+    paymentMethodId: "mock-2",
+    maximumMicros: 20_000_000,
+  });
+  expect(f.debits.map((d) => [d.paymentMethodId, d.amount])).toEqual([
+    ["mock", "2"],
+    ["mock-2", "2"],
+  ]);
+  expect(await f.store.transact("org", () => collectionRecoveryPage("org", 2))).toHaveLength(2);
+
+  // Non-activation failed charges (threshold/renewal) cannot be abandoned.
+  f.clock.at = moment;
+  await f.spend("threshold-spend", 10_000_000);
+  f.setOutcome("failed");
+  await f.advance(f.rail);
+  await expect(f.checkout.abandonFailedActivation("org", 3)).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+});
+
+test("abandonFailedActivation on a failed re-activation preserves historical account and invoices", async () => {
+  const f = rig();
+  await f.activate();
+  await f.spend("m1", 1_000_000);
+  f.clock.at = second;
+  await f.cancel();
+  await f.advance(f.rail);
+  f.clock.at = next;
+  await f.advance(f.rail);
+  expect((await f.ledger.invoice(f.who, "org", first)).totalMicros).toBe(3_000_000);
+
+  f.clock.at = later;
+  const reopen = await f.quote();
+  await f.approve(reopen);
+  f.setOutcome("failed");
+  await f.advance(f.rail);
+  expect((await f.current()).collection?.state).toBe("failed");
+
+  expect(await f.checkout.abandonFailedActivation("org", 3)).toEqual({ orderId: reopen.id });
+  expect(await f.current()).toMatchObject({
+    anchor: first,
+    active: { management: false, runtime: false },
+    collection: { state: "unstarted" },
+  });
+  expect((await f.ledger.invoice(f.who, "org", first)).totalMicros).toBe(3_000_000);
+  // Customer is unblocked and can create a fresh re-activation quote.
+  f.setOutcome("paid");
+  const retryOrder = await f.quote();
+  await f.approve(retryOrder);
+  await f.advance(f.rail);
+  expect(await f.funded()).toBe(true);
+});
+
+test("retryCollection supports optional replacement paymentMethodId across activation, threshold, renewal, final, and runtime", async () => {
+  const f = rig();
+  const allowedMethods = new Set(["mock", "mock-2", "mock-3", "mock-4"]);
+  f.options.paymentMethodUsable = function* (_p, _org, method) {
+    yield* get("test", "method");
+    return allowedMethods.has(method);
+  };
+
+  // 1. Failed initial activation retried with replacement paymentMethodId.
+  f.setOutcome("failed");
+  const order = await f.quote();
+  await f.approve(order);
+  await expect(f.checkout.retryCollection("org", 1, "mock-2")).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  await f.advance(f.rail);
+  await expect(f.checkout.retryCollection("org", 1, "bad id!")).rejects.toMatchObject({
+    status: 400,
+  });
+  await f.checkout.retryCollection("org", 1, "mock-2");
+  await expect(f.checkout.retryCollection("org", 1, "mock-2")).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  f.setOutcome("paid");
+  await f.advance(f.rail);
+  expect(await f.funded()).toBe(true);
+  expect(f.debits.map((d) => [d.paymentMethodId, d.amount])).toEqual([
+    ["mock", "2"],
+    ["mock-2", "2"],
+  ]);
+  expect((await f.approve(order)).state).toBe("approved");
+  expect((await f.current()).consent?.paymentMethodId).toBe("mock-2");
+  expect((await f.checkout.context(f.who, "org")).paymentMethodId).toBe("mock-2");
+
+  // 2. Failed threshold charge in Month 1 retried with mock-3 (base was paid with mock-2).
+  f.clock.at = moment;
+  await f.spend("hit-threshold", 10_000_000);
+  f.setOutcome("failed");
+  await f.advance(f.rail);
+  await f.checkout.retryCollection("org", 3, "mock-3");
+  f.setOutcome("paid");
+  await f.advance(f.rail);
+  expect((await f.current()).collection).toMatchObject({
+    state: "current",
+    collectedUsage: "10",
+    uncollectedUsage: "0",
+  });
+  expect(f.debits.at(-1)?.paymentMethodId).toBe("mock-3");
+
+  // 3. Month 2 renewal automatically uses the replaced mock-3 even though order1 had mock.
+  await f.spend("tail", 1_500_000);
+  f.clock.at = next;
+  await f.advance(f.rail);
+  expect(f.debits.at(-1)).toMatchObject({ paymentMethodId: "mock-3", amount: "3.5" });
+  expect((await f.ledger.invoice(f.who, "org", first)).totalMicros).toBe(13_500_000);
+
+  // 4. Month 3 renewal fails on mock-3, cancelled, then final usage retried with mock-4.
+  await f.spend("m2-spend", 2_500_000);
+  f.clock.at = later;
+  f.setOutcome("failed");
+  await f.advance(f.rail);
+  await f.cancel();
+  await f.checkout.retryCollection("org", 6, "mock-4");
+  f.setOutcome("paid");
+  await f.advance(f.rail);
+  await f.advance(f.rail);
+  expect(f.debits.at(-1)).toMatchObject({ paymentMethodId: "mock-4", amount: "2.5" });
+  expect((await f.ledger.invoice(f.who, "org", next)).totalMicros).toBe(4_500_000);
+  expect(await f.store.transact("org", () => collectionRecoveryPage("org", 7))).toHaveLength(7);
+});
+
+test("retryCollection does not replace paymentMethodId when a cancelled renewal waives its tail without enqueuing", async () => {
+  const f = rig();
+  await f.activate();
+  f.clock.at = next;
+  f.setOutcome("failed");
+  await f.advance(f.rail);
+  await f.cancel();
+  await f.checkout.retryCollection("org", 2, "mock-unused");
+  expect((await f.current()).consent?.paymentMethodId).toBe("mock");
+  await f.advance(f.rail);
+  expect(f.debits.map((d) => [d.paymentMethodId, d.amount])).toEqual([
+    ["mock", "2"],
+    ["mock", "2"],
+  ]);
+  expect((await f.ledger.invoice(f.who, "org", first)).totalMicros).toBe(2_000_000);
+});
+
+test("runtimeAuthorization and renewal callbacks receive effective replacement paymentMethodId after revoking the original card", async () => {
+  const store = memoryStore();
+  const org = "pm-runtime-org";
+  const who = { organization: org, actor: "owner", sessionId: null };
+  const auth = function* () {
+    yield* get("test", "auth");
+    return { write: true, billing: true };
+  };
+  const method = "https://example.test/postpaid/1.0.0";
+  const ref = { id: "runtime", revision: "r1" };
+  const offering = {
+    ...ref,
+    form: "https://example.test/form/1.0.0",
+    pricing: "metered" as const,
+    asset: "USD" as const,
+    taxMode: "inclusive" as const,
+    billingPrecision: 8 as const,
+    components: [
+      {
+        id: "requests",
+        kind: "metered" as const,
+        meter: "https://example.test/meter/requests",
+        unitQuantity: "1",
+        unitPrice: "1",
+      },
+    ],
+    exitGraceSeconds: 60,
+    acceptedMethods: [method],
+    termsUrl: "https://example.test/terms",
+  };
+  const settlement = new Settlement({
+    currency: "USD",
+    collectionMode: "threshold-v1",
+    offerings: [offering],
+    active: [ref],
+    methods: [
+      {
+        method,
+        asset: "USD",
+        billingModel: "postpaid",
+        minAmount: "0",
+        maxAmount: "100",
+        supportsStanding: true,
+        maxWindowSeconds: null,
+        supportsTopUp: true,
+        refundPolicy: "none",
+        autonomous: true,
+      },
+    ],
+    taxMode: "inclusive",
+    reconcileLimitSeconds: 60,
+    usageDelayLimitSeconds: 60,
+  });
+  const usable = new Set(["pm-old", "pm-new"]);
+  const seenBacking: [string, string | undefined][] = [];
+  const seenReplenish: [string, string | undefined][] = [];
+  let clock = first;
+  const checkout = new SubscriptionCheckout(store, auth, {
+    now: () => clock,
+    terms: () => ({
+      currency: "USD",
+      collectionMode: "threshold-v1",
+      taxMode: "inclusive",
+      minimumMicros: 0,
+      monthlyBaseMicros: 2_000_000,
+      thresholdMicros: 10_000_000,
+      priceVersion: "usd-v1",
+      billingPeriod: "utc-monthly-anniversary",
+    }),
+    collection: { maximumUncollectedMicros: 20_000_000 },
+    paymentMethodUsable: function* (_p, _org, pm) {
+      yield* get("test", "pm");
+      return usable.has(pm);
+    },
+    runtime: {
+      domain: settlement,
+      method,
+      hostOrigin: "https://host.example.test",
+      backingConfirmed: function* (_org, order, effectivePaymentMethodId) {
+        yield* get("test", "backing");
+        seenBacking.push([order.consent.paymentMethodId, effectivePaymentMethodId]);
+        return effectivePaymentMethodId !== undefined && usable.has(effectivePaymentMethodId);
+      },
+      replenishmentConfirmed: function* (_org, order, _req, effectivePaymentMethodId) {
+        yield* get("test", "replenish");
+        seenReplenish.push([order.consent.paymentMethodId, effectivePaymentMethodId]);
+        return effectivePaymentMethodId !== undefined && usable.has(effectivePaymentMethodId);
+      },
+    },
+  });
+  const ledger = new BillingLedger(store, auth);
+  let outcome: CollectionReceipt["outcome"] = "failed";
+  const rail: CollectionRail = {
+    async lookup() {
+      return null;
+    },
+    async collect(request) {
+      return { ...request, eventId: crypto.randomUUID(), outcome };
+    },
+  };
+  const order = await checkout.quote(who, org, {
+    services: ["runtime"],
+    maximumMicros: 4_000_000,
+    paymentMethodId: "pm-old",
+  });
+  await checkout.approve(who, org, agreement(order));
+  await checkout.advanceCollection(org, rail);
+  usable.delete("pm-old");
+  await checkout.retryCollection(org, 1, "pm-new");
+  outcome = "paid";
+  await checkout.advanceCollection(org, rail);
+  expect(await ledger.serviceFunded(who, org, "runtime", first)).toBe(true);
+  expect((await checkout.runtimeAuthorization(who, org)).chargeAllowed).toBe(true);
+
+  // Spend full $2 runtime headroom and renew in Month 2 with pm-old revoked.
+  const grant = await store.transact(org, () => get<Grant>(BINDING, "current"));
+  if (!grant) throw new Error("Missing runtime grant");
+  await store.transact(org, function* () {
+    const admitted = yield* settlement.preflight(
+      org,
+      offering.form,
+      { offering: ref, allowanceId: grant.allowanceId },
+      null,
+      "create",
+      false,
+      first,
+    );
+    yield* settlement.acceptBinding(
+      "res_pm",
+      admitted.settlement,
+      first,
+      admitted.holdAmount,
+      "create_pm",
+      "create",
+    );
+    yield* put("resource", "res_pm", {
+      resource: { uid: "res_pm", createdAt: first, confirmed: { generation: 1, spec: {} } },
+    });
+  });
+  const allocator = new RuntimeMeterAllocator(store, ledger, settlement, "usd-v1", () => "app_1");
+  const meterStart = "2026-01-31T12:00:10.000Z";
+  const meterEnd = "2026-01-31T12:00:20.000Z";
+  await allocator.reserve(who, org, {
+    id: "full-pm",
+    resourceUid: "res_pm",
+    allowanceId: grant.allowanceId,
+    offering: ref,
+    componentId: "requests",
+    maxQuantity: "2",
+    periodStart: meterStart,
+    periodEnd: meterEnd,
+    reservedAt: first,
+  });
+  await allocator.record(
+    org,
+    "full-pm",
+    {
+      measurementId: "reading_full_pm",
+      resourceUid: "res_pm",
+      componentId: "requests",
+      quantity: "2",
+      periodStart: meterStart,
+      periodEnd: meterEnd,
+      recordedAt: meterEnd,
+    },
+    meterEnd,
+  );
+  clock = next;
+  await checkout.advanceCollection(org, rail);
+  expect(await ledger.serviceFunded(who, org, "runtime", next)).toBe(true);
+  expect((await checkout.runtimeAuthorization(who, org)).maximumAmount).toBe("4");
+  // Order stays immutable ("pm-old") while callbacks receive active "pm-new".
+  expect(seenBacking.slice(1).every(([orig, eff]) => orig === "pm-old" && eff === "pm-new")).toBe(
+    true,
+  );
+  expect(seenReplenish.length).toBeGreaterThanOrEqual(2);
+  expect(seenReplenish.every(([orig, eff]) => orig === "pm-old" && eff === "pm-new")).toBe(true);
 });

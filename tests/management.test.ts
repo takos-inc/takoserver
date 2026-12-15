@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
-import { BillingLedger, type Consent } from "../src/billing/ledger.ts";
+import { BillingLedger, type Consent, type Reservation } from "../src/billing/ledger.ts";
 import {
   createManagementApi,
   type ManagementMeter,
   type ManagementPriceCatalog,
 } from "../src/billing/management.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
+import type { CollectionRail } from "../src/index.ts";
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
+import { first, fixture as thresholdFixture, next } from "./threshold-contract.ts";
 
 const start = "2026-01-01T00:00:00.000Z";
 const baseUrl = "https://billing.example/api/v1";
@@ -237,4 +239,172 @@ test("reserve and release accept empty transport streams but no JSON or undeclar
     expect((await send(action, "", { "Content-Length": "1" })).status).toBe(400);
     expect((await send(action, "", { "Content-Length": "0" })).status).toBe(200);
   }
+});
+
+test("overage measurement clamps billable settlement to maxUnits, records absorbedMicros, replays idempotently, and closes period cleanly", async () => {
+  for (const [meter, unitMicros, maxUnits, actualUnits] of [
+    ["hosted-runner", 100_000, 3, 5],
+    ["hosted-state", 50_000, 4, 7],
+  ] as const) {
+    const f = await fixture();
+    const workId = `overage-${meter}`;
+    f.own(workId, "app-a", meter);
+    const q = await f.request("", { workId, appId: "app-a", meter, maxUnits });
+    expect(q.status).toBe(201);
+    const id = q.body.id as string;
+    const expectedSettled = maxUnits * unitMicros;
+    const expectedAbsorbed = (actualUnits - maxUnits) * unitMicros;
+    expect(q.body.maximumMicros).toBe(expectedSettled);
+    expect((await f.request(`/${id}/reserve`)).status).toBe(200);
+    expect((await f.ledger.view(account, "org", start)).period?.reservedMicros).toBe(
+      expectedSettled,
+    );
+
+    // Untrusted overage measurement is still rejected before settlement.
+    expect((await f.request(`/${id}/finalize`, { units: actualUnits })).status).toBe(403);
+    expect((await f.ledger.view(account, "org", start)).period?.reservedMicros).toBe(
+      expectedSettled,
+    );
+
+    // Verified overage settles at clamped maxUnits and records absorbed excess separately.
+    f.setMeasured(workId, actualUnits);
+    const finalized = await f.request(`/${id}/finalize`, { units: actualUnits });
+    expect(finalized.status).toBe(200);
+    expect(finalized.body).toMatchObject({
+      status: "finalized",
+      finalUnits: actualUnits,
+      settledMicros: expectedSettled,
+      absorbedMicros: expectedAbsorbed,
+    });
+
+    // Idempotent replay with the same overage units returns the exact same quote;
+    // any differing unit count is rejected.
+    const replay = await f.request(`/${id}/finalize`, { units: actualUnits });
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(finalized.body);
+    expect((await f.request(`/${id}/finalize`, { units: maxUnits })).status).toBe(409);
+    expect((await f.request(`/${id}/finalize`, { units: actualUnits + 1 })).status).toBe(409);
+
+    const reservation = await f.store.transact("org", () =>
+      get<Reservation>("billing-reservation", q.body.reservationId as string),
+    );
+    expect(reservation).toMatchObject({
+      status: "settled",
+      reservedMicros: expectedSettled,
+      settledMicros: expectedSettled,
+      absorbedMicros: expectedAbsorbed,
+    });
+
+    const breakdown = await f.ledger.usageBreakdown(account, "org", start);
+    expect(breakdown.reservedMicros).toBe(0);
+    expect(breakdown.usageMicros).toBe(expectedSettled);
+    expect(breakdown.byService.management.usageMicros).toBe(expectedSettled);
+    expect(breakdown.byApp["app-a"]?.usageMicros).toBe(expectedSettled);
+
+    // Period closes cleanly with no stranded hold and only clamped billable usage on the invoice.
+    const invoice = await f.ledger.close(account, "org", start, "2026-02-01T00:00:00.000Z");
+    expect(invoice.usageMicros).toBe(expectedSettled);
+    expect(invoice.totalMicros).toBe(expectedSettled);
+    expect(invoice.lines).toHaveLength(1);
+    expect(invoice.lines[0]?.amountMicros).toBe(expectedSettled);
+  }
+});
+
+test("USD threshold-v1 management overage releases hold and closes statement with clamped usage only", async () => {
+  const store = memoryStore();
+  const f = thresholdFixture(store, "org");
+  const payments: string[] = [];
+  const rail: CollectionRail = {
+    async lookup() {
+      return null;
+    },
+    async collect(req) {
+      payments.push(req.amount);
+      return { ...req, eventId: crypto.randomUUID(), outcome: "paid" };
+    },
+  };
+  const order = await f.quote();
+  await f.approve(order);
+  await f.advance(rail);
+  expect(payments).toEqual(["2"]);
+
+  const measured = new Map<string, number>();
+  const api = createManagementApi({
+    baseUrl,
+    store,
+    ledger: f.ledger,
+    now: () => f.clock.at,
+    newQuoteId: () => "mgq_overage_1",
+    verifyMachineCredential: async () => ({
+      audience: "management-metering",
+      sourceId: "source-a",
+      principal: f.who,
+    }),
+    priceCatalog: () => ({
+      priceVersion: "new-usd",
+      runnerUnit: "runner-minute",
+      runnerUnitMicros: 10_000,
+      stateUnit: "state-86400000000000-byte-ms",
+      stateUnitMicros: 1,
+    }),
+    ownsWork: function* () {
+      yield* get("test", "own");
+      return true;
+    },
+    verifyMeasurement: function* (_identity, work, units) {
+      yield* get("test", "measure");
+      return measured.get(work.workId) === units;
+    },
+  });
+  const call = async (suffix: string, body?: unknown) => {
+    const res = await api(
+      new Request(route + suffix, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer machine-a",
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+
+  const quoted = await call("", {
+    workId: "run-over",
+    appId: "application",
+    meter: "hosted-runner",
+    maxUnits: 3,
+  });
+  expect(quoted.status).toBe(201);
+  expect((await call(`/${quoted.body.id}/reserve`)).status).toBe(200);
+
+  measured.set("run-over", 7);
+  const finalized = await call(`/${quoted.body.id}/finalize`, { units: 7 });
+  expect(finalized.status).toBe(200);
+  expect(finalized.body).toMatchObject({
+    status: "finalized",
+    finalUnits: 7,
+    settledMicros: 30_000,
+    absorbedMicros: 40_000,
+  });
+
+  // Period close is unblocked (periodHeld === 0n) and charges only the clamped $0.03 + $2 base.
+  f.clock.at = next;
+  await f.advance(rail);
+  expect(payments).toEqual(["2", "2.03"]);
+  const statement = (await f.ledger.statementPage(f.who, "org", Date.parse(first), 0)).statement;
+  expect(statement).toMatchObject({
+    baseMicros: 2_000_000,
+    managementAmount: "0.03",
+    runtimeAmount: "0",
+    total: "2.03",
+  });
+  const reservation = await store.transact("org", () =>
+    get<Reservation>("billing-reservation", quoted.body.reservationId as string),
+  );
+  expect(reservation).toMatchObject({
+    settledMicros: 30_000,
+    absorbedMicros: 40_000,
+  });
 });

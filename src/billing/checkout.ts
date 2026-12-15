@@ -27,6 +27,8 @@ import { get, put, remove, type Store, type Transaction } from "../storage/trans
 import {
   activateCheckout,
   prepareThresholdPurchase,
+  replaceThresholdPaymentMethod,
+  resetAbandonedActivation,
   activeOrderId,
   renewActiveWallet,
   purchaseRevision,
@@ -52,8 +54,11 @@ import {
 
 import { ORDER } from "./approved-rates.ts";
 import {
+  abandonFailedActivationAttempt,
   collectionEnrollment,
+  collectionHead,
   collectionSummary,
+  collectionSummaryFromHistory,
   collectionBlocked,
   retryDeclined,
   type ThresholdSummary,
@@ -84,6 +89,7 @@ const REQUEST = "billing-checkout-request";
 const PENDING = "billing-checkout-pending";
 const ORDER_SCOPE = "billing-checkout-order-scope";
 const CANCELLATION = "billing-checkout-cancellation";
+const ABANDONED = "billing-checkout-abandoned";
 const SERVICES: Service[] = ["management", "runtime"];
 
 type RuntimeTerms = { method: string; asset: "USD" | "JPY"; maximumAmount: string };
@@ -164,11 +170,13 @@ export type CheckoutOptions = {
       organization: string,
       order: Readonly<CheckoutOrder>,
       request: Readonly<Replenishment>,
+      effectivePaymentMethodId?: string,
     ) => Transaction<boolean>;
     // Check a trusted, persisted postpaid approval covering this exact purchase.
     backingConfirmed: (
       organization: string,
       order: Readonly<CheckoutOrder>,
+      effectivePaymentMethodId?: string,
     ) => Transaction<boolean>;
   };
   now?: () => string;
@@ -363,7 +371,7 @@ function* termsStillOffered(
     return false;
   if (
     catalog.currency === "USD"
-      ? yield* hasWallet()
+      ? (yield* hasWallet()) || (!isThreshold(catalog) && (yield* collectionHead()) !== null)
       : !(yield* acceptsYenWallet()) ||
         catalog.monthlyBaseMicros !== order.consent.monthlyBaseMicros
   )
@@ -421,18 +429,24 @@ function* runtimeGrant(
   if (!binding || !config) notFound();
   const order = yield* get<CheckoutOrder>(ORDER, binding.orderId);
   const terms = order?.terms.runtimeAllowance;
+  const current = yield* checkoutState(now);
+  const methodId =
+    order && isThreshold(order.consent) && current.consent && isThreshold(current.consent)
+      ? current.consent.paymentMethodId
+      : order?.consent.paymentMethodId;
   if (
     !order ||
     order.organization !== organization ||
     order.status !== "approved" ||
     !terms ||
+    !methodId ||
     !validCheckoutAgreement(order.terms, order.consent, order.services) ||
     terms.asset !== order.consent.currency ||
     terms.method !== config.method ||
     (yield* get<string>(ORIGIN, order.id)) !== config.hostOrigin ||
     !(yield* runtimeAvailable(now, order.consent.priceVersion)) ||
-    !(yield* options.paymentMethodUsable(principal, organization, order.consent.paymentMethodId)) ||
-    !(yield* config.backingConfirmed(organization, structuredClone(order)))
+    !(yield* options.paymentMethodUsable(principal, organization, methodId)) ||
+    !(yield* config.backingConfirmed(organization, structuredClone(order), methodId))
   )
     notFound();
   if (order.consent.currency === "JPY") {
@@ -452,7 +466,7 @@ function* runtimeGrant(
     amount(allowance.availableAmount) === 0n
   )
     notFound();
-  const anchor = (yield* checkoutState(now)).anchor;
+  const anchor = current.anchor;
   if (!anchor) notFound();
   return {
     authorization: {
@@ -489,7 +503,10 @@ function* recurringOrder(
       !order.approvedAt ||
       !isInstant(order.approvedAt) ||
       order.approvedAt > now ||
-      canonical(order.consent) !== canonical(consent) ||
+      (isThreshold(consent)
+        ? canonical({ ...order.consent, paymentMethodId: consent.paymentMethodId }) !==
+          canonical(consent)
+        : canonical(order.consent) !== canonical(consent)) ||
       !validCheckoutAgreement(order.terms, order.consent, order.services) ||
       order.approval !==
         canonical({
@@ -516,10 +533,11 @@ function* activateOrder(
   options: CheckoutOptions,
   allowanceId: string,
   openKey: string,
+  effectiveConsent = order.consent,
 ): Transaction<CheckoutStatus> {
   const organization = order.organization;
   yield* activateCheckout(
-    order.consent,
+    effectiveConsent,
     order.services,
     now,
     order.accountRevision,
@@ -535,7 +553,13 @@ function* activateOrder(
       (yield* get(BINDING, "current"))
     )
       conflict();
-    if (!(yield* config.backingConfirmed(organization, structuredClone(order))))
+    if (
+      !(yield* config.backingConfirmed(
+        organization,
+        structuredClone(order),
+        effectiveConsent.paymentMethodId,
+      ))
+    )
       throw new Problem(402, "payment-failed");
     const opened = yield* config.domain.open(
       true,
@@ -620,6 +644,7 @@ export class SubscriptionCheckout {
       }
       if (yield* collectionBlocked()) conflict();
       const catalog = options.terms(organization);
+      if (!isThreshold(catalog) && (yield* collectionHead()) !== null) conflict();
       const available = availableForPurchase(options, organization, catalog, now);
       if (services.some((service) => !available.includes(service))) conflict();
       const terms = purchaseTerms(options, organization, services, request.maximumMicros, catalog);
@@ -728,6 +753,7 @@ export class SubscriptionCheckout {
       const collecting = yield* collectionEnrollment(order.id, encoded);
       if (collecting)
         return { order, state: collecting, active: (yield* checkoutState(now)).active };
+      if ((yield* get(ABANDONED, order.id)) !== null) conflict();
       if (now < order.createdAt || stateOf(order, now) !== "pending") conflict();
       if (!(yield* termsStillOffered(options, order, now))) conflict();
       if (
@@ -748,7 +774,11 @@ export class SubscriptionCheckout {
             !runtime ||
             (yield* get<string>(ORIGIN, order.id)) !== runtime.hostOrigin ||
             (yield* get(BINDING, "current")) ||
-            (yield* runtime.backingConfirmed(organization, structuredClone(order))) !== true
+            (yield* runtime.backingConfirmed(
+              organization,
+              structuredClone(order),
+              order.consent.paymentMethodId,
+            )) !== true
           )
             throw new Problem(402, "payment-failed");
         }
@@ -809,7 +839,12 @@ export class SubscriptionCheckout {
   async collectionDueInMs(organization: string): Promise<number | null> {
     validId(organization);
     if (!this.options.collection) conflict();
-    return thresholdDueInMs(this.store, organization, this.now);
+    const options = this.options;
+    return thresholdDueInMs(this.store, organization, this.now, {
+      recurring: (consent, active, at) =>
+        recurringOrder(organization, consent, active, at, options.runtime),
+      runtime: options.runtime,
+    });
   }
 
   /** Trusted organization scheduler only. At most one transfer after lookup.
@@ -821,22 +856,67 @@ export class SubscriptionCheckout {
     return advanceThreshold(this.store, organization, this.now, rail, {
       recurring: (consent, active, at) =>
         recurringOrder(organization, consent, active, at, options.runtime),
-      activate: (order, approval, at) =>
-        activateOrder(order, approval, at, options, crypto.randomUUID(), crypto.randomUUID()),
+      activate: (order, approval, at, effectiveConsent) =>
+        activateOrder(
+          order,
+          approval,
+          at,
+          options,
+          crypto.randomUUID(),
+          crypto.randomUUID(),
+          effectiveConsent,
+        ),
       runtime: options.runtime,
     });
   }
 
-  /** A trusted operator may retry a specific, definitively declined charge.
-   * The amount, method and order cannot be changed by the caller. */
-  async retryCollection(organization: string, sequence: number): Promise<void> {
+  /** A trusted operator may retry a specific, definitively declined charge,
+   * optionally replacing the payment method while preserving the consented terms. */
+  async retryCollection(
+    organization: string,
+    sequence: number,
+    paymentMethodId?: string,
+  ): Promise<void> {
     validId(organization);
+    if (paymentMethodId !== undefined) validId(paymentMethodId);
     if (!this.options.collection) conflict();
     const at = this.now();
     if (!isInstant(at)) invalid();
     await this.store.transact(organization, function* () {
-      const { active } = yield* checkoutState(at);
-      yield* retryDeclined(organization, sequence, at, active.management || active.runtime);
+      const { consent, active } = yield* checkoutState(at);
+      if (!consent || !isThreshold(consent)) conflict();
+      const enqueued = yield* retryDeclined(
+        organization,
+        sequence,
+        at,
+        active.management || active.runtime,
+        consent,
+        paymentMethodId,
+      );
+      if (enqueued && paymentMethodId !== undefined)
+        yield* replaceThresholdPaymentMethod(paymentMethodId);
+    });
+  }
+
+  /** A trusted operator may abandon a definitively failed activation when no
+   * service is active, clearing the pending enrollment and resetting an
+   * uncommitted initial account so the organization can leave or re-quote. */
+  async abandonFailedActivation(
+    organization: string,
+    sequence: number,
+  ): Promise<{ orderId: string }> {
+    validId(organization);
+    if (!this.options.collection) conflict();
+    const at = this.now();
+    if (!isInstant(at)) invalid();
+    return this.store.transact(organization, function* () {
+      if (yield* get(BINDING, "current")) conflict();
+      const { orderId } = yield* abandonFailedActivationAttempt(organization, sequence, at);
+      const order = yield* get<CheckoutOrder>(ORDER, orderId);
+      if (!order || order.organization !== organization || order.status !== "pending") conflict();
+      yield* resetAbandonedActivation(at);
+      yield* put(ABANDONED, orderId, at);
+      return { orderId };
     });
   }
 
@@ -953,7 +1033,9 @@ export class SubscriptionCheckout {
       let state = (yield* collectionEnrollment(order.id)) ?? stateOf(order, now);
       if (
         state === "pending" &&
-        (revision !== order.accountRevision || !(yield* termsStillOffered(options, order, now)))
+        ((yield* get(ABANDONED, order.id)) !== null ||
+          revision !== order.accountRevision ||
+          !(yield* termsStillOffered(options, order, now)))
       )
         state = "expired";
       return { order, state, active };
@@ -980,6 +1062,17 @@ export class SubscriptionCheckout {
           anchor,
           quoteUnavailable: true as const,
           wallet: { ...(yield* walletBalance(now, organization)), monthlyBaseMicros: null },
+        };
+      }
+      if (!consent && !isThreshold(catalog) && (yield* collectionHead()) !== null) {
+        const collection = yield* collectionSummaryFromHistory(organization, now);
+        return {
+          consent,
+          active,
+          anchor,
+          quoteUnavailable: true as const,
+          availableServices: [],
+          ...(collection ? { collection } : {}),
         };
       }
       const changed =
@@ -1050,7 +1143,8 @@ export class SubscriptionCheckout {
           (yield* get<string>(ORDER_SCOPE, order.id)) === key &&
           order.status === "pending" &&
           ((yield* collectionEnrollment(order.id)) ||
-            (stateOf(order, now) === "pending" &&
+            ((yield* get(ABANDONED, order.id)) === null &&
+              stateOf(order, now) === "pending" &&
               order.accountRevision === current.revision &&
               (yield* termsStillOffered(options, order, now))))
         )

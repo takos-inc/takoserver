@@ -42,6 +42,7 @@ export type ManagementQuote = ManagementWork & {
   status: "quoted" | "reserved" | "finalized" | "released";
   finalUnits: number | null;
   settledMicros: number | null;
+  absorbedMicros?: number;
 };
 export type ManagementApiOptions = {
   baseUrl: string;
@@ -268,24 +269,28 @@ function* finalize(
     if (q.finalUnits !== units) fail(409, "billing-conflict");
     return q;
   }
-  if (q.status !== "reserved" || units > q.maxUnits) fail(409, "billing-conflict");
+  if (q.status !== "reserved") fail(409, "billing-conflict");
   if (!(yield* options.verifyMeasurement(identity, q, units))) fail(403, "forbidden");
   const existing = yield* get<Reservation>("billing-reservation", q.reservationId);
   if (existing?.status !== "reserved") fail(409, "billing-conflict");
   reservationMatches(q, existing);
-  const charge = multiply(units, q.unitMicros);
+  const measured = multiply(units, q.unitMicros);
+  const expectedSettled = Math.min(measured, q.maximumMicros);
+  const expectedAbsorbed = measured - expectedSettled;
   const r = yield* options.ledger.settleTransaction(
     identity.principal,
     identity.principal.organization,
     q.reservationId,
-    charge,
+    measured,
     now,
   );
   reservationMatches(q, r);
-  if (r.settledMicros !== charge || r.absorbedMicros !== 0) fail(409, "billing-conflict");
+  if (r.settledMicros !== expectedSettled || r.absorbedMicros !== expectedAbsorbed)
+    fail(409, "billing-conflict");
   q.status = "finalized";
   q.finalUnits = units;
-  q.settledMicros = charge;
+  q.settledMicros = r.settledMicros;
+  q.absorbedMicros = r.absorbedMicros;
   yield* put(QUOTE, id, q);
   return q;
 }

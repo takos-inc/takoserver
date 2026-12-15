@@ -85,7 +85,11 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   expect(review).not.toContain("最低月額");
   const id = url.searchParams.get("order");
   if (!id) throw new Error("Missing order");
-  await post({ action: "approve", orderId: id, confirm: "yes" });
+  const approvedUrl = await post({ action: "approve", orderId: id, confirm: "yes" });
+  expect(approvedUrl.href).toBe(`${pageUrl}?order=${id}`);
+  // Double-submitting approve while the order is already collecting redirects idempotently.
+  const duplicateUrl = await post({ action: "approve", orderId: id, confirm: "yes" });
+  expect(duplicateUrl.href).toBe(`${pageUrl}?order=${id}`);
   expect(await get()).not.toContain('href="/account/payment-method"');
   expect(await get()).toContain("$2");
   let success = false;

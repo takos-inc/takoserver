@@ -132,7 +132,8 @@ function validateCredit(c: WalletCredit) {
 
 export function* acceptsYenWallet(): Transaction<boolean> {
   const account = yield* get<{ consent: { currency: string } }>("billing-account", "current");
-  return account === null || account.consent.currency === "JPY";
+  if (account !== null) return account.consent.currency === "JPY";
+  return (yield* get("billing-collection-v1", "current")) === null;
 }
 
 function emptyBalance(organization: string): Balance {

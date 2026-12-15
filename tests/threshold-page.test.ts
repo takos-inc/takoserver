@@ -444,6 +444,29 @@ describe("threshold account page", () => {
       maximum: "2.001",
     });
     expect(response.status).toBe(400);
+    expect(await response.text()).toContain("月間上限は基本料以上のセント単位で入力してください。");
     expect(f.sent).toHaveLength(0);
+  });
+  test("double-submit approve while collecting redirects idempotently without re-posting", async () => {
+    const collecting = fixture({ orderState: "collecting" });
+    const response = await collecting.post({
+      action: "approve",
+      csrf,
+      orderId: "quote-1",
+      confirm: "yes",
+    });
+    expect(response.status).toBe(303);
+    expect(response.headers.get("Location")).toBe(`${pageUrl}?order=quote-1`);
+    expect(collecting.sent).toEqual([]);
+
+    const failed = fixture({ orderState: "payment-failed" });
+    const declined = await failed.post({
+      action: "approve",
+      csrf,
+      orderId: "quote-1",
+      confirm: "yes",
+    });
+    expect(declined.status).toBe(409);
+    expect(failed.sent).toEqual([]);
   });
 });

@@ -5,6 +5,7 @@ import type { Service, UsageBreakdown } from "./ledger.ts";
 import type { StatementPayment, ThresholdStatement } from "./threshold-statements.ts";
 import { type RuntimeRate, validCheckoutAgreement, validCheckoutTerms } from "./rates.ts";
 import { validCardStatement } from "./card-settlement.ts";
+import { constantEqual } from "./http.ts";
 
 export type AccountPageSession =
   | {
@@ -1553,7 +1554,8 @@ export function createAccountPage(
     const action = one(fields, "action"),
       csrf = one(fields, "csrf"),
       confirm = one(fields, "confirm");
-    if (csrf !== session.csrfToken || !action) return error("確認画面を開き直してください。", 403);
+    if (csrf === null || !constantEqual(csrf, session.csrfToken) || !action)
+      return error("確認画面を開き直してください。", 403);
     let body: unknown,
       path = "",
       key: string | undefined,
@@ -1617,7 +1619,9 @@ export function createAccountPage(
           return error(
             thresholdBase !== undefined
               ? "月間上限は基本料以上のセント単位で入力してください。"
-              : "月間上限は基本料以上の整数円で入力してください。",
+              : currency === "JPY"
+                ? "月間上限は基本料以上の整数円で入力してください。"
+                : "月間上限は 0 より大きい USD 金額で入力してください。",
             400,
           );
         if (
@@ -1665,7 +1669,7 @@ export function createAccountPage(
       } catch {
         return error("注文を確認できません。", 409);
       }
-      if (status.state === "approved") {
+      if (status.state === "approved" || status.state === "collecting") {
         const target = new URL(page.toString());
         target.searchParams.set("order", id);
         return redirect(target);

@@ -708,7 +708,17 @@ describe("server-rendered account page", () => {
     ];
     expect((await f.post(base, pageUrl, "https://evil.example")).status).toBe(403);
     expect((await f.post(base.map(([k, v]) => [k, k === "csrf" ? "wrong" : v]))).status).toBe(403);
-    expect((await f.post(base.map(([k, v]) => [k, k === "maximum" ? "1e6" : v]))).status).toBe(400);
+    expect(
+      (await f.post(base.map(([k, v]) => [k, k === "csrf" ? "x".repeat(300) : v]))).status,
+    ).toBe(403);
+    for (const bad of ["1e6", "0", "-5"]) {
+      const invalidUsd = await f.post(base.map(([k, v]) => [k, k === "maximum" ? bad : v]));
+      expect(invalidUsd.status).toBe(400);
+      const invalidUsdHtml = await invalidUsd.text();
+      expect(invalidUsdHtml).toContain("USD");
+      expect(invalidUsdHtml).not.toContain("整数円");
+      expect(invalidUsdHtml).not.toContain("基本料");
+    }
     expect((await f.post([...base, ["audience", "web"]])).status).toBe(400);
     expect((await f.post([...base, ["service", "runtime"]])).status).toBe(400);
     expect((await f.checkout.current(principal, "acme")).active).toEqual({

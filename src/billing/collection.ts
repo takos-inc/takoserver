@@ -307,7 +307,6 @@ export function* fundingFor(p: Period, consent: ThresholdTerms | Consent): Trans
     base.item.status !== "paid" ||
     base.item.basePeriodStart !== p.start ||
     base.item.baseMicros !== p.baseChargeMicros ||
-    ("paymentMethodId" in consent && base.consent.paymentMethodId !== consent.paymentMethodId) ||
     base.consent.thresholdMicros !== consent.thresholdMicros ||
     base.consent.cardMinimumMicros !== consent.cardMinimumMicros
   )
@@ -426,7 +425,10 @@ export function* retryDeclined(
   sequence: number,
   at: string,
   continuing: boolean,
-): Transaction<void> {
+  expectedConsent?: Consent,
+  paymentMethodId?: string,
+): Transaction<boolean> {
+  if (paymentMethodId !== undefined && !identifier(paymentMethodId)) invalid();
   const h = yield* requiredHead(organization);
   const a = yield* currentAttempt(h);
   if (
@@ -437,6 +439,12 @@ export function* retryDeclined(
     at < a.item.settledAt
   )
     conflict();
+  if (
+    expectedConsent &&
+    canonical({ ...expectedConsent, priceVersion: a.consent.priceVersion }) !== canonical(a.consent)
+  )
+    conflict();
+  const consent = paymentMethodId !== undefined ? { ...a.consent, paymentMethodId } : a.consent;
   h.outstanding = null;
   // A failed renewal did not fund another month. Cancellation revokes
   // consent to charge that base again, but not the previous month's usage.
@@ -444,21 +452,52 @@ export function* retryDeclined(
     const due = amount(a.item.usageAmount);
     if (
       due &&
-      (a.consent.cardMinimumMicros === undefined || due >= atoms(a.consent.cardMinimumMicros))
-    )
-      yield* enqueueCollection(h, a.consent, at, "final", a.item.usagePeriodStart, due, null);
-    else yield* put(HEAD, KEY, h);
-    return;
+      (consent.cardMinimumMicros === undefined || due >= atoms(consent.cardMinimumMicros))
+    ) {
+      yield* enqueueCollection(h, consent, at, "final", a.item.usagePeriodStart, due, null);
+      return true;
+    }
+    yield* put(HEAD, KEY, h);
+    return false;
   }
   yield* enqueueCollection(
     h,
-    a.consent,
+    consent,
     at,
     a.item.kind,
     a.item.usagePeriodStart,
     amount(a.item.usageAmount),
     a.item.basePeriodStart,
   );
+  return true;
+}
+
+// Abandon a definitively failed activation when no service is active,
+// preserving append-only collection history while clearing the enrollment.
+export function* abandonFailedActivationAttempt(
+  organization: string,
+  sequence: number,
+  at: string,
+): Transaction<{ orderId: string }> {
+  const h = yield* requiredHead(organization);
+  const a = yield* currentAttempt(h);
+  if (
+    !a ||
+    a.item.sequence !== sequence ||
+    a.item.kind !== "activation" ||
+    a.item.status !== "failed" ||
+    !a.item.settledAt ||
+    at < a.item.settledAt ||
+    !h.enrollment ||
+    h.currentStart !== null ||
+    h.due
+  )
+    conflict();
+  const orderId = h.enrollment.orderId;
+  h.outstanding = null;
+  h.enrollment = null;
+  yield* put(HEAD, KEY, h);
+  return { orderId };
 }
 export function* clearCollectionPeriod(organization: string, start: string): Transaction<void> {
   const h = yield* requiredHead(organization);
@@ -731,4 +770,16 @@ export function* collectionSummary(
     });
   }
   return summary;
+}
+
+export function* collectionSummaryFromHistory(
+  organization: string,
+  now: string,
+): Transaction<ThresholdSummary | null> {
+  const h = yield* collectionHead();
+  if (!h) return null;
+  if (h.organization !== organization) conflict();
+  const latest = yield* loadAttempt(h.sequence);
+  if (latest.request.organization !== organization) conflict();
+  return yield* collectionSummary(organization, latest.consent, now);
 }

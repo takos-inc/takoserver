@@ -29,6 +29,7 @@ import {
   voidUnsubmittedRenewal,
 } from "./collection.ts";
 import {
+  acceptsYenWallet,
   finishWallet,
   fundWalletPeriod,
   hasWallet,
@@ -519,6 +520,8 @@ function* purchaseAccount(
   const a = yield* get<Account>(ACCOUNT, "current");
   if (!a) {
     if (consent.currency === "USD" && (yield* hasWallet())) conflict();
+    if (consent.currency === "JPY" && !(yield* acceptsYenWallet())) conflict();
+    if (!isThreshold(consent) && (yield* collectionHead()) !== null) conflict();
     return null;
   }
   if (canonical({ ...a.consent, priceVersion: consent.priceVersion }) !== canonical(consent))
@@ -580,6 +583,43 @@ export function* prepareThresholdPurchase(
   });
   if (!existing) yield* put(ACCOUNT, "current", a);
   return true;
+}
+
+export function* replaceThresholdPaymentMethod(paymentMethodId: string): Transaction<void> {
+  requiredId(paymentMethodId);
+  const a = yield* account();
+  if (!isThreshold(a.consent)) conflict();
+  const updated: Consent = { ...a.consent, paymentMethodId };
+  validateConsent(updated);
+  if (a.consent.paymentMethodId === paymentMethodId) return;
+  a.consent = updated;
+  yield* put(ACCOUNT, "current", a);
+}
+
+// Clear an uncommitted initial threshold account after a definitively failed
+// activation is abandoned. Historical accounts retain their ledger and anchor.
+export function* resetAbandonedActivation(at: string): Transaction<void> {
+  instant(at);
+  const a = yield* get<Account>(ACCOUNT, "current");
+  if (
+    !a ||
+    !isThreshold(a.consent) ||
+    activeAt(a.intervals.management, at) ||
+    activeAt(a.intervals.runtime, at) ||
+    a.intervals.management.some((i) => i.stop === null) ||
+    a.intervals.runtime.some((i) => i.stop === null)
+  )
+    conflict();
+  const hasHistory =
+    a.intervals.management.length > 0 ||
+    a.intervals.runtime.length > 0 ||
+    a.latestReservation.management !== null ||
+    a.latestReservation.runtime !== null ||
+    (a.revision ?? 0) !== 0 ||
+    (yield* scan(PERIOD, "", null, 1)).length > 0 ||
+    (yield* scan(INVOICE, "", null, 1)).length > 0 ||
+    (yield* scan(RESERVATION, "", null, 1)).length > 0;
+  if (!hasHistory) yield* remove(ACCOUNT, "current");
 }
 
 // The initial period starts when the paid service can actually be opened,
@@ -870,7 +910,13 @@ export class BillingLedger {
       yield* auth(authorize, principal, organization, true);
       validateConsent(value);
       // A JPY subscription must be authorized by an exact priced order.
-      if (value.currency !== "USD" || isThreshold(value) || (yield* hasWallet())) conflict();
+      if (
+        value.currency !== "USD" ||
+        isThreshold(value) ||
+        (yield* hasWallet()) ||
+        (yield* collectionHead()) !== null
+      )
+        conflict();
       const prior = yield* get<Account>(ACCOUNT, "current");
       if (prior) {
         if (canonical(prior.consent) !== canonical(value)) conflict();

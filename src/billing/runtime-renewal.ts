@@ -26,6 +26,7 @@ type Monthly = {
   earlier: string;
   current: string;
   replenishedAmount: string;
+  retryAfter?: number;
 };
 export type Grant = { orderId: string; allowanceId: string; monthly?: Monthly };
 function conflict(): never {
@@ -44,7 +45,9 @@ function checked(state: Monthly) {
     typeof state.periodStart !== "string" ||
     state.periodStart.length !== 24 ||
     !Number.isFinite(Date.parse(state.periodStart)) ||
-    new Date(state.periodStart).toISOString() !== state.periodStart
+    new Date(state.periodStart).toISOString() !== state.periodStart ||
+    (state.retryAfter !== undefined &&
+      (!Number.isSafeInteger(state.retryAfter) || state.retryAfter < Date.parse(state.periodStart)))
   )
     conflict();
   const earlier = money(state.earlier),
@@ -59,6 +62,7 @@ function roll(state: Monthly, periodStart: string) {
     state.periodStart = periodStart;
     state.earlier = decimal(earlier + current);
     state.current = "0";
+    delete state.retryAfter;
   }
 }
 export function initialCycle(start: string): Monthly {
@@ -77,8 +81,10 @@ export function* postRuntimeCharge(
   if (!binding?.monthly || binding.allowanceId !== id) return;
   const state = binding.monthly;
   roll(state, period);
+  const delta = atoms(micros, submicros);
   const k = period < state.periodStart ? "earlier" : "current";
-  state[k] = decimal(money(state[k]) + atoms(micros, submicros));
+  state[k] = decimal(money(state[k]) + delta);
+  if (k === "earlier" && delta > 0n) delete state.retryAfter;
   checked(state);
   yield* put(BINDING, "current", binding);
 }
@@ -114,17 +120,9 @@ export function matchesRuntimeCeiling(grant: Grant, terms: Terms, a: Allowance) 
   );
 }
 
-// Only the issuer's clock and an authorized current billing period can call this.
-// One Store transaction covers both the Settlement replay and the new ceiling.
-export function* replenishRuntime(
-  runtime: CheckoutOptions["runtime"],
-  order: CheckoutOrder,
-  periodStart: string,
-  now: string,
-  managementActive: boolean,
-): Transaction<boolean> {
+function* loadTarget(order: CheckoutOrder, periodStart: string) {
   const terms = order.terms.runtimeAllowance;
-  if (!terms?.renewal) return true;
+  if (!terms?.renewal) return null;
   if (
     terms.asset === "USD" &&
     (!("collectionMode" in order.terms) ||
@@ -147,27 +145,26 @@ export function* replenishRuntime(
     periodStart < grant.monthly.periodStart
   )
     conflict();
-  const link = yield* get<{ allowanceId: string }>(BINDING, "order." + order.id);
+  const link = yield* get<{ allowanceId: string }>(BINDING, `order.${order.id}`);
   if (!link || link.allowanceId !== grant.allowanceId) conflict();
   const a = yield* get<Allowance>("allowance", grant.allowanceId);
   if (!a || !matchesRuntimeCeiling(grant, terms, a)) conflict();
   const state = grant.monthly;
+  const { earlier: rawEarlier, current: rawCurrent, restored } = checked(state);
   const advanced = periodStart !== state.periodStart;
-  roll(state, periodStart);
-  if (advanced) yield* put(BINDING, "current", grant);
-  const { earlier, restored } = checked(state);
+  const earlier = periodStart > state.periodStart ? rawEarlier + rawCurrent : rawEarlier;
   const add = earlier - restored;
-  const blockedAtRenewal =
-    advanced && !managementActive && (a.status !== "active" || money(a.availableAmount) === 0n);
-  const defer = () => {
-    // Avoid billing a new runtime-only month with no usable headroom
-    // if its agreed replenishment cannot be confirmed.
-    if (blockedAtRenewal) throw new Problem(409, "runtime-renewal-unavailable");
-    return false;
-  };
-  // An unresolved old hold can consume the entire ceiling. It is neither
-  // settled spend nor a reason to debit another unusable runtime-only month.
-  if (add === 0n) return blockedAtRenewal ? defer() : true;
+  return { terms, grant, a, state, advanced, add };
+}
+
+function* evaluateEligibility(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  periodStart: string,
+  a: Allowance,
+  terms: Terms,
+  add: bigint,
+): Transaction<"unavailable" | "below-minimum" | { request: Replenishment; next: bigint }> {
   if (
     !runtime?.replenishmentConfirmed ||
     runtime.method !== terms.method ||
@@ -175,7 +172,7 @@ export function* replenishRuntime(
     a.nextAction !== null ||
     (yield* get("settlement_funding_active", a.id))
   )
-    return defer();
+    return "unavailable";
   const method = runtime.domain.methods.find((m) => m.method === a.method && m.asset === a.asset);
   if (
     !method?.supportsTopUp ||
@@ -184,10 +181,10 @@ export function* replenishRuntime(
     method.billingModel !== "postpaid" ||
     runtime.domain.config.taxMode !== order.consent.taxMode
   )
-    return defer();
+    return "unavailable";
   // Never round up or exceed a method limit. Small amounts accumulate
   // until another finalized prior period supplies the exact minimum increment.
-  if (add < amount(method.minAmount)) return blockedAtRenewal ? defer() : true;
+  if (add < amount(method.minAmount)) return "below-minimum";
   const next = money(a.maxAmount) + add;
   if (
     next > MAX_CAP ||
@@ -195,26 +192,150 @@ export function* replenishRuntime(
     money(a.availableAmount) + add > amount(method.maxAmount) ||
     add > money(terms.maximumAmount)
   )
-    return defer();
-  const request: Replenishment = {
-    allowanceId: a.id,
-    periodStart,
-    previousMaximum: a.maxAmount,
-    addAmount: decimal(add),
-    maximumAmount: decimal(next),
+    return "unavailable";
+  return {
+    next,
+    request: {
+      allowanceId: a.id,
+      periodStart,
+      previousMaximum: a.maxAmount,
+      addAmount: decimal(add),
+      maximumAmount: decimal(next),
+    },
   };
+}
+
+// Read-only pre-check before charging a new USD renewal period. Blocks a
+// runtime-only renewal when no headroom remains and replenishment cannot run.
+export function* canRenewRuntime(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  periodStart: string,
+  managementActive: boolean,
+  effectivePaymentMethodId?: string,
+): Transaction<boolean> {
+  const target = yield* loadTarget(order, periodStart);
+  if (!target) return true;
+  const blockedAtRenewal =
+    target.advanced &&
+    !managementActive &&
+    (target.a.status !== "active" || money(target.a.availableAmount) === 0n);
+  if (!blockedAtRenewal) return true;
+  if (target.add === 0n) return false;
+  const eligible = yield* evaluateEligibility(
+    runtime,
+    order,
+    periodStart,
+    target.a,
+    target.terms,
+    target.add,
+  );
+  if (typeof eligible === "string") return false;
+  const paymentMethodId = effectivePaymentMethodId ?? order.consent.paymentMethodId;
   if (
-    (yield* runtime.backingConfirmed(order.organization, structuredClone(order))) !== true ||
+    !runtime?.replenishmentConfirmed ||
+    (yield* runtime.backingConfirmed(
+      order.organization,
+      structuredClone(order),
+      paymentMethodId,
+    )) !== true ||
+    (yield* runtime.replenishmentConfirmed(
+      order.organization,
+      structuredClone(order),
+      Object.freeze({ ...eligible.request }),
+      paymentMethodId,
+    )) !== true
+  )
+    return false;
+  return true;
+}
+
+// Read-only check for deferred or late-arriving runtime replenishment in a
+// funded threshold-v1 period. Sub-minimum carryovers intentionally wait.
+export function* pendingRuntimeReplenishment(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  periodStart: string,
+): Transaction<{ retryAfter?: number } | null> {
+  const target = yield* loadTarget(order, periodStart);
+  if (!target || target.add === 0n) return null;
+  const eligible = yield* evaluateEligibility(
+    runtime,
+    order,
+    periodStart,
+    target.a,
+    target.terms,
+    target.add,
+  );
+  if (eligible === "below-minimum") return null;
+  return target.state.retryAfter !== undefined ? { retryAfter: target.state.retryAfter } : {};
+}
+
+// Only the issuer's clock and an authorized current billing period can call this.
+// One Store transaction covers both the Settlement replay and the new ceiling.
+export function* replenishRuntime(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  periodStart: string,
+  now: string,
+  managementActive: boolean,
+  options?: { allowDeferral?: boolean; retryAfter?: number; paymentMethodId?: string },
+): Transaction<boolean> {
+  const target = yield* loadTarget(order, periodStart);
+  if (!target) return true;
+  const { terms, grant, a, state, advanced, add } = target;
+  roll(state, periodStart);
+  if (advanced) yield* put(BINDING, "current", grant);
+  const blockedAtRenewal =
+    !options?.allowDeferral &&
+    advanced &&
+    !managementActive &&
+    (a.status !== "active" || money(a.availableAmount) === 0n);
+  function* defer(): Transaction<boolean> {
+    // Avoid billing a new runtime-only month with no usable headroom
+    // if its agreed replenishment cannot be confirmed.
+    if (blockedAtRenewal) throw new Problem(409, "runtime-renewal-unavailable");
+    if (options?.retryAfter !== undefined) {
+      state.retryAfter = options.retryAfter;
+      checked(state);
+      yield* put(BINDING, "current", grant);
+    }
+    return false;
+  }
+  function* completeNoOp(): Transaction<boolean> {
+    if (state.retryAfter !== undefined) {
+      delete state.retryAfter;
+      yield* put(BINDING, "current", grant);
+    }
+    return true;
+  }
+  // An unresolved old hold can consume the entire ceiling. It is neither
+  // settled spend nor a reason to debit another unusable runtime-only month.
+  if (add === 0n) return blockedAtRenewal ? yield* defer() : yield* completeNoOp();
+  const eligible = yield* evaluateEligibility(runtime, order, periodStart, a, terms, add);
+  if (eligible === "unavailable") return yield* defer();
+  if (eligible === "below-minimum")
+    return blockedAtRenewal ? yield* defer() : yield* completeNoOp();
+  const { request, next } = eligible;
+  const paymentMethodId = options?.paymentMethodId ?? order.consent.paymentMethodId;
+  if (
+    !runtime?.replenishmentConfirmed ||
+    (yield* runtime.backingConfirmed(
+      order.organization,
+      structuredClone(order),
+      paymentMethodId,
+    )) !== true ||
     (yield* runtime.replenishmentConfirmed(
       order.organization,
       structuredClone(order),
       Object.freeze({ ...request }),
+      paymentMethodId,
     )) !== true
   )
-    return defer();
+    return yield* defer();
   const updated = yield* runtime.domain.fund(
     true,
-    "monthly." + a.id + "." + next.toString(),
+    `monthly.${a.id}.${next.toString()}`,
     canonical({ orderId: order.id, ...request }),
     a.id,
     { addAmount: request.addAmount },
@@ -222,6 +343,7 @@ export function* replenishRuntime(
     true,
   );
   state.replenishedAmount = state.earlier;
+  delete state.retryAfter;
   if (
     updated.status !== "active" ||
     updated.stoppedAt !== null ||

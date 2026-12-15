@@ -127,7 +127,7 @@ function cancellationBody(value: unknown): Service {
     return fail(400, "invalid-request");
   return value.service;
 }
-function constantEqual(a: string, b: string): boolean {
+export function constantEqual(a: string, b: string): boolean {
   if (a.length > 256 || b.length > 256) return false;
   let difference = a.length ^ b.length;
   for (let i = 0; i < Math.max(a.length, b.length); i++)

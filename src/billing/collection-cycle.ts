@@ -3,7 +3,11 @@ import { Problem, invalid } from "../core/problem.ts";
 import { get, type Store, type Transaction } from "../storage/transaction.ts";
 import type { CheckoutOptions, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import { ORDER } from "./approved-rates.ts";
-import { replenishRuntime } from "./runtime-renewal.ts";
+import {
+  canRenewRuntime,
+  pendingRuntimeReplenishment,
+  replenishRuntime,
+} from "./runtime-renewal.ts";
 import { isThreshold, validCheckoutAgreement } from "./rates.ts";
 import { atoms } from "./fraction.ts";
 import { cardUsageDue } from "./card-settlement.ts";
@@ -40,7 +44,12 @@ type Ports = {
     active: Record<Service, boolean>,
     at: string,
   ) => Transaction<CheckoutOrder | undefined>;
-  activate: (order: CheckoutOrder, approval: string, at: string) => Transaction<CheckoutStatus>;
+  activate: (
+    order: CheckoutOrder,
+    approval: string,
+    at: string,
+    effectiveConsent?: Consent,
+  ) => Transaction<CheckoutStatus>;
   runtime: CheckoutOptions["runtime"];
 };
 function conflict(): never {
@@ -52,11 +61,22 @@ function instant(clock: () => string) {
   return value;
 }
 
+type InspectPorts = Pick<Ports, "recurring" | "runtime">;
+
 // The alarm may inspect the schedule under a local write barrier. Keep
 // reads independent of the transfer, and preserve the deadline on restart.
 type Plan =
   | { work: "resume"; attempt: Attempt }
   | { work: "close"; start: string }
+  | {
+      work: "replenish";
+      order: CheckoutOrder;
+      periodStart: string;
+      periodEnd: string;
+      managementActive: boolean;
+      paymentMethodId: string;
+      retryAfter?: number;
+    }
   | {
       work: "create";
       head: CollectionHead;
@@ -68,7 +88,11 @@ type Plan =
       active: Record<Service, boolean>;
     };
 
-function* inspect(organization: string, now: string): Transaction<Plan | number | null> {
+function* inspect(
+  organization: string,
+  now: string,
+  ports: InspectPorts,
+): Transaction<Plan | number | null> {
   const head = yield* collectionHead();
   if (!head) return null;
   if (head.organization !== organization) conflict();
@@ -91,27 +115,67 @@ function* inspect(organization: string, now: string): Transaction<Plan | number 
   const continuing = active.management || active.runtime;
   // The card tail belongs to the original billing period, even while
   // cancelled. Reopening must not trigger a second floor or a second base.
-  if ((continuing || consent.cardMinimumMicros !== undefined) && now < p.end)
+  if ((continuing || consent.cardMinimumMicros !== undefined) && now < p.end) {
+    if (active.runtime) {
+      const recurring = yield* ports.recurring(consent, active, now);
+      if (recurring) {
+        const pending = yield* pendingRuntimeReplenishment(ports.runtime, recurring, p.start);
+        if (pending)
+          return {
+            work: "replenish",
+            order: recurring,
+            periodStart: p.start,
+            periodEnd: p.end,
+            managementActive: active.management,
+            paymentMethodId: consent.paymentMethodId,
+            ...(pending.retryAfter !== undefined ? { retryAfter: pending.retryAfter } : {}),
+          };
+      }
+    }
     return Date.parse(p.end);
+  }
   if (periodHeld(p) !== 0n) return Date.parse(now) + POLL_MS;
   const usage = cardUsageDue(due, consent, !continuing);
   if (!continuing) {
     if (usage > 0n) return { ...plan, kind: "final", usage, next: null };
     return now < p.end ? Date.parse(p.end) : { work: "close", start };
   }
-  return { ...plan, kind: "renewal", usage, next: periodBounds(anchor, now).start };
+  const next = periodBounds(anchor, now).start;
+  // Revalidate both immutable service approvals and runtime renewal readiness
+  // before collecting a new monthly base fee.
+  const recurring = yield* ports.recurring(consent, active, now);
+  if (
+    recurring &&
+    !(yield* canRenewRuntime(
+      ports.runtime,
+      recurring,
+      next,
+      active.management,
+      consent.paymentMethodId,
+    ))
+  )
+    return Date.parse(now) + POLL_MS;
+  return { ...plan, kind: "renewal", usage, next };
 }
 
 export async function thresholdDueInMs(
   store: Store,
   organization: string,
   clock: () => string,
+  ports: InspectPorts,
 ): Promise<number | null> {
   const now = instant(clock);
   return store.transact(organization, function* () {
-    const plan = yield* inspect(organization, now);
+    const plan = yield* inspect(organization, now, ports);
     if (plan === null) return null;
     if (typeof plan === "number") return Math.max(0, plan - Date.parse(now));
+    if (plan.work === "replenish") {
+      const wake =
+        plan.retryAfter !== undefined
+          ? Math.min(Date.parse(plan.periodEnd), plan.retryAfter)
+          : Date.parse(now);
+      return Math.max(0, wake - Date.parse(now));
+    }
     if (plan.work !== "resume" || !plan.attempt.lookupAfter) return 0;
     return Math.max(0, plan.attempt.lookupAfter - Date.parse(now));
   });
@@ -124,7 +188,7 @@ function* prepare(
   now: string,
   ports: Ports,
 ): Transaction<Attempt | number | null> {
-  const plan = yield* inspect(organization, now);
+  const plan = yield* inspect(organization, now, ports);
   if (plan === null || typeof plan === "number") return plan;
   if (plan.work === "resume") return plan.attempt;
   if (plan.work === "close") {
@@ -132,8 +196,25 @@ function* prepare(
     yield* clearCollectionPeriod(organization, plan.start);
     return null;
   }
-  // Revalidate both immutable service approvals before collecting a new base.
-  if (plan.kind === "renewal") yield* ports.recurring(plan.consent, plan.active, now);
+  if (plan.work === "replenish") {
+    if (plan.retryAfter !== undefined && Date.parse(now) < plan.retryAfter)
+      return Math.min(Date.parse(plan.periodEnd), plan.retryAfter);
+    const done = yield* replenishRuntime(
+      ports.runtime,
+      plan.order,
+      plan.periodStart,
+      now,
+      plan.managementActive,
+      {
+        allowDeferral: true,
+        retryAfter: Date.parse(now) + POLL_MS,
+        paymentMethodId: plan.paymentMethodId,
+      },
+    );
+    return done
+      ? Date.parse(plan.periodEnd)
+      : Math.min(Date.parse(plan.periodEnd), Date.parse(now) + POLL_MS);
+  }
   return yield* enqueueCollection(
     plan.head,
     plan.consent,
@@ -174,6 +255,7 @@ export async function advanceThreshold(
       const { item, enrollment } = effect;
       if (enrollment) {
         const order = yield* get<CheckoutOrder>(ORDER, enrollment.orderId);
+        const currentConsent = (yield* checkoutState(now)).consent;
         if (
           !order ||
           order.organization !== organization ||
@@ -183,7 +265,11 @@ export async function advanceThreshold(
           order.approvedAt !== null ||
           enrollment.approvedAt < order.createdAt ||
           enrollment.approvedAt >= order.expiresAt ||
-          canonical(attempt.consent) !== canonical(order.consent) ||
+          !currentConsent ||
+          canonical({ ...attempt.consent, paymentMethodId: order.consent.paymentMethodId }) !==
+            canonical(order.consent) ||
+          canonical({ ...currentConsent, priceVersion: attempt.consent.priceVersion }) !==
+            canonical(attempt.consent) ||
           !validCheckoutAgreement(order.terms, order.consent, order.services) ||
           enrollment.approval !==
             canonical({
@@ -195,7 +281,7 @@ export async function advanceThreshold(
             })
         )
           conflict();
-        yield* ports.activate(order, enrollment.approval, now);
+        yield* ports.activate(order, enrollment.approval, now, attempt.consent);
       } else if (item.kind === "renewal") {
         if (!item.usagePeriodStart || !item.basePeriodStart) conflict();
         const { consent, active } = yield* checkoutState(now);
@@ -203,16 +289,19 @@ export async function advanceThreshold(
         yield* closePeriod(organization, item.usagePeriodStart, now, undefined, "renewal");
         const next = yield* openThresholdPeriod(organization, item.basePeriodStart);
         const recurring = yield* ports.recurring(consent, active, now);
-        if (
-          recurring &&
-          !(yield* replenishRuntime(ports.runtime, recurring, next.start, now, active.management))
-        )
-          conflict();
+        if (recurring)
+          yield* replenishRuntime(ports.runtime, recurring, next.start, now, active.management, {
+            allowDeferral: true,
+            retryAfter: Date.parse(now) + POLL_MS,
+            paymentMethodId: consent.paymentMethodId,
+          });
       }
     }
-    const plan = yield* inspect(organization, now);
+    const plan = yield* inspect(organization, now, ports);
     if (plan === null || typeof plan === "number") return plan;
     if (plan.work === "resume" && plan.attempt.lookupAfter) return plan.attempt.lookupAfter;
+    if (plan.work === "replenish" && plan.retryAfter !== undefined)
+      return Math.min(Date.parse(plan.periodEnd), plan.retryAfter);
     return Date.parse(now) + 1;
   });
 }
