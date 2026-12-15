@@ -1,12 +1,20 @@
-import { retainMeterRetirement } from "../settlement/interval.ts";
-import { retain } from "./maintenance.ts";
 import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
-import { get, put, remove, type Transaction } from "../storage/transaction.ts";
-import { count, operation, resource, refs, saveResource, type Pending } from "./records.ts";
-import type { Evidence, Job, Observation, Operation, Resource, Form } from "./model.ts";
+import { retainMeterRetirement } from "../settlement/interval.ts";
+import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { object } from "./json.ts";
 import type { Sealed } from "./keys.ts";
+import { retain } from "./maintenance.ts";
+import type { Evidence, Form, Job, Observation, Operation, Resource } from "./model.ts";
+import { count, operation, type Pending, refs, resource, saveResource } from "./records.ts";
+import { parseTimestamp } from "./time.ts";
+
+export const DEFAULT_DISPATCH_LEASE_MS = 30_000;
+const OUTBOX_LEASE = "outbox-lease";
+type LeaseIndex = { id: string; attemptToken: string };
+function leaseIndexKey(leaseUntil: number, id: string): string {
+  return `${new Date(leaseUntil).toISOString()}:${id}`;
+}
 
 type Claim = {
   job: Job;
@@ -15,10 +23,24 @@ type Claim = {
   privateCommitment?: string;
   reconcile: boolean;
   accepted: number;
+  attemptToken: string;
 };
-export function* claim(organization: string, id: string, now: string): Transaction<Claim | null> {
+export function* claim(
+  organization: string,
+  id: string,
+  now: string,
+  leaseMs = DEFAULT_DISPATCH_LEASE_MS,
+): Transaction<Claim | null> {
+  const parsedNow = parseTimestamp(now);
+  if (!parsedNow) throw new Error("Invalid claim timestamp");
   const pending = yield* get<Pending>("outbox", id);
   if (!pending) return null;
+  if (
+    pending.attemptToken !== undefined &&
+    pending.leaseUntil !== undefined &&
+    parsedNow.ms < pending.leaseUntil
+  )
+    return null;
   const op = yield* operation(id);
   const state = yield* resource(op.resourceUid);
   const r = state.resource;
@@ -34,10 +56,23 @@ export function* claim(organization: string, id: string, now: string): Transacti
     action: op.action,
     spec: r.spec,
   };
+  const attemptToken = crypto.randomUUID();
+  const leaseUntil = parsedNow.ms + leaseMs;
+  if (pending.leaseUntil !== undefined)
+    yield* remove(OUTBOX_LEASE, leaseIndexKey(pending.leaseUntil, id));
+  yield* put("outbox", id, { ...pending, claimed: true, leaseUntil, attemptToken });
+  yield* put(OUTBOX_LEASE, leaseIndexKey(leaseUntil, id), {
+    id,
+    attemptToken,
+  } satisfies LeaseIndex);
   if (!pending.claimed) {
     // Persist uncertainty before crossing the transaction boundary. A crash here can only trigger a lookup.
-    yield* put("outbox", id, { ...pending, claimed: true });
-    yield* put("operation", id, { ...op, reconciling: true, effect: "unknown", updatedAt: now });
+    yield* put("operation", id, {
+      ...op,
+      reconciling: true,
+      effect: "unknown",
+      updatedAt: parsedNow.canonical,
+    });
   }
   return {
     job,
@@ -46,18 +81,48 @@ export function* claim(organization: string, id: string, now: string): Transacti
     privateCommitment: op.action === "delete" ? undefined : state.privateCommitment,
     reconcile: pending.claimed,
     accepted: Date.parse(op.createdAt),
+    attemptToken,
   };
 }
+export function* releaseLease(id: string, attemptToken: string): Transaction<void> {
+  const pending = yield* get<Pending>("outbox", id);
+  if (!pending || pending.attemptToken !== attemptToken) return;
+  if (pending.leaseUntil !== undefined)
+    yield* remove(OUTBOX_LEASE, leaseIndexKey(pending.leaseUntil, id));
+  const { leaseUntil: _leaseUntil, attemptToken: _attemptToken, ...rest } = pending;
+  yield* put("outbox", id, rest);
+}
+export function* releaseExpiredLeases(now: string, limit: number): Transaction<number> {
+  const parsedNow = parseTimestamp(now);
+  if (!parsedNow) throw new Error("Invalid maintenance timestamp");
+  const page = yield* scan<LeaseIndex>(OUTBOX_LEASE, "", null, limit);
+  let released = 0;
+  for (const row of page) {
+    if (row.key.slice(0, 24) > parsedNow.canonical) break;
+    const pending = yield* get<Pending>("outbox", row.value.id);
+    if (pending && pending.attemptToken === row.value.attemptToken) {
+      const { leaseUntil: _leaseUntil, attemptToken: _attemptToken, ...rest } = pending;
+      yield* put("outbox", row.value.id, rest);
+    }
+    yield* remove(OUTBOX_LEASE, row.key);
+    released++;
+  }
+  return released;
+}
+export function* nextOutboxLeaseDeadline(): Transaction<number | null> {
+  const [row] = yield* scan<LeaseIndex>(OUTBOX_LEASE, "", null, 1);
+  if (!row) return null;
+  const deadline = Date.parse(row.key.slice(0, 24));
+  if (!Number.isSafeInteger(deadline)) throw new Error("Invalid outbox lease deadline");
+  return deadline;
+}
 export function updateObservation(r: Resource, o: Observation) {
-  if (
-    !object(o.observed) ||
-    !object(o.output) ||
-    !Number.isFinite(Date.parse(o.observedAt)) ||
-    new Date(o.observedAt).toISOString() !== o.observedAt
-  )
+  const observedAt = parseTimestamp(o.observedAt);
+  if (!object(o.observed) || !object(o.output) || !observedAt)
     throw new Error("Invalid observation");
-  if (r.observedAt !== null && o.observedAt < r.observedAt) return;
-  r.observedAt = o.observedAt;
+  const existing = r.observedAt !== null ? parseTimestamp(r.observedAt) : null;
+  if (existing !== null && observedAt.ms < existing.ms) return;
+  r.observedAt = observedAt.canonical;
   r.observed = o.observed;
   if (r.confirmed) r.output = o.output;
 }
@@ -154,6 +219,8 @@ export function* settle(
   yield* put("operation", op.id, op);
   const intent = yield* get<Pending>("outbox", op.id);
   if (!intent?.claimed) throw new Error("Missing delivery intent");
+  if (intent.leaseUntil !== undefined)
+    yield* remove(OUTBOX_LEASE, leaseIndexKey(intent.leaseUntil, op.id));
   yield* retain(intent.key, op.id, op.updatedAt > op.createdAt ? op.updatedAt : op.createdAt);
   yield* remove("outbox", op.id);
   return op;

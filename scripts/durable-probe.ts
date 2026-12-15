@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { tmpdir } from "node:os";
 import { probeTokens, runProbe } from "./probe-runner.ts";
 
 const [repo, profileArg = "core", ...extra] = process.argv.slice(2);
@@ -16,6 +17,7 @@ const profile = profileArg as "core" | "settlement";
 const temporary = await mkdtemp(join(tmpdir(), "takoserver-durable-probe-"));
 const workerPath = join(temporary, "probe-worker.mjs");
 const tokens = probeTokens();
+const confirmSecret = randomUUID();
 let runtime: Miniflare | undefined;
 
 try {
@@ -45,6 +47,7 @@ try {
         secondaryToken: tokens.secondaryToken,
         readOnlyToken: tokens.readOnlyToken,
         profile,
+        confirmSecret,
       },
       resourcePersistencePath: join(temporary, "state"),
       logRequests: false,
@@ -52,11 +55,38 @@ try {
   );
   await runtime.ready;
   const origin = (await runtime.unsafeGetDirectURL()).origin;
+  const activeRuntime = runtime;
+  const confirmCheckout = async (allowance: {
+    id: string;
+    nextAction?: { url?: string } | null;
+  }) => {
+    const ns = await activeRuntime.getDurableObjectNamespace("API");
+    for (const organization of ["primary", "secondary"]) {
+      const response = await ns
+        .get(ns.idFromName(organization))
+        .fetch("https://probe.internal/confirm", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Probe-Confirm-Secret": confirmSecret,
+          },
+          body: JSON.stringify({ organization, allowance }),
+        });
+      if (response.status === 200) return;
+      if (response.status !== 404) {
+        throw new Error(`Durable probe checkout confirmation failed: ${response.status}`);
+      }
+    }
+    throw new Error(`Pending checkout not found for allowance ${allowance.id}`);
+  };
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
-      runProbe(resolve(repo), "durable", origin, tokens, profile),
+      runProbe(resolve(repo), "durable", origin, tokens, profile, {
+        absentRevision: "r-absent-probe",
+        confirmCheckout,
+      }),
       new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () => reject(new Error("Durable Core probe exceeded 180 seconds")),

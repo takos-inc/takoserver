@@ -187,8 +187,20 @@ describe("clean-room Core public-probe fixtures", () => {
       effect: "none",
       fenced: true,
     });
+    expect(
+      await target.observe("probe-test", {
+        uid: "res_fenced",
+      } as Parameters<typeof target.observe>[1]),
+    ).toMatchObject({
+      observed: { exists: false },
+      output: {},
+    });
+
+    const unreachable = probeTarget(Date.now, { unreachable: () => true });
     await expect(
-      target.observe("probe-test", { uid: "res_fenced" } as Parameters<typeof target.observe>[1]),
-    ).rejects.toThrow("Target resource not found");
+      unreachable.observe("probe-test", {
+        uid: "res_fenced",
+      } as Parameters<typeof unreachable.observe>[1]),
+    ).rejects.toThrow("Target temporarily unreachable");
   });
 });

@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { withPostgres } from "../scripts/postgres-test.ts";
 import type { Evidence, Job, Operation, Resource, Target } from "../src/core/model.ts";
 import type { Store, Transaction } from "../src/storage/transaction.ts";
-import { withPostgres } from "../scripts/postgres-test.ts";
 import { create, fixture, key, operation } from "./host-contract.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -195,30 +195,44 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
     await killOwned(child);
 
     store = await restart();
-    const { host } = await fixture(store, scenario.organization);
+    const initial = await readHostState(store, scenario.organization, operationId, uid);
+    let recoveryNow = Date.parse(initial.operation.createdAt) + 1_000;
+    const { host } = await fixture(store, scenario.organization, 4, {
+      clock: () => recoveryNow,
+    });
     if (scenario.stage === "lost-effect") {
-      const initial = await readHostState(store, scenario.organization, operationId, uid);
       let now = Date.parse(initial.operation.createdAt) + 1_000;
       const { host: timedHost } = await fixture(store, scenario.organization, 4, {
-        operationTimeoutSeconds: 30,
+        operationTimeoutSeconds: 60,
         clock: () => now,
       });
-      let reconciliations = 0;
-      let fences = 0;
+      const counts = { reconciliations: 0, fences: 0 };
       const uncertain: Target = {
         ...recoveryTarget(store, scenario.organization),
         async execute() {
           throw new Error("claimed delivery must never execute again");
         },
         async reconcile() {
-          reconciliations++;
+          counts.reconciliations++;
           return { status: "unknown" };
         },
         async fence() {
-          fences++;
+          counts.fences++;
           return { status: "failed", effect: "unknown", fenced: true };
         },
       };
+      const leaseDeadline = await timedHost.nextMaintenance(scenario.organization);
+      assert(
+        leaseDeadline !== null && leaseDeadline > now,
+        "crashed delivery must hold an active outbox lease and report its expiry deadline",
+      );
+      await timedHost.dispatch(scenario.organization, operationId, uncertain);
+      const beforeExpiryReconciliations = counts.reconciliations;
+      assert(
+        beforeExpiryReconciliations === 0,
+        "active outbox lease must prevent premature reconciliation",
+      );
+      now = leaseDeadline;
       for (let attempt = 0; attempt < 2; attempt++) {
         await timedHost.dispatch(scenario.organization, operationId, uncertain);
         const current = await readHostState(store, scenario.organization, operationId, uid);
@@ -229,7 +243,7 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
           "unknown receipt must remain reconciling before the timeout",
         );
       }
-      now = Date.parse(initial.operation.createdAt) + 30_000;
+      now = Date.parse(initial.operation.createdAt) + 60_000;
       await timedHost.dispatch(scenario.organization, operationId, uncertain);
       const current = await readHostState(store, scenario.organization, operationId, uid);
       assert(
@@ -240,7 +254,10 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
         "deadline must commit a terminal unknown-effect failure",
       );
       await timedHost.dispatch(scenario.organization, operationId, uncertain);
-      assert(reconciliations === 2 && fences === 1, "reconcile twice and fence exactly once");
+      assert(
+        counts.reconciliations === 2 && counts.fences === 1,
+        "reconcile twice and fence exactly once",
+      );
       assert(
         Number(await getValue(store, scenario.organization, "crash-test-attempts", operationId)) ===
           1 &&
@@ -249,6 +266,22 @@ await withPostgres(async (initialStore, restart, connectInfo) => {
         "terminal unknown result must not repeat execution or create an effect",
       );
       continue;
+    }
+    if (scenario.stage === "before-effect" || scenario.stage === "after-receipt") {
+      const leaseDeadline = await host.nextMaintenance(scenario.organization);
+      assert(
+        leaseDeadline !== null && leaseDeadline > recoveryNow,
+        `${scenario.stage}: crashed delivery must hold an active outbox lease`,
+      );
+      assert(
+        (await host.dispatch(
+          scenario.organization,
+          operationId,
+          recoveryTarget(store, scenario.organization),
+        )) === undefined,
+        `${scenario.stage}: active outbox lease must skip premature reconciliation`,
+      );
+      recoveryNow = leaseDeadline;
     }
     await host.dispatch(
       scenario.organization,

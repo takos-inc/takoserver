@@ -439,7 +439,8 @@ describe("durable custom-domain admission", () => {
   test("duplicate terminal dispatch and old CREATE replay cannot disturb a new owner", async () => {
     const store = memoryStore(),
       reservations = memoryStore();
-    const a = await fixture("org-a", store, reservations);
+    let now = Date.parse("2026-12-12T00:00:00.000Z");
+    const a = await fixture("org-a", store, reservations, form(), () => now);
     const b = await fixture("org-b", store, reservations);
     const c = await fixture("org-c", store, reservations);
     const input = request("first", "api.example.net");
@@ -450,7 +451,7 @@ describe("durable custom-domain admission", () => {
       observation: {
         observed: {},
         output: {},
-        observedAt: new Date().toISOString(),
+        observedAt: new Date(now).toISOString(),
       },
     });
     await a.host.dispatch("org-a", created.body.id, {
@@ -501,6 +502,8 @@ describe("durable custom-domain admission", () => {
     };
     const first = a.host.dispatch("org-a", deletion.body.id, target);
     await firstStarted;
+    expect(await a.host.dispatch("org-a", deletion.body.id, target)).toBeUndefined();
+    now += 30_000;
     const duplicate = a.host.dispatch("org-a", deletion.body.id, target);
     await secondStarted;
     finishFirst();

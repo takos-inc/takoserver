@@ -1,12 +1,12 @@
-import { BillingLedger } from "../src/billing/ledger.ts";
-import { RuntimeMeterAllocator } from "../src/billing/allocation.ts";
-import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
-import { get, put } from "../src/storage/transaction.ts";
 import { DurableObject } from "cloudflare:workers";
+import { RuntimeMeterAllocator } from "../src/billing/allocation.ts";
+import { BillingLedger } from "../src/billing/ledger.ts";
+import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import type { Evidence, Job, Target } from "../src/core/model.ts";
 import { Settlement } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
 import { durableStore } from "../src/storage/durable.ts";
+import { get, put } from "../src/storage/transaction.ts";
 import { create, fixture, key, operation, target } from "./host-contract.ts";
 
 interface Env {
@@ -223,7 +223,17 @@ export class CrashHarness extends DurableObject<Env> {
       const originals = await accept();
       const lost = originals[3];
       if (!lost) throw new Error("Missing lost-effect operation");
+      // Before leaseUntil (T0 + 15_000 for 30s timeout), the 3 interrupted operations remain leased
+      // while the unclaimed accepted operation executes immediately.
       for (const op of originals) await host.dispatch(organization, op.id, execution);
+      const leased = await read();
+      if (leased.length !== 3)
+        throw new Error(`Expected 3 leased operations before lease expiry, got ${leased.length}`);
+      if ((await host.nextMaintenance(organization)) !== instant + 15_000)
+        throw new Error("Expected nextMaintenance to report the outbox lease deadline");
+      // Advance past the 15s delivery lease while remaining well before the 30s operation deadline.
+      instant += 15_000;
+      for (const op of leased) await host.dispatch(organization, op.id, execution);
       // A lost target effect has no definitive receipt. Reconciliation stays
       // pending until the explicit operation deadline, across repeated polls.
       await host.dispatch(organization, lost.id, execution);
@@ -235,7 +245,7 @@ export class CrashHarness extends DurableObject<Env> {
       )
         throw new Error("Unknown target effect settled before deadline");
       const remaining = await read();
-      instant += 30_000;
+      instant += 15_000;
       for (const op of remaining) await host.dispatch(organization, op.id, execution);
       await host.dispatch(organization, lost.id, execution);
       const paid = await collect(firstPeriod, "test-invoice-one");

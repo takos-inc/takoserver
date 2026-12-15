@@ -1,9 +1,11 @@
-import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { canonical, identifier } from "../core/json.ts";
 import type { Operation } from "../core/model.ts";
-import type { RecordState } from "../core/records.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
-import { amount, ceilCharge, decimal, MAX_CAP } from "./money.ts";
+import type { RecordState } from "../core/records.ts";
+import { parseTimestamp } from "../core/time.ts";
+import { validAssetCode } from "../http/urls.ts";
+import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
+import { type Binding, meterInterval } from "./interval.ts";
 import type {
   Allowance,
   Offering,
@@ -15,8 +17,30 @@ import type {
   SettlementConfig,
   UsageRecord,
 } from "./model.ts";
+import { amount, ceilCharge, decimal, MAX_CAP } from "./money.ts";
 
-import { type Binding, meterInterval } from "./interval.ts";
+const EXPIRY_INDEX = "settlement_expiry";
+function expiryIndexKey(windowExpiresAt: string, id: string): string {
+  return `${windowExpiresAt}:${id}`;
+}
+/** Maintain the O(1)/O(limit) expiry index for active/exhausted finite Allowances. */
+export function* syncAllowanceExpiry(
+  id: string,
+  previousExpiresAt: string | null,
+  next: Pick<Allowance, "status" | "windowExpiresAt">,
+): Transaction<void> {
+  const nextExpiresAt =
+    (next.status === "active" || next.status === "exhausted") && next.windowExpiresAt !== null
+      ? next.windowExpiresAt
+      : null;
+  if (previousExpiresAt !== null && previousExpiresAt !== nextExpiresAt) {
+    yield* remove(EXPIRY_INDEX, expiryIndexKey(previousExpiresAt, id));
+  }
+  if (nextExpiresAt !== null && nextExpiresAt !== previousExpiresAt) {
+    yield* put(EXPIRY_INDEX, expiryIndexKey(nextExpiresAt, id), id);
+  }
+}
+
 type Replay = {
   digest: string;
   profile: "settlement";
@@ -87,9 +111,14 @@ function problem(status: number, code: string): never {
   throw new Problem(status, code);
 }
 function timestamp(value: string): number {
-  const time = Date.parse(value);
-  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) invalid();
-  return time;
+  const parsed = parseTimestamp(value);
+  if (!parsed) invalid();
+  return parsed.ms;
+}
+function normalizeTimestamp(value: string): string {
+  const parsed = parseTimestamp(value);
+  if (!parsed) invalid();
+  return parsed.canonical;
 }
 function addSeconds(value: string, seconds: number): string {
   const time = timestamp(value) + seconds * 1000;
@@ -231,7 +260,7 @@ export class Settlement {
     filters: { form?: string; interface?: string; asset?: string; pricing?: string } = {},
   ): Offering[] {
     if (
-      (filters.asset && !/^[A-Z]{3}$/.test(filters.asset)) ||
+      (filters.asset && !validAssetCode(filters.asset)) ||
       (filters.pricing && !(["metered", "free", "included"] as string[]).includes(filters.pricing))
     )
       invalid();
@@ -270,7 +299,7 @@ export class Settlement {
     confirmed: boolean,
     now: string,
   ): Transaction<{ settlement: ResourceSettlement; holdAmount: string }> {
-    timestamp(now);
+    now = normalizeTimestamp(now);
     const fresh = !current || refKey(current.offering) !== refKey(binding.offering);
     const o = this.candidate(form, binding.offering, fresh);
     const allowanceId = binding.allowanceId ?? null;
@@ -356,6 +385,9 @@ export class Settlement {
     const start = timestamp(periodStart),
       end = timestamp(periodEnd),
       at = timestamp(now);
+    periodStart = normalizeTimestamp(periodStart);
+    periodEnd = normalizeTimestamp(periodEnd);
+    now = normalizeTimestamp(now);
     if (
       at > start ||
       end <= start ||
@@ -477,7 +509,7 @@ export class Settlement {
    * terminal and return only the unspent capacity, without creating usage. */
   *releaseUnstartedMeteredHold(id: string, stoppedAt: string): Transaction<void> {
     if (!identifier(id)) invalid();
-    timestamp(stoppedAt);
+    stoppedAt = normalizeTimestamp(stoppedAt);
     const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
     if (hold.status === "released") {
@@ -511,30 +543,38 @@ export class Settlement {
     now: string,
   ): Transaction<UsageRecord | null> {
     if (!identifier(id)) invalid();
+    now = normalizeTimestamp(now);
+    const normalizedReading: MeterReading = {
+      ...reading,
+      periodStart: normalizeTimestamp(reading.periodStart),
+      periodEnd: normalizeTimestamp(reading.periodEnd),
+      recordedAt: normalizeTimestamp(reading.recordedAt),
+    };
     const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
     if (hold.status === "released") problem(409, "idempotency-conflict");
     if (hold.status === "settled") {
-      if (canonical(hold.reading) !== canonical(reading)) problem(409, "idempotency-conflict");
+      if (canonical(hold.reading) !== canonical(normalizedReading))
+        problem(409, "idempotency-conflict");
       return hold.record;
     }
     if (
-      reading.resourceUid !== hold.resourceUid ||
-      reading.componentId !== hold.componentId ||
-      reading.periodStart !== hold.periodStart ||
-      reading.periodEnd > hold.periodEnd ||
-      reading.recordedAt < reading.periodEnd
+      normalizedReading.resourceUid !== hold.resourceUid ||
+      normalizedReading.componentId !== hold.componentId ||
+      normalizedReading.periodStart !== hold.periodStart ||
+      normalizedReading.periodEnd > hold.periodEnd ||
+      normalizedReading.recordedAt < normalizedReading.periodEnd
     )
       invalidSpec();
     if (!hold.heldRate) throw new Error("Legacy metered hold lacks pinned rate");
-    if (yield* get("settlement_measurement", reading.measurementId))
+    if (yield* get("settlement_measurement", normalizedReading.measurementId))
       problem(409, "idempotency-conflict");
     const a = fromRow(yield* get<Allowance>("allowance", hold.allowanceId));
     if (amount(a.heldAmount) < amount(hold.amount)) throw new Error("Metered hold invariant");
     a.heldAmount = decimal(amount(a.heldAmount) - amount(hold.amount));
     updateBalance(a);
     yield* put("allowance", a.id, a);
-    const record = yield* this.recordMeteredInternal(reading, now, hold);
+    const record = yield* this.recordMeteredInternal(normalizedReading, now, hold);
     if (
       !record ||
       record.allowanceId !== hold.allowanceId ||
@@ -542,7 +582,7 @@ export class Settlement {
     )
       throw new Error("Metered attribution invariant");
     hold.status = "settled";
-    hold.reading = reading;
+    hold.reading = normalizedReading;
     hold.record = record;
     yield* put("settlement_meter_hold", id, hold);
     return record;
@@ -556,6 +596,7 @@ export class Settlement {
     operationId: string,
     action: "create" | "update",
   ): Transaction<OperationSettlement | null> {
+    now = normalizeTimestamp(now);
     const old = yield* get<Binding>("settlement_binding", uid);
     if (!old) {
       yield* put("settlement_binding", uid, {
@@ -595,7 +636,7 @@ export class Settlement {
     return (yield* get<Binding>("settlement_binding", uid))?.current ?? null;
   }
   *cutoff(uid: string, now: string): Transaction<void> {
-    timestamp(now);
+    now = normalizeTimestamp(now);
     const b = yield* get<Binding>("settlement_binding", uid);
     if (b && !b.deleteAt) {
       b.deleteAt = now;
@@ -606,7 +647,7 @@ export class Settlement {
   }
   /** A succeeded recovery PUT closes the stopped interval; a failed PUT must not call this. */
   *clearCutoff(uid: string, now: string): Transaction<void> {
-    timestamp(now);
+    now = normalizeTimestamp(now);
     const b = yield* get<Binding>("settlement_binding", uid);
     if (!b?.deleteAt) return;
     if (now < b.deleteAt) invalidSpec();
@@ -619,7 +660,7 @@ export class Settlement {
   }
   /** Preserve usable export time across Host-imposed blocking or delivery outage. */
   *extendExit(uid: string, until: string): Transaction<ResourceSettlement | null> {
-    timestamp(until);
+    until = normalizeTimestamp(until);
     const b = yield* get<Binding>("settlement_binding", uid);
     if (!b) return null;
     const state = yield* get<RecordState>("resource", uid);
@@ -647,6 +688,8 @@ export class Settlement {
   ): Transaction<ResourceSettlement | null> {
     const start = timestamp(startedAt);
     const end = timestamp(endedAt);
+    startedAt = normalizeTimestamp(startedAt);
+    endedAt = normalizeTimestamp(endedAt);
     if (end < start) invalidSpec();
     const b = yield* get<Binding>("settlement_binding", uid);
     if (!b) return null;
@@ -737,7 +780,7 @@ export class Settlement {
     succeeded: boolean,
     now: string,
   ): Transaction<OperationSettlement | null> {
-    timestamp(now);
+    now = normalizeTimestamp(now);
     const operation = yield* get<Operation>("operation", operationId);
     if (succeeded && operation && operation.action !== "delete")
       yield* this.confirmBinding(resourceUid, now);
@@ -793,7 +836,7 @@ export class Settlement {
     limit = 64,
     releaseBudget?: (op: Operation, at: string) => Transaction<void>,
   ): Transaction<number> {
-    timestamp(now);
+    now = normalizeTimestamp(now);
     const rows = yield* scan<string>("settlement_due", "", null, limit);
     let count = 0;
     for (const { key, value: id } of rows) {
@@ -829,6 +872,7 @@ export class Settlement {
     binding: { offering: OfferingRef; allowanceId?: string | null },
     now: string,
   ): Transaction<ResourceSettlement> {
+    now = normalizeTimestamp(now);
     const prior = yield* get<Binding>("settlement_binding", uid);
     const { settlement } = yield* this.preflight(
       organization,
@@ -849,7 +893,7 @@ export class Settlement {
       segments,
       deleteAt: prior?.deleteAt ?? null,
       deleteIntervals: prior?.deleteIntervals ?? [],
-      firstConfirmedAt: state?.resource.confirmed ? now : null,
+      firstConfirmedAt: prior?.firstConfirmedAt ?? (state?.resource.confirmed ? now : null),
     } satisfies Binding);
     return settlement;
   }
@@ -862,10 +906,13 @@ export class Settlement {
     grant?: StoredMeteredHold,
   ): Transaction<UsageRecord | null> {
     const capAmount = grant && amount(grant.amount);
-    timestamp(reading.periodStart);
-    timestamp(reading.periodEnd);
-    timestamp(reading.recordedAt);
-    timestamp(now);
+    reading = {
+      ...reading,
+      periodStart: normalizeTimestamp(reading.periodStart),
+      periodEnd: normalizeTimestamp(reading.periodEnd),
+      recordedAt: normalizeTimestamp(reading.recordedAt),
+    };
+    now = normalizeTimestamp(now);
     if (
       reading.periodStart > reading.periodEnd ||
       reading.recordedAt < reading.periodEnd ||
@@ -1054,10 +1101,18 @@ export class Settlement {
     parts: MeterPart[],
     now: string,
   ): Transaction<UsageRecord[]> {
-    timestamp(reading.periodStart);
-    timestamp(reading.periodEnd);
-    timestamp(reading.recordedAt);
-    timestamp(now);
+    reading = {
+      ...reading,
+      periodStart: normalizeTimestamp(reading.periodStart),
+      periodEnd: normalizeTimestamp(reading.periodEnd),
+      recordedAt: normalizeTimestamp(reading.recordedAt),
+    };
+    now = normalizeTimestamp(now);
+    parts = parts.map((p) => ({
+      ...p,
+      periodStart: normalizeTimestamp(p.periodStart),
+      periodEnd: normalizeTimestamp(p.periodEnd),
+    }));
     if (
       !identifier(reading.measurementId) ||
       parts.length < 1 ||
@@ -1217,7 +1272,7 @@ export class Settlement {
     funding = true,
   ): Transaction<Allowance> {
     validKey(key);
-    timestamp(now);
+    now = normalizeTimestamp(now);
     ensureBilling(billing);
     const replay = yield* get<Replay | { digest: string }>("replay", key);
     if (replay) {
@@ -1228,7 +1283,8 @@ export class Settlement {
         replay.kind !== "open"
       )
         problem(409, "idempotency-conflict");
-      return fromRow(yield* get<Allowance>("allowance", replay.id));
+      const existing = fromRow(yield* get<Allowance>("allowance", replay.id));
+      return funding ? existing : { ...existing, nextAction: null };
     }
     if (!funding) problem(403, "forbidden");
     if (
@@ -1276,6 +1332,7 @@ export class Settlement {
     };
     if (yield* get("allowance", id)) throw new Error("Allowance identifier collision");
     yield* put("allowance", id, a);
+    yield* syncAllowanceExpiry(id, null, a);
     yield* put("replay", key, { digest, profile: "settlement", kind: "open", id } satisfies Replay);
     return a;
   }
@@ -1290,8 +1347,9 @@ export class Settlement {
     funding = true,
   ): Transaction<Allowance> {
     validKey(key);
-    timestamp(now);
+    now = normalizeTimestamp(now);
     ensureBilling(billing);
+    const a = fromRow(yield* get<Allowance>("allowance", id));
     const replay = yield* get<Replay | { digest: string }>("replay", key);
     if (replay) {
       if (
@@ -1302,10 +1360,9 @@ export class Settlement {
         replay.id !== id
       )
         problem(409, "idempotency-conflict");
-      return fromRow(yield* get<Allowance>("allowance", id));
+      return funding ? a : { ...a, nextAction: null };
     }
     if (!funding) problem(403, "forbidden");
-    const a = fromRow(yield* get<Allowance>("allowance", id));
     if (
       (a.status !== "active" && a.status !== "exhausted") ||
       (a.windowExpiresAt && a.windowExpiresAt <= now)
@@ -1327,6 +1384,7 @@ export class Settlement {
       )
         invalidSpec();
     }
+    const previousExpiresAt = a.windowExpiresAt;
     if (extend > 0) {
       if (!a.windowExpiresAt || !a.windowStartedAt) invalidSpec();
       const end = addSeconds(a.windowExpiresAt, extend);
@@ -1340,6 +1398,7 @@ export class Settlement {
     updateBalance(a);
     yield* this.reactivateFunded(a, now);
     yield* put("allowance", id, a);
+    yield* syncAllowanceExpiry(id, previousExpiresAt, a);
     yield* put("replay", key, { digest, profile: "settlement", kind: "fund", id } satisfies Replay);
     return a;
   }
@@ -1374,8 +1433,9 @@ export class Settlement {
     funding = true,
   ): Transaction<Allowance> {
     validKey(key);
-    timestamp(now);
+    now = normalizeTimestamp(now);
     ensureBilling(billing);
+    const a = fromRow(yield* get<Allowance>("allowance", id));
     const replay = yield* get<Replay | { digest: string }>("replay", key);
     if (replay) {
       if (
@@ -1386,10 +1446,9 @@ export class Settlement {
         replay.id !== id
       )
         problem(409, "idempotency-conflict");
-      return fromRow(yield* get<Allowance>("allowance", id));
+      return funding ? a : { ...a, nextAction: null };
     }
     if (!funding) problem(403, "forbidden");
-    const a = fromRow(yield* get<Allowance>("allowance", id));
     if (a.status === "closed") problem(409, "allowance-state-conflict");
     if (a.status === "active") {
       a.stoppedAt = now;
@@ -1400,8 +1459,10 @@ export class Settlement {
       });
       yield* this.markStopped(a, now);
     }
+    const previousExpiresAt = a.windowExpiresAt;
     a.status = "closing";
     yield* put("allowance", id, a);
+    yield* syncAllowanceExpiry(id, previousExpiresAt, a);
     if (!(yield* get("settlement_close", id)))
       yield* put("settlement_close", id, { reason: "client_requested", at: now });
     yield* put("replay", key, {
@@ -1413,16 +1474,20 @@ export class Settlement {
     return a; // 202 until explicit metering drain and payment confirmation.
   }
   /** Transition finite Allowances at their exact window boundary. Completion is separate. */
-  *expire(now: string): Transaction<number> {
-    timestamp(now);
-    let count = 0,
-      after: string | null = null;
-    while (true) {
-      const rows: { key: string; value: Allowance }[] = yield* scan("allowance", "", after, 256);
+  *expire(now: string, limit = Infinity): Transaction<number> {
+    now = normalizeTimestamp(now);
+    let count = 0;
+    while (count < limit) {
+      const batch = Number.isFinite(limit) ? Math.min(256, limit - count) : 256;
+      const rows: { key: string; value: string }[] = yield* scan(EXPIRY_INDEX, "", null, batch);
+      if (!rows.length) break;
       for (const row of rows) {
-        const a = row.value;
+        if (count >= limit) break;
+        if (row.key.slice(0, 24) > now) return count;
+        yield* remove(EXPIRY_INDEX, row.key);
+        const a = yield* get<Allowance>("allowance", row.value);
         if (
-          !a.windowExpiresAt ||
+          !a?.windowExpiresAt ||
           a.windowExpiresAt > now ||
           a.status === "closed" ||
           a.status === "closing"
@@ -1437,15 +1502,35 @@ export class Settlement {
           });
           yield* this.markStopped(a, a.stoppedAt);
         }
+        const activeFundingId = yield* get<string>("settlement_funding_active", a.id);
+        if (activeFundingId) {
+          const attempt = yield* get<{ status: string; detail: string | null }>(
+            "settlement_funding",
+            activeFundingId,
+          );
+          if (!attempt) throw new Error("Missing active funding attempt");
+          attempt.status = "cancelled";
+          attempt.detail = "Funding was cancelled";
+          yield* put("settlement_funding", activeFundingId, attempt);
+          yield* remove("settlement_funding_active", a.id);
+          a.nextAction = null;
+        }
         a.status = "closing";
         yield* put("allowance", a.id, a);
         yield* put("settlement_close", a.id, { reason: "expired", at: a.windowExpiresAt });
         count++;
       }
-      if (rows.length < 256) break;
-      after = rows.at(-1)?.key ?? null;
+      if (rows.length < batch) break;
     }
     return count;
+  }
+  /** Earliest UTC millisecond when an active or exhausted finite Allowance reaches windowExpiresAt. */
+  *nextExpiry(): Transaction<number | null> {
+    const [row] = yield* scan<string>(EXPIRY_INDEX, "", null, 1);
+    if (!row) return null;
+    const deadline = Date.parse(row.key.slice(0, 24));
+    if (!Number.isSafeInteger(deadline)) throw new Error("Invalid allowance expiry deadline");
+    return deadline;
   }
   /** Operator-owned billing calls only after metering drain and real rail/credit settlement evidence. */
   *confirmClose(
@@ -1457,7 +1542,7 @@ export class Settlement {
     taxAmount: string,
     receiptUrl: string | null,
   ): Transaction<Allowance> {
-    timestamp(now);
+    now = normalizeTimestamp(now);
     const a = fromRow(yield* get<Allowance>("allowance", id));
     if (a.status !== "closing" || !drained || !confirmed || amount(a.heldAmount) !== 0n)
       problem(409, "allowance-state-conflict");
@@ -1496,6 +1581,7 @@ export class Settlement {
         amount: decimal(newlyBilled),
       });
     yield* put("allowance", id, a);
+    yield* syncAllowanceExpiry(id, a.windowExpiresAt, a);
     return a;
   }
   *allowance(billing: boolean, id: string): Transaction<Allowance> {
@@ -1538,6 +1624,7 @@ export class Settlement {
     latestReceipts: ReceiptSummary[];
   }> {
     ensureBilling(billing);
+    now = normalizeTimestamp(now);
     const { first, end } = period(now);
     const currency = this.config.currency ?? "USD";
     let available = 0n,

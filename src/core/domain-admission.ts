@@ -2,8 +2,8 @@ import { get, put, remove, scan, type Transaction } from "../storage/transaction
 import type { Grants } from "./access.ts";
 import { canonical } from "./json.ts";
 import type { Form, Mutation } from "./model.ts";
-import { invalidSpec, Problem } from "./problem.ts";
-import { count, verifyReferences, type Receipt, type RecordState } from "./records.ts";
+import { invalidSpec, notFound, Problem } from "./problem.ts";
+import { count, type Receipt, type RecordState, verifyReferences } from "./records.ts";
 
 export const WORKER_CUSTOM_DOMAIN_FORM =
   "https://edge.forms.takoform.com/forms/WorkerCustomDomain/1.0.0/";
@@ -47,15 +47,21 @@ export function* planDomainAdmission(
   capacity: number,
   now: number,
 ): Transaction<DomainAdmissionPlan | null> {
+  const prior =
+    mutation.action === "create" ? null : yield* get<RecordState>("resource", mutation.uid);
   const receipt = yield* get<Receipt>("replay", key);
   const priorIntent = yield* get<DomainAdmissionIntent>(BUCKET, key);
+  if (
+    mutation.action !== "create" &&
+    !prior &&
+    !(mutation.action === "delete" && receipt?.deletedUid === mutation.uid)
+  )
+    notFound();
   if (receipt) {
     if (receipt.digest !== digest)
       throw new Problem(409, "idempotency-conflict", receipt.operationId ?? undefined);
     return { kind: "replay", intent: priorIntent };
   }
-  const prior =
-    mutation.action === "create" ? null : yield* get<RecordState>("resource", mutation.uid);
   const formUrl = mutation.action === "create" ? mutation.body.form : prior?.resource.form;
   if (priorIntent?.phase === "rejected") return { kind: "cleanup", intent: priorIntent };
   if (priorIntent?.phase === "preparing" && formUrl !== WORKER_CUSTOM_DOMAIN_FORM)

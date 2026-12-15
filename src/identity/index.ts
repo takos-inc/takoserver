@@ -75,6 +75,7 @@ export type IdentityOptions = {
   loginLifetimeMs?: number;
   sessionLifetimeMs?: number;
   pollIntervalSeconds?: number;
+  clock?: () => number;
 };
 
 function badAuth(): never {
@@ -172,6 +173,8 @@ export function createIdentity(store: Store, options: IdentityOptions) {
     !(base.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname))
   )
     throw new TypeError("Invalid login base URL");
+  const clock = options.clock ?? Date.now;
+  const currentNow = () => new Date(clock());
   const loginMs = options.loginLifetimeMs ?? 900_000;
   const sessionMs = options.sessionLifetimeMs ?? 30 * 86_400_000;
   const interval = options.pollIntervalSeconds ?? 5;
@@ -214,7 +217,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
   }
   async function startLogin(
     input: { clientName?: string } = {},
-    now = new Date(),
+    now = currentNow(),
   ): Promise<LoginPending> {
     instant(now);
     if (
@@ -262,7 +265,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
   }
   async function describeLogin(
     id: string,
-    now = new Date(),
+    now = currentNow(),
   ): Promise<{ clientName: string | null; expiresAt: string } | null> {
     const time = instant(now);
     if (!validId(id)) return null;
@@ -275,7 +278,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
   async function decide(
     input: { id: string; userCode: string; proof: unknown; organization?: string },
     decision: "approved" | "denied",
-    now = new Date(),
+    now = currentNow(),
   ): Promise<void> {
     const time = instant(now);
     if (!validId(input.id) || typeof input.userCode !== "string") return invalid();
@@ -314,7 +317,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
   }
   async function pollLogin(
     input: { id: string; pollSecret: string },
-    now = new Date(),
+    now = currentNow(),
   ): Promise<PollResult> {
     const time = instant(now);
     if (!validId(input.id) || typeof input.pollSecret !== "string") return invalid();
@@ -401,7 +404,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
       credential: { scheme: "Bearer", token },
     };
   }
-  async function authenticateBearer(token: string, now = new Date()): Promise<Principal> {
+  async function authenticateBearer(token: string, now = currentNow()): Promise<Principal> {
     const time = instant(now);
     const match = /^tsn1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([a-f0-9]{64})$/.exec(token);
     if (!match) return badAuth();
@@ -420,8 +423,8 @@ export function createIdentity(store: Store, options: IdentityOptions) {
       return { organization: org, actor: s.actor, sessionId: id };
     });
   }
-  const authorize: Authorize = (principal) => authority(principal, instant(new Date()));
-  async function me(principal: Principal, now = new Date()) {
+  const authorize: Authorize = (principal) => authority(principal, instant(currentNow()));
+  async function me(principal: Principal, now = currentNow()) {
     const time = instant(now);
     return store.transact(principal.organization, function* () {
       yield* authority(principal, time);
@@ -437,7 +440,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
   async function listSessions(
     principal: Principal,
     input: { after?: string; limit?: number } = {},
-    now = new Date(),
+    now = currentNow(),
   ): Promise<{ items: Session[]; next: string | null }> {
     const time = instant(now),
       limit = input.limit ?? 50;
@@ -483,7 +486,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
   async function revokeSession(
     principal: Principal,
     id: string,
-    now = new Date(),
+    now = currentNow(),
   ): Promise<{ revoked: true }> {
     const time = instant(now);
     if (principal.sessionId === null) return forbidden();

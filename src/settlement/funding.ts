@@ -1,7 +1,9 @@
 import { identifier } from "../core/json.ts";
 import { invalidSpec, Problem } from "../core/problem.ts";
+import { parseTimestamp } from "../core/time.ts";
+import { validAssetCode } from "../http/urls.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
-import type { Settlement } from "./domain.ts";
+import { type Settlement, syncAllowanceExpiry } from "./domain.ts";
 import type { Allowance, NextAction, PaymentMethod } from "./model.ts";
 import { amount, decimal, MAX_CAP } from "./money.ts";
 
@@ -50,13 +52,13 @@ const maximumTime = Date.parse("9999-12-31T23:59:59.999Z");
 function problem(status: number, code: string): never {
   throw new Problem(status, code);
 }
-function validTime(value: string): number {
-  const parsed = Date.parse(value);
-  if (!Number.isFinite(parsed) || new Date(parsed).toISOString() !== value) invalidSpec();
+function validTime(value: string): { ms: number; canonical: string } {
+  const parsed = parseTimestamp(value);
+  if (!parsed) invalidSpec();
   return parsed;
 }
 function plusSeconds(value: string, seconds: number): string {
-  const result = validTime(value) + seconds * 1000;
+  const result = validTime(value).ms + seconds * 1000;
   if (!Number.isSafeInteger(result) || result > maximumTime) invalidSpec();
   return new Date(result).toISOString();
 }
@@ -182,7 +184,7 @@ export function* beginOpen(
   clientReference: string | null,
   now: string,
 ): Transaction<FundingAttempt> {
-  validTime(now);
+  now = validTime(now).canonical;
   if (!identifier(request.allowanceId) || !identifier(request.attemptId)) invalidSpec();
   if (request.amount !== maxAmount || request.kind !== "open") invalidSpec();
   if (yield* get("replay", key)) problem(409, "idempotency-conflict");
@@ -254,7 +256,7 @@ export function* beginFund(
   extendSeconds: number | undefined,
   now: string,
 ): Transaction<FundingAttempt> {
-  validTime(now);
+  now = validTime(now).canonical;
   if (yield* get("replay", key)) problem(409, "idempotency-conflict");
   if (request.amount !== (addAmount ?? "0") || request.kind !== "fund") invalidSpec();
   const allowance = yield* get<Allowance>("allowance", request.allowanceId);
@@ -285,7 +287,7 @@ export function* beginFund(
     const end = plusSeconds(allowance.windowExpiresAt, extend);
     if (
       method.maxWindowSeconds !== null &&
-      (validTime(end) - validTime(allowance.windowStartedAt)) / 1000 > method.maxWindowSeconds
+      (validTime(end).ms - validTime(allowance.windowStartedAt).ms) / 1000 > method.maxWindowSeconds
     )
       invalidSpec();
   }
@@ -354,7 +356,8 @@ function* confirmAttempt(
   now: string,
   settlement?: Settlement,
 ): Transaction<void> {
-  validTime(now);
+  now = validTime(now).canonical;
+  const previousExpiresAt = allowance.windowExpiresAt;
   if (attempt.kind === "open") {
     if (allowance.status !== "pending") problem(409, "allowance-state-conflict");
     allowance.status = "active";
@@ -378,7 +381,7 @@ function* confirmAttempt(
       if (!allowance.windowExpiresAt || !allowance.windowStartedAt) invalidSpec();
       allowance.windowExpiresAt = plusSeconds(allowance.windowExpiresAt, attempt.extendSeconds);
       allowance.windowSeconds =
-        (validTime(allowance.windowExpiresAt) - validTime(allowance.windowStartedAt)) / 1000;
+        (validTime(allowance.windowExpiresAt).ms - validTime(allowance.windowStartedAt).ms) / 1000;
     }
     if (settlement) yield* settlement.reactivateFunded(allowance, now);
     else if (allowance.status === "exhausted" && validAmount(allowance.availableAmount) > 0n)
@@ -389,6 +392,7 @@ function* confirmAttempt(
   allowance.failureMessage = null;
   attempt.status = "confirmed";
   yield* put("allowance", allowance.id, allowance);
+  yield* syncAllowanceExpiry(allowance.id, previousExpiresAt, allowance);
   yield* put("settlement_funding", attempt.attemptId, attempt);
 }
 
@@ -399,14 +403,14 @@ export async function confirmFunding(
   organization: string,
   event: FundingEvent,
 ): Promise<Allowance | null> {
-  validTime(event.at);
+  const at = validTime(event.at).canonical;
   if (event.outcome !== "confirmed" && event.outcome !== "failed") invalidSpec();
   if (
     event.principal !== organization ||
     !identifier(event.allowanceId) ||
     !identifier(event.attemptId) ||
     !/^(0|[1-9][0-9]{0,25})(\.[0-9]{1,8})?$/.test(event.amount) ||
-    !/^[A-Z]{3}$/.test(event.asset)
+    !validAssetCode(event.asset)
   )
     invalidSpec();
   return store.transact(organization, function* () {
@@ -422,8 +426,7 @@ export async function confirmFunding(
     const allowance = yield* get<Allowance>("allowance", attempt.allowanceId);
     if (!allowance) throw new Error("Missing funding allowance");
     if (attempt.status !== "pending") return null;
-    if (event.outcome === "confirmed")
-      yield* confirmAttempt(attempt, allowance, event.at, settlement);
+    if (event.outcome === "confirmed") yield* confirmAttempt(attempt, allowance, at, settlement);
     else {
       attempt.status = "failed";
       attempt.detail = validDetail(event.detail ?? "Funding failed");
@@ -432,7 +435,7 @@ export async function confirmFunding(
       if (attempt.kind === "open") {
         allowance.status = "closed";
         allowance.settlement = {
-          settledAt: event.at,
+          settledAt: at,
           closeReason: "funding_failed",
           finalAmount: "0",
           taxAmount: "0",
@@ -455,7 +458,7 @@ export function* cancelFunding(
   closeKey: string,
   closeDigest: string,
 ): Transaction<Allowance | null> {
-  validTime(now);
+  now = validTime(now).canonical;
   const allowance = yield* get<Allowance>("allowance", id);
   if (!allowance) problem(404, "not-found");
   const activeId = yield* get<string>("settlement_funding_active", id);

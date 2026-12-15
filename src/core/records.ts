@@ -1,8 +1,8 @@
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { identifier } from "./json.ts";
-import type { Resource, Reference, Form, Operation } from "./model.ts";
 import type { Sealed } from "./keys.ts";
-import { busy, dependencyConflict, invalidSpec, Problem, notFound } from "./problem.ts";
+import type { Form, Operation, Reference, Resource } from "./model.ts";
+import { busy, dependencyConflict, invalidSpec, notFound, Problem } from "./problem.ts";
 
 export type RecordState = {
   resource: Resource;
@@ -19,6 +19,8 @@ export type Pending = {
   claimed: boolean;
   key: string;
   privateSource?: "temporary" | "retained";
+  leaseUntil?: number;
+  attemptToken?: string;
 };
 export function* resource(uid: string): Transaction<RecordState> {
   return (yield* get<RecordState>("resource", uid)) ?? notFound();

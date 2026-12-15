@@ -1,17 +1,17 @@
+import type { Principal } from "../core/access.ts";
+import { Host, type HostOptions } from "../core/host.ts";
+import { type Document, identifier, object } from "../core/json.ts";
+import { REPLAY_SECONDS } from "../core/maintenance.ts";
+import type { Mutation, Target } from "../core/model.ts";
+import { invalid, invalidSpec, Problem } from "../core/problem.ts";
 import {
   createLoginVerificationHandler,
   type LoginVerificationOptions,
 } from "../identity/browser.ts";
-import { settlementRoutes, type SettlementRoutesOptions } from "../settlement/routes.ts";
-import type { Settlement } from "../settlement/domain.ts";
-import { REPLAY_SECONDS } from "../core/maintenance.ts";
-import { Host, type HostOptions } from "../core/host.ts";
-import type { Principal } from "../core/access.ts";
-import { identifier, object, type Document } from "../core/json.ts";
-import { invalid, invalidSpec, Problem } from "../core/problem.ts";
-import type { Mutation, Target } from "../core/model.ts";
 import type { Identity } from "../identity/index.ts";
-import { transport, type Context, type Route } from "./transport.ts";
+import type { Settlement } from "../settlement/domain.ts";
+import { type SettlementRoutesOptions, settlementRoutes } from "../settlement/routes.ts";
+import { type Context, type Route, transport, validatedRawPath } from "./transport.ts";
 import { validExactUrl } from "./urls.ts";
 
 export type ApiOptions = Omit<HostOptions, "profile"> & {
@@ -23,6 +23,8 @@ export type ApiOptions = Omit<HostOptions, "profile"> & {
   };
   baseUrl: string;
   origins?: string[];
+  publicForms?: boolean;
+  authenticationSchemes?: readonly string[];
   target: Target;
   authenticate: (request: Request) => Promise<Principal>;
   identity?: Identity;
@@ -64,16 +66,25 @@ export function createApi(options: ApiOptions) {
     throw new Error("A timeout requires a target fence");
   const profile = options.settlement?.domain;
   const host = new Host({ ...options, profile });
-  const catalog = forms
-    .filter((f) => f.listed)
-    .map(({ form, interfaces, update, privateInputs }) => ({
-      form,
-      update,
-      privateInputs,
-      interfaces: [...new Set(interfaces)].sort(),
-    }))
-    .sort((a, b) => (a.form < b.form ? -1 : a.form > b.form ? 1 : 0));
-  if (catalog.some((f) => !validExactUrl(f.form) || !f.interfaces.every(validExactUrl)))
+  const publicForms = options.publicForms ?? true;
+  const authenticationSchemes = options.authenticationSchemes
+    ? [...options.authenticationSchemes]
+    : ["Bearer"];
+  if (authenticationSchemes.some((scheme) => typeof scheme !== "string" || scheme.length === 0))
+    throw new Error("Invalid authentication schemes");
+  if (identity && !authenticationSchemes.includes("Bearer"))
+    throw new Error("Login requires Bearer authentication scheme");
+  const listedCatalog = () =>
+    forms
+      .filter((f) => f.listed)
+      .map(({ form, interfaces, update, privateInputs }) => ({
+        form,
+        update,
+        privateInputs,
+        interfaces: [...new Set(interfaces)].sort(),
+      }))
+      .sort((a, b) => (a.form < b.form ? -1 : a.form > b.form ? 1 : 0));
+  if (listedCatalog().some((f) => !validExactUrl(f.form) || !f.interfaces.every(validExactUrl)))
     throw new Error("Invalid Form catalog");
   const settlement = profile
     ? {
@@ -85,13 +96,13 @@ export function createApi(options: ApiOptions) {
         paymentMethods: profile.methods,
       }
     : undefined;
-  const discovery = {
+  const discovery = () => ({
     ...(settlement ? { settlement } : {}),
     api: "takoform.com/v1",
     baseUrl,
-    authentication: { schemes: ["Bearer"] },
+    authentication: { schemes: authenticationSchemes },
     login: !!identity,
-    publicForms: true,
+    publicForms,
     privateInputs: forms.some((f) => f.privateInputs),
     extensions: {},
     limits: {
@@ -102,7 +113,7 @@ export function createApi(options: ApiOptions) {
         ? { operationTimeoutSeconds: options.operationTimeoutSeconds }
         : {}),
     },
-  };
+  });
   async function list(ctx: Context, path: string) {
     const { cursor, limit: raw, ...filters } = ctx.query;
     validateFilter(filters);
@@ -116,6 +127,11 @@ export function createApi(options: ApiOptions) {
       body: { items, nextCursor: next ? await keys.cursor(scope, next, clock()) : null },
     });
     if (path === "/forms") {
+      if (!publicForms) {
+        const p = principal(ctx);
+        await options.store.transact(p.organization, () => options.authorize(p));
+      }
+      const catalog = listedCatalog();
       const visible = catalog.filter(
         (f) =>
           (!after || f.form > after) &&
@@ -129,7 +145,11 @@ export function createApi(options: ApiOptions) {
     }
     const p = principal(ctx);
     if (path === "/login/sessions" && identity) {
-      const result = await identity.listSessions(p, { after: after ?? undefined, limit });
+      const result = await identity.listSessions(
+        p,
+        { after: after ?? undefined, limit },
+        new Date(clock()),
+      );
       return page(result.items, result.next);
     }
     const result =
@@ -164,12 +184,12 @@ export function createApi(options: ApiOptions) {
       method: "GET",
       path: "/.well-known/takoform",
       public: true,
-      handle: async () => ({ status: 200, body: discovery }),
+      handle: async () => ({ status: 200, body: discovery() }),
     },
     {
       method: "GET",
       path: "/forms",
-      public: true,
+      public: publicForms,
       query: [...pageFields, "form", "interface"],
       handle: (c) => list(c, "/forms"),
     },
@@ -178,11 +198,18 @@ export function createApi(options: ApiOptions) {
       path: "/me",
       handle: async (c) => {
         const p = principal(c);
-        const info =
-          identity && p.sessionId
-            ? await identity.me(p)
-            : { principal: p.organization, label: null, actor: p.actor, sessionId: p.sessionId };
-        return { status: 200, body: info };
+        if (identity && p.sessionId) {
+          const info = await identity.me(p, new Date(clock()));
+          if (options.authorize !== identity.authorize) {
+            await options.store.transact(p.organization, () => options.authorize(p));
+          }
+          return { status: 200, body: info };
+        }
+        await options.store.transact(p.organization, () => options.authorize(p));
+        return {
+          status: 200,
+          body: { principal: p.organization, label: null, actor: p.actor, sessionId: p.sessionId },
+        };
       },
     },
     {
@@ -299,7 +326,10 @@ export function createApi(options: ApiOptions) {
             (typeof c.body.clientName !== "string" || !c.body.clientName.isWellFormed())
           )
             invalid();
-          const body = await identity.startLogin({ clientName: c.body.clientName });
+          const body = await identity.startLogin(
+            { clientName: c.body.clientName },
+            new Date(clock()),
+          );
           return {
             status: 202,
             body,
@@ -317,10 +347,13 @@ export function createApi(options: ApiOptions) {
         body: ["pollSecret"],
         handle: async (c) => {
           if (typeof c.body.pollSecret !== "string") invalid();
-          const body = await identity.pollLogin({
-            id: c.params.id ?? "",
-            pollSecret: c.body.pollSecret,
-          });
+          const body = await identity.pollLogin(
+            {
+              id: c.params.id ?? "",
+              pollSecret: c.body.pollSecret,
+            },
+            new Date(clock()),
+          );
           return {
             status: body.status === "pending" ? 202 : 200,
             body,
@@ -339,7 +372,7 @@ export function createApi(options: ApiOptions) {
         path: "/login/sessions/:id",
         handle: async (c) => ({
           status: 200,
-          body: await identity.revokeSession(principal(c), pathId(c.params.id)),
+          body: await identity.revokeSession(principal(c), pathId(c.params.id), new Date(clock())),
         }),
       },
     );
@@ -349,18 +382,25 @@ export function createApi(options: ApiOptions) {
     origins: options.origins ?? [],
     authenticate,
     routes,
+    settlementEnabled: Boolean(options.settlement),
   });
   if (options.verification && !identity) throw new Error("Browser verification requires login");
   const verify =
     identity && options.verification
-      ? createLoginVerificationHandler(identity, { ...options.verification, baseUrl })
+      ? createLoginVerificationHandler(identity, {
+          now: () => new Date(clock()),
+          ...options.verification,
+          baseUrl,
+        })
       : null;
-  const verificationPath = new URL(baseUrl).pathname.replace(/\/$/, "") + "/login/verify/";
+  const verificationPath = `${new URL(baseUrl).pathname.replace(/\/$/, "")}/login/verify/`;
+  const matchesVerification = (rawUrl: string) => {
+    const rawPath = validatedRawPath(rawUrl);
+    return rawPath?.startsWith(verificationPath) ?? false;
+  };
   return {
     host,
     fetch: (request: Request) =>
-      verify && new URL(request.url).pathname.startsWith(verificationPath)
-        ? verify(request)
-        : api(request),
+      verify && matchesVerification(request.url) ? verify(request) : api(request),
   };
 }

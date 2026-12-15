@@ -1,5 +1,6 @@
 import { canonical } from "../core/json.ts";
 import { invalidSpec } from "../core/problem.ts";
+import { parseTimestamp } from "../core/time.ts";
 import { get, put, scan, type Transaction } from "../storage/transaction.ts";
 import type { Allowance, BindingSegment, OfferingRef, ResourceSettlement } from "./model.ts";
 
@@ -58,9 +59,9 @@ type GrantInterval = {
 };
 
 function instant(s: string) {
-  const ms = Date.parse(s);
-  if (!Number.isSafeInteger(ms) || new Date(ms).toISOString() !== s) invalidSpec();
-  return ms;
+  const parsed = parseTimestamp(s);
+  if (!parsed) invalidSpec();
+  return parsed.ms;
 }
 
 /**

@@ -1,5 +1,5 @@
 import type { Principal } from "../core/access.ts";
-import { Problem, invalid } from "../core/problem.ts";
+import { invalid, Problem } from "../core/problem.ts";
 
 export type Context = {
   principal: Principal | null;
@@ -135,12 +135,37 @@ function errorResponse(
   return new Response(head ? null : JSON.stringify(body), { status, headers });
 }
 
-function decodePath(path: string): string[] {
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function extractRawPath(rawUrl: string): string {
+  if (hasControlChar(rawUrl)) return invalid();
+  const match = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\\]*([^?#\\]*)/.exec(rawUrl);
+  if (!match || (match[0].length < rawUrl.length && rawUrl[match[0].length] === "\\"))
+    return invalid();
+  return match[1] || "/";
+}
+
+export function decodePath(path: string): string[] {
   if (path.includes("//")) return invalid();
   const raw = path.split("/").slice(1);
   const decoded: string[] = [];
   for (const segment of raw) {
-    if (/%2f/i.test(segment)) return invalid();
+    if (segment === "." || segment === "..") return invalid();
+    const lower = segment.toLowerCase();
+    if (
+      lower === "%2e" ||
+      lower === "%2e%2e" ||
+      lower === ".%2e" ||
+      lower === "%2e." ||
+      lower.includes("%2f")
+    )
+      return invalid();
     let value: string;
     try {
       value = decodeURIComponent(segment);
@@ -151,6 +176,16 @@ function decodePath(path: string): string[] {
     decoded.push(value);
   }
   return decoded;
+}
+
+export function validatedRawPath(rawUrl: string): string | null {
+  try {
+    const rawPath = extractRawPath(rawUrl);
+    decodePath(rawPath);
+    return rawPath;
+  } catch {
+    return null;
+  }
 }
 
 function templateMatches(actual: string[], template: string[]): Record<string, string> | undefined {
@@ -301,19 +336,43 @@ function validateOrigin(request: Request, base: URL, origins: Set<string>): stri
   return origin;
 }
 
+function buildAllowedHeaders(
+  settlementEnabled?: boolean,
+  extraAllowedHeaders?: readonly string[],
+): { set: Set<string>; header: string } {
+  const names: string[] = [];
+  const set = new Set<string>();
+  const add = (name: string) => {
+    const trimmed = name.trim();
+    const lower = trimmed.toLowerCase();
+    if (!lower || set.has(lower)) return;
+    set.add(lower);
+    names.push(trimmed);
+  };
+  for (const name of ["Authorization", "Content-Type", "Idempotency-Key", "Expected-Generation"]) {
+    add(name);
+  }
+  if (settlementEnabled) add("Payment-Credential");
+  for (const name of extraAllowedHeaders ?? []) add(name);
+  return { set, header: names.join(", ") };
+}
+
 function preflight(
   request: Request,
   origin: string | null,
   origins: Set<string>,
+  allowedHeaders: { set: Set<string>; header: string },
 ): Response | undefined {
+  const rawRequestedMethod = request.headers.get("Access-Control-Request-Method");
   if (
     request.method.toUpperCase() !== "OPTIONS" ||
     !origin ||
-    !request.headers.has("Access-Control-Request-Method")
+    rawRequestedMethod === null ||
+    !rawRequestedMethod.trim()
   )
     return undefined;
   if (!origins.has(origin)) throw new Problem(403, "forbidden");
-  const requestedMethod = request.headers.get("Access-Control-Request-Method")?.toUpperCase() ?? "";
+  const requestedMethod = rawRequestedMethod.trim().toUpperCase();
   if (!["GET", "POST", "PUT", "DELETE", "OPTIONS"].includes(requestedMethod)) return invalid();
   const requestedHeaders =
     request.headers
@@ -321,20 +380,14 @@ function preflight(
       ?.split(",")
       .map((header) => header.trim().toLowerCase())
       .filter(Boolean) ?? [];
-  const allowedHeaders = new Set([
-    "authorization",
-    "content-type",
-    "idempotency-key",
-    "expected-generation",
-  ]);
-  if (requestedHeaders.some((header) => !allowedHeaders.has(header))) return invalid();
+  if (requestedHeaders.some((header) => !allowedHeaders.set.has(header))) return invalid();
   return new Response(null, {
     status: 204,
     headers: {
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers":
-        "Authorization, Content-Type, Idempotency-Key, Expected-Generation",
+      "Access-Control-Allow-Headers": allowedHeaders.header,
+      "Access-Control-Expose-Headers": "Retry-After",
       "Access-Control-Max-Age": "600",
       Vary: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
     },
@@ -347,6 +400,8 @@ export function transport(options: {
   origins: string[];
   authenticate: (request: Request) => Promise<Principal>;
   routes: Route[];
+  settlementEnabled?: boolean;
+  extraAllowedHeaders?: readonly string[];
 }): (request: Request) => Promise<Response> {
   const base = new URL(options.baseUrl);
   const root = options.baseUrl;
@@ -362,22 +417,32 @@ export function transport(options: {
   )
     throw new Error("Invalid Host base URL");
   const basePath = base.pathname.replace(/\/$/, "");
-  const origins = new Set(options.origins);
+  const origins = new Set([...options.origins, base.origin]);
+  const allowedHeaders = buildAllowedHeaders(
+    options.settlementEnabled,
+    options.extraAllowedHeaders,
+  );
   return async (request: Request): Promise<Response> => {
     let route: Route | undefined;
     let origin: string | null = null;
     const method = request.method.toUpperCase();
     const head = method === "HEAD";
     try {
-      const url = new URL(request.url);
+      const rawPath = extractRawPath(request.url);
+      let url: URL;
+      try {
+        url = new URL(request.url);
+      } catch {
+        throw new Problem(400, "invalid-request");
+      }
       if (url.origin !== base.origin) throw new Problem(400, "invalid-request");
-      origins.add(base.origin);
       origin = validateOrigin(request, base, origins);
       declaredLength(request, options.maxRequestBytes);
-      const cors = preflight(request, origin, origins);
+      decodePath(rawPath);
+      const cors = preflight(request, origin, origins, allowedHeaders);
       if (cors) return cors;
 
-      const candidates = routeMatches(options.routes, url.pathname, basePath);
+      const candidates = routeMatches(options.routes, rawPath, basePath);
       const matched = candidates.find(
         ({ route: candidate }) =>
           candidate.method.toUpperCase() === method ||

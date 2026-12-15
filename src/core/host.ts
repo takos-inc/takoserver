@@ -1,21 +1,24 @@
-import { prune, nextDeadline } from "./maintenance.ts";
-import { settleAction } from "../billing/runtime.ts";
 import type { RuntimeAccounting } from "../billing/runtime.ts";
+import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
-import type { Document } from "./json.ts";
-import { currentResource, switchResource } from "./binding.ts";
-import { listResources, listOperations, type Filters } from "./lists.ts";
-import { scan, put, type Store, type Transaction } from "../storage/transaction.ts";
-import type { Authorize, Grants, Principal } from "./access.ts";
+import { put, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import { accept, validateMutation } from "./accept.ts";
-import { claim, settle, updateObservation } from "./delivery.ts";
-import type { HostKeys } from "./keys.ts";
-import type { Form, Mutation, Result, Target, Evidence, Resource } from "./model.ts";
-import { operation, resource } from "./records.ts";
-import { busy, Problem } from "./problem.ts";
+import type { Authorize, Grants, Principal } from "./access.ts";
+import { currentResource, switchResource } from "./binding.ts";
+import {
+  claim,
+  DEFAULT_DISPATCH_LEASE_MS,
+  nextOutboxLeaseDeadline,
+  releaseExpiredLeases,
+  releaseLease,
+  settle,
+  updateObservation,
+} from "./delivery.ts";
 import {
   clearRejectedDomainAdmission,
   completeDomainRelease,
+  type DomainAdmissionIntent,
+  type DomainRelease,
   dueDomainReleases,
   enqueueDomainRelease,
   markDomainUncertain,
@@ -27,15 +30,20 @@ import {
   retryDomainRelease,
   staleDomainAdmissions,
   WORKER_CUSTOM_DOMAIN_FORM,
-  type DomainAdmissionIntent,
-  type DomainRelease,
 } from "./domain-admission.ts";
+import type { Document } from "./json.ts";
+import type { HostKeys } from "./keys.ts";
+import { type Filters, listOperations, listResources } from "./lists.ts";
+import { nextDeadline, prune } from "./maintenance.ts";
+import type { Evidence, Form, Mutation, Resource, Result, Target } from "./model.ts";
+import { busy, Problem } from "./problem.ts";
+import { operation, resource } from "./records.ts";
 import {
+  type DomainReservations,
   pinDomain,
+  type ReservationOwner,
   releaseDomain,
   reserveDomain,
-  type DomainReservations,
-  type ReservationOwner,
 } from "./reservations.ts";
 
 export type HostOptions = {
@@ -50,6 +58,7 @@ export type HostOptions = {
   authorize: Authorize;
   operationTimeoutSeconds?: number;
   temporaryInputSeconds?: number;
+  dispatchLeaseMs?: number;
   clock?: () => number;
 };
 export class Host {
@@ -71,6 +80,13 @@ export class Host {
       )
         throw new RangeError("Invalid expiry");
     }
+    if (
+      options.dispatchLeaseMs !== undefined &&
+      (!Number.isSafeInteger(options.dispatchLeaseMs) ||
+        options.dispatchLeaseMs < 1 ||
+        options.dispatchLeaseMs > 300_000)
+    )
+      throw new RangeError("Invalid dispatch lease");
     this.forms = new Map(options.forms.map((f) => [f.form, f]));
     if (this.forms.get(WORKER_CUSTOM_DOMAIN_FORM)?.listed && !options.domainReservations)
       throw new Error("WorkerCustomDomain requires global domain reservations");
@@ -315,20 +331,20 @@ export class Host {
   async maintain(organization: string, limit = 64) {
     const { store, profile, domainReservations: reservations } = this.options;
     const now = new Date(this.time()).toISOString();
-    const { released, pruned, domainRecovery, dueReleases } = await store.transact(
-      organization,
-      function* () {
+    const { released, expired, pruned, releasedLeases, domainRecovery, dueReleases } =
+      await store.transact(organization, function* () {
         const released = profile ? yield* profile.releaseExpiredHolds(now, limit, settleAction) : 0;
+        const expired = profile ? yield* profile.expire(now, limit) : 0;
         const pruned = yield* prune(now, limit);
+        const releasedLeases = yield* releaseExpiredLeases(now, limit);
         const domainRecovery = reservations
           ? yield* staleDomainAdmissions(Date.parse(now), Math.min(limit, 256))
           : { stale: [], more: false };
         const dueReleases = reservations
           ? yield* dueDomainReleases(Date.parse(now), Math.min(limit, 256))
           : { rows: [], more: false };
-        return { released, pruned, domainRecovery, dueReleases };
-      },
-    );
+        return { released, expired, pruned, releasedLeases, domainRecovery, dueReleases };
+      });
     let domainRecoveryPending = false;
     if (reservations)
       for (const { key, intent } of domainRecovery.stale) {
@@ -351,10 +367,13 @@ export class Host {
       if (!(await this.finishDomainRelease(organization, row))) domainRecoveryPending = true;
     return {
       released,
+      expired,
       pruned,
       more:
         released === limit ||
+        expired === limit ||
         pruned === limit ||
+        releasedLeases === limit ||
         domainRecovery.more ||
         dueReleases.more ||
         domainRecoveryPending,
@@ -362,11 +381,16 @@ export class Host {
   }
   async nextMaintenance(organization: string) {
     const domainsEnabled = !!this.options.domainReservations;
+    const profile = this.options.profile;
     return this.options.store.transact(organization, function* () {
       const ordinary = yield* nextDeadline();
+      const expiry = profile ? yield* profile.nextExpiry() : null;
+      const lease = yield* nextOutboxLeaseDeadline();
       const domain = domainsEnabled ? yield* nextDomainAdmissionDeadline() : null;
       const release = domainsEnabled ? yield* nextDomainReleaseDeadline() : null;
-      const deadlines = [ordinary, domain, release].filter((v): v is number => v !== null);
+      const deadlines = [ordinary, expiry, lease, domain, release].filter(
+        (v): v is number => v !== null,
+      );
       return deadlines.length ? Math.min(...deadlines) : null;
     });
   }
@@ -378,109 +402,136 @@ export class Host {
   }
   async dispatch(organization: string, id: string, target: Target) {
     const { store, keys } = this.options;
+    const timeout = this.options.operationTimeoutSeconds;
+    const leaseMs =
+      this.options.dispatchLeaseMs ??
+      (timeout !== undefined
+        ? Math.min(DEFAULT_DISPATCH_LEASE_MS, Math.max(1, Math.floor((timeout * 1000) / 2)))
+        : DEFAULT_DISPATCH_LEASE_MS);
     const intent = await store.transact(organization, () =>
-      claim(organization, id, new Date(this.time()).toISOString()),
+      claim(organization, id, new Date(this.time()).toISOString(), leaseMs),
     );
     if (!intent) return;
-    const { job, secrets, reconcile } = intent;
-    let evidence: Evidence;
+    const { job, secrets, reconcile, attemptToken } = intent;
+    let leaseReleased = false;
     try {
-      const timeout = this.options.operationTimeoutSeconds;
-      if (!reconcile && secrets?.expiresAt !== undefined && secrets.expiresAt <= this.time()) {
-        evidence = {
-          status: "failed",
-          effect: "none",
-          fenced: true,
-          code: "private_inputs_expired",
-        };
-      } else if (timeout !== undefined && this.time() >= intent.accepted + timeout * 1000) {
-        evidence = target.fence ? await target.fence(job) : await target.reconcile(job);
-      } else if (reconcile) {
-        evidence = await target.reconcile(job);
-      } else {
-        // This attempt alone may execute. A failed local open precedes all
-        // target I/O. A thrown execute is still uncertain and must reconcile.
-        let inputs: Record<string, string> | undefined;
-        try {
-          if (intent.privateSource && !secrets) throw new Error("Missing private inputs");
-          const values = secrets ? await keys.open(organization, job.resourceUid, secrets) : {};
-          if (
-            intent.privateCommitment &&
-            (await keys.digest("private-input-equality.v1", [
-              organization,
-              job.resourceUid,
-              values,
-            ])) !== intent.privateCommitment
-          )
-            throw new Error("Private input mismatch");
-          inputs = values;
-        } catch {
-          inputs = undefined;
+      let evidence: Evidence;
+      try {
+        if (!reconcile && secrets?.expiresAt !== undefined && secrets.expiresAt <= this.time()) {
+          evidence = {
+            status: "failed",
+            effect: "none",
+            fenced: true,
+            code: "private_inputs_expired",
+          };
+        } else if (timeout !== undefined && this.time() >= intent.accepted + timeout * 1000) {
+          evidence = target.fence ? await target.fence(job) : await target.reconcile(job);
+        } else if (reconcile) {
+          evidence = await target.reconcile(job);
+        } else {
+          // This attempt alone may execute. A failed local open precedes all
+          // target I/O. A thrown execute is still uncertain and must reconcile.
+          let inputs: Record<string, string> | undefined;
+          try {
+            if (intent.privateSource && !secrets) throw new Error("Missing private inputs");
+            const values = secrets ? await keys.open(organization, job.resourceUid, secrets) : {};
+            if (
+              intent.privateCommitment &&
+              (await keys.digest("private-input-equality.v1", [
+                organization,
+                job.resourceUid,
+                values,
+              ])) !== intent.privateCommitment
+            )
+              throw new Error("Private input mismatch");
+            inputs = values;
+          } catch {
+            inputs = undefined;
+          }
+          evidence = inputs
+            ? await target.execute(job, inputs)
+            : {
+                status: "failed",
+                effect: "none",
+                fenced: true,
+                code:
+                  intent.privateSource === "retained"
+                    ? "secret_unavailable"
+                    : "private_inputs_expired",
+              };
         }
-        evidence = inputs
-          ? await target.execute(job, inputs)
-          : {
-              status: "failed",
-              effect: "none",
-              fenced: true,
-              code:
-                intent.privateSource === "retained"
-                  ? "secret_unavailable"
-                  : "private_inputs_expired",
-            };
+      } catch {
+        // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.
+        return;
       }
-    } catch {
-      // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.
-      return;
-    }
-    const profile = this.options.profile;
-    const form = this.forms.get(job.form);
-    const settlementTime = new Date(this.time()).toISOString();
-    const result = await store.transact(organization, function* () {
-      const before = yield* operation(job.operationId);
-      if (before.status !== "pending") return { settled: before, release: false };
-      const previous =
-        job.form === WORKER_CUSTOM_DOMAIN_FORM ? (yield* resource(job.resourceUid)).resource : null;
-      const op = yield* settle(job, evidence, settlementTime, profile, form);
-      if (!previous || op.status === "pending") return { settled: op, release: false };
-      if (op.status === "failed" && op.effect !== "none")
-        yield* markDomainUncertain(job.resourceUid);
-      let release = false;
-      const hostname = previous.spec.hostname;
-      if (typeof hostname !== "string") throw new Error("Missing domain hostname");
-      if (op.status === "succeeded" && job.action === "delete")
-        release = yield* enqueueDomainRelease(
-          job.resourceUid,
-          organization,
-          hostname,
-          op.generation,
-          "delete",
-          previous.lastError?.effect ?? null,
-          !!previous.confirmed,
-          Date.parse(settlementTime),
+      if (evidence.status === "unknown") {
+        const pending = await store.transact(organization, function* () {
+          yield* releaseLease(job.operationId, attemptToken);
+          return yield* operation(job.operationId);
+        });
+        leaseReleased = true;
+        return pending;
+      }
+      const profile = this.options.profile;
+      const form = this.forms.get(job.form);
+      const settlementTime = new Date(this.time()).toISOString();
+      const result = await store.transact(organization, function* () {
+        const before = yield* operation(job.operationId);
+        if (before.status !== "pending") return { settled: before, release: false };
+        const previous =
+          job.form === WORKER_CUSTOM_DOMAIN_FORM
+            ? (yield* resource(job.resourceUid)).resource
+            : null;
+        const op = yield* settle(job, evidence, settlementTime, profile, form);
+        if (!previous || op.status === "pending") return { settled: op, release: false };
+        if (op.status === "failed" && op.effect !== "none")
+          yield* markDomainUncertain(job.resourceUid);
+        let release = false;
+        const hostname = previous.spec.hostname;
+        if (typeof hostname !== "string") throw new Error("Missing domain hostname");
+        if (op.status === "succeeded" && job.action === "delete")
+          release = yield* enqueueDomainRelease(
+            job.resourceUid,
+            organization,
+            hostname,
+            op.generation,
+            "delete",
+            previous.lastError?.effect ?? null,
+            !!previous.confirmed,
+            Date.parse(settlementTime),
+          );
+        if (
+          op.status === "failed" &&
+          op.effect === "none" &&
+          job.action !== "delete" &&
+          !previous.confirmed
+        )
+          release = yield* enqueueDomainRelease(
+            job.resourceUid,
+            organization,
+            hostname,
+            op.generation,
+            "none",
+            previous.lastError?.effect ?? null,
+            false,
+            Date.parse(settlementTime),
+          );
+        return { settled: op, release };
+      });
+      leaseReleased = true;
+      if (result.release) {
+        const release = await store.transact(organization, () =>
+          readDomainRelease(job.resourceUid),
         );
-      if (
-        op.status === "failed" &&
-        op.effect === "none" &&
-        job.action !== "delete" &&
-        !previous.confirmed
-      )
-        release = yield* enqueueDomainRelease(
-          job.resourceUid,
-          organization,
-          hostname,
-          op.generation,
-          "none",
-          previous.lastError?.effect ?? null,
-          false,
-          Date.parse(settlementTime),
-        );
-      return { settled: op, release };
-    });
-    if (result.release) {
-      const release = await store.transact(organization, () => readDomainRelease(job.resourceUid));
-      if (release) await this.finishDomainRelease(organization, release);
+        if (release) await this.finishDomainRelease(organization, release);
+      }
+      return result.settled;
+    } finally {
+      if (!leaseReleased) {
+        await store
+          .transact(organization, () => releaseLease(job.operationId, attemptToken))
+          .catch(() => undefined);
+      }
     }
-    return result.settled;
   }
 }

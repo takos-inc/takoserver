@@ -9,12 +9,21 @@ import { pathToFileURL } from "node:url";
 export function probeTokens() {
   return { token: randomUUID(), secondaryToken: randomUUID(), readOnlyToken: randomUUID() };
 }
+export type ProbeRunOptions = {
+  absentRevision?: string;
+  confirmCheckout?: (allowance: {
+    id: string;
+    nextAction?: { url?: string } | null;
+  }) => Promise<void>;
+};
+
 export async function runProbe(
   repo: string,
   backend: string,
   origin: string,
   tokens: ReturnType<typeof probeTokens>,
   profile: "core" | "settlement" = "core",
+  options: ProbeRunOptions = {},
 ) {
   if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin))
     throw new Error("Only an ephemeral IPv4 loopback origin is allowed");
@@ -39,6 +48,10 @@ export async function runProbe(
         disposable: true,
         corsOrigin: "https://browser.example",
         maxPollDelayMs: 10,
+        ...(profile === "settlement"
+          ? { absentRevision: options.absentRevision ?? "r-absent-probe" }
+          : {}),
+        ...(options.confirmCheckout ? { confirmCheckout: options.confirmCheckout } : {}),
       });
     console.log(
       JSON.stringify({

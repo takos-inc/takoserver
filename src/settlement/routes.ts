@@ -1,9 +1,10 @@
 import type { Authorize, Principal } from "../core/access.ts";
 import { identifier, object } from "../core/json.ts";
 import type { HostKeys } from "../core/keys.ts";
-import { invalid, Problem } from "../core/problem.ts";
+import { invalid, invalidSpec, Problem } from "../core/problem.ts";
+import { parseTimestamp } from "../core/time.ts";
 import type { Context, Route } from "../http/transport.ts";
-import { validExactUrl } from "../http/urls.ts";
+import { validAssetCode, validExactUrl } from "../http/urls.ts";
 import { get, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import type { Settlement } from "./domain.ts";
 import {
@@ -59,16 +60,18 @@ function ref(value: unknown): OfferingRef {
 }
 function ext(value: unknown) {
   if (value === undefined) return;
-  if (!object(value) || Object.keys(value).length) invalid();
+  if (!object(value)) invalid();
+  if (Object.keys(value).length) invalidSpec();
 }
 function pageLimit(raw: string | undefined) {
   if (raw === undefined) return 50;
   if (!/^[1-9][0-9]*$/.test(raw) || Number(raw) > 50) invalid();
   return Number(raw);
 }
-function time(value: string) {
-  const n = Date.parse(value);
-  if (!Number.isFinite(n) || new Date(n).toISOString() !== value) invalid();
+function time(value: string): string {
+  const parsed = parseTimestamp(value);
+  if (!parsed) invalid();
+  return parsed.canonical;
 }
 function reference(value: string) {
   if (Array.from(value).length > 128 || !value.isWellFormed()) invalid();
@@ -93,11 +96,8 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
       const grants = yield* authorize(p);
       return yield* fn(grants.billing, grants.write);
     });
-  const mayFund = (p: Principal) =>
-    store.transact(p.organization, function* () {
-      const grants = yield* authorize(p);
-      return grants.billing && grants.write;
-    });
+  const presentAllowance = (allowance: Allowance, write: boolean): Allowance =>
+    write ? allowance : { ...allowance, nextAction: null };
   // Only look up the checkout for a persisted attempt. A lost response is retried
   // with that same ID, even after a restart. The lookup cannot move funds.
   const resolveAttempt = async (p: Principal, request: FundingRequest) => {
@@ -165,7 +165,7 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
         if (
           (filters.form && !validExactUrl(filters.form)) ||
           (filters.interface && !validExactUrl(filters.interface)) ||
-          (filters.asset && !/^[A-Z]{3}$/.test(filters.asset)) ||
+          (filters.asset && !validAssetCode(filters.asset)) ||
           (filters.pricing &&
             !(["metered", "free", "included"] as string[]).includes(filters.pricing))
         )
@@ -219,7 +219,7 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
           asset = str(c.body.asset),
           maxAmount = amount(c.body.maxAmount),
           windowSeconds = window(c.body.windowSeconds);
-        if (!validExactUrl(method) || !/^[A-Z]{3}$/.test(asset)) invalid();
+        if (!validExactUrl(method) || !validAssetCode(asset)) invalid();
         const clientReference =
           c.body.clientReference === undefined ? undefined : str(c.body.clientReference);
         if (clientReference !== undefined) reference(clientReference);
@@ -231,31 +231,63 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
           ...(clientReference === undefined ? {} : { clientReference }),
         };
         const digest = await keys.digest("settlement-open", [p.organization, c.body]);
-        if (!(await mayFund(p))) throw new Problem(403, "forbidden");
-        const prior = await store.transact(p.organization, () =>
-          get<{ attemptId?: string }>("replay", c.key),
-        );
-        const replay = prior?.attemptId
-          ? await store.transact(p.organization, () => replayFunding(c.key, digest, "open"))
-          : null;
-        if (replay) return "resume" in replay ? resolveAttempt(p, replay.resume) : replay;
         const policy = settlement.methods.find((m) => m.method === method && m.asset === asset);
-        if (policy && !policy.autonomous) {
-          const funding = options.funding;
-          if (!funding) throw new Problem(503, "temporarily-unavailable");
-          const now = new Date(clock()).toISOString();
-          const request: FundingRequest = {
-            organization: p.organization,
-            allowanceId: `alw_${crypto.randomUUID()}`,
-            attemptId: `fat_${crypto.randomUUID()}`,
-            method,
-            asset,
-            amount: maxAmount,
-            kind: "open",
-          };
-          await run(p, (billing, write) => {
-            if (!billing || !write) throw new Problem(403, "forbidden");
-            return beginOpen(
+        const plan = await run(p, function* (billing, write) {
+          if (!billing) throw new Problem(403, "forbidden");
+          const prior = yield* get<{ attemptId?: string; id?: string }>("replay", c.key);
+          if (prior) {
+            if (prior.attemptId) {
+              const replay = yield* replayFunding(c.key, digest, "open");
+              if (!replay) throw new Error("Missing funding replay");
+              if ("resume" in replay) {
+                if (!write) {
+                  const existing = yield* get<Allowance>("allowance", replay.resume.allowanceId);
+                  if (!existing) throw new Error("Missing pending allowance");
+                  return {
+                    kind: "response" as const,
+                    response: {
+                      status: 202 as const,
+                      body: presentAllowance(existing, false),
+                      headers: { "Retry-After": "1" },
+                    },
+                  };
+                }
+                return { kind: "resolve" as const, request: replay.resume };
+              }
+              return {
+                kind: "response" as const,
+                response: { ...replay, body: presentAllowance(replay.body, write) },
+              };
+            }
+            const existing = yield* settlement.open(
+              billing,
+              c.key,
+              digest,
+              "",
+              body,
+              new Date(clock()).toISOString(),
+              false,
+              write,
+            );
+            return {
+              kind: "response" as const,
+              response: { status: 200 as const, body: presentAllowance(existing, write) },
+            };
+          }
+          if (!write) throw new Problem(403, "forbidden");
+          if (policy && !policy.autonomous) {
+            if (!options.funding) throw new Problem(503, "temporarily-unavailable");
+            const now = new Date(clock()).toISOString();
+            const request: FundingRequest = {
+              organization: p.organization,
+              allowanceId: `alw_${crypto.randomUUID()}`,
+              attemptId: `fat_${crypto.randomUUID()}`,
+              method,
+              asset,
+              amount: maxAmount,
+              kind: "open",
+            };
+            yield* beginOpen(
               settlement.methods,
               request,
               c.key,
@@ -265,10 +297,13 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
               clientReference ?? null,
               now,
             );
-          });
-          return resolveAttempt(p, request);
-        }
-        const backed = prior ? false : await options.verifyPostpaid(p, method, asset, maxAmount);
+            return { kind: "resolve" as const, request };
+          }
+          return { kind: "autonomous" as const };
+        });
+        if (plan.kind === "response") return plan.response;
+        if (plan.kind === "resolve") return resolveAttempt(p, plan.request);
+        const backed = policy ? await options.verifyPostpaid(p, method, asset, maxAmount) : false;
         const result = await run(p, (billing, write) =>
           settlement.open(
             billing,
@@ -337,35 +372,63 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
           ...(extendSeconds === undefined ? {} : { extendSeconds }),
         };
         const digest = await keys.digest("settlement-fund", [p.organization, allowanceId, c.body]);
-        if (!(await mayFund(p))) throw new Problem(403, "forbidden");
-        const prior = await store.transact(p.organization, () =>
-          get<{ attemptId?: string }>("replay", c.key),
-        );
-        const replay = prior?.attemptId
-          ? await store.transact(p.organization, () =>
-              replayFunding(c.key, digest, "fund", allowanceId),
-            )
-          : null;
-        if (replay) return "resume" in replay ? resolveAttempt(p, replay.resume) : replay;
-        const current = await run(p, (billing) => settlement.allowance(billing, allowanceId));
-        const policy = settlement.methods.find(
-          (m) => m.method === current.method && m.asset === current.asset,
-        );
-        if (policy && !policy.autonomous) {
-          const funding = options.funding;
-          if (!funding) throw new Problem(503, "temporarily-unavailable");
-          const request: FundingRequest = {
-            organization: p.organization,
-            allowanceId,
-            attemptId: `fat_${crypto.randomUUID()}`,
-            method: current.method,
-            asset: current.asset,
-            amount: addAmount ?? "0",
-            kind: "fund",
-          };
-          await run(p, (billing, write) => {
-            if (!billing || !write) throw new Problem(403, "forbidden");
-            return beginFund(
+        const plan = await run(p, function* (billing, write) {
+          if (!billing) throw new Problem(403, "forbidden");
+          const current = yield* settlement.allowance(billing, allowanceId);
+          const prior = yield* get<{ attemptId?: string }>("replay", c.key);
+          if (prior) {
+            if (prior.attemptId) {
+              const replay = yield* replayFunding(c.key, digest, "fund", allowanceId);
+              if (!replay) throw new Error("Missing funding replay");
+              if ("resume" in replay) {
+                if (!write) {
+                  return {
+                    kind: "response" as const,
+                    response: {
+                      status: 202 as const,
+                      body: presentAllowance(current, false),
+                      headers: { "Retry-After": "1" },
+                    },
+                  };
+                }
+                return { kind: "resolve" as const, request: replay.resume };
+              }
+              return {
+                kind: "response" as const,
+                response: { ...replay, body: presentAllowance(replay.body, write) },
+              };
+            }
+            const existing = yield* settlement.fund(
+              billing,
+              c.key,
+              digest,
+              allowanceId,
+              body,
+              new Date(clock()).toISOString(),
+              false,
+              write,
+            );
+            return {
+              kind: "response" as const,
+              response: { status: 200 as const, body: presentAllowance(existing, write) },
+            };
+          }
+          if (!write) throw new Problem(403, "forbidden");
+          const policy = settlement.methods.find(
+            (m) => m.method === current.method && m.asset === current.asset,
+          );
+          if (policy && !policy.autonomous) {
+            if (!options.funding) throw new Problem(503, "temporarily-unavailable");
+            const request: FundingRequest = {
+              organization: p.organization,
+              allowanceId,
+              attemptId: `fat_${crypto.randomUUID()}`,
+              method: current.method,
+              asset: current.asset,
+              amount: addAmount ?? "0",
+              kind: "fund",
+            };
+            yield* beginFund(
               settlement.methods,
               request,
               c.key,
@@ -374,16 +437,18 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
               extendSeconds,
               new Date(clock()).toISOString(),
             );
-          });
-          return resolveAttempt(p, request);
-        }
+            return { kind: "resolve" as const, request };
+          }
+          return { kind: "autonomous" as const, current };
+        });
+        if (plan.kind === "response") return plan.response;
+        if (plan.kind === "resolve") return resolveAttempt(p, plan.request);
+        const current = plan.current;
         const newCap =
           addAmount === undefined
             ? current.maxAmount
             : decimal(moneyAmount(current.maxAmount) + moneyAmount(addAmount));
-        const backed = prior
-          ? false
-          : await options.verifyPostpaid(p, current.method, current.asset, newCap);
+        const backed = await options.verifyPostpaid(p, current.method, current.asset, newCap);
         const result = await run(p, (billing, write) =>
           settlement.fund(
             billing,
@@ -407,23 +472,32 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
         const p = required(c),
           allowanceId = id(c.params.id);
         const digest = await keys.digest("settlement-close", [p.organization, allowanceId]);
-        const cancelled = await run(p, function* (billing, write) {
-          if (!billing || !write) throw new Problem(403, "forbidden");
-          const prior = yield* get<{ digest: string; kind?: string; id?: string }>("replay", c.key);
-          if (prior) return null;
-          return yield* cancelFunding(allowanceId, new Date(clock()).toISOString(), c.key, digest);
+        const result = await run(p, function* (billing, write) {
+          if (!billing) throw new Problem(403, "forbidden");
+          const existing = yield* get<Allowance>("allowance", allowanceId);
+          if (!existing) throw new Problem(404, "not-found");
+          const prior = yield* get<{
+            digest: string;
+            profile?: string;
+            kind?: string;
+            id?: string;
+          }>("replay", c.key);
+          if (prior) {
+            if (
+              prior.digest !== digest ||
+              prior.profile !== "settlement" ||
+              prior.kind !== "close" ||
+              prior.id !== allowanceId
+            )
+              throw new Problem(409, "idempotency-conflict");
+            return presentAllowance(existing, write);
+          }
+          if (!write) throw new Problem(403, "forbidden");
+          const now = new Date(clock()).toISOString();
+          const cancelled = yield* cancelFunding(allowanceId, now, c.key, digest);
+          if (cancelled) return cancelled;
+          return yield* settlement.close(billing, c.key, digest, allowanceId, now, write);
         });
-        if (cancelled) return { status: 200, body: cancelled };
-        const result = await run(p, (billing, write) =>
-          settlement.close(
-            billing,
-            c.key,
-            digest,
-            allowanceId,
-            new Date(clock()).toISOString(),
-            write,
-          ),
-        );
         return {
           status: result.status === "closed" ? 200 : 202,
           body: result,
@@ -437,23 +511,21 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
       query: ["cursor", "limit", "resourceUid", "from", "to"],
       handle: async (c) => {
         const allowanceId = id(c.params.id),
-          { resourceUid, from, to } = c.query;
+          { resourceUid, from: rawFrom, to: rawTo } = c.query;
         if (resourceUid !== undefined) id(resourceUid);
-        if (from !== undefined) time(from);
-        if (to !== undefined) time(to);
+        const from = rawFrom !== undefined ? time(rawFrom) : undefined;
+        const to = rawTo !== undefined ? time(rawTo) : undefined;
         if (from && to && from > to) invalid();
         const p = required(c);
         await run(p, (billing) => settlement.allowance(billing, allowanceId));
-        return page<UsageRecord>(
-          c,
-          `usage:${allowanceId}`,
-          `${allowanceId}:`,
-          "usage",
-          (r) =>
+        return page<UsageRecord>(c, `usage:${allowanceId}`, `${allowanceId}:`, "usage", (r) => {
+          const recordedAt = parseTimestamp(r.recordedAt)?.canonical ?? r.recordedAt;
+          return (
             (!resourceUid || r.resourceUid === resourceUid) &&
-            (!from || r.recordedAt >= from) &&
-            (!to || r.recordedAt < to),
-        );
+            (!from || recordedAt >= from) &&
+            (!to || recordedAt < to)
+          );
+        });
       },
     },
     {

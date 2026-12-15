@@ -44,3 +44,8 @@ export function validExactUrl(value: unknown): value is string {
   }
   return true;
 }
+
+/** Return whether a value is a syntactically valid protocol AssetCode (ISO 4217 or ExactUrl). */
+export function validAssetCode(value: unknown): value is string {
+  return typeof value === "string" && (/^[A-Z]{3}$/.test(value) || validExactUrl(value));
+}

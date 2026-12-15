@@ -1,6 +1,6 @@
 import { canonical, type Document } from "../src/core/json.ts";
-import { invalidSpec } from "../src/core/problem.ts";
 import type { Form, Job, Observation, Reference, Target } from "../src/core/model.ts";
+import { invalidSpec } from "../src/core/problem.ts";
 
 const FORM_KV = "https://forms.publisher.example/key-value-entry/1.0.0";
 const FORM_NOTE = "https://forms.publisher.example/immutable-note/1.0.0";
@@ -162,7 +162,10 @@ async function sign(text: string, key: string): Promise<string> {
 }
 
 /** Creates isolated, disposable in-memory target state for one test/Host. */
-export function probeTarget(now: () => number = Date.now): Target {
+export function probeTarget(
+  now: () => number = Date.now,
+  options: { unreachable?: () => boolean } = {},
+): Target {
   function observation(observed: Document, output: Document): Observation {
     return { observed, output, observedAt: new Date(now()).toISOString() };
   }
@@ -260,8 +263,9 @@ export function probeTarget(now: () => number = Date.now): Target {
       return fenceAndFail(job);
     },
     async observe(_organization, resource) {
+      if (options.unreachable?.()) throw new Error("Target temporarily unreachable");
       const entity = entities.get(resource.uid);
-      if (!entity) throw new Error("Target resource not found");
+      if (!entity) return observation({ exists: false }, {});
       return observation(structuredClone(entity.observed), structuredClone(entity.output));
     },
   };
