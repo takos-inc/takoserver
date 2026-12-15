@@ -635,7 +635,7 @@ test("revocation, shutdown and deletion fence previously queued work", async (t)
   await f.remove(app);
   await f.remove(set);
   const blocked = Promise.withResolvers<void>();
-  const holding = localSqliteAdmission.submit(organization, "held", () => blocked.promise);
+  const holding = localSqliteAdmission.submit(organization, uid, () => blocked.promise);
   const late = assert.rejects(next.execute("UPDATE counter SET n=4"), rejected);
   try {
     await f.remove(uid);
