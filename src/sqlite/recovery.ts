@@ -1,13 +1,20 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import { canonical, identifier } from "../core/json.ts";
-import { NativeSqliteDatabase } from "./native.ts";
 import { install, present, sync, unlink } from "./files.ts";
+import {
+  hashFileStreaming,
+  IN_MEMORY_SNAPSHOT_MAX_BYTES,
+  maxSnapshotBytesForPageCount,
+  NativeSqliteDatabase,
+} from "./native.ts";
 
 export type RecoveryAccess = {
   journal: DatabaseSync;
   root: string;
+  maxPageCount?: number;
+  maxSnapshotBytes?: number;
   placement(uid: string): {
     placement_id: string;
     generation: number;
@@ -18,6 +25,7 @@ export type RecoveryAccess = {
   transaction(run: () => void): void;
   assertIdle(uid: string): void;
   assertUnapplied(uid: string): void;
+  assertMeteredSize?(uid: string, storageBytes: number): void;
 };
 
 // Local, operator-only recovery evidence. This is not a Form or a guest API.
@@ -35,6 +43,10 @@ export type RecoveryExpectation = {
   appliedEntries: RecoveryEntry[];
 };
 export type RecoveryEvidence = RecoveryExpectation & { bytes: Uint8Array };
+export type RecoveryFileEvidence = RecoveryExpectation & {
+  snapshotPath: string;
+  byteSize: number;
+};
 
 export function recoveryHash(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -45,8 +57,22 @@ function noRecoverySidecars(path: string) {
     throw new Error("Unverified SQLite recovery sidecar");
 }
 
-/** Freeze a managed source and bind its image to one exact destination. */
-export function prepareRecovery(local: RecoveryAccess, plan: RecoveryPlan): RecoveryEvidence {
+function recoveryMaxBytes(local: RecoveryAccess): number {
+  return local.maxSnapshotBytes ?? maxSnapshotBytesForPageCount(local.maxPageCount);
+}
+
+function recoveryNativeOptions(local: RecoveryAccess) {
+  return local.maxPageCount !== undefined ? { maxPageCount: local.maxPageCount } : undefined;
+}
+
+/**
+ * Freeze a managed source and stream-export its image to a durable snapshot file
+ * bound to one exact destination without buffering the database into JS heap.
+ */
+export function prepareRecoveryToFile(
+  local: RecoveryAccess,
+  plan: RecoveryPlan,
+): RecoveryFileEvidence {
   const { source, destination } = plan;
   if (
     !identifier(source.uid) ||
@@ -86,26 +112,24 @@ export function prepareRecovery(local: RecoveryAccess, plan: RecoveryPlan): Reco
     });
   }
   local.release(source.uid);
+  const maxBytes = recoveryMaxBytes(local);
   const root = local.directory(source.placementId);
   const path = NativeSqliteDatabase.path(root, source.uid);
   const snapshotFile = `${path}.recovery.snapshot`;
-  const db = NativeSqliteDatabase.open(root, source.uid);
+  const db = NativeSqliteDatabase.open(root, source.uid, recoveryNativeOptions(local));
   let appliedEntries: RecoveryExpectation["appliedEntries"];
-  let fresh: ReturnType<NativeSqliteDatabase["exportSnapshot"]> | undefined;
+  let freshSha: string | undefined;
   try {
     db.fenceForRelocation(pending, source.generation + 1);
     appliedEntries = db.migrationEntries().map(({ path, hash }) => ({ path, sha256: hash }));
-    if (!present(snapshotFile) || !prior?.sha256) fresh = db.exportSnapshot();
+    if (!present(snapshotFile)) {
+      freshSha = db.exportSnapshotToFile(snapshotFile, { maxBytes }).sha256;
+    }
   } finally {
     db.close();
   }
-  if (!present(snapshotFile)) {
-    if (!fresh) throw new Error("Frozen source snapshot is unavailable");
-    install(snapshotFile, fresh.bytes);
-  }
-  const bytes = readFileSync(snapshotFile);
-  const sha256 = recoveryHash(bytes);
-  if (fresh && sha256 !== fresh.sha256)
+  const { sha256, byteSize } = hashFileStreaming(snapshotFile, { maxBytes });
+  if (freshSha && sha256 !== freshSha)
     throw new Error("Recovery snapshot differs from frozen source");
   if (prior?.sha256 && (sha256 !== prior.sha256 || canonical(appliedEntries) !== prior.entries))
     throw new Error("Conflicting SQLite recovery evidence");
@@ -115,29 +139,36 @@ export function prepareRecovery(local: RecoveryAccess, plan: RecoveryPlan): Reco
         .prepare("UPDATE recovery_source SET sha256=?,entries=? WHERE uid=? AND sha256 IS NULL")
         .run(sha256, canonical(appliedEntries), source.uid),
     );
-  return { plan, sha256, appliedEntries, bytes };
+  return { plan, sha256, appliedEntries, snapshotPath: snapshotFile, byteSize };
 }
 
-/** Restore into a new empty placement while every destination binding stays fenced. */
-export function stageRecovery(
+/** Freeze a managed source and bind its image to one exact destination (in-memory view). */
+export function prepareRecovery(local: RecoveryAccess, plan: RecoveryPlan): RecoveryEvidence {
+  const fileEvidence = prepareRecoveryToFile(local, plan);
+  if (fileEvidence.byteSize > IN_MEMORY_SNAPSHOT_MAX_BYTES) {
+    throw Object.assign(
+      new Error("Recovery snapshot exceeds in-memory bound; use prepareRecoveryToFile"),
+      { name: "backend_unavailable" },
+    );
+  }
+  const bytes = Uint8Array.from(readFileSync(fileEvidence.snapshotPath));
+  if (recoveryHash(bytes) !== fileEvidence.sha256)
+    throw new Error("Recovery snapshot changed during read");
+  return {
+    plan: fileEvidence.plan,
+    sha256: fileEvidence.sha256,
+    appliedEntries: fileEvidence.appliedEntries,
+    bytes,
+  };
+}
+
+function stageRecoveryInternal(
   local: RecoveryAccess,
   organization: string,
   uid: string,
-  evidence: RecoveryEvidence,
   expected: RecoveryExpectation,
+  restoreSnapshot: (root: string) => void,
 ): RecoveryExpectation {
-  const actual = {
-    plan: evidence.plan,
-    sha256: evidence.sha256,
-    appliedEntries: evidence.appliedEntries,
-  };
-  if (canonical(actual) !== canonical(expected) || recoveryHash(evidence.bytes) !== expected.sha256)
-    throw new Error("Invalid SQLite recovery evidence");
-  const imageEntries = NativeSqliteDatabase.inspectSnapshot(evidence.bytes, expected.sha256).map(
-    ({ path, hash }) => ({ path, sha256: hash }),
-  );
-  if (canonical(imageEntries) !== canonical(expected.appliedEntries))
-    throw new Error("Invalid SQLite recovery migration history");
   const { source, destination } = expected.plan;
   if (
     destination.organization !== organization ||
@@ -155,6 +186,8 @@ export function stageRecovery(
     !/^[a-f0-9]{64}$/.test(expected.sha256)
   )
     throw new TypeError("Invalid SQLite recovery mapping");
+  const maxBytes = recoveryMaxBytes(local);
+  const nativeOptions = recoveryNativeOptions(local);
   const encoded = canonical(expected);
   const prior = local.journal.prepare("SELECT * FROM recovery_destination WHERE uid=?").get(uid) as
     | { evidence: string; state: string }
@@ -187,7 +220,7 @@ export function stageRecovery(
     local.assertIdle(uid);
     if (!present(initialFile) || present(`${initialFile}.fence`))
       throw new Error("Destination initial database is absent or fenced");
-    const db = NativeSqliteDatabase.open(local.root, uid);
+    const db = NativeSqliteDatabase.open(local.root, uid, nativeOptions);
     try {
       if (!db.pristineForRecovery()) throw new Error("Destination database is not empty");
     } finally {
@@ -206,7 +239,7 @@ export function stageRecovery(
     });
   }
   local.release(uid);
-  const initial = NativeSqliteDatabase.open(local.root, uid);
+  const initial = NativeSqliteDatabase.open(local.root, uid, nativeOptions);
   try {
     initial.fenceForRelocation(path, 2);
   } finally {
@@ -216,15 +249,15 @@ export function stageRecovery(
   if (!present(fence)) install(fence, Buffer.from(intent));
   else if (readFileSync(fence, "utf8") !== intent) throw new Error("Conflicting recovery fence");
   noRecoverySidecars(path);
-  if (!present(path))
-    NativeSqliteDatabase.restore(root, uid, evidence.bytes, expected.sha256).close();
-  else if (recoveryHash(readFileSync(path)) !== expected.sha256)
+  if (!present(path)) restoreSnapshot(root);
+  else if (hashFileStreaming(path, { maxBytes }).sha256 !== expected.sha256)
     throw new Error("Recovered image differs from evidence");
-  const restored = NativeSqliteDatabase.open(root, uid);
+  const restored = NativeSqliteDatabase.open(root, uid, nativeOptions);
   try {
     const entries = restored.migrationEntries().map(({ path, hash }) => ({ path, sha256: hash }));
     if (canonical(entries) !== canonical(expected.appliedEntries))
       throw new Error("Recovered migration history differs from evidence");
+    local.assertMeteredSize?.(uid, restored.storageBytes());
   } finally {
     restored.close();
   }
@@ -232,6 +265,67 @@ export function stageRecovery(
   else if (readFileSync(receipt, "utf8") !== encoded)
     throw new Error("Conflicting recovery receipt");
   return expected;
+}
+
+/** Restore into a new empty placement while every destination binding stays fenced. */
+export function stageRecovery(
+  local: RecoveryAccess,
+  organization: string,
+  uid: string,
+  evidence: RecoveryEvidence,
+  expected: RecoveryExpectation,
+): RecoveryExpectation {
+  const actual = {
+    plan: evidence.plan,
+    sha256: evidence.sha256,
+    appliedEntries: evidence.appliedEntries,
+  };
+  if (canonical(actual) !== canonical(expected) || recoveryHash(evidence.bytes) !== expected.sha256)
+    throw new Error("Invalid SQLite recovery evidence");
+  const imageEntries = NativeSqliteDatabase.inspectSnapshot(evidence.bytes, expected.sha256).map(
+    ({ path, hash }) => ({ path, sha256: hash }),
+  );
+  if (canonical(imageEntries) !== canonical(expected.appliedEntries))
+    throw new Error("Invalid SQLite recovery migration history");
+  const nativeOptions = recoveryNativeOptions(local);
+  return stageRecoveryInternal(local, organization, uid, expected, (root) => {
+    NativeSqliteDatabase.restore(root, uid, evidence.bytes, expected.sha256, nativeOptions).close();
+  });
+}
+
+/** Streaming file-backed recovery staging supporting databases > 64 MiB without heap buffering. */
+export function stageRecoveryFromFile(
+  local: RecoveryAccess,
+  organization: string,
+  uid: string,
+  evidence: RecoveryFileEvidence,
+  expected: RecoveryExpectation,
+): RecoveryExpectation {
+  const maxBytes = recoveryMaxBytes(local);
+  const actual = {
+    plan: evidence.plan,
+    sha256: evidence.sha256,
+    appliedEntries: evidence.appliedEntries,
+  };
+  if (
+    canonical(actual) !== canonical(expected) ||
+    hashFileStreaming(evidence.snapshotPath, { maxBytes }).sha256 !== expected.sha256
+  )
+    throw new Error("Invalid SQLite recovery evidence");
+  const imageEntries = NativeSqliteDatabase.inspectSnapshotFile(
+    evidence.snapshotPath,
+    expected.sha256,
+    { maxBytes },
+  ).map(({ path, hash }) => ({ path, sha256: hash }));
+  if (canonical(imageEntries) !== canonical(expected.appliedEntries))
+    throw new Error("Invalid SQLite recovery migration history");
+  const nativeOptions = recoveryNativeOptions(local);
+  return stageRecoveryInternal(local, organization, uid, expected, (root) => {
+    NativeSqliteDatabase.restore(root, uid, { filePath: evidence.snapshotPath }, expected.sha256, {
+      ...nativeOptions,
+      maxBytes,
+    }).close();
+  });
 }
 
 /** Operator confirmation promotes the checked image; old bindings remain stale. */
@@ -249,6 +343,8 @@ export function confirmRecovery(
   const destination = expected.plan.destination;
   if (destination.organization !== organization || destination.uid !== uid)
     throw new Error("Invalid SQLite recovery destination");
+  const maxBytes = recoveryMaxBytes(local);
+  const nativeOptions = recoveryNativeOptions(local);
   const path = NativeSqliteDatabase.path(local.directory(destination.placementId), uid);
   if (!present(path) || readFileSync(`${path}.recovery-receipt`, "utf8") !== encoded)
     throw new Error("Recovered image or receipt is absent");
@@ -256,9 +352,24 @@ export function confirmRecovery(
   const fence = `${path}.fence`;
   const intent = JSON.stringify({ destination: path, generation: 2 });
   if (row.state !== "confirmed") {
-    if (recoveryHash(readFileSync(path)) !== expected.sha256)
+    if (hashFileStreaming(path, { maxBytes }).sha256 !== expected.sha256)
       throw new Error("Recovered image changed");
     if (readFileSync(fence, "utf8") !== intent) throw new Error("Recovery fence changed");
+    // Validate destination meter capacity BEFORE promoting placement.
+    if (local.assertMeteredSize) {
+      const probe = NativeSqliteDatabase.open(
+        local.directory(destination.placementId),
+        uid,
+        nativeOptions,
+      );
+      let recoveredBytes: number;
+      try {
+        recoveredBytes = probe.storageBytes();
+      } finally {
+        probe.close();
+      }
+      local.assertMeteredSize(uid, recoveredBytes);
+    }
     const current = local.placement(uid);
     if (
       current.placement_id !== "initial" ||
@@ -284,7 +395,7 @@ export function confirmRecovery(
     present(fence)
   ) {
     if (readFileSync(fence, "utf8") !== intent) throw new Error("Recovery fence changed");
-    if (recoveryHash(readFileSync(path)) !== expected.sha256)
+    if (hashFileStreaming(path, { maxBytes }).sha256 !== expected.sha256)
       throw new Error("Recovered image changed before fence release");
     unlink(fence);
     sync(local.directory(destination.placementId));

@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readdirSync, rmdirSync } from "node:fs";
-import { present, unlink, sync } from "./files.ts";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, type Document, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
+import type { AssetSource } from "../edge/assets.ts";
 import { localSqliteAdmission } from "./admission.ts";
+import { present, sync, unlink } from "./files.ts";
 import {
   SQLITE_MIGRATION_APPLICATION_FORM as APPLICATION,
   SQLITE_DATABASE_FORM as DATABASE,
@@ -13,27 +14,129 @@ import {
   sqliteForms,
 } from "./forms.ts";
 import { captureStatement, captureTransaction } from "./input.ts";
-import { ValidatedMigrationSet } from "./migration-set.ts";
-import { NativeSqliteDatabase, type NativeSqliteOptions } from "./native.ts";
 import {
+  checkSqliteMeterLimit,
+  DEFAULT_SQLITE_METER_MAX_BYTES,
+  SQLITE_METERS,
+  SQLITE_ROWS_READ_METER,
+  SQLITE_ROWS_WRITTEN_METER,
+  SQLITE_STORAGE_METER,
+  type SqliteMeterEventPart,
+  type SqliteMeterEventReading,
+  type SqliteMeterOptions,
+  type SqliteMeterPolicy,
+  SqliteMeterStore,
+  type SqliteMeterUrl,
+  type SqliteMeterUsageSlice,
+  type SqliteMinuteReading,
+  type SqliteRowsReadMeasurement,
+  type SqliteStoragePart,
+  type SqliteStorageReading,
+  toSqliteMeterUsageRecords,
+  verifySqliteStorageReading,
+} from "./meter.ts";
+import {
+  isBlockedSsrfAddress,
+  MIGRATION_FILE_COUNT_LIMIT,
+  MIGRATION_FILE_LIMIT,
+  MIGRATION_MANIFEST_LIMIT,
+  MIGRATION_SET_TOTAL_LIMIT,
+  type MigrationSetErrorCode,
+  MigrationSetStageError,
+  type StageMigrationSetOptions,
+  stageMigrationSetFromHttp,
+  ValidatedMigrationSet,
+} from "./migration-set.ts";
+import {
+  maxSnapshotBytesForPageCount,
+  NativeSqliteDatabase,
+  type NativeSqliteOptions,
+  type OnlineBackupOptions,
+  type OnlineBackupReceipt,
+  type SnapshotFileReceipt,
+  type StreamingSnapshotOptions,
+} from "./native.ts";
+import {
+  confirmRecovery,
+  prepareRecovery,
+  prepareRecoveryToFile,
+  type RecoveryAccess,
   type RecoveryEvidence,
   type RecoveryExpectation,
+  type RecoveryFileEvidence,
   type RecoveryPlan,
-  type RecoveryAccess,
-  prepareRecovery,
   stageRecovery,
-  confirmRecovery,
+  stageRecoveryFromFile,
 } from "./recovery.ts";
-import { type RelocationReceipt, relocateSqlite } from "./relocation.ts";
+import {
+  type RelocateSqliteOptions,
+  type RelocationReceipt,
+  relocateSqlite,
+} from "./relocation.ts";
+import {
+  type ConfirmBackupOptions,
+  DEFAULT_SQLITE_RPO_MAX_LAG_MS,
+  SqliteRpoGuard,
+  type SqliteRpoGuardOptions,
+  type SqliteRpoStatus,
+} from "./rpo-guard.ts";
+
+export type {
+  ConfirmBackupOptions,
+  MigrationSetErrorCode,
+  OnlineBackupOptions,
+  OnlineBackupReceipt,
+  RecoveryFileEvidence,
+  RelocateSqliteOptions,
+  SnapshotFileReceipt,
+  SqliteMeterEventPart,
+  SqliteMeterEventReading,
+  SqliteMeterOptions,
+  SqliteMeterPolicy,
+  SqliteMeterUrl,
+  SqliteMeterUsageSlice,
+  SqliteMinuteReading,
+  SqliteRowsReadMeasurement,
+  SqliteRpoGuardOptions,
+  SqliteRpoStatus,
+  SqliteStoragePart,
+  SqliteStorageReading,
+  StageMigrationSetOptions,
+  StreamingSnapshotOptions,
+};
+export {
+  DEFAULT_SQLITE_METER_MAX_BYTES,
+  DEFAULT_SQLITE_RPO_MAX_LAG_MS,
+  isBlockedSsrfAddress,
+  MIGRATION_FILE_COUNT_LIMIT,
+  MIGRATION_FILE_LIMIT,
+  MIGRATION_MANIFEST_LIMIT,
+  MIGRATION_SET_TOTAL_LIMIT,
+  MigrationSetStageError,
+  maxSnapshotBytesForPageCount,
+  SQLITE_METERS,
+  SQLITE_ROWS_READ_METER,
+  SQLITE_ROWS_WRITTEN_METER,
+  SQLITE_STORAGE_METER,
+  SqliteMeterStore,
+  SqliteRpoGuard,
+  stageMigrationSetFromHttp,
+  toSqliteMeterUsageRecords,
+  verifySqliteStorageReading,
+};
 
 export type LocalSqliteOptions = {
   root: string;
   organization: string;
-  // The operator must authorize the exact immutable artifact for this owner.
-  resolveSet: (organization: string, uid: string, sha256: string) => ValidatedMigrationSet | null;
+  // The operator must authorize the exact immutable artifact for this owner
+  // via resolveSet and/or an SSRF-checked migrationSource.
+  resolveSet?: (organization: string, uid: string, sha256: string) => ValidatedMigrationSet | null;
+  migrationSource?: AssetSource;
   now?: () => number;
   busyTimeoutMs?: number;
   maxPageCount?: number;
+  meter?: boolean | SqliteMeterOptions;
+  rpoGuard?: boolean | SqliteRpoGuardOptions | SqliteRpoGuard;
 };
 export type SqliteBinding = Pick<NativeSqliteDatabase, "execute" | "query" | "transaction">;
 // Per target, separate from the active request connection.
@@ -84,16 +187,33 @@ export class LocalSqliteTarget implements Target {
   readonly #root: string;
   readonly #lease: DatabaseSync;
   readonly #journal: DatabaseSync;
+  readonly #meter: SqliteMeterStore;
+  readonly #meterMaximumBytes: number | null;
+  readonly #rpoGuard: SqliteRpoGuard | null;
   // Keep the WAL open for a bounded hot set. These connections never
   // execute application SQL, including reads. Each call still gets its
   // own session, authorizer, transaction, and placement fence check.
   readonly #keepers = new Map<string, { db: NativeSqliteDatabase; usedAt: number }>();
+  readonly #stagingOps = new Map<
+    string,
+    { controller: AbortController; promise: Promise<Evidence> }
+  >();
+  readonly #activeBackups = new Set<{ uid: string; db: NativeSqliteDatabase; closed: boolean }>();
   #trim: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
   constructor(options: LocalSqliteOptions) {
     if (!identifier(options.organization) || !options.root)
       throw new TypeError("Invalid SQLite placement");
+    if (options.meter === true) {
+      this.#meterMaximumBytes = DEFAULT_SQLITE_METER_MAX_BYTES;
+    } else if (options.meter && typeof options.meter === "object") {
+      const maximum = options.meter.maximumBytes ?? DEFAULT_SQLITE_METER_MAX_BYTES;
+      checkSqliteMeterLimit(maximum);
+      this.#meterMaximumBytes = maximum;
+    } else {
+      this.#meterMaximumBytes = null;
+    }
     this.#options = { ...options };
     this.#root = join(
       options.root,
@@ -146,6 +266,23 @@ export class LocalSqliteTarget implements Target {
               .run(uid, options.organization, "initial");
           }
         });
+        this.#meter = new SqliteMeterStore(this.#journal, { ownsDb: false });
+        if (options.rpoGuard instanceof SqliteRpoGuard) {
+          this.#rpoGuard = options.rpoGuard;
+        } else if (options.rpoGuard === true) {
+          this.#rpoGuard = new SqliteRpoGuard(this.#journal, {
+            now: this.#options.now,
+            ownsDb: false,
+          });
+        } else if (options.rpoGuard && typeof options.rpoGuard === "object") {
+          this.#rpoGuard = new SqliteRpoGuard(this.#journal, {
+            ...options.rpoGuard,
+            now: options.rpoGuard.now ?? this.#options.now,
+            ownsDb: false,
+          });
+        } else {
+          this.#rpoGuard = null;
+        }
       } catch (error) {
         this.#journal.close();
         throw error;
@@ -156,11 +293,24 @@ export class LocalSqliteTarget implements Target {
     }
   }
   close() {
-    if (!this.#closed || this.#keepers.size) {
+    if (!this.#closed || this.#keepers.size || this.#stagingOps.size || this.#activeBackups.size) {
       this.#closed = true;
       clearTimeout(this.#trim);
       this.#trim = undefined;
+      for (const staging of this.#stagingOps.values()) staging.controller.abort();
+      this.#stagingOps.clear();
       const failures: unknown[] = [];
+      for (const backup of this.#activeBackups) {
+        if (!backup.closed) {
+          backup.closed = true;
+          try {
+            backup.db.close();
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+      }
+      this.#activeBackups.clear();
       for (const uid of this.#keepers.keys()) {
         try {
           this.#release(uid);
@@ -207,7 +357,70 @@ export class LocalSqliteTarget implements Target {
     }, WAL_IDLE_MS);
     this.#trim.unref();
   }
-  #nativeOptions(): NativeSqliteOptions {
+  #now(): number {
+    return (this.#options.now ?? Date.now)();
+  }
+  #nativeOptions(uid?: string): NativeSqliteOptions {
+    const metered = uid !== undefined && this.#meter.hasPolicy(uid);
+    const rpoGuard = uid !== undefined ? this.#rpoGuard : null;
+    // Capture a single timestamp per operation across pre-commit validation and
+    // post-commit recording, and commit both meter & RPO updates atomically in
+    // one #journal transaction whenever both are active.
+    let activeOpAt: number | null = null;
+    const captureOpAt = () => {
+      if (activeOpAt === null) activeOpAt = this.#now();
+      return activeOpAt;
+    };
+    const consumeOpAt = () => {
+      const at = activeOpAt ?? this.#now();
+      activeOpAt = null;
+      return at;
+    };
+    const resetOpAt = () => {
+      activeOpAt = null;
+    };
+
+    const meter =
+      uid !== undefined && metered
+        ? {
+            beforeCommit: (_kind: string, projectedStorageBytes?: number) => {
+              this.#meter.assertOpen(uid, captureOpAt(), projectedStorageBytes);
+            },
+            record: (metrics: {
+              kind: "query" | "execute" | "transaction" | "migration";
+              rowsRead: number;
+              rowsWritten: number;
+              storageBytes?: number;
+            }) => {
+              const at = consumeOpAt();
+              const didWrite = metrics.kind === "migration" || metrics.rowsWritten > 0;
+              this.#tx(() => {
+                if (didWrite && rpoGuard !== null) rpoGuard.recordWrite(uid, at);
+                this.#meter.recordOperation(uid, at, metrics);
+              });
+            },
+            onAbort: resetOpAt,
+          }
+        : undefined;
+
+    const writeGuard =
+      uid !== undefined && rpoGuard !== null
+        ? {
+            isWritable: () => !rpoGuard.status(uid, captureOpAt()).writesBlocked,
+            assertWritable: () => rpoGuard.assertWritable(uid, captureOpAt()),
+            // When metered is true, meter.record commits rpoGuard.recordWrite
+            // in the same #journal transaction so both succeed or fail together.
+            ...(metered
+              ? {}
+              : {
+                  recordWrite: () => {
+                    rpoGuard.recordWrite(uid, consumeOpAt());
+                  },
+                }),
+            onAbort: resetOpAt,
+          }
+        : undefined;
+
     return {
       ...(this.#options.busyTimeoutMs !== undefined
         ? { busyTimeoutMs: this.#options.busyTimeoutMs }
@@ -215,6 +428,8 @@ export class LocalSqliteTarget implements Target {
       ...(this.#options.maxPageCount !== undefined
         ? { maxPageCount: this.#options.maxPageCount }
         : {}),
+      ...(meter !== undefined ? { meter } : {}),
+      ...(writeGuard !== undefined ? { writeGuard } : {}),
     };
   }
   #keepWalOpen(uid: string) {
@@ -239,6 +454,7 @@ export class LocalSqliteTarget implements Target {
       throw new Error("Invalid SQLite placement");
   }
   #tx<T>(fn: () => T): T {
+    if (this.#journal.isTransaction) return fn();
     this.#journal.exec("BEGIN IMMEDIATE");
     try {
       const value = fn();
@@ -340,7 +556,11 @@ export class LocalSqliteTarget implements Target {
     // A pending intent fences all binding dispatch. Release the WAL keeper
     // before the native exclusive source fence and consistent snapshot.
     this.#release(uid);
-    const receipt = relocateSqlite(source, destination, uid, expectedGeneration + 1);
+    const receipt = relocateSqlite(source, destination, uid, expectedGeneration + 1, {
+      ...(this.#options.maxPageCount !== undefined
+        ? { maxPageCount: this.#options.maxPageCount }
+        : {}),
+    });
     this.#tx(() => {
       const changed = this.#journal
         .prepare(
@@ -372,6 +592,10 @@ export class LocalSqliteTarget implements Target {
     return {
       root: this.#root,
       journal: this.#journal,
+      ...(this.#options.maxPageCount !== undefined
+        ? { maxPageCount: this.#options.maxPageCount }
+        : {}),
+      maxSnapshotBytes: maxSnapshotBytesForPageCount(this.#options.maxPageCount),
       placement: (id) => this.#placement(id),
       directory: (id) => this.#directory(id),
       release: (id) => this.#release(id),
@@ -384,10 +608,16 @@ export class LocalSqliteTarget implements Target {
         if (applications.some(({ spec }) => refs(JSON.parse(spec) as Document).databaseUid === id))
           throw new Error("Destination has application history");
       },
+      assertMeteredSize: (id, storageBytes) => {
+        if (this.#meter.hasPolicy(id)) this.#meter.assertOpen(id, this.#now(), storageBytes);
+      },
     };
   }
   prepareRecovery(plan: RecoveryPlan) {
     return prepareRecovery(this.#recovery(plan.source.organization, plan.source.uid), plan);
+  }
+  prepareRecoveryToFile(plan: RecoveryPlan): RecoveryFileEvidence {
+    return prepareRecoveryToFile(this.#recovery(plan.source.organization, plan.source.uid), plan);
   }
   stageRecovery(
     organization: string,
@@ -397,8 +627,168 @@ export class LocalSqliteTarget implements Target {
   ) {
     return stageRecovery(this.#recovery(organization, uid), organization, uid, evidence, expected);
   }
+  stageRecoveryFromFile(
+    organization: string,
+    uid: string,
+    evidence: RecoveryFileEvidence,
+    expected: RecoveryExpectation,
+  ) {
+    return stageRecoveryFromFile(
+      this.#recovery(organization, uid),
+      organization,
+      uid,
+      evidence,
+      expected,
+    );
+  }
   confirmRecovery(organization: string, uid: string, expected: RecoveryExpectation) {
-    return confirmRecovery(this.#recovery(organization, uid), organization, uid, expected);
+    const confirmed = confirmRecovery(
+      this.#recovery(organization, uid),
+      organization,
+      uid,
+      expected,
+    );
+    if (this.#meter.hasPolicy(uid)) {
+      const db = NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
+      let bytes: number;
+      try {
+        bytes = db.storageBytes();
+      } finally {
+        db.close();
+      }
+      this.#meter.updateStorage(uid, this.#now(), bytes);
+    }
+    return confirmed;
+  }
+
+  /** Operator read of per-DB Edge SQLite meter policy (available even after retirement). */
+  meterPolicy(organization: string, uid: string): SqliteMeterPolicy {
+    this.#check(organization);
+    return this.#meter.policy(uid);
+  }
+
+  /** Seal a finished UTC minute across all 3 Edge SQLite meters (idempotent on replay). */
+  closeMeter(
+    organization: string,
+    uid: string,
+    minuteStart: number,
+    cuts: readonly number[] = [],
+  ): SqliteMinuteReading {
+    this.#check(organization);
+    if (!Array.isArray(cuts) || cuts.length > 64) throw new RangeError("Invalid SQLite meter cuts");
+    return this.#meter.closeMinute(uid, minuteStart, [...cuts], this.#now());
+  }
+
+  /** Operator read of per-DB 5-minute RPO lag status. */
+  rpoStatus(organization: string, uid: string): SqliteRpoStatus {
+    this.#check(organization);
+    if (!this.#rpoGuard) throw new Error("SQLite RPO guard is not enabled");
+    return this.#rpoGuard.status(uid);
+  }
+
+  /** Record a confirmed durable backup to advance lastConfirmedBackupAt and unblock writes. */
+  confirmBackup(
+    organization: string,
+    uid: string,
+    options?: ConfirmBackupOptions,
+  ): SqliteRpoStatus {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    if (!this.#rpoGuard) throw new Error("SQLite RPO guard is not enabled");
+    return this.#rpoGuard.confirmBackup(uid, options);
+  }
+
+  /**
+   * Operator streaming snapshot export to a file (permitted even when RPO
+   * write-stop is active). Optionally confirms the backup on the RPO guard.
+   */
+  exportSnapshotToFile(
+    organization: string,
+    uid: string,
+    destinationPath: string,
+    options?: StreamingSnapshotOptions & { confirmBackup?: boolean },
+  ): SnapshotFileReceipt {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    const backupAt = this.#now();
+    const coveredWriteSeq = this.#rpoGuard
+      ? this.#rpoGuard.status(uid, backupAt).writeSeq
+      : undefined;
+    const maxBytes = options?.maxBytes ?? maxSnapshotBytesForPageCount(this.#options.maxPageCount);
+    const db = NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
+    let receipt: SnapshotFileReceipt;
+    try {
+      receipt = db.exportSnapshotToFile(destinationPath, { ...options, maxBytes });
+    } finally {
+      db.close();
+    }
+    if (options?.confirmBackup && this.#rpoGuard) {
+      this.#rpoGuard.confirmBackup(uid, {
+        backupAt,
+        sha256: receipt.sha256,
+        ...(coveredWriteSeq !== undefined ? { coveredWriteSeq } : {}),
+      });
+    }
+    return receipt;
+  }
+
+  /**
+   * Operator async online backup using SQLite's Backup API (permitted even
+   * when RPO write-stop is active). Optionally confirms the backup on the RPO guard.
+   */
+  async onlineBackupToFile(
+    organization: string,
+    uid: string,
+    destinationPath: string,
+    options?: OnlineBackupOptions & { confirmBackup?: boolean },
+  ): Promise<OnlineBackupReceipt> {
+    this.#check(organization);
+    this.#live(uid, DATABASE);
+    const placementBefore = this.#placement(uid);
+    if (placementBefore.pending_id !== null) throw new Error("Unresolved SQLite relocation");
+    const backupAt = this.#now();
+    const coveredWriteSeq = this.#rpoGuard
+      ? this.#rpoGuard.status(uid, backupAt).writeSeq
+      : undefined;
+    const maxBytes = options?.maxBytes ?? maxSnapshotBytesForPageCount(this.#options.maxPageCount);
+    const db = NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
+    const handle = { uid, db, closed: false };
+    this.#activeBackups.add(handle);
+    let receipt: OnlineBackupReceipt;
+    try {
+      receipt = await db.onlineBackupToFile(destinationPath, { ...options, maxBytes });
+    } finally {
+      this.#activeBackups.delete(handle);
+      if (!handle.closed) {
+        handle.closed = true;
+        db.close();
+      }
+    }
+    // Re-verify the DB is still live on the exact same placement generation
+    // before mutating rpo_state, preventing zombie rows after concurrent delete/relocate.
+    if (options?.confirmBackup && this.#rpoGuard && !this.#closed) {
+      const origin = this.#origin(uid);
+      if (origin?.form === DATABASE && origin.state === "live") {
+        const current = this.#journal
+          .prepare("SELECT placement_id,generation,pending_id FROM placement WHERE uid=?")
+          .get(uid) as
+          | { placement_id: string; generation: number; pending_id: string | null }
+          | undefined;
+        if (
+          current &&
+          current.placement_id === placementBefore.placement_id &&
+          current.generation === placementBefore.generation &&
+          current.pending_id === null
+        ) {
+          this.#rpoGuard.confirmBackup(uid, {
+            backupAt,
+            sha256: receipt.sha256,
+            ...(coveredWriteSeq !== undefined ? { coveredWriteSeq } : {}),
+          });
+        }
+      }
+    }
+    return receipt;
   }
   #assertNoUnresolved(uid: string) {
     const unresolved = this.#journal
@@ -428,7 +818,7 @@ export class LocalSqliteTarget implements Target {
   }
   #db(uid: string) {
     this.#live(uid, DATABASE);
-    return NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
+    return NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions(uid));
   }
   #set(uid: string) {
     const origin = this.#live(uid, SET);
@@ -565,14 +955,28 @@ export class LocalSqliteTarget implements Target {
         this.#journal
           .prepare("UPDATE origin SET state=? WHERE uid=?")
           .run(job.action === "delete" ? "retired" : "live", job.resourceUid);
-        if (initial)
+        if (initial) {
           this.#journal
             .prepare("INSERT INTO placement(uid,owner,placement_id,generation) VALUES(?,?,?,1)")
             .run(job.resourceUid, this.#options.organization, "initial");
-        if (initial)
           this.#journal
             .prepare("INSERT INTO recovery_use(uid,used) VALUES(?,0)")
             .run(job.resourceUid);
+          if (this.#meterMaximumBytes !== null && !this.#meter.hasPolicy(job.resourceUid)) {
+            const db = NativeSqliteDatabase.open(
+              this.#root,
+              job.resourceUid,
+              this.#nativeOptions(),
+            );
+            let initialBytes: number;
+            try {
+              initialBytes = db.storageBytes();
+            } finally {
+              db.close();
+            }
+            this.#meter.start(job.resourceUid, this.#now(), initialBytes, this.#meterMaximumBytes);
+          }
+        }
       }
       const result = this.#journal
         .prepare("UPDATE attempt SET result=? WHERE op=? AND result IS NULL")
@@ -581,7 +985,7 @@ export class LocalSqliteTarget implements Target {
       return evidence;
     });
   }
-  #createDatabase(uid: string) {
+  #createDatabase(uid: string): boolean {
     // Publish only a fully initialized, synced image. A crash before the
     // no-replace link leaves only the private construction file.
     const path = NativeSqliteDatabase.path(this.#root, uid);
@@ -590,12 +994,35 @@ export class LocalSqliteTarget implements Target {
     unlink(`${tmp}-journal`);
     unlink(tmp);
     if (!present(path)) {
-      NativeSqliteDatabase.create(staging, uid, this.#nativeOptions()).close();
+      const created = NativeSqliteDatabase.create(staging, uid, this.#nativeOptions());
+      let initialBytes: number;
+      try {
+        initialBytes = created.storageBytes();
+      } finally {
+        created.close();
+      }
+      if (this.#meterMaximumBytes !== null && initialBytes > this.#meterMaximumBytes) {
+        unlink(`${tmp}-wal`);
+        unlink(`${tmp}-shm`);
+        unlink(`${tmp}-journal`);
+        unlink(tmp);
+        return false;
+      }
       sync(tmp);
       linkSync(tmp, path);
       unlink(tmp);
+    } else if (this.#meterMaximumBytes !== null) {
+      const existing = NativeSqliteDatabase.open(this.#root, uid, this.#nativeOptions());
+      let initialBytes: number;
+      try {
+        initialBytes = existing.storageBytes();
+      } finally {
+        existing.close();
+      }
+      if (initialBytes > this.#meterMaximumBytes) return false;
     }
     sync(this.#root);
+    return true;
   }
   #migrate(job: Job, row: Attempt, stop = false): Evidence {
     const ids = refs(job.spec);
@@ -649,7 +1076,8 @@ export class LocalSqliteTarget implements Target {
         if (
           code !== "migration_history_conflict" &&
           code !== "migration_sql_error" &&
-          code !== "database_busy"
+          code !== "database_busy" &&
+          code !== "backend_unavailable"
         )
           throw error;
         return failed(code, db.migrationEntries().length > baseline ? "partial" : "none");
@@ -668,6 +1096,17 @@ export class LocalSqliteTarget implements Target {
   }
   #cleanupDatabaseFiles(uid: string) {
     this.#release(uid);
+    for (const backup of this.#activeBackups) {
+      if (backup.uid === uid && !backup.closed) {
+        backup.closed = true;
+        try {
+          backup.db.close();
+        } catch {
+          // Best-effort release before file removal; active backup checks state on return.
+        }
+      }
+    }
+    this.#meter.retire(uid, this.#now());
     const dirs = new Set<string>([this.#root]);
     const placement = this.#journal
       .prepare("SELECT owner,placement_id,pending_id FROM placement WHERE uid=?")
@@ -723,8 +1162,60 @@ export class LocalSqliteTarget implements Target {
       if (dir !== this.#root) this.#removeEmptyDir(dir);
     }
     this.#removeEmptyDir(join(this.#root, "placements"));
+    this.#rpoGuard?.remove(uid);
   }
-  #apply(job: Job, row: Attempt): Evidence {
+  async #stageMigrationSet(
+    job: Job,
+    uid: string,
+    spec: Document,
+    expectedSha: string,
+    controller: AbortController,
+  ): Promise<Evidence> {
+    const source = this.#options.migrationSource;
+    if (!source) return failed("artifact_invalid");
+    let staged: ValidatedMigrationSet;
+    try {
+      staged = await stageMigrationSetFromHttp(spec, { source, signal: controller.signal });
+    } catch (error) {
+      if (error instanceof MigrationSetStageError) {
+        return failed(error.code);
+      }
+      return failed("backend_unavailable");
+    }
+    if (this.#closed || controller.signal.aborted) return failed("backend_unavailable");
+    if (staged.manifestSha256 !== expectedSha) return failed("artifact_invalid");
+    // Re-verify attempt & origin before storing to avoid orphaned .sqlite-set files
+    // or "Stale SQLite receipt" errors if fenced/deleted while HTTP staging ran.
+    const existing = this.#journal
+      .prepare("SELECT result FROM attempt WHERE op=?")
+      .get(job.operationId) as { result: string | null } | undefined;
+    const origin = this.#origin(uid);
+    if (!existing || existing.result !== null || origin?.state !== "reserved") {
+      return existing?.result
+        ? (JSON.parse(existing.result) as Evidence)
+        : failed("backend_unavailable");
+    }
+    staged.store(this.#root, uid);
+    const evidence: Evidence = {
+      status: "succeeded",
+      observation: this.#at(this.#observe(SET, uid, spec)),
+    };
+    return this.#tx(() => {
+      const latest = this.#journal
+        .prepare("SELECT result FROM attempt WHERE op=?")
+        .get(job.operationId) as { result: string | null } | undefined;
+      const latestOrigin = this.#origin(uid);
+      if (!latest || latest.result !== null || latestOrigin?.state !== "reserved") {
+        unlink(ValidatedMigrationSet.storagePath(this.#root, uid));
+        sync(this.#root);
+        return latest?.result
+          ? (JSON.parse(latest.result) as Evidence)
+          : failed("backend_unavailable");
+      }
+      return this.#finish(job, evidence);
+    });
+  }
+  #apply(job: Job, row: Attempt): Evidence | Promise<Evidence> {
     const { resourceUid: uid, form, action, spec } = job;
     if (action === "delete") {
       if (form === DATABASE) this.#cleanupDatabaseFiles(uid);
@@ -734,21 +1225,65 @@ export class LocalSqliteTarget implements Target {
     }
     if (form === APPLICATION) return this.#migrate(job, row);
     if (form === DATABASE) {
-      if (this.#origin(uid)?.state === "reserved") this.#createDatabase(uid);
+      if (this.#origin(uid)?.state === "reserved" && !this.#createDatabase(uid))
+        return failed("backend_unavailable");
       const root = this.#origin(uid)?.state === "reserved" ? this.#root : this.#activeRoot(uid);
       if (!present(NativeSqliteDatabase.path(root, uid))) return failed("backend_unavailable");
     }
     if (form === SET && !present(ValidatedMigrationSet.storagePath(this.#root, uid))) {
       if (this.#origin(uid)?.state === "live") return failed("backend_unavailable");
-      const set = this.#options.resolveSet(job.organization, uid, digest(spec));
-      if (!(set instanceof ValidatedMigrationSet) || set.manifestSha256 !== digest(spec))
+      const expectedSha = digest(spec);
+      const resolved = this.#options.resolveSet?.(job.organization, uid, expectedSha) ?? null;
+      if (resolved !== null) {
+        if (!(resolved instanceof ValidatedMigrationSet) || resolved.manifestSha256 !== expectedSha)
+          return failed("artifact_invalid");
+        resolved.store(this.#root, uid);
+      } else if (this.#options.migrationSource) {
+        const controller = new AbortController();
+        const promise = this.#stageMigrationSet(job, uid, spec, expectedSha, controller).then(
+          (evidence) => {
+            if (this.#closed || controller.signal.aborted) return failed("backend_unavailable");
+            // Success path already committed #finish atomically inside #stageMigrationSet.
+            const latest = this.#journal
+              .prepare("SELECT result FROM attempt WHERE op=?")
+              .get(job.operationId) as { result: string | null } | undefined;
+            if (!latest) return evidence;
+            if (latest.result !== null) return JSON.parse(latest.result) as Evidence;
+            return evidence.status === "unknown" ? evidence : this.#finish(job, evidence);
+          },
+        );
+        const tracked = promise.finally(() => {
+          if (this.#stagingOps.get(job.operationId)?.controller === controller) {
+            this.#stagingOps.delete(job.operationId);
+          }
+        });
+        this.#stagingOps.set(job.operationId, { controller, promise: tracked });
+        return tracked;
+      } else {
         return failed("artifact_invalid");
-      set.store(this.#root, uid);
+      }
     }
     return { status: "succeeded", observation: this.#at(this.#observe(form, uid, spec)) };
   }
-  #run(job: Job, mode: "start" | "reconcile" | "fence"): Evidence {
+  #run(job: Job, mode: "start" | "reconcile" | "fence"): Evidence | Promise<Evidence> {
     this.#check(job.organization);
+    if (mode === "fence") {
+      const inflight = this.#stagingOps.get(job.operationId);
+      if (inflight) {
+        inflight.controller.abort();
+        this.#stagingOps.delete(job.operationId);
+      }
+    } else {
+      const inflight = this.#stagingOps.get(job.operationId);
+      if (inflight) {
+        const row = this.#journal
+          .prepare("SELECT request,result FROM attempt WHERE op=?")
+          .get(job.operationId) as { request: string; result: string | null } | undefined;
+        if (row && row.request !== canonical(job)) throw new Error("Conflicting SQLite receipt");
+        if (row && row.result !== null) return JSON.parse(row.result) as Evidence;
+        return inflight.promise;
+      }
+    }
     const row = this.#begin(job, mode === "start");
     if (row.result !== null) return JSON.parse(row.result) as Evidence;
     const result =
@@ -757,6 +1292,7 @@ export class LocalSqliteTarget implements Target {
         : job.form === APPLICATION && job.action !== "delete"
           ? this.#migrate(job, row, true)
           : failed("backend_unavailable", "unknown");
+    if ("then" in result) return result;
     return result.status === "unknown" ? result : this.#finish(job, result);
   }
   async execute(job: Job, inputs: Record<string, string>) {

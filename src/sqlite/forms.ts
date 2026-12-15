@@ -1,4 +1,4 @@
-import { canonical, identifier, object, type Document } from "../core/json.ts";
+import { canonical, type Document, identifier, object } from "../core/json.ts";
 import type { Action, Form, Operation, Reference, Resource } from "../core/model.ts";
 import { busy, invalidSpec } from "../core/problem.ts";
 import { get, put, remove, type Transaction } from "../storage/transaction.ts";
@@ -234,7 +234,12 @@ export const sqliteForms: Form[] = [
     interfaces: [],
     listed: false,
     validate: validateMigrationSet,
-    failureCodes: ["artifact_invalid", "backend_unavailable"],
+    failureCodes: [
+      "artifact_invalid",
+      "artifact_unavailable",
+      "artifact_too_large",
+      "backend_unavailable",
+    ],
   },
   {
     form: SQLITE_MIGRATION_APPLICATION_FORM,

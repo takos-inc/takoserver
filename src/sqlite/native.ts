@@ -1,17 +1,28 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
+  constants as fsConstants,
+  fstatSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { constants, DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { backup, constants, DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import {
   type CapturedStatement,
   captureStatement,
@@ -257,10 +268,64 @@ const migrationReadPragmas = new Set([
   "index_info",
 ]);
 
+export type SqliteOperationKind = "query" | "execute" | "transaction" | "migration";
+export type SqliteOperationMetrics = Readonly<{
+  kind: SqliteOperationKind;
+  /**
+   * Returned/yielded output rows for this operation.
+   * Note: `node:sqlite` does not expose `sqlite3_stmt_status` / VDBE scan step
+   * counters, so this value is a lower bound on scanned rows.
+   */
+  rowsRead: number;
+  rowsWritten: number;
+  storageBytes?: number;
+}>;
+export type SqliteMeterObserver = {
+  beforeCommit?: (kind: SqliteOperationKind, projectedStorageBytes?: number) => void;
+  record: (metrics: SqliteOperationMetrics) => void;
+  onAbort?: () => void;
+};
+export type SqliteWriteGuard = {
+  isWritable?: () => boolean;
+  assertWritable: () => void;
+  recordWrite?: () => void;
+  onAbort?: () => void;
+};
 export type NativeSqliteOptions = {
   busyTimeoutMs?: number;
   maxPageCount?: number;
+  meter?: SqliteMeterObserver;
+  writeGuard?: SqliteWriteGuard;
 };
+export type StreamingSnapshotOptions = {
+  maxBytes?: number;
+  chunkBytes?: number;
+  overwrite?: boolean;
+};
+export type OnlineBackupOptions = StreamingSnapshotOptions & {
+  pagesPerStep?: number;
+  onProgress?: (progress: { totalPages: number; remainingPages: number }) => void;
+};
+export type SnapshotFileSource = Readonly<{ filePath: string }>;
+export type SnapshotFileReceipt = Readonly<{
+  path: string;
+  sha256: string;
+  byteSize: number;
+}>;
+export type OnlineBackupReceipt = Readonly<{
+  path: string;
+  sha256: string;
+  byteSize: number;
+  pages: number;
+}>;
+export const IN_MEMORY_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_STREAMING_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
+const DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024;
+const MIN_STREAM_CHUNK_BYTES = 1024;
+const MAX_STREAM_CHUNK_BYTES = 16 * 1024 * 1024;
+const DEFAULT_BACKUP_PAGES_PER_STEP = 100;
+const SHA256_RE = /^[a-f0-9]{64}$/;
+const SQLITE_HEADER = "SQLite format 3\0";
 // Keep default synchronous busy_timeout at 0ms so DatabaseSync never freezes the
 // JS event loop via blocking C usleep; callers may opt into a bounded timeout.
 const DEFAULT_BUSY_TIMEOUT_MS = 0;
@@ -320,9 +385,222 @@ function normalizeOptions(options?: NativeSqliteOptions): {
   return { busyTimeoutMs, maxPageCount };
 }
 
+function normalizeStreamingOptions(options?: StreamingSnapshotOptions): {
+  maxBytes: number;
+  chunkBytes: number;
+  overwrite: boolean;
+} {
+  const maxBytes = options?.maxBytes ?? DEFAULT_STREAMING_SNAPSHOT_MAX_BYTES;
+  const chunkBytes = options?.chunkBytes ?? DEFAULT_STREAM_CHUNK_BYTES;
+  const overwrite = options?.overwrite ?? false;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+    throw new RangeError("invalid SQLite snapshot maxBytes");
+  if (
+    !Number.isSafeInteger(chunkBytes) ||
+    chunkBytes < MIN_STREAM_CHUNK_BYTES ||
+    chunkBytes > MAX_STREAM_CHUNK_BYTES
+  )
+    throw new RangeError("invalid SQLite snapshot chunkBytes");
+  if (typeof overwrite !== "boolean") throw new TypeError("invalid SQLite snapshot overwrite flag");
+  return { maxBytes, chunkBytes, overwrite };
+}
+
+function assertSnapshotPath(filePath: string): void {
+  if (typeof filePath !== "string" || !filePath || filePath.includes("\0") || !utf8(filePath))
+    throw new TypeError("invalid SQLite snapshot path");
+}
+
+function fsyncPath(filePath: string): void {
+  const fd = openSync(filePath, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeAllSync(fd: number, buffer: Buffer, length: number): void {
+  let offset = 0;
+  while (offset < length) {
+    const written = writeSync(fd, buffer, offset, length - offset);
+    if (written <= 0) throw error("backend_unavailable", "short write during snapshot copy");
+    offset += written;
+  }
+}
+
+function cleanupSqliteTempFiles(basePath: string): void {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    try {
+      unlinkSync(`${basePath}${suffix}`);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    }
+  }
+}
+
+function invokeGuardCallback<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof Error && e.name === "backend_unavailable") throw e;
+    throw error("backend_unavailable", e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** Derive streaming snapshot byte bound from configured maxPageCount (4 KiB pages). */
+export function maxSnapshotBytesForPageCount(maxPageCount?: number): number {
+  const pages = maxPageCount ?? DEFAULT_MAX_PAGE_COUNT;
+  if (!Number.isSafeInteger(pages) || pages < 1 || pages > MAX_PAGE_COUNT_LIMIT)
+    throw new RangeError("invalid SQLite maxPageCount");
+  const derived = pages * 4096;
+  return Number.isSafeInteger(derived)
+    ? Math.max(DEFAULT_STREAMING_SNAPSHOT_MAX_BYTES, derived)
+    : Number.MAX_SAFE_INTEGER;
+}
+
+function openRegularFileReadOnly(filePath: string, maxBytes: number): { fd: number; size: number } {
+  const flags =
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(filePath, flags);
+  } catch {
+    throw new TypeError("invalid SQLite snapshot or digest");
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes)
+      throw new TypeError("invalid SQLite snapshot or digest");
+    return { fd, size: stat.size };
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+}
+
+function scanFileStreaming(
+  filePath: string,
+  maxBytes: number,
+  chunkBytes: number,
+): { sha256: string; byteSize: number; header: Buffer } {
+  const { fd } = openRegularFileReadOnly(filePath, maxBytes);
+  const chunk = Buffer.allocUnsafe(chunkBytes);
+  const hash = createHash("sha256");
+  const header = Buffer.alloc(16);
+  let headerFilled = 0;
+  let byteSize = 0;
+  try {
+    for (;;) {
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      byteSize += read;
+      if (byteSize > maxBytes) throw new TypeError("invalid SQLite snapshot or digest");
+      if (headerFilled < 16) {
+        const take = Math.min(16 - headerFilled, read);
+        chunk.copy(header, headerFilled, 0, take);
+        headerFilled += take;
+      }
+      hash.update(read === chunk.length ? chunk : chunk.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  if (byteSize <= 0) throw new TypeError("invalid SQLite snapshot or digest");
+  return { sha256: hash.digest("hex"), byteSize, header };
+}
+
+function copyFileStreamingAndHash(
+  sourcePath: string,
+  destinationPath: string,
+  maxBytes: number,
+  chunkBytes: number,
+): { sha256: string; byteSize: number; header: Buffer } {
+  const { fd: srcFd } = openRegularFileReadOnly(sourcePath, maxBytes);
+  let dstFd: number | null = null;
+  const chunk = Buffer.allocUnsafe(chunkBytes);
+  const hash = createHash("sha256");
+  const header = Buffer.alloc(16);
+  let headerFilled = 0;
+  let byteSize = 0;
+  try {
+    dstFd = openSync(destinationPath, "wx", 0o600);
+    for (;;) {
+      const read = readSync(srcFd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      byteSize += read;
+      if (byteSize > maxBytes) throw new TypeError("invalid SQLite snapshot or digest");
+      if (headerFilled < 16) {
+        const take = Math.min(16 - headerFilled, read);
+        chunk.copy(header, headerFilled, 0, take);
+        headerFilled += take;
+      }
+      hash.update(read === chunk.length ? chunk : chunk.subarray(0, read));
+      writeAllSync(dstFd, chunk, read);
+    }
+    if (byteSize <= 0) throw new TypeError("invalid SQLite snapshot or digest");
+    fsyncSync(dstFd);
+    return { sha256: hash.digest("hex"), byteSize, header };
+  } finally {
+    closeSync(srcFd);
+    if (dstFd !== null) closeSync(dstFd);
+  }
+}
+
+function inspectSqliteFileInternal(filePath: string): { path: string; hash: string }[] {
+  // Opening with ?immutable=1 in readOnly mode avoids WAL/SHM sidecars and
+  // validates the file directly from disk without buffering into JS heap.
+  const uri = `${pathToFileURL(resolve(filePath)).href}?immutable=1`;
+  let probe: DatabaseSync | null = null;
+  try {
+    probe = new DatabaseSync(uri, { readOnly: true });
+    probe.enableDefensive(true);
+    const check = probe.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
+    if (check.integrity_check !== "ok")
+      throw error("backend_unavailable", "SQLite integrity check failed");
+    const ledger = probe
+      .prepare("SELECT type FROM sqlite_master WHERE name = '_takos_migrations'")
+      .get() as { type: string } | undefined;
+    if (ledger?.type !== "table") throw error("backend_unavailable", "migration ledger absent");
+    const rows = probe
+      .prepare("SELECT path, hash FROM _takos_migrations ORDER BY rowid LIMIT 513")
+      .all() as { path: string; hash: string }[];
+    if (
+      rows.length > 512 ||
+      rows.some(
+        (row) =>
+          typeof row.path !== "string" ||
+          !row.path ||
+          typeof row.hash !== "string" ||
+          !SHA256_RE.test(row.hash),
+      )
+    )
+      throw error("backend_unavailable", "invalid migration ledger");
+    return rows;
+  } catch (e) {
+    throw e instanceof Error && e.name === "backend_unavailable"
+      ? e
+      : error("backend_unavailable", e instanceof Error ? e.message : String(e));
+  } finally {
+    probe?.close();
+  }
+}
+
+/** Stream-hash a SQLite file in constant memory without buffering it into JS heap. */
+export function hashFileStreaming(
+  filePath: string,
+  options?: StreamingSnapshotOptions,
+): { sha256: string; byteSize: number } {
+  assertSnapshotPath(filePath);
+  const { maxBytes, chunkBytes } = normalizeStreamingOptions(options);
+  const { sha256, byteSize } = scanFileStreaming(filePath, maxBytes, chunkBytes);
+  return { sha256, byteSize };
+}
+
 export class NativeSqliteDatabase {
   private readonly db: DatabaseSync;
   private readonly file: string;
+  private readonly meter: SqliteMeterObserver | undefined;
+  private readonly writeGuard: SqliteWriteGuard | undefined;
   private internalTransaction = false;
   private internalLedger = false;
   private maintenance = false;
@@ -331,10 +609,13 @@ export class NativeSqliteDatabase {
   private migrationStepping = false;
   private alterTable: string | null = null;
   private topLevelWrite = false;
+  private anyWrite = false;
   private constructor(db: DatabaseSync, file: string, options?: NativeSqliteOptions) {
     const { busyTimeoutMs, maxPageCount } = normalizeOptions(options);
     this.db = db;
     this.file = file;
+    this.meter = options?.meter;
+    this.writeGuard = options?.writeGuard;
     db.enableDefensive(true);
     db.limits.length = SQLITE_VALUE_LENGTH_LIMIT;
     db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
@@ -447,10 +728,11 @@ export class NativeSqliteDatabase {
       if (action === constants.SQLITE_FUNCTION && arg2?.toLowerCase() === "load_extension")
         return constants.SQLITE_DENY;
       if (
-        !source &&
         [constants.SQLITE_INSERT, constants.SQLITE_UPDATE, constants.SQLITE_DELETE].includes(action)
-      )
-        this.topLevelWrite = true;
+      ) {
+        this.anyWrite = true;
+        if (!source) this.topLevelWrite = true;
+      }
       return constants.SQLITE_OK;
     });
   }
@@ -493,6 +775,24 @@ export class NativeSqliteDatabase {
   }
   close(): void {
     this.db.close();
+  }
+
+  /** Current persistent SQLite storage footprint in bytes (page_count * page_size). */
+  storageBytes(): number {
+    this.maintenance = true;
+    try {
+      const pageCount = (this.db.prepare("PRAGMA page_count").get() as { page_count: number })
+        .page_count;
+      const pageSize = (this.db.prepare("PRAGMA page_size").get() as { page_size: number })
+        .page_size;
+      return pageCount * pageSize;
+    } finally {
+      this.maintenance = false;
+    }
+  }
+
+  private totalChanges(): number {
+    return (this.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
   }
 
   // A newly provisioned image only. The target separately records whether a
@@ -572,15 +872,183 @@ export class NativeSqliteDatabase {
       // SQLite itself reads a consistent snapshot, including committed WAL
       // frames. Copying the main file or serialize() is not a backup protocol.
       this.db.exec(`VACUUM INTO '${temporary.replaceAll("'", "''")}'`);
+      const stat = lstatSync(temporary, { throwIfNoEntry: false });
+      if (!stat || stat.size > IN_MEMORY_SNAPSHOT_MAX_BYTES)
+        throw error("backend_unavailable", "snapshot exceeds initial in-memory export bound");
       bytes = readFileSync(temporary);
     } finally {
       this.maintenance = false;
       if (existsSync(temporary)) unlinkSync(temporary);
     }
-    if (bytes.length > 64 * 1024 * 1024)
+    if (bytes.length > IN_MEMORY_SNAPSHOT_MAX_BYTES)
       throw error("backend_unavailable", "snapshot exceeds initial in-memory export bound");
     const copy = Uint8Array.from(bytes);
     return { bytes: copy, sha256: createHash("sha256").update(copy).digest("hex") };
+  }
+
+  /**
+   * File-to-file streaming snapshot export using VACUUM INTO + chunked SHA-256.
+   * Staged inside a 0o700 private directory and chmodded to 0o600 before publish.
+   */
+  exportSnapshotToFile(
+    destinationPath: string,
+    options?: StreamingSnapshotOptions,
+  ): SnapshotFileReceipt {
+    assertSnapshotPath(destinationPath);
+    const { maxBytes, chunkBytes, overwrite } = normalizeStreamingOptions(options);
+    const parent = dirname(destinationPath);
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (!overwrite && existsSync(destinationPath))
+      throw error("backend_unavailable", "snapshot destination already exists");
+    const stageDir = mkdtempSync(join(parent, ".sqlite-snap-"));
+    chmodSync(stageDir, 0o700);
+    const temporary = join(stageDir, "snapshot.sqlite");
+    this.maintenance = true;
+    try {
+      this.db.exec(`VACUUM INTO '${temporary.replaceAll("'", "''")}'`);
+      chmodSync(temporary, 0o600);
+      const stat = lstatSync(temporary, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size <= 0 || stat.size > maxBytes)
+        throw error("backend_unavailable", "snapshot exceeds streaming export bound");
+      const { sha256, byteSize, header } = scanFileStreaming(temporary, maxBytes, chunkBytes);
+      if (header.subarray(0, 16).toString("binary") !== SQLITE_HEADER)
+        throw error("backend_unavailable", "invalid SQLite snapshot image");
+      fsyncPath(temporary);
+      if (overwrite) renameSync(temporary, destinationPath);
+      else linkSync(temporary, destinationPath);
+      fsyncPath(parent);
+      return { path: destinationPath, sha256, byteSize };
+    } catch (e) {
+      throw e instanceof Error && e.name === "backend_unavailable"
+        ? e
+        : error("backend_unavailable", e instanceof Error ? e.message : String(e));
+    } finally {
+      this.maintenance = false;
+      cleanupSqliteTempFiles(temporary);
+      rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Non-blocking online backup using SQLite's Backup API (node:sqlite backup())
+   * plus constant-memory chunked SHA-256 verification.
+   * Staged inside a 0o700 private directory and chmodded to 0o600 before publish.
+   */
+  async onlineBackupToFile(
+    destinationPath: string,
+    options?: OnlineBackupOptions,
+  ): Promise<OnlineBackupReceipt> {
+    assertSnapshotPath(destinationPath);
+    const { maxBytes, chunkBytes, overwrite } = normalizeStreamingOptions(options);
+    const pagesPerStep = options?.pagesPerStep ?? DEFAULT_BACKUP_PAGES_PER_STEP;
+    if (!Number.isSafeInteger(pagesPerStep) || pagesPerStep < 1)
+      throw new RangeError("invalid SQLite backup pagesPerStep");
+    const parent = dirname(destinationPath);
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (!overwrite && existsSync(destinationPath))
+      throw error("backend_unavailable", "snapshot destination already exists");
+    const stageDir = mkdtempSync(join(parent, ".sqlite-backup-"));
+    chmodSync(stageDir, 0o700);
+    const temporary = join(stageDir, "snapshot.sqlite");
+    try {
+      const pages = await backup(this.db, temporary, {
+        rate: pagesPerStep,
+        ...(options?.onProgress ? { progress: options.onProgress } : {}),
+      });
+      chmodSync(temporary, 0o600);
+      const stat = lstatSync(temporary, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size <= 0 || stat.size > maxBytes)
+        throw error("backend_unavailable", "snapshot exceeds streaming backup bound");
+      const { sha256, byteSize, header } = scanFileStreaming(temporary, maxBytes, chunkBytes);
+      if (header.subarray(0, 16).toString("binary") !== SQLITE_HEADER)
+        throw error("backend_unavailable", "invalid SQLite backup image");
+      fsyncPath(temporary);
+      if (overwrite) renameSync(temporary, destinationPath);
+      else linkSync(temporary, destinationPath);
+      fsyncPath(parent);
+      return { path: destinationPath, sha256, byteSize, pages };
+    } catch (e) {
+      throw e instanceof Error && e.name === "backend_unavailable"
+        ? e
+        : error("backend_unavailable", e instanceof Error ? e.message : String(e));
+    } finally {
+      cleanupSqliteTempFiles(temporary);
+      rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+
+  static inspectSnapshotFile(
+    snapshotPath: string,
+    expectedSha256: string,
+    options?: StreamingSnapshotOptions,
+  ): { path: string; hash: string }[] {
+    assertSnapshotPath(snapshotPath);
+    const { maxBytes, chunkBytes } = normalizeStreamingOptions(options);
+    if (typeof expectedSha256 !== "string" || !SHA256_RE.test(expectedSha256))
+      throw new TypeError("invalid SQLite snapshot or digest");
+    // Copy via O_NOFOLLOW into a private 0o700 temp directory while hashing,
+    // then inspect that exact private copy to eliminate hash-then-open TOCTOU.
+    const stageDir = mkdtempSync(join(tmpdir(), "takos-sqlite-inspect-"));
+    chmodSync(stageDir, 0o700);
+    const privateCopy = join(stageDir, "snapshot.sqlite");
+    try {
+      const { sha256, header } = copyFileStreamingAndHash(
+        snapshotPath,
+        privateCopy,
+        maxBytes,
+        chunkBytes,
+      );
+      if (sha256 !== expectedSha256) throw new TypeError("invalid SQLite snapshot or digest");
+      if (header.subarray(0, 16).toString("binary") !== SQLITE_HEADER)
+        throw error("backend_unavailable", "invalid SQLite image");
+      return inspectSqliteFileInternal(privateCopy);
+    } finally {
+      cleanupSqliteTempFiles(privateCopy);
+      rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+
+  static restoreFromFile(
+    root: string,
+    uid: string,
+    snapshotPath: string,
+    expectedSha256: string,
+    options?: NativeSqliteOptions & StreamingSnapshotOptions,
+  ): NativeSqliteDatabase {
+    normalizeOptions(options);
+    assertSnapshotPath(snapshotPath);
+    const { maxBytes, chunkBytes } = normalizeStreamingOptions(options);
+    if (typeof expectedSha256 !== "string" || !SHA256_RE.test(expectedSha256))
+      throw new TypeError("invalid SQLite snapshot or digest");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const destination = NativeSqliteDatabase.path(root, uid);
+    const temporary = join(root, `.${randomUUID()}.sqlite-restore`);
+    let created = false;
+    try {
+      const { sha256, header } = copyFileStreamingAndHash(
+        snapshotPath,
+        temporary,
+        maxBytes,
+        chunkBytes,
+      );
+      if (sha256 !== expectedSha256) throw new TypeError("invalid SQLite snapshot or digest");
+      if (header.subarray(0, 16).toString("binary") !== SQLITE_HEADER)
+        throw error("backend_unavailable", "invalid SQLite image");
+      // Inspect the private fsynced temporary file directly to avoid any
+      // TOCTOU race with external mutations to snapshotPath.
+      inspectSqliteFileInternal(temporary);
+      try {
+        linkSync(temporary, destination);
+        created = true;
+        fsyncPath(root);
+      } catch (e) {
+        throw error("backend_unavailable", e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (existsSync(temporary)) unlinkSync(temporary);
+    }
+    if (!created) throw error("backend_unavailable", "restore did not create database");
+    return NativeSqliteDatabase.open(root, uid, options);
   }
 
   static inspectSnapshot(
@@ -642,10 +1110,24 @@ export class NativeSqliteDatabase {
   static restore(
     root: string,
     uid: string,
-    snapshot: Uint8Array,
+    snapshot: Uint8Array | SnapshotFileSource,
     expectedSha256: string,
-    options?: NativeSqliteOptions,
+    options?: NativeSqliteOptions & StreamingSnapshotOptions,
   ): NativeSqliteDatabase {
+    if (
+      snapshot !== null &&
+      typeof snapshot === "object" &&
+      !(snapshot instanceof Uint8Array) &&
+      "filePath" in snapshot
+    ) {
+      return NativeSqliteDatabase.restoreFromFile(
+        root,
+        uid,
+        snapshot.filePath,
+        expectedSha256,
+        options,
+      );
+    }
     normalizeOptions(options);
     NativeSqliteDatabase.inspectSnapshot(snapshot, expectedSha256);
     const copy = Buffer.from(snapshot);
@@ -702,9 +1184,10 @@ export class NativeSqliteDatabase {
     }
     return this.db.prepare(sql.slice(offset));
   }
-  private migrationSql(sql: string): void {
+  private migrationSql(sql: string): { rowsRead: number } {
     if (sql.includes("\0")) throw error("sql_error", "NUL in migration");
     this.migration = true;
+    let rowsRead = 0;
     try {
       let offset = statementStart(sql, 0);
       while (offset < sql.length) {
@@ -717,11 +1200,12 @@ export class NativeSqliteDatabase {
         // Drain SELECT and RETURNING rows so even late errors roll back the file.
         this.migrationStepping = true;
         for (const _row of statement.iterate()) {
-          // No migration results are returned to the caller.
+          rowsRead++;
         }
         this.migrationStepping = false;
         offset = statementStart(sql, offset + consumed);
       }
+      return { rowsRead };
     } finally {
       this.alterTable = null;
       this.migrationStepping = false;
@@ -729,6 +1213,28 @@ export class NativeSqliteDatabase {
       this.migrationDeferSyntax = false;
     }
   }
+  private setQueryOnly(enabled: boolean): void {
+    this.maintenance = true;
+    try {
+      this.db.exec(`PRAGMA query_only=${enabled ? "ON" : "OFF"}`);
+    } finally {
+      this.maintenance = false;
+    }
+  }
+
+  private notifyAbort(): void {
+    try {
+      this.meter?.onAbort?.();
+    } catch {
+      // Cleanup must never mask the primary failure.
+    }
+    try {
+      this.writeGuard?.onAbort?.();
+    } catch {
+      // Cleanup must never mask the primary failure.
+    }
+  }
+
   private run(
     statement: CapturedStatement,
     rollbackOnly = false,
@@ -739,8 +1245,13 @@ export class NativeSqliteDatabase {
       throw error("sql_error", "prohibited SQL");
     try {
       this.topLevelWrite = false;
+      this.anyWrite = false;
       const stmt = this.db.prepare(statement.sql);
       const topLevelWrite = this.topLevelWrite;
+      if (!rollbackOnly && this.anyWrite && this.writeGuard) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.assertWritable());
+      }
       stmt.setReadBigInts(true);
       const names = stmt.columns().map((c) => c.name);
       if (
@@ -778,15 +1289,54 @@ export class NativeSqliteDatabase {
   }
   async execute(sql: string, params?: EdgeSqlValue[], ...extra: never[]): Promise<SqlResult> {
     const statement = captureStatement(sql, params, extra);
+    let queryOnlyEnabled = false;
     try {
-      this.tx("BEGIN IMMEDIATE");
+      if (this.writeGuard?.isWritable) {
+        const guard = this.writeGuard;
+        if (!invokeGuardCallback(() => guard.isWritable?.() ?? true)) {
+          this.setQueryOnly(true);
+          queryOnlyEnabled = true;
+        }
+      }
+      this.tx(queryOnlyEnabled ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE");
       this.checkFence();
+      const trackChanges = this.meter !== undefined || this.writeGuard !== undefined;
+      const beforeChanges = trackChanges ? this.totalChanges() : 0;
       const { result } = this.run(statement);
+      const rowsWrittenDelta = trackChanges ? this.totalChanges() - beforeChanges : 0;
+      if (rowsWrittenDelta > 0 && this.writeGuard) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.assertWritable());
+      }
+      const projectedStorageBytes =
+        this.meter && rowsWrittenDelta > 0 ? this.storageBytes() : undefined;
+      if (this.meter?.beforeCommit) {
+        const meter = this.meter;
+        invokeGuardCallback(() => meter.beforeCommit?.("execute", projectedStorageBytes));
+      }
       this.tx("COMMIT");
+      if (rowsWrittenDelta > 0 && this.writeGuard?.recordWrite) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.recordWrite?.());
+      }
+      if (this.meter) {
+        const meter = this.meter;
+        invokeGuardCallback(() =>
+          meter.record({
+            kind: "execute",
+            rowsRead: result.rows.length,
+            rowsWritten: rowsWrittenDelta,
+            ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
+          }),
+        );
+      }
       return result;
     } catch (e) {
       if (this.db.isTransaction) this.tx("ROLLBACK");
+      this.notifyAbort();
       throw mapped(e);
+    } finally {
+      if (queryOnlyEnabled) this.setQueryOnly(false);
     }
   }
   async query(
@@ -800,33 +1350,89 @@ export class NativeSqliteDatabase {
       this.checkFence();
       const { result } = this.run(statement, true);
       this.checkFence();
+      if (this.meter?.beforeCommit) {
+        const meter = this.meter;
+        invokeGuardCallback(() => meter.beforeCommit?.("query"));
+      }
       const output = { rows: result.rows, rowsWritten: 0 as const };
       this.tx("ROLLBACK");
+      if (this.meter) {
+        const meter = this.meter;
+        invokeGuardCallback(() =>
+          meter.record({
+            kind: "query",
+            rowsRead: output.rows.length,
+            rowsWritten: 0,
+          }),
+        );
+      }
       return output;
     } catch (e) {
       if (this.db.isTransaction) this.tx("ROLLBACK");
+      this.notifyAbort();
       throw mapped(e);
     }
   }
   async transaction(statements: Statement[], ...extra: never[]): Promise<{ results: SqlResult[] }> {
     const inputs = captureTransaction(statements, extra);
+    let queryOnlyEnabled = false;
     try {
-      this.tx("BEGIN IMMEDIATE");
+      if (this.writeGuard?.isWritable) {
+        const guard = this.writeGuard;
+        if (!invokeGuardCallback(() => guard.isWritable?.() ?? true)) {
+          this.setQueryOnly(true);
+          queryOnlyEnabled = true;
+        }
+      }
+      this.tx(queryOnlyEnabled ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE");
       this.checkFence();
+      const trackChanges = this.meter !== undefined || this.writeGuard !== undefined;
+      const beforeChanges = trackChanges ? this.totalChanges() : 0;
       const results: SqlResult[] = [];
       let resultsBytes = 0;
+      let rowsRead = 0;
       for (const item of inputs) {
         const { result, resultBytes } = this.run(item);
         resultsBytes += resultBytes + (results.length ? 1 : 0);
         if (serializedTransactionBytes(resultsBytes) > 8_388_608)
           throw error("sql_error", "result too large");
+        rowsRead += result.rows.length;
         results.push(result);
       }
+      const rowsWrittenDelta = trackChanges ? this.totalChanges() - beforeChanges : 0;
+      if (rowsWrittenDelta > 0 && this.writeGuard) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.assertWritable());
+      }
+      const projectedStorageBytes =
+        this.meter && rowsWrittenDelta > 0 ? this.storageBytes() : undefined;
+      if (this.meter?.beforeCommit) {
+        const meter = this.meter;
+        invokeGuardCallback(() => meter.beforeCommit?.("transaction", projectedStorageBytes));
+      }
       this.tx("COMMIT");
+      if (rowsWrittenDelta > 0 && this.writeGuard?.recordWrite) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.recordWrite?.());
+      }
+      if (this.meter) {
+        const meter = this.meter;
+        invokeGuardCallback(() =>
+          meter.record({
+            kind: "transaction",
+            rowsRead,
+            rowsWritten: rowsWrittenDelta,
+            ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
+          }),
+        );
+      }
       return { results };
     } catch (e) {
       if (this.db.isTransaction) this.tx("ROLLBACK");
+      this.notifyAbort();
       throw mapped(e);
+    } finally {
+      if (queryOnlyEnabled) this.setQueryOnly(false);
     }
   }
 
@@ -869,15 +1475,42 @@ export class NativeSqliteDatabase {
     try {
       this.tx("BEGIN IMMEDIATE");
       this.checkFence();
-      this.migrationSql(sql);
+      if (this.writeGuard) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.assertWritable());
+      }
+      const beforeChanges = this.meter ? this.totalChanges() : 0;
+      const { rowsRead } = this.migrationSql(sql);
+      const rowsWrittenDelta = this.meter ? this.totalChanges() - beforeChanges : 0;
       this.internalLedger = true;
       this.db.prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)").run(path, hash);
       this.internalLedger = false;
+      const projectedStorageBytes = this.meter ? this.storageBytes() : undefined;
+      if (this.meter?.beforeCommit) {
+        const meter = this.meter;
+        invokeGuardCallback(() => meter.beforeCommit?.("migration", projectedStorageBytes));
+      }
       this.tx("COMMIT");
+      if (this.writeGuard?.recordWrite) {
+        const guard = this.writeGuard;
+        invokeGuardCallback(() => guard.recordWrite?.());
+      }
+      if (this.meter) {
+        const meter = this.meter;
+        invokeGuardCallback(() =>
+          meter.record({
+            kind: "migration",
+            rowsRead,
+            rowsWritten: rowsWrittenDelta,
+            ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
+          }),
+        );
+      }
     } catch (e) {
       this.migration = false;
       this.internalLedger = false;
       if (this.db.isTransaction) this.tx("ROLLBACK");
+      this.notifyAbort();
       throw mapped(e);
     }
   }
@@ -917,21 +1550,59 @@ export class NativeSqliteDatabase {
           )
         )
           throw error("migration_history_conflict", "ledger is not a prefix of the pinned set");
+        let appliedThisStep = false;
+        let rowsRead = 0;
+        let rowsWrittenDelta = 0;
+        let projectedStorageBytes: number | undefined;
         if (applied.length === index) {
-          this.migrationSql(set.sqlAt(index));
+          if (this.writeGuard) {
+            const guard = this.writeGuard;
+            invokeGuardCallback(() => guard.assertWritable());
+          }
+          const beforeChanges = this.meter ? this.totalChanges() : 0;
+          ({ rowsRead } = this.migrationSql(set.sqlAt(index)));
+          rowsWrittenDelta = this.meter ? this.totalChanges() - beforeChanges : 0;
           this.internalLedger = true;
           this.db
             .prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)")
             .run(target.path, target.sha256);
           this.internalLedger = false;
+          projectedStorageBytes = this.meter ? this.storageBytes() : undefined;
+          if (this.meter?.beforeCommit) {
+            const meter = this.meter;
+            invokeGuardCallback(() => meter.beforeCommit?.("migration", projectedStorageBytes));
+          }
+          appliedThisStep = true;
         }
         this.tx("COMMIT");
+        if (appliedThisStep) {
+          if (this.writeGuard?.recordWrite) {
+            const guard = this.writeGuard;
+            invokeGuardCallback(() => guard.recordWrite?.());
+          }
+          if (this.meter) {
+            const meter = this.meter;
+            invokeGuardCallback(() =>
+              meter.record({
+                kind: "migration",
+                rowsRead,
+                rowsWritten: rowsWrittenDelta,
+                ...(projectedStorageBytes !== undefined
+                  ? { storageBytes: projectedStorageBytes }
+                  : {}),
+              }),
+            );
+          }
+        }
       } catch (e) {
         this.migration = false;
         this.internalLedger = false;
         if (this.db.isTransaction) this.tx("ROLLBACK");
+        this.notifyAbort();
         if (e instanceof Error && e.name === "migration_history_conflict") throw e;
-        if (mapped(e).name === "busy") throw error("database_busy", "migration writer lock");
+        const normalized = mapped(e);
+        if (normalized.name === "busy") throw error("database_busy", "migration writer lock");
+        if (normalized.name === "backend_unavailable") throw normalized;
         throw error("migration_sql_error", e instanceof Error ? e.message : String(e));
       }
     }

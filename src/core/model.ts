@@ -58,6 +58,8 @@ export type TargetFailureCode =
   | "migration_sql_error"
   | "backend_unavailable"
   | "artifact_invalid"
+  | "artifact_unavailable"
+  | "artifact_too_large"
   | "dependency_conflict"
   | "handler_mismatch"
   | "dns_verification_failed"
