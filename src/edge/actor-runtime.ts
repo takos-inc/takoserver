@@ -249,7 +249,7 @@ export class LocalActorRuntime {
   }
   private async fileLease(file: string): Promise<() => void> {
     const db = new DatabaseSync(file, { timeout: 0 });
-    const deadline = Date.now() + 30_000;
+    const deadline = this.now() + 30_000;
     try {
       for (;;) {
         try {
@@ -268,7 +268,7 @@ export class LocalActorRuntime {
             )
           )
             throw error;
-          if (Date.now() >= deadline) throw err("backend_unavailable");
+          if (this.now() >= deadline) throw err("backend_unavailable");
           await new Promise<void>((resolve) => setTimeout(resolve, 10));
         }
       }

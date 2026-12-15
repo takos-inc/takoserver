@@ -153,11 +153,15 @@ const applicationForms: Form[] = [
   withWorkerRequirement(durableWorkflowForm, "workflow", proveVersionClass),
 ];
 
+export type ApplicationCatalogOptions = {
+  sensitive?: boolean;
+  container?: boolean;
+  retirement?: boolean;
+};
+
 // The private-input variant needs both an execution vault and retirement
 // evidence. Callers opt in only when they can supply those ports.
-export function createApplicationCatalog(
-  options: { sensitive?: boolean; container?: boolean; retirement?: boolean } = {},
-): Form[] {
+export function createApplicationCatalog(options: ApplicationCatalogOptions = {}): Form[] {
   return [
     ...catalog({
       kv: true,

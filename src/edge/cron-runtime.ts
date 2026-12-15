@@ -571,7 +571,8 @@ export function createCronTarget(options: CronTargetOptions): Target {
       !identifier(job.resourceUid) ||
       !identifier(job.operationId) ||
       !Number.isSafeInteger(job.generation) ||
-      job.generation < 1
+      job.generation < 1 ||
+      (job.action !== "create" && job.action !== "update" && job.action !== "delete")
     )
       throw new Error("Invalid cron operation");
     const fingerprint = canonical(job);
@@ -587,7 +588,19 @@ export function createCronTarget(options: CronTargetOptions): Target {
         return prior.result ?? "drain";
       }
       const current = yield* get<Schedule>(SCHEDULE, job.resourceUid);
-      if (mode !== "execute") return { status: "unknown" };
+      if (mode !== "execute") {
+        if (mode === "fence") {
+          const failed: Evidence = {
+            status: "failed",
+            fenced: true,
+            effect: "none",
+            code: "backend_unavailable",
+          };
+          yield* put(RECEIPT, job.operationId, { fingerprint, result: failed });
+          return failed;
+        }
+        return { status: "unknown" };
+      }
       if (current && job.generation <= current.generation) {
         const failed: Evidence = {
           status: "failed",

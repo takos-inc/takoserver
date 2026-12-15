@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -257,6 +257,69 @@ const migrationReadPragmas = new Set([
   "index_info",
 ]);
 
+export type NativeSqliteOptions = {
+  busyTimeoutMs?: number;
+  maxPageCount?: number;
+};
+// Keep default synchronous busy_timeout at 0ms so DatabaseSync never freezes the
+// JS event loop via blocking C usleep; callers may opt into a bounded timeout.
+const DEFAULT_BUSY_TIMEOUT_MS = 0;
+const MAX_BUSY_TIMEOUT_MS = 60_000;
+// 256 MiB at SQLite's default 4096-byte page size.
+const DEFAULT_MAX_PAGE_COUNT = 65_536;
+const MAX_PAGE_COUNT_LIMIT = 2_147_483_646;
+const MAX_ALLOCATED_BLOB_BYTES = 1_000_000;
+// 16 MiB accommodates multi-column 1 MB rows and 16 MiB migration files while
+// bounding runaway string/blob allocations far below SQLite's 1 GiB default.
+const SQLITE_VALUE_LENGTH_LIMIT = 16_777_216;
+
+function coerceSqliteInt(input: unknown): number {
+  if (input === null || input === undefined) return 0;
+  if (typeof input === "number") {
+    if (Number.isNaN(input) || input <= 0) return 0;
+    if (input > MAX_ALLOCATED_BLOB_BYTES) return MAX_ALLOCATED_BLOB_BYTES + 1;
+    return Math.trunc(input);
+  }
+  if (typeof input === "bigint") {
+    if (input <= 0n) return 0;
+    if (input > BigInt(MAX_ALLOCATED_BLOB_BYTES)) return MAX_ALLOCATED_BLOB_BYTES + 1;
+    return Number(input);
+  }
+  const text =
+    typeof input === "string"
+      ? input
+      : input instanceof Uint8Array
+        ? Buffer.from(input).toString("latin1")
+        : "";
+  const match = /^[\t\n\v\f\r ]*([+-]?\d+)/.exec(text);
+  if (!match?.[1] || match[1].startsWith("-")) return 0;
+  const parsed = Number(match[1]);
+  if (!Number.isFinite(parsed) || parsed > MAX_ALLOCATED_BLOB_BYTES)
+    return MAX_ALLOCATED_BLOB_BYTES + 1;
+  return Math.trunc(parsed);
+}
+
+function normalizeOptions(options?: NativeSqliteOptions): {
+  busyTimeoutMs: number;
+  maxPageCount: number;
+} {
+  const busyTimeoutMs = options?.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+  const maxPageCount = options?.maxPageCount ?? DEFAULT_MAX_PAGE_COUNT;
+  if (
+    !Number.isSafeInteger(busyTimeoutMs) ||
+    busyTimeoutMs < 0 ||
+    busyTimeoutMs > MAX_BUSY_TIMEOUT_MS
+  )
+    throw new RangeError("invalid SQLite busyTimeoutMs");
+  if (
+    !Number.isSafeInteger(maxPageCount) ||
+    maxPageCount < 1 ||
+    maxPageCount > MAX_PAGE_COUNT_LIMIT
+  )
+    throw new RangeError("invalid SQLite maxPageCount");
+  return { busyTimeoutMs, maxPageCount };
+}
+
 export class NativeSqliteDatabase {
   private readonly db: DatabaseSync;
   private readonly file: string;
@@ -268,12 +331,34 @@ export class NativeSqliteDatabase {
   private migrationStepping = false;
   private alterTable: string | null = null;
   private topLevelWrite = false;
-  private constructor(db: DatabaseSync, file: string) {
+  private constructor(db: DatabaseSync, file: string, options?: NativeSqliteOptions) {
+    const { busyTimeoutMs, maxPageCount } = normalizeOptions(options);
     this.db = db;
     this.file = file;
     db.enableDefensive(true);
-    if (!existsSync(`${file}.fence`)) db.exec("PRAGMA journal_mode=WAL");
-    db.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
+    db.limits.length = SQLITE_VALUE_LENGTH_LIMIT;
+    db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
+    if (!existsSync(`${file}.fence`)) {
+      const mode = (
+        db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined
+      )?.journal_mode;
+      if (mode?.toLowerCase() !== "wal") db.exec("PRAGMA journal_mode=WAL");
+    }
+    db.exec(
+      `PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA max_page_count=${maxPageCount}`,
+    );
+    db.function("zeroblob", { deterministic: true }, (input) => {
+      const count = coerceSqliteInt(input);
+      if (count > MAX_ALLOCATED_BLOB_BYTES)
+        throw error("sql_error", "blob allocation limit exceeded");
+      return Buffer.alloc(count);
+    });
+    db.function("randomblob", { deterministic: false }, (input) => {
+      const count = coerceSqliteInt(input);
+      if (count > MAX_ALLOCATED_BLOB_BYTES)
+        throw error("sql_error", "blob allocation limit exceeded");
+      return randomBytes(Math.max(1, count));
+    });
     db.setAuthorizer((action, arg1, arg2, database, source) => {
       if (this.maintenance) return constants.SQLITE_OK;
       if (action === constants.SQLITE_TRANSACTION && this.internalTransaction)
@@ -374,7 +459,8 @@ export class NativeSqliteDatabase {
     if (typeof uid !== "string" || !uid || !utf8(uid)) throw new TypeError("invalid UID");
     return join(root, `${createHash("sha256").update(uid).digest("hex")}.sqlite`);
   }
-  static create(root: string, uid: string): NativeSqliteDatabase {
+  static create(root: string, uid: string, options?: NativeSqliteOptions): NativeSqliteDatabase {
+    normalizeOptions(options);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const path = NativeSqliteDatabase.path(root, uid);
     if (existsSync(`${path}.fence`))
@@ -387,18 +473,19 @@ export class NativeSqliteDatabase {
     const db = new DatabaseSync(path);
     try {
       db.exec("CREATE TABLE _takos_migrations(path TEXT PRIMARY KEY, hash TEXT NOT NULL)");
-      return new NativeSqliteDatabase(db, path);
+      return new NativeSqliteDatabase(db, path, options);
     } catch (e) {
       db.close();
       throw e;
     }
   }
-  static open(root: string, uid: string): NativeSqliteDatabase {
+  static open(root: string, uid: string, options?: NativeSqliteOptions): NativeSqliteDatabase {
+    normalizeOptions(options);
     const path = NativeSqliteDatabase.path(root, uid);
     if (!existsSync(path)) throw error("backend_unavailable", "database absent");
     const db = new DatabaseSync(path);
     try {
-      return new NativeSqliteDatabase(db, path);
+      return new NativeSqliteDatabase(db, path, options);
     } catch (error) {
       db.close();
       throw error;
@@ -557,7 +644,9 @@ export class NativeSqliteDatabase {
     uid: string,
     snapshot: Uint8Array,
     expectedSha256: string,
+    options?: NativeSqliteOptions,
   ): NativeSqliteDatabase {
+    normalizeOptions(options);
     NativeSqliteDatabase.inspectSnapshot(snapshot, expectedSha256);
     const copy = Buffer.from(snapshot);
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -586,10 +675,10 @@ export class NativeSqliteDatabase {
       if (existsSync(temporary)) unlinkSync(temporary);
     }
     if (!created) throw error("backend_unavailable", "restore did not create database");
-    return NativeSqliteDatabase.open(root, uid);
+    return NativeSqliteDatabase.open(root, uid, options);
   }
 
-  private tx(sql: "BEGIN IMMEDIATE" | "COMMIT" | "ROLLBACK"): void {
+  private tx(sql: "BEGIN DEFERRED" | "BEGIN IMMEDIATE" | "COMMIT" | "ROLLBACK"): void {
     this.internalTransaction = true;
     try {
       this.db.exec(sql);
@@ -707,9 +796,10 @@ export class NativeSqliteDatabase {
   ): Promise<SqlResult & { rowsWritten: 0 }> {
     const statement = captureStatement(sql, params, extra);
     try {
-      this.tx("BEGIN IMMEDIATE");
+      this.tx("BEGIN DEFERRED");
       this.checkFence();
       const { result } = this.run(statement, true);
+      this.checkFence();
       const output = { rows: result.rows, rowsWritten: 0 as const };
       this.tx("ROLLBACK");
       return output;

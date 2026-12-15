@@ -4,6 +4,7 @@ export {
   staticIngress,
   selectStaticAsset,
   type StaticPlane,
+  type StaticTarget,
   type StaticTargetOptions,
 } from "./static-runtime.ts";
 export { staticCatalog } from "./slots.ts";
@@ -37,6 +38,7 @@ export {
   createApplicationCatalog,
   applicationCatalog,
   edgeCatalog,
+  type ApplicationCatalogOptions,
 } from "./fetch-forms.ts";
 export { localKvTarget, type KvTargetOptions } from "./kv-target.ts";
 export type { EdgeKvNamespaceBinding } from "./kv-binding.ts";
@@ -129,6 +131,7 @@ export {
 export {
   withDeploymentRetirement,
   reconcileDeploymentRetirements,
+  nextDeploymentRetirementDueAt,
   WORKER_RETIREMENT_MS,
   type RetirementOptions,
   type RetirementOperator,

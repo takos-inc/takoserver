@@ -40,6 +40,7 @@ import {
 import { validateVersionInputs } from "./version-inputs.ts";
 import {
   beginDeploymentDeletion,
+  nextDeploymentRetirementDueAt,
   reconcileDeploymentRetirements,
   recordRetirements,
   type RetirementOptions,
@@ -381,14 +382,19 @@ export function readServingSchedule({
   });
 }
 
-export function createStaticTarget(options: StaticTargetOptions): Target {
+export type StaticTarget = Target & {
+  reconcileRetirements(now?: number, deploymentUid?: string): Promise<boolean>;
+  nextRetirementDueAt(deploymentUid?: string): Promise<number | null>;
+};
+
+export function createStaticTarget(options: StaticTargetOptions): StaticTarget {
   return createSelectorTarget(options);
 }
 export function createSelectorTarget(
   options: StaticTargetOptions,
   prepared?: (plan: FetchPlan) => Promise<Preparation>,
   lifecycle?: VersionLifecycle,
-): Target {
+): StaticTarget {
   const { selector, partition, organization, storage } = options;
   const suffix = normalizeHostname(options.suffix);
   const at = () => new Date((options.now ?? Date.now)()).toISOString();
@@ -696,6 +702,35 @@ export function createSelectorTarget(
         };
       }
       return value;
+    },
+    async reconcileRetirements(now?: number, deploymentUid?: string): Promise<boolean> {
+      const atNow = now ?? (options.now ?? Date.now)();
+      if (!Number.isFinite(atNow)) throw new TypeError("Invalid retirement clock");
+      if (!options.retirement)
+        return (
+          (await nextDeploymentRetirementDueAt(
+            selector,
+            partition,
+            organization,
+            deploymentUid ?? null,
+          )) === null
+        );
+      return reconcileDeploymentRetirements(
+        selector,
+        partition,
+        organization,
+        deploymentUid ?? null,
+        options.retirement,
+        atNow,
+      );
+    },
+    async nextRetirementDueAt(deploymentUid?: string): Promise<number | null> {
+      return nextDeploymentRetirementDueAt(
+        selector,
+        partition,
+        organization,
+        deploymentUid ?? null,
+      );
     },
   };
 }

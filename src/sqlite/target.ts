@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { linkSync, mkdirSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, rmdirSync } from "node:fs";
 import { present, unlink, sync } from "./files.ts";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { canonical, type Document, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
@@ -14,7 +14,7 @@ import {
 } from "./forms.ts";
 import { captureStatement, captureTransaction } from "./input.ts";
 import { ValidatedMigrationSet } from "./migration-set.ts";
-import { NativeSqliteDatabase } from "./native.ts";
+import { NativeSqliteDatabase, type NativeSqliteOptions } from "./native.ts";
 import {
   type RecoveryEvidence,
   type RecoveryExpectation,
@@ -32,6 +32,8 @@ export type LocalSqliteOptions = {
   // The operator must authorize the exact immutable artifact for this owner.
   resolveSet: (organization: string, uid: string, sha256: string) => ValidatedMigrationSet | null;
   now?: () => number;
+  busyTimeoutMs?: number;
+  maxPageCount?: number;
 };
 export type SqliteBinding = Pick<NativeSqliteDatabase, "execute" | "query" | "transaction">;
 // Per target, separate from the active request connection.
@@ -191,7 +193,7 @@ export class LocalSqliteTarget implements Target {
     if (this.#trim || this.#closed || !this.#keepers.size) return;
     this.#trim = setTimeout(() => {
       this.#trim = undefined;
-      const cutoff = Date.now() - WAL_IDLE_MS;
+      const cutoff = (this.#options.now ?? Date.now)() - WAL_IDLE_MS;
       for (const [uid, entry] of this.#keepers) {
         if (entry.usedAt > cutoff) continue;
         try {
@@ -205,8 +207,18 @@ export class LocalSqliteTarget implements Target {
     }, WAL_IDLE_MS);
     this.#trim.unref();
   }
+  #nativeOptions(): NativeSqliteOptions {
+    return {
+      ...(this.#options.busyTimeoutMs !== undefined
+        ? { busyTimeoutMs: this.#options.busyTimeoutMs }
+        : {}),
+      ...(this.#options.maxPageCount !== undefined
+        ? { maxPageCount: this.#options.maxPageCount }
+        : {}),
+    };
+  }
   #keepWalOpen(uid: string) {
-    const now = Date.now();
+    const now = (this.#options.now ?? Date.now)();
     const current = this.#keepers.get(uid);
     if (current) {
       current.usedAt = now;
@@ -216,7 +228,10 @@ export class LocalSqliteTarget implements Target {
     if (this.#keepers.size >= MAX_WAL_KEEPERS) return;
     const root = this.#activeRoot(uid);
     if (present(`${NativeSqliteDatabase.path(root, uid)}.fence`)) return;
-    this.#keepers.set(uid, { db: NativeSqliteDatabase.open(root, uid), usedAt: now });
+    this.#keepers.set(uid, {
+      db: NativeSqliteDatabase.open(root, uid, this.#nativeOptions()),
+      usedAt: now,
+    });
     this.#scheduleTrim();
   }
   #check(org: string) {
@@ -413,7 +428,7 @@ export class LocalSqliteTarget implements Target {
   }
   #db(uid: string) {
     this.#live(uid, DATABASE);
-    return NativeSqliteDatabase.open(this.#activeRoot(uid), uid);
+    return NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
   }
   #set(uid: string) {
     const origin = this.#live(uid, SET);
@@ -423,7 +438,7 @@ export class LocalSqliteTarget implements Target {
     if (form === DATABASE) {
       const root = this.#origin(uid)?.state === "reserved" ? this.#root : this.#activeRoot(uid);
       if (!present(NativeSqliteDatabase.path(root, uid))) return { databaseExists: false };
-      const db = NativeSqliteDatabase.open(root, uid);
+      const db = NativeSqliteDatabase.open(root, uid, this.#nativeOptions());
       try {
         db.migrationEntries();
         return { databaseExists: true };
@@ -575,7 +590,7 @@ export class LocalSqliteTarget implements Target {
     unlink(`${tmp}-journal`);
     unlink(tmp);
     if (!present(path)) {
-      NativeSqliteDatabase.create(staging, uid).close();
+      NativeSqliteDatabase.create(staging, uid, this.#nativeOptions()).close();
       sync(tmp);
       linkSync(tmp, path);
       unlink(tmp);
@@ -643,21 +658,76 @@ export class LocalSqliteTarget implements Target {
       db.close();
     }
   }
+  #removeEmptyDir(path: string) {
+    try {
+      rmdirSync(path);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY") throw error;
+    }
+  }
+  #cleanupDatabaseFiles(uid: string) {
+    this.#release(uid);
+    const dirs = new Set<string>([this.#root]);
+    const placement = this.#journal
+      .prepare("SELECT owner,placement_id,pending_id FROM placement WHERE uid=?")
+      .get(uid) as { owner: string; placement_id: string; pending_id: string | null } | undefined;
+    if (placement) {
+      if (placement.owner !== this.#options.organization)
+        throw new Error("Unknown SQLite placement");
+      dirs.add(this.#directory(placement.placement_id));
+      if (placement.pending_id && !placement.pending_id.startsWith("recovery:"))
+        dirs.add(this.#directory(placement.pending_id));
+    }
+    const history = this.#journal
+      .prepare("SELECT source_id,destination_id FROM placement_history WHERE uid=?")
+      .all(uid) as { source_id: string; destination_id: string }[];
+    for (const entry of history) {
+      dirs.add(this.#directory(entry.source_id));
+      dirs.add(this.#directory(entry.destination_id));
+    }
+    const recovery = this.#journal
+      .prepare("SELECT evidence FROM recovery_destination WHERE uid=?")
+      .get(uid) as { evidence: string } | undefined;
+    if (recovery) {
+      const parsed = JSON.parse(recovery.evidence) as RecoveryExpectation;
+      if (parsed?.plan?.destination?.placementId)
+        dirs.add(this.#directory(parsed.plan.destination.placementId));
+    }
+
+    const base = basename(NativeSqliteDatabase.path(this.#root, uid));
+    const fence = `${base}.fence`;
+    const cleanDir = (dir: string) => {
+      if (!existsSync(dir)) return;
+      for (const entry of readdirSync(dir)) {
+        // Keep .fence tombstones intact so any open handle or checkFence() stays fenced closed.
+        if (entry === fence) continue;
+        if (
+          entry === base ||
+          entry === `${base}-journal` ||
+          entry === `${base}-shm` ||
+          entry === `${base}-wal` ||
+          entry.startsWith(`${base}.`)
+        )
+          unlink(join(dir, entry));
+      }
+      sync(dir);
+    };
+
+    const construct = join(this.#root, "construct");
+    cleanDir(construct);
+    this.#removeEmptyDir(construct);
+
+    for (const dir of dirs) cleanDir(dir);
+    for (const dir of dirs) {
+      if (dir !== this.#root) this.#removeEmptyDir(dir);
+    }
+    this.#removeEmptyDir(join(this.#root, "placements"));
+  }
   #apply(job: Job, row: Attempt): Evidence {
     const { resourceUid: uid, form, action, spec } = job;
     if (action === "delete") {
-      if (form === DATABASE) {
-        this.#release(uid);
-        const root =
-          this.#origin(uid)?.state === "reserved"
-            ? this.#root
-            : this.#journal.prepare("SELECT 1 FROM recovery_source WHERE uid=?").get(uid)
-              ? this.#directory(this.#placement(uid).placement_id)
-              : this.#activeRoot(uid);
-        const path = NativeSqliteDatabase.path(root, uid);
-        for (const suffix of ["-journal", "-shm", "-wal", ""]) unlink(path + suffix);
-        sync(root);
-      }
+      if (form === DATABASE) this.#cleanupDatabaseFiles(uid);
       if (form === SET) unlink(ValidatedMigrationSet.storagePath(this.#root, uid));
       sync(this.#root);
       return { status: "succeeded", observation: this.#at({}) };
@@ -715,6 +785,7 @@ export class LocalSqliteTarget implements Target {
     const check = () => {
       try {
         this.#check(organization);
+        this.#assertNoUnresolved(uid);
         const placement = this.#placement(uid);
         if (
           placement.generation === generation &&
@@ -734,10 +805,6 @@ export class LocalSqliteTarget implements Target {
         // closed target must take precedence over an older queued call.
         check();
         try {
-          if (
-            this.#journal.prepare("SELECT op FROM attempt WHERE uid=? AND result IS NULL").get(uid)
-          )
-            throw unavailable();
           const db = this.#db(uid);
           try {
             this.#keepWalOpen(uid);

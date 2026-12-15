@@ -60,26 +60,21 @@ test("round-robins UIDs when one UID has a backlog", async () => {
 });
 
 test("keeps identical UID keys independent across organizations", async () => {
-  const scheduler = new SqliteAdmission({ database: 2, organization: 2, node: 4 });
+  const scheduler = new SqliteAdmission({ database: 1, organization: 2, node: 4 });
   const first = held(scheduler, "org-a", "same-uid");
-  let secondInvoked = false;
-  const second = scheduler.submit("org-b", "same-uid", async () => {
-    secondInvoked = true;
-    return "second";
-  });
-  let thirdInvoked = false;
-  const third = scheduler.submit("org-a", "other-uid", async () => {
-    thirdInvoked = true;
-    return "third";
-  });
+  // Same (org-a, same-uid) hits its own database limit (1), while (org-b, same-uid) and
+  // (org-a, other-uid) remain completely independent and run without waiting for first.
+  await assert.rejects(
+    scheduler.submit("org-a", "same-uid", async () => "blocked"),
+    { name: "backend_unavailable" },
+  );
+  const second = scheduler.submit("org-b", "same-uid", async () => "second");
+  const third = scheduler.submit("org-a", "other-uid", async () => "third");
 
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(secondInvoked, false);
-  assert.equal(thirdInvoked, false);
-  first.gate.resolve("first");
-  assert.equal(await first.promise, "first");
   assert.equal(await second, "second");
   assert.equal(await third, "third");
+  first.gate.resolve("first");
+  assert.equal(await first.promise, "first");
 });
 
 test("enforces the database limit including active work", async () => {
@@ -164,4 +159,26 @@ test("does not invoke in the submit turn and isolates and unsubscribes observers
   unsubscribe();
   assert.equal(await scheduler.submit("org", "db", async () => "ok"), "ok");
   assert.equal(timings.length, 1);
+});
+
+test("per-database queues do not serialize unrelated orgs or DBs while keeping per-DB FIFO exclusivity", async () => {
+  const scheduler = new SqliteAdmission({ database: 4, organization: 8, node: 16 });
+  const heldDb = held(scheduler, "org-a", "db-1");
+  let sameDbSecondStarted = false;
+  const sameDbSecond = scheduler.submit("org-a", "db-1", async () => {
+    sameDbSecondStarted = true;
+    return "same-db-second";
+  });
+  const otherOrg = scheduler.submit("org-b", "db-1", async () => "other-org-ok");
+  const otherDbSameOrg = scheduler.submit("org-a", "db-2", async () => "other-db-ok");
+
+  // Unrelated org and unrelated DB must complete even while (org-a, db-1) is still held!
+  assert.deepEqual(await Promise.all([otherOrg, otherDbSameOrg]), ["other-org-ok", "other-db-ok"]);
+  // The second task on (org-a, db-1) must remain strictly serialized behind the held first task.
+  assert.equal(sameDbSecondStarted, false);
+
+  heldDb.gate.resolve("first-done");
+  assert.equal(await heldDb.promise, "first-done");
+  assert.equal(await sameDbSecond, "same-db-second");
+  assert.equal(sameDbSecondStarted, true);
 });

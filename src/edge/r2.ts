@@ -16,6 +16,8 @@ import { matchesWorkerManifestBytes, validStoredWorkerManifest } from "./worker-
 const DIGEST_RE = /^[a-f0-9]{64}$/;
 const CHUNK_SIZE = 1024 * 1024;
 const METADATA_LIMIT = MANIFEST_LIMIT * 4;
+// Single-pass in-memory verification cap (256 KiB); larger blobs use O(1)-memory streaming.
+const INLINE_VERIFY_LIMIT = 262_144;
 
 export interface R2BodyObject {
   body: ReadableStream<Uint8Array>;
@@ -188,6 +190,20 @@ async function readStream(stream: ReadableStream<Uint8Array>, limit: number): Pr
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+function chunksToStream(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
+  let index = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (index < chunks.length) {
+        const chunk = chunks[index++];
+        if (chunk) controller.enqueue(chunk);
+      } else {
+        controller.close();
+      }
+    },
+  });
 }
 
 function streamChunks(
@@ -370,8 +386,16 @@ export class R2AssetStorage implements AssetBundleStorage {
       const isManifestBlob = manifest.manifestSha256 === digest;
       const file = manifest.files.find((entry) => entry.sha256 === digest);
       if (!isManifestBlob && !file) continue;
-      await this.verifyManifestBytes(manifest);
+      const manifestBytes = await this.verifyManifestBytes(manifest);
+      if (isManifestBlob) {
+        if (file && manifestBytes.byteLength !== file.byteSize) return failClosed();
+        return chunksToStream(manifestBytes.byteLength > 0 ? [manifestBytes] : []);
+      }
       const key = this.blobKey(digest);
+      if (file && file.byteSize <= INLINE_VERIFY_LIMIT) {
+        const chunks = await this.readVerifiedBlob(key, digest, file.byteSize);
+        return chunksToStream(chunks);
+      }
       const verified = await this.verifyBlob(key, digest, file?.byteSize);
       const object = await this.retry(() => this.bucket.get(key));
       if (!object || (verified.etag && object.etag !== verified.etag)) return failClosed();
@@ -691,10 +715,11 @@ export class R2AssetStorage implements AssetBundleStorage {
     }
   }
 
-  private async verifyManifestBytes(manifest: VerifiedAssetManifest): Promise<void> {
+  private async verifyManifestBytes(manifest: VerifiedAssetManifest): Promise<Uint8Array> {
     const key = this.blobKey(manifest.manifestSha256);
     const bytes = await this.readBlobBytes(key, MANIFEST_LIMIT);
     this.verifyManifestMapping(bytes, manifest);
+    return bytes;
   }
 
   private async verifyBundle(manifest: VerifiedAssetManifest): Promise<void> {
@@ -708,6 +733,41 @@ export class R2AssetStorage implements AssetBundleStorage {
     await inBatches([...sizes], 4, ([digest, size]) =>
       this.verifyBlob(this.blobKey(digest), digest, size),
     );
+  }
+
+  private async readVerifiedBlob(key: string, digest: string, size: number): Promise<Uint8Array[]> {
+    if (size > INLINE_VERIFY_LIMIT) return failClosed();
+    return this.retry(async () => {
+      const object = await this.bucket.get(key);
+      if (!object) return failClosed();
+      if (!object.etag) return failClosed();
+      if (object.size !== undefined && object.size !== size) return failClosed();
+      const hash = sha256.create();
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      const reader = object.body.getReader();
+      try {
+        while (true) {
+          const part = await reader.read();
+          if (part.done) break;
+          bytes += part.value.byteLength;
+          if (bytes > INLINE_VERIFY_LIMIT || bytes > size) {
+            await reader.cancel().catch(() => undefined);
+            return failClosed();
+          }
+          hash.update(part.value);
+          if (part.value.byteLength > 0) chunks.push(part.value);
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        if (error instanceof AssetBundleError) throw error;
+        throw new Error("R2 object stream failed");
+      } finally {
+        reader.releaseLock();
+      }
+      if (bytes !== size || hex(hash.digest()) !== digest) return failClosed();
+      return chunks;
+    });
   }
 
   private async verifyBlob(key: string, digest: string, size?: number): Promise<{ etag: string }> {

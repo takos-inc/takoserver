@@ -768,3 +768,99 @@ test("an early PUT refusal cancels its blocked staging read before cleanup", asy
   await storage.recover();
   expect(bucket.objects.size).toBe(0);
 });
+
+test("openBlob reads each R2 blob only once, reuses verified manifest bytes, and fails closed on corruption", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "single-read/assets";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const parts = await commit(storage, "once");
+  const file = onlyFile(parts.manifest);
+  const blobKey = `${prefix}/blobs/${file.sha256}`;
+  const manifestBlobKey = `${prefix}/blobs/${parts.manifest.manifestSha256}`;
+
+  // Regular asset blob: 1 manifest descriptor + 1 raw manifest blob + 1 asset blob (never 2 blob reads).
+  bucket.gets.length = 0;
+  const stream = await storage.openBlob(file.sha256, parts.manifest.manifestSha256);
+  expect(bucket.gets).toEqual([
+    `${prefix}/manifests/${parts.manifest.manifestSha256}.json`,
+    manifestBlobKey,
+    blobKey,
+  ]);
+  expect(await readStream(stream)).toEqual(parts.asset);
+
+  // Raw manifest blob itself: 1 descriptor + 1 raw manifest blob (zero redundant reads).
+  bucket.gets.length = 0;
+  const manifestStream = await storage.openBlob(
+    parts.manifest.manifestSha256,
+    parts.manifest.manifestSha256,
+  );
+  expect(bucket.gets).toEqual([
+    `${prefix}/manifests/${parts.manifest.manifestSha256}.json`,
+    manifestBlobKey,
+  ]);
+  expect(await readStream(manifestStream)).toEqual(parts.rawManifest);
+
+  // Same-length byte corruption must still fail closed before returning a stream.
+  const tampered = parts.asset.slice();
+  tampered[0] = (tampered[0] ?? 0) ^ 0xff;
+  await bucket.put(blobKey, tampered);
+  bucket.gets.length = 0;
+  await expect(storage.openBlob(file.sha256, parts.manifest.manifestSha256)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+  expect(bucket.gets.filter((key) => key === blobKey)).toHaveLength(1);
+});
+
+test("blobs above 256 KiB use bounded-memory streaming verification and fail closed on corruption", async () => {
+  const bucket = new MemoryR2();
+  const prefix = "large-stream/assets";
+  const storage = new R2AssetStorage(bucket, { prefix, retryDelayMs: 0 });
+  const large = new Uint8Array(300 * 1024);
+  for (let i = 0; i < large.length; i++) large[i] = i & 0xff;
+  const largeSha = digest(large);
+  const rawManifest = new TextEncoder().encode(
+    JSON.stringify({
+      files: [
+        {
+          path: "bundle.bin",
+          url: "https://assets.example/bundle.bin",
+          sha256: largeSha,
+          mediaType: "application/octet-stream",
+        },
+      ],
+    }),
+  );
+  const manifestSha = digest(rawManifest);
+  const manifest: VerifiedAssetManifest = {
+    manifestSha256: manifestSha,
+    fileCount: 1,
+    totalBytes: large.byteLength,
+    files: [
+      {
+        path: "bundle.bin",
+        sha256: largeSha,
+        mediaType: "application/octet-stream",
+        byteSize: large.byteLength,
+      },
+    ],
+  };
+  const tx = await storage.beginBundle();
+  await writeBlob(tx, rawManifest, manifestSha);
+  await writeBlob(tx, large, largeSha);
+  await tx.commit(manifest);
+
+  // Above 256 KiB threshold: streams verification then streams body without 16 MiB RAM buffering.
+  const blobKey = `${prefix}/blobs/${largeSha}`;
+  bucket.gets.length = 0;
+  const stream = await storage.openBlob(largeSha, manifestSha);
+  expect(bucket.gets.filter((key) => key === blobKey)).toHaveLength(2);
+  expect(await readStream(stream)).toEqual(large);
+
+  // Same-length corruption on large blob must still fail closed before returning a stream.
+  const corrupted = large.slice();
+  corrupted[large.length - 1] = (corrupted[large.length - 1] ?? 0) ^ 0xff;
+  await bucket.put(blobKey, corrupted);
+  await expect(storage.openBlob(largeSha, manifestSha)).rejects.toMatchObject({
+    code: "backend_unavailable",
+  });
+});

@@ -322,3 +322,117 @@ test("transaction counts the complete result envelope and rolls back a one-byte 
     f.cleanup();
   }
 });
+
+test("query uses non-exclusive read transaction while rival holds write lock and still checks fence", async () => {
+  const f = fixture();
+  await f.db.execute("INSERT INTO item(text) VALUES ('visible')");
+  const file = NativeSqliteDatabase.path(f.root, "uid-a");
+  const rival = new DatabaseSync(file);
+  try {
+    rival.exec("BEGIN IMMEDIATE");
+    // Open on an already-WAL database must not fail on write-locking journal_mode=WAL.
+    const reader = NativeSqliteDatabase.open(f.root, "uid-a", { busyTimeoutMs: 0 });
+    try {
+      assert.equal((await reader.query("SELECT text FROM item")).rows[0]?.text, "visible");
+      await assert.rejects(reader.execute("INSERT INTO item(text) VALUES ('blocked')"), {
+        name: "busy",
+      });
+    } finally {
+      reader.close();
+    }
+    rival.exec("ROLLBACK");
+
+    f.db.fenceForRelocation(`${file}.moved`, 2);
+    await assert.rejects(f.db.query("SELECT text FROM item"), { name: "backend_unavailable" });
+  } finally {
+    if (rival.isTransaction) rival.exec("ROLLBACK");
+    rival.close();
+    f.cleanup();
+  }
+});
+
+test("default busy_timeout, max_page_count bounds, and zeroblob/randomblob allocation guards", async () => {
+  const f = fixture();
+  try {
+    const internals = f.db as unknown as { db: DatabaseSync; maintenance: boolean };
+    internals.maintenance = true;
+    try {
+      const timeout = internals.db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+      const maxPages = internals.db.prepare("PRAGMA max_page_count").get() as {
+        max_page_count: number;
+      };
+      assert.equal(timeout.timeout, 0);
+      assert.equal(maxPages.max_page_count, 65_536);
+    } finally {
+      internals.maintenance = false;
+    }
+
+    // Legal multi-column rows with multiple 1,000,000-byte values must succeed.
+    const bigText = "t".repeat(1_000_000);
+    const bigBlob = {
+      encoding: "base64" as const,
+      data: Buffer.alloc(1_000_000, 0x42).toString("base64"),
+    };
+    assert.equal(
+      (await f.db.execute("INSERT INTO item(text, bytes) VALUES (?1, ?2)", [bigText, bigBlob]))
+        .rowsWritten,
+      1,
+    );
+    assert.deepEqual(
+      { ...(await f.db.query("SELECT length(text) AS t, length(bytes) AS b FROM item")).rows[0] },
+      { t: 1_000_000, b: 1_000_000 },
+    );
+
+    // Small allocations and SQLite integer coercion match native SQLite behavior.
+    assert.equal((await f.db.query("SELECT length(randomblob(16)) AS n")).rows[0]?.n, 16);
+    assert.equal((await f.db.query("SELECT length(zeroblob(64)) AS n")).rows[0]?.n, 64);
+    assert.equal((await f.db.query("SELECT length(zeroblob('abc')) AS n")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT length(randomblob('abc')) AS n")).rows[0]?.n, 1);
+    assert.equal((await f.db.query("SELECT length(zeroblob(X'0102')) AS n")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT length(randomblob(X'0102')) AS n")).rows[0]?.n, 1);
+    assert.equal((await f.db.query("SELECT length(zeroblob(-5)) AS n")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT length(randomblob(-5)) AS n")).rows[0]?.n, 1);
+    assert.equal((await f.db.query("SELECT length(zeroblob(NULL)) AS n")).rows[0]?.n, 0);
+    assert.equal((await f.db.query("SELECT length(randomblob(NULL)) AS n")).rows[0]?.n, 1);
+    assert.equal((await f.db.query("SELECT length(zeroblob('16')) AS n")).rows[0]?.n, 16);
+    assert.equal((await f.db.query("SELECT length(zeroblob(X'3136')) AS n")).rows[0]?.n, 16);
+
+    // Oversized blob allocations are rejected without exhausting memory or disk.
+    for (const sql of [
+      "SELECT length(zeroblob(1000001)) AS n",
+      "SELECT length(randomblob(1000001)) AS n",
+      "SELECT length(zeroblob(1000000000)) AS n",
+      "SELECT length(randomblob(1000000000)) AS n",
+      "SELECT length(zeroblob('1000000000')) AS n",
+      "INSERT INTO item(bytes) VALUES (zeroblob(100000000))",
+    ]) {
+      await assert.rejects(f.db.execute(sql), { name: "sql_error" }, sql);
+    }
+
+    // Configurable busyTimeoutMs and maxPageCount are respected.
+    const bounded = NativeSqliteDatabase.open(f.root, "uid-a", {
+      busyTimeoutMs: 100,
+      maxPageCount: 16,
+    });
+    try {
+      const boundedInternals = bounded as unknown as { db: DatabaseSync; maintenance: boolean };
+      boundedInternals.maintenance = true;
+      try {
+        const timeout = boundedInternals.db.prepare("PRAGMA busy_timeout").get() as {
+          timeout: number;
+        };
+        assert.equal(timeout.timeout, 100);
+      } finally {
+        boundedInternals.maintenance = false;
+      }
+      await assert.rejects(
+        bounded.execute("INSERT INTO item(text) VALUES (?1)", ["x".repeat(200_000)]),
+        { name: "backend_unavailable" },
+      );
+    } finally {
+      bounded.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});

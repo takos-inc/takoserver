@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -373,7 +381,20 @@ for (const stop of [true, false])
     assert.equal(interruption.status, 43, interruption.stderr);
     f.restart();
     const binding = f.target.binding(organization, uid, () => true);
-    assert.equal((await binding.query("SELECT n FROM counter")).rows[0]?.n, 1);
+    // While the crashed SQLiteMigrationApplication attempt is unresolved, guest bindings must reject.
+    await assert.rejects(binding.query("SELECT n FROM counter"), { name: "backend_unavailable" });
+    await assert.rejects(binding.execute("UPDATE counter SET n=99"), {
+      name: "backend_unavailable",
+    });
+    await assert.rejects(binding.transaction([{ sql: "SELECT n FROM counter" }]), {
+      name: "backend_unavailable",
+    });
+    const probe = NativeSqliteDatabase.open(join(f.root, digest(organization)), uid);
+    try {
+      assert.equal((await probe.query("SELECT n FROM counter")).rows[0]?.n, 1);
+    } finally {
+      probe.close();
+    }
     if (stop) {
       const file = NativeSqliteDatabase.path(join(f.root, digest(organization)), uid);
       const { renameSync } = await import("node:fs");
@@ -703,8 +724,27 @@ test("managed relocation routes app work across two moves and retires old bindin
   await f.remove(firstSet);
   await f.remove(uid);
   const currentRoot = join(f.root, digest(organization), "placements", digest("node-c"));
+  const middleRoot = join(f.root, digest(organization), "placements", digest("node-b"));
   assert.equal(existsSync(NativeSqliteDatabase.path(currentRoot, uid)), false);
+  assert.equal(
+    existsSync(`${NativeSqliteDatabase.path(currentRoot, uid)}.relocation-receipt`),
+    false,
+  );
+  assert.equal(existsSync(currentRoot), false);
+  assert.equal(existsSync(dbFile(f.root, uid)), false);
+  assert.equal(existsSync(`${dbFile(f.root, uid)}.relocation-2.snapshot`), false);
+  assert.equal(existsSync(NativeSqliteDatabase.path(middleRoot, uid)), false);
+  assert.equal(
+    existsSync(`${NativeSqliteDatabase.path(middleRoot, uid)}.relocation-3.snapshot`),
+    false,
+  );
+  assert.equal(
+    existsSync(`${NativeSqliteDatabase.path(middleRoot, uid)}.relocation-receipt`),
+    false,
+  );
+  // .fence tombstones remain intact so open FDs / checkFence() never stop failing closed.
   assert.equal(existsSync(`${dbFile(f.root, uid)}.fence`), true);
+  assert.equal(existsSync(`${NativeSqliteDatabase.path(middleRoot, uid)}.fence`), true);
 });
 
 test("managed relocation resumes at each local interruption boundary", async (t) => {
@@ -906,7 +946,25 @@ test("managed recovery freezes one source and opens only a confirmed new placeme
   await source.remove(app);
   await source.remove(set);
   await source.remove(sourceUid);
+  assert.equal(existsSync(dbFile(source.root, sourceUid)), false);
+  assert.equal(existsSync(`${dbFile(source.root, sourceUid)}.recovery.snapshot`), false);
   assert.equal(existsSync(`${dbFile(source.root, sourceUid)}.fence`), true);
+  await destination.remove(destinationUid);
+  const recoveredRoot = join(
+    destination.root,
+    digest(organization),
+    "placements",
+    digest("recovered"),
+  );
+  assert.equal(existsSync(dbFile(destination.root, destinationUid)), false);
+  assert.equal(existsSync(NativeSqliteDatabase.path(recoveredRoot, destinationUid)), false);
+  assert.equal(
+    existsSync(`${NativeSqliteDatabase.path(recoveredRoot, destinationUid)}.recovery-receipt`),
+    false,
+  );
+  assert.equal(existsSync(recoveredRoot), false);
+  assert.equal(existsSync(join(destination.root, digest(organization), "placements")), false);
+  assert.equal(existsSync(`${dbFile(destination.root, destinationUid)}.fence`), true);
 });
 
 test("recovery rejects a used target or a retargeted image", async (t) => {
@@ -1095,4 +1153,66 @@ test("a pre-placement journal adopts its confirmed original file once", async (t
   });
   const binding = f.target.binding(organization, uid, () => true);
   assert.equal((await binding.query("SELECT 1 AS live")).rows[0]?.live, 1);
+});
+
+test("WAL idle trim honors injected now clock option", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ts-next-clock-"));
+  let clock = 100_000;
+  const target = new LocalSqliteTarget({
+    root,
+    organization,
+    resolveSet: () => null,
+    now: () => clock,
+  });
+  t.after(() => {
+    target.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const created = await target.execute(
+    {
+      organization,
+      form: DATABASE,
+      action: "create",
+      spec: {},
+      operationId: "create-clock-db",
+      generation: 1,
+      resourceUid: "clock-db",
+    },
+    {},
+  );
+  assert.equal(created.status, "succeeded");
+  const file = dbFile(root, "clock-db");
+  await target.binding(organization, "clock-db", () => true).query("SELECT 1");
+  assert.equal(existsSync(`${file}-wal`), true);
+  // Real timer ticks 30s, but injected clock has not advanced yet so keeper remains warm.
+  t.mock.timers.tick(30_000);
+  assert.equal(existsSync(`${file}-wal`), true);
+  // Advancing injected clock past WAL_IDLE_MS releases the keeper on next trim tick.
+  clock += 30_000;
+  t.mock.timers.tick(30_000);
+  assert.equal(existsSync(`${file}-wal`), false);
+});
+
+test("DELETE of a database without a placement row succeeds and cleans its initial files", async (t) => {
+  const f = await fixture(t);
+  const uid = await f.install(DATABASE);
+  const root = join(f.root, digest(organization));
+  f.target.close();
+  const journal = new DatabaseSync(join(root, "journal.sqlite"));
+  try {
+    journal.prepare("DELETE FROM placement WHERE uid=?").run(uid);
+  } finally {
+    journal.close();
+  }
+  f.restart();
+  assert.equal(existsSync(dbFile(f.root, uid)), true);
+  await f.remove(uid);
+  assert.equal(existsSync(dbFile(f.root, uid)), false);
+  assert.deepEqual(
+    readdirSync(root)
+      .filter((entry) => !entry.startsWith("lease.sqlite") && !entry.startsWith("journal.sqlite"))
+      .sort(),
+    [],
+  );
 });

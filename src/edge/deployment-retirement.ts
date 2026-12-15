@@ -1,4 +1,4 @@
-import { canonical, object, type Document } from "../core/json.ts";
+import { canonical, identifier, object, type Document } from "../core/json.ts";
 import type { Action, Form, Job, Operation, Resource } from "../core/model.ts";
 import { dependencyConflict } from "../core/problem.ts";
 import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
@@ -241,29 +241,69 @@ async function releaseHolds(
   });
 }
 
-export async function reconcileDeploymentRetirements(
+export async function nextDeploymentRetirementDueAt(
   selector: Store,
   partition: string,
   organization: string,
-  deploymentUid: string,
-  options: RetirementOptions,
-  now: number,
-): Promise<boolean> {
-  if (!Number.isFinite(now)) throw new TypeError("Invalid retirement clock");
-  const rows = await selector.transact(partition, function* () {
-    const result: RetirementWork[] = [];
+  deploymentUid?: string | null,
+): Promise<number | null> {
+  if (!identifier(organization)) throw new TypeError("Invalid retirement organization");
+  if (deploymentUid != null && !identifier(deploymentUid))
+    throw new TypeError("Invalid retirement deployment");
+  const prefix = deploymentUid != null ? `${organization}:${deploymentUid}:` : `${organization}:`;
+  return selector.transact(partition, function* () {
+    let earliest: number | null = null;
     let after: string | null = null;
     for (;;) {
       const page: { key: string; value: RetirementWork }[] = yield* scan<RetirementWork>(
         WORK,
-        `${organization}:${deploymentUid}:`,
+        prefix,
         after,
         64,
       );
       for (const row of page) {
         if (
           row.value.identity.organization !== organization ||
-          row.value.identity.deploymentUid !== deploymentUid
+          (deploymentUid != null && row.value.identity.deploymentUid !== deploymentUid)
+        )
+          throw new Error("Retirement owner mismatch");
+        const due = row.value.proven ? row.value.publishedAt : row.value.deadline;
+        earliest = earliest === null ? due : Math.min(earliest, due);
+      }
+      if (page.length < 64) break;
+      after = page.at(-1)?.key ?? null;
+    }
+    return earliest;
+  });
+}
+
+export async function reconcileDeploymentRetirements(
+  selector: Store,
+  partition: string,
+  organization: string,
+  deploymentUid: string | null | undefined,
+  options: RetirementOptions,
+  now: number,
+): Promise<boolean> {
+  if (!identifier(organization)) throw new TypeError("Invalid retirement organization");
+  if (deploymentUid != null && !identifier(deploymentUid))
+    throw new TypeError("Invalid retirement deployment");
+  if (!Number.isFinite(now)) throw new TypeError("Invalid retirement clock");
+  const prefix = deploymentUid != null ? `${organization}:${deploymentUid}:` : `${organization}:`;
+  const rows = await selector.transact(partition, function* () {
+    const result: RetirementWork[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const page: { key: string; value: RetirementWork }[] = yield* scan<RetirementWork>(
+        WORK,
+        prefix,
+        after,
+        64,
+      );
+      for (const row of page) {
+        if (
+          row.value.identity.organization !== organization ||
+          (deploymentUid != null && row.value.identity.deploymentUid !== deploymentUid)
         )
           throw new Error("Retirement owner mismatch");
         result.push(row.value);

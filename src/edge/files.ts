@@ -16,6 +16,8 @@ import { matchesWorkerManifestBytes, validStoredWorkerManifest } from "./worker-
 
 const DIGEST_RE = /^[a-f0-9]{64}$/;
 const STORAGE_ERROR = "Asset bundle storage is unavailable or corrupt";
+// Single-pass in-memory verification cap (256 KiB); larger blobs stream with O(1) memory.
+const INLINE_VERIFY_LIMIT = 262_144;
 
 function digestHex(bytes: Uint8Array): string {
   return Array.from(sha256(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -103,6 +105,51 @@ async function syncDirectory(path: string): Promise<void> {
   }
 }
 
+function chunksToStream(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
+  let index = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (index < chunks.length) {
+        const chunk = chunks[index++];
+        if (chunk) controller.enqueue(chunk);
+      } else {
+        controller.close();
+      }
+    },
+  });
+}
+
+async function readVerifiedFile(
+  path: string,
+  expected: string,
+  expectedSize: number,
+): Promise<Uint8Array[]> {
+  if (expectedSize > INLINE_VERIFY_LIMIT) throw new Error(STORAGE_ERROR);
+  const fileStat = await stat(path).catch(() => null);
+  if (!fileStat?.isFile() || fileStat.size !== expectedSize) throw new Error(STORAGE_ERROR);
+  const hash = sha256.create();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  try {
+    for await (const raw of createReadStream(path)) {
+      const chunk = raw instanceof Uint8Array ? raw : Buffer.from(raw);
+      bytes += chunk.byteLength;
+      if (bytes > INLINE_VERIFY_LIMIT || bytes > expectedSize) throw new Error(STORAGE_ERROR);
+      hash.update(chunk);
+      if (chunk.byteLength > 0) chunks.push(chunk);
+    }
+  } catch {
+    throw new Error(STORAGE_ERROR);
+  }
+  if (
+    bytes !== expectedSize ||
+    Array.from(hash.digest(), (byte) => byte.toString(16).padStart(2, "0")).join("") !== expected
+  ) {
+    throw new Error(STORAGE_ERROR);
+  }
+  return chunks;
+}
+
 async function verifyFile(path: string, expected: string): Promise<void> {
   const hash = sha256.create();
   try {
@@ -132,7 +179,7 @@ async function readManifest(
 async function verifyManifestMapping(
   directory: string,
   manifest: VerifiedAssetManifest,
-): Promise<void> {
+): Promise<Uint8Array> {
   let bytes: Uint8Array;
   try {
     bytes = await readFile(join(directory, "blobs", manifest.manifestSha256));
@@ -147,7 +194,7 @@ async function verifyManifestMapping(
       !matchesWorkerManifestBytes(bytes, manifest as VerifiedAssetManifest & { entrypoint: string })
     )
       throw new Error(STORAGE_ERROR);
-    return;
+    return bytes;
   }
   let declaration: unknown;
   try {
@@ -181,6 +228,7 @@ async function verifyManifestMapping(
     )
       throw new Error(STORAGE_ERROR);
   }
+  return bytes;
 }
 
 export class FileAssets implements AssetBundleStorage {
@@ -332,16 +380,22 @@ export class FileAssets implements AssetBundleStorage {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
-    if (
-      manifest.manifestSha256 !== sha256Digest &&
-      !manifest.files.some((file) => file.sha256 === sha256Digest)
-    )
-      return null;
-    await verifyManifestMapping(directory, manifest);
-    const blob = join(directory, "blobs", sha256Digest);
+    const isManifestBlob = manifest.manifestSha256 === sha256Digest;
     const record = manifest.files.find((file) => file.sha256 === sha256Digest);
-    if (record && (await stat(blob).catch(() => null))?.size !== record.byteSize) {
-      throw new Error(STORAGE_ERROR);
+    if (!isManifestBlob && !record) return null;
+    const manifestBytes = await verifyManifestMapping(directory, manifest);
+    if (isManifestBlob) {
+      if (record && manifestBytes.byteLength !== record.byteSize) throw new Error(STORAGE_ERROR);
+      return chunksToStream(manifestBytes.byteLength > 0 ? [manifestBytes] : []);
+    }
+    const blob = join(directory, "blobs", sha256Digest);
+    if (record && record.byteSize <= INLINE_VERIFY_LIMIT) {
+      const chunks = await readVerifiedFile(blob, sha256Digest, record.byteSize);
+      return chunksToStream(chunks);
+    }
+    if (record) {
+      const fileStat = await stat(blob).catch(() => null);
+      if (!fileStat?.isFile() || fileStat.size !== record.byteSize) throw new Error(STORAGE_ERROR);
     }
     await verifyFile(blob, sha256Digest);
     return Readable.toWeb(createReadStream(blob)) as unknown as ReadableStream<Uint8Array>;

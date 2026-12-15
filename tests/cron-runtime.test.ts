@@ -654,3 +654,95 @@ test("CREATE admission proves room below the runtime's 4,096 schedule limit", as
   });
   expect(resources).toHaveLength(256);
 });
+
+test("fence persists an effect-none failure receipt so late execute replay has no side effect", async () => {
+  const { options, target, invocations } = fixture();
+  const lostCreate: Job = {
+    ...createJob,
+    operationId: "lost-create-op",
+    resourceUid: "cron-fenced",
+    generation: 1,
+  };
+  if (!target.fence) throw new Error("cron target must implement fence");
+  const fenced = await target.fence(lostCreate);
+  expect(fenced).toEqual({
+    status: "failed",
+    fenced: true,
+    effect: "none",
+    code: "backend_unavailable",
+  });
+  // Late execute with the same operationId must observe the exact fenced receipt and never create the schedule.
+  expect(await target.execute(lostCreate, {})).toEqual(fenced);
+  expect(await target.reconcile(lostCreate)).toEqual(fenced);
+  expect(
+    await options.store.transact("org", () => get("worker-cron-schedule", "cron-fenced")),
+  ).toBeNull();
+  expect(await processCronTick(options, at)).toEqual({ recorded: 0, invoked: 0, failed: 0 });
+  expect(invocations).toEqual([]);
+
+  // A subsequent update on an established schedule whose update op is fenced must not mutate the schedule.
+  expect((await target.execute(createJob, {})).status).toBe("succeeded");
+  const lostUpdate: Job = {
+    ...createJob,
+    operationId: "lost-update-op",
+    generation: 2,
+    action: "update",
+    spec: { worker: { resourceUid: "worker-1" }, cron: "0 12 * * 0" },
+  };
+  const fencedUpdate = await target.fence(lostUpdate);
+  expect(fencedUpdate).toEqual({
+    status: "failed",
+    fenced: true,
+    effect: "none",
+    code: "backend_unavailable",
+  });
+  expect(await target.execute(lostUpdate, {})).toEqual(fencedUpdate);
+  const schedule = await options.store.transact("org", () =>
+    get<{ cron: string; generation: number }>("worker-cron-schedule", createJob.resourceUid),
+  );
+  expect(schedule).toMatchObject({ cron: "0 12 * * *", generation: 1 });
+
+  // Invalid action must reject before persisting any receipt.
+  const invalidAction = {
+    ...createJob,
+    operationId: "invalid-action-op",
+    action: "bogus" as unknown as Job["action"],
+  };
+  await expect(target.fence(invalidAction)).rejects.toThrow("Invalid cron operation");
+  expect(
+    await options.store.transact("org", () => get("worker-cron-operation", "invalid-action-op")),
+  ).toBeNull();
+});
+
+test("fence on an in-flight draining DELETE returns unknown until retirement finishes", async () => {
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => (markStarted = resolve));
+  let finish!: () => void;
+  const hold = new Promise<void>((resolve) => (finish = resolve));
+  const { options, target } = fixture({
+    select: async () => ({
+      isCurrent: async () => true,
+      invoke: async () => {
+        markStarted();
+        await hold;
+      },
+    }),
+    retire: async () => false,
+  });
+  await target.execute(createJob, {});
+  const tick = processCronTick(options, at);
+  await started;
+  const deleting: Job = {
+    ...createJob,
+    operationId: "delete-in-flight-fence",
+    generation: 2,
+    action: "delete",
+    spec: {},
+  };
+  if (!target.fence) throw new Error("cron target must implement fence");
+  expect(await target.execute(deleting, {})).toEqual({ status: "unknown" });
+  expect(await target.fence(deleting)).toEqual({ status: "unknown" });
+  finish();
+  await tick;
+  expect((await target.fence(deleting)).status).toBe("succeeded");
+});

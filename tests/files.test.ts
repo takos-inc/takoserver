@@ -303,3 +303,91 @@ test("concurrent identical commits are idempotent and corrupted blobs fail close
     await removeTree(root);
   }
 });
+
+test("openBlob verifies and serves from a single file read without re-opening on stream consumption", async () => {
+  const { root, storage, rawManifest, asset, manifest } = await fixture();
+  try {
+    const transaction = await storage.beginBundle();
+    await stageBlob(transaction, rawManifest, manifest.manifestSha256);
+    await stageBlob(transaction, asset, onlyFile(manifest).sha256);
+    await transaction.commit(manifest);
+
+    // Open stream, then tamper with the underlying file BEFORE consuming the stream.
+    // Because openBlob verified and buffered chunks in a single pass, no second file read occurs.
+    const stream = await storage.openBlob(onlyFile(manifest).sha256, manifest.manifestSha256);
+    const blobPath = join(
+      root,
+      "bundles",
+      manifest.manifestSha256,
+      "blobs",
+      onlyFile(manifest).sha256,
+    );
+    const tampered = asset.slice();
+    tampered[0] = (tampered[0] ?? 0) ^ 0xff;
+    await chmod(blobPath, 0o600);
+    await writeFile(blobPath, tampered);
+
+    expect(await readStream(stream)).toEqual(asset);
+
+    // A subsequent openBlob must detect the same-length corruption and fail closed.
+    await expect(
+      storage.openBlob(onlyFile(manifest).sha256, manifest.manifestSha256),
+    ).rejects.toThrow("corrupt");
+  } finally {
+    await removeTree(root);
+  }
+});
+
+test("large blobs above 256 KiB stream with O(1) memory and fail closed on same-length corruption", async () => {
+  const parent = process.env.TMPDIR ?? "/root/dev/tmp";
+  await mkdir(parent, { recursive: true });
+  const root = await mkdtemp(join(parent, "takos-file-large-corrupt-"));
+  try {
+    const storage = await FileAssets.open(root);
+    const large = new Uint8Array(300 * 1024);
+    for (let i = 0; i < large.length; i++) large[i] = (i * 7) & 0xff;
+    const largeDigest = digest(large);
+    const rawManifest = new TextEncoder().encode(
+      JSON.stringify({
+        files: [
+          {
+            path: "large.bin",
+            url: "https://assets.example/large.bin",
+            sha256: largeDigest,
+            mediaType: "application/octet-stream",
+          },
+        ],
+      }),
+    );
+    const manifestDigest = digest(rawManifest);
+    const manifest: VerifiedAssetManifest = {
+      manifestSha256: manifestDigest,
+      fileCount: 1,
+      totalBytes: large.byteLength,
+      files: [
+        {
+          path: "large.bin",
+          sha256: largeDigest,
+          mediaType: "application/octet-stream",
+          byteSize: large.byteLength,
+        },
+      ],
+    };
+    const tx = await storage.beginBundle();
+    await stageBlob(tx, rawManifest, manifestDigest);
+    await stageBlob(tx, large, largeDigest);
+    await tx.commit(manifest);
+
+    expect(await readStream(await storage.openBlob(largeDigest, manifestDigest))).toEqual(large);
+
+    // Same-length corruption on a >256 KiB blob must fail closed before returning a stream.
+    const blobPath = join(root, "bundles", manifestDigest, "blobs", largeDigest);
+    const corrupted = large.slice();
+    corrupted[corrupted.length - 1] = (corrupted[corrupted.length - 1] ?? 0) ^ 0xff;
+    await chmod(blobPath, 0o600);
+    await writeFile(blobPath, corrupted);
+    await expect(storage.openBlob(largeDigest, manifestDigest)).rejects.toThrow("corrupt");
+  } finally {
+    await removeTree(root);
+  }
+});

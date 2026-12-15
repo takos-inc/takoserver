@@ -22,10 +22,15 @@ type Task = {
   reject: (reason?: unknown) => void;
 };
 
-type DatabaseQueue = { tasks: Task[] };
+type DatabaseQueue = {
+  tasks: Task[];
+  active: boolean;
+  queued: boolean;
+};
 type OrganizationQueue = {
   databases: Map<string, DatabaseQueue>;
-  uidOrder: string[];
+  readyUids: string[];
+  queued: boolean;
 };
 
 const unavailable = () =>
@@ -34,12 +39,11 @@ const unavailable = () =>
 export class SqliteAdmission {
   readonly #limits: AdmissionLimits;
   readonly #organizations = new Map<string, OrganizationQueue>();
-  readonly #organizationOrder: string[] = [];
+  readonly #readyOrganizations: string[] = [];
   readonly #organizationCounts = new Map<string, number>();
   readonly #databaseCounts = new Map<string, Map<string, number>>();
   readonly #observers = new Set<(timing: SqliteTiming) => void>();
   #nodeCount = 0;
-  #active = false;
   #dispatchScheduled = false;
 
   constructor(limits: AdmissionLimits = { node: 1024, organization: 256, database: 64 }) {
@@ -81,17 +85,23 @@ export class SqliteAdmission {
 
     let organizationQueue = this.#organizations.get(organization);
     if (!organizationQueue) {
-      organizationQueue = { databases: new Map(), uidOrder: [] };
+      organizationQueue = { databases: new Map(), readyUids: [], queued: false };
       this.#organizations.set(organization, organizationQueue);
-      this.#organizationOrder.push(organization);
     }
     let databaseQueue = organizationQueue.databases.get(uid);
     if (!databaseQueue) {
-      databaseQueue = { tasks: [] };
+      databaseQueue = { tasks: [], active: false, queued: false };
       organizationQueue.databases.set(uid, databaseQueue);
-      organizationQueue.uidOrder.push(uid);
     }
     databaseQueue.tasks.push(task);
+    if (!databaseQueue.active && !databaseQueue.queued) {
+      databaseQueue.queued = true;
+      organizationQueue.readyUids.push(uid);
+      if (!organizationQueue.queued) {
+        organizationQueue.queued = true;
+        this.#readyOrganizations.push(organization);
+      }
+    }
 
     this.#nodeCount++;
     this.#organizationCounts.set(organization, organizationCount + 1);
@@ -111,7 +121,7 @@ export class SqliteAdmission {
   }
 
   #scheduleDispatch(): void {
-    if (this.#active || this.#dispatchScheduled || this.#organizationOrder.length === 0) return;
+    if (this.#dispatchScheduled || this.#readyOrganizations.length === 0) return;
     this.#dispatchScheduled = true;
     setImmediate(() => {
       this.#dispatchScheduled = false;
@@ -120,24 +130,51 @@ export class SqliteAdmission {
   }
 
   #dispatch(): void {
-    if (this.#active) return;
-    const organization = this.#organizationOrder.shift();
+    const organization = this.#readyOrganizations.shift();
     if (organization === undefined) return;
     const organizationQueue = this.#organizations.get(organization);
-    if (!organizationQueue) return;
-    const uid = organizationQueue.uidOrder.shift();
-    if (uid === undefined) return;
+    if (!organizationQueue) {
+      this.#scheduleDispatch();
+      return;
+    }
+    organizationQueue.queued = false;
+    const uid = organizationQueue.readyUids.shift();
+    if (uid === undefined) {
+      if (organizationQueue.databases.size === 0) this.#organizations.delete(organization);
+      this.#scheduleDispatch();
+      return;
+    }
     const databaseQueue = organizationQueue.databases.get(uid);
-    if (!databaseQueue) return;
+    if (!databaseQueue) {
+      if (organizationQueue.readyUids.length > 0) {
+        organizationQueue.queued = true;
+        this.#readyOrganizations.push(organization);
+      }
+      this.#scheduleDispatch();
+      return;
+    }
+    databaseQueue.queued = false;
     const task = databaseQueue.tasks.shift();
-    if (!task) return;
+    if (!task) {
+      if (!databaseQueue.active) organizationQueue.databases.delete(uid);
+      if (organizationQueue.readyUids.length > 0) {
+        organizationQueue.queued = true;
+        this.#readyOrganizations.push(organization);
+      } else if (organizationQueue.databases.size === 0) {
+        this.#organizations.delete(organization);
+      }
+      this.#scheduleDispatch();
+      return;
+    }
 
-    if (databaseQueue.tasks.length > 0) organizationQueue.uidOrder.push(uid);
-    else organizationQueue.databases.delete(uid);
-    if (organizationQueue.databases.size > 0) this.#organizationOrder.push(organization);
-    else this.#organizations.delete(organization);
+    databaseQueue.active = true;
+    if (organizationQueue.readyUids.length > 0) {
+      organizationQueue.queued = true;
+      this.#readyOrganizations.push(organization);
+    }
+    // Schedule remaining idle databases/organizations without waiting for this DB to finish.
+    this.#scheduleDispatch();
 
-    this.#active = true;
     const startedAt = performance.now();
     let result: Promise<unknown>;
     try {
@@ -181,7 +218,26 @@ export class SqliteAdmission {
     else organizationDatabases?.set(task.uid, databaseCount);
     if (organizationDatabases?.size === 0) this.#databaseCounts.delete(task.organization);
 
-    this.#active = false;
+    const organizationQueue = this.#organizations.get(task.organization);
+    const databaseQueue = organizationQueue?.databases.get(task.uid);
+    if (organizationQueue && databaseQueue) {
+      databaseQueue.active = false;
+      if (databaseQueue.tasks.length > 0) {
+        if (!databaseQueue.queued) {
+          databaseQueue.queued = true;
+          organizationQueue.readyUids.push(task.uid);
+        }
+        if (!organizationQueue.queued) {
+          organizationQueue.queued = true;
+          this.#readyOrganizations.push(task.organization);
+        }
+      } else {
+        organizationQueue.databases.delete(task.uid);
+        if (organizationQueue.databases.size === 0 && !organizationQueue.queued)
+          this.#organizations.delete(task.organization);
+      }
+    }
+
     if (fulfilled) task.resolve(outcome);
     else task.reject(outcome);
     this.#scheduleDispatch();

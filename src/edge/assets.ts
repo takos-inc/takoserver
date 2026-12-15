@@ -515,10 +515,55 @@ function hasControl(value: string): boolean {
   return false;
 }
 
+function assetEtag(digest: string): string {
+  return `"${digest}"`;
+}
+
+function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  let index = 0;
+  while (index < trimmed.length) {
+    while (index < trimmed.length && (trimmed[index] === " " || trimmed[index] === "\t")) index++;
+    if (index >= trimmed.length) break;
+    if (trimmed[index] === ",") {
+      index++;
+      continue;
+    }
+    const elementStart = index;
+    if (trimmed.startsWith("W/", index)) index += 2;
+    if (trimmed[index] !== '"') {
+      const nextComma = trimmed.indexOf(",", elementStart);
+      if (nextComma === -1) break;
+      index = nextComma + 1;
+      continue;
+    }
+    const close = trimmed.indexOf('"', index + 1);
+    if (close === -1) break;
+    const candidate = trimmed.slice(index, close + 1);
+    index = close + 1;
+    while (index < trimmed.length && (trimmed[index] === " " || trimmed[index] === "\t")) index++;
+    if (index < trimmed.length && trimmed[index] !== ",") {
+      const nextComma = trimmed.indexOf(",", index);
+      if (nextComma === -1) break;
+      index = nextComma + 1;
+      continue;
+    }
+    if (candidate === etag) return true;
+    if (index < trimmed.length && trimmed[index] === ",") index++;
+  }
+  return false;
+}
+
 function assetResponse(file: VerifiedAssetFile, body: ReadableStream<Uint8Array> | null): Response {
   return new Response(body, {
     status: 200,
-    headers: { "Content-Type": file.mediaType, "Content-Length": String(file.byteSize) },
+    headers: {
+      "Content-Type": file.mediaType,
+      "Content-Length": String(file.byteSize),
+      ETag: assetEtag(file.sha256),
+    },
   });
 }
 
@@ -527,12 +572,13 @@ async function findAsset(
   manifest: VerifiedAssetManifest,
   storage: AssetBundleStorage,
   head: boolean,
+  request: Pick<Request, "headers">,
   deliver?: AssetDispatchOptions["deliverAsset"],
 ): Promise<Response | null> {
   const file = manifest.files.find((item) => item.path === path);
   if (!file) return null;
   const serve = () =>
-    serveStaticAsset({ file, manifestSha256: manifest.manifestSha256 }, storage, head);
+    serveStaticAsset({ file, manifestSha256: manifest.manifestSha256 }, storage, head, request);
   return deliver ? deliver(serve) : serve();
 }
 
@@ -542,7 +588,14 @@ export async function serveStaticAsset(
   { file, manifestSha256 }: StaticSelection,
   storage: AssetBundleStorage,
   head: boolean,
+  request?: Pick<Request, "headers"> | string | null,
 ): Promise<Response> {
+  const etag = assetEtag(file.sha256);
+  const ifNoneMatch =
+    typeof request === "string" ? request : (request?.headers?.get("if-none-match") ?? null);
+  if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+    return new Response(null, { status: 304, headers: { ETag: etag } });
+  }
   if (head) return assetResponse(file, null);
   let body: ReadableStream<Uint8Array> | null;
   try {
@@ -581,10 +634,17 @@ export async function dispatchAssetRequest(
   // request, and the Worker dispatch already owns that request's measurement.
   const deliver = workerResponse ? undefined : options.deliverAsset;
   let response = key.valid
-    ? await findAsset(key.path, manifest, storage, request.method === "HEAD", deliver)
+    ? await findAsset(key.path, manifest, storage, request.method === "HEAD", request, deliver)
     : null;
   if (!response && key.valid && options.notFoundHandling === "single_page_application")
-    response = await findAsset("index.html", manifest, storage, request.method === "HEAD", deliver);
+    response = await findAsset(
+      "index.html",
+      manifest,
+      storage,
+      request.method === "HEAD",
+      request,
+      deliver,
+    );
   if (response) {
     // An unused streaming 404 must not keep its execution context alive.
     // A cancellation handshake with a remote Worker must not block the asset.

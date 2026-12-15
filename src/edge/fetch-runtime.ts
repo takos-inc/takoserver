@@ -10,7 +10,11 @@ import { WORKER_CRON_TRIGGER_FORM } from "./cron-runtime.ts";
 import type { Preparation } from "./version-exports.ts";
 import type { VersionLifecycle } from "./version-lifecycle.ts";
 import type { FetchPlan } from "./fetch-plan.ts";
-import { createSelectorTarget, type StaticTargetOptions } from "./static-runtime.ts";
+import {
+  createSelectorTarget,
+  type StaticTarget,
+  type StaticTargetOptions,
+} from "./static-runtime.ts";
 
 export type { FetchIdentity, FetchPlan } from "./fetch-plan.ts";
 export type FetchTargetOptions = StaticTargetOptions & {
@@ -30,7 +34,7 @@ export type FetchTargetOptions = StaticTargetOptions & {
   prepared: (plan: FetchPlan) => Promise<Preparation>;
 };
 
-export function createFetchTarget(options: FetchTargetOptions): Target {
+export function createFetchTarget(options: FetchTargetOptions): StaticTarget {
   const selector = createSelectorTarget(
     options,
     async (plan) => {
@@ -80,6 +84,12 @@ export function createFetchTarget(options: FetchTargetOptions): Target {
     },
     async observe(org, resource) {
       return route(org, resource.form).observe(org, resource);
+    },
+    reconcileRetirements(now, deploymentUid) {
+      return selector.reconcileRetirements(now, deploymentUid);
+    },
+    nextRetirementDueAt(deploymentUid) {
+      return selector.nextRetirementDueAt(deploymentUid);
     },
   };
 }

@@ -2261,3 +2261,46 @@ test("a free Actor UID cannot be silently switched to paid by a restarted select
     () => null,
   );
 });
+
+test("LocalActorRuntime lock acquisition uses injected clock for timeout", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync } = await import("node:fs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const root = mkdtempSync(join(tmpdir(), "actor-lock-clock-"));
+  const store = memoryStore();
+  let clock = 1_000;
+  let reads = 0;
+  const runtime = new LocalActorRuntime({
+    organization: "org-clock",
+    root,
+    store,
+    select: async () => null,
+    authorize: async () => {},
+    broker,
+    now: () => {
+      reads += 1;
+      if (reads >= 2) clock = 31_000;
+      return clock;
+    },
+  });
+  const dir = join(
+    root,
+    ".actor-turn-locks",
+    createHash("sha256").update("org-clock\0ns").digest("hex"),
+  );
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockFile = join(dir, `${createHash("sha256").update("actor-1").digest("hex")}.sqlite`);
+  const rival = new DatabaseSync(lockFile);
+  try {
+    rival.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    await assert.rejects(runtime.fetch("ns", "actor-1", new Request("https://actor.test/")), {
+      name: "backend_unavailable",
+    });
+    assert.ok(Date.now() - started < 5_000, "lock timeout should respect injected clock");
+  } finally {
+    if (rival.isTransaction) rival.exec("ROLLBACK");
+    rival.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

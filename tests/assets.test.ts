@@ -1,4 +1,5 @@
 import { MemoryStorage } from "./asset-storage.ts";
+import { memoryStore } from "./memory.ts";
 import { describe, expect, test } from "bun:test";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
@@ -7,11 +8,20 @@ import {
   MANIFEST_LIMIT,
   dispatchAssetRequest,
   lookupAsset,
+  serveStaticAsset,
   stageAssetBundle,
   type AssetErrorCode,
   type AssetBundleStorage,
   type AssetSource,
 } from "../src/edge/assets.ts";
+import { createStaticTarget, staticIngress } from "../src/edge/static-runtime.ts";
+import {
+  MODULE_WORKER_FORM,
+  STATIC_ASSET_BUNDLE_FORM,
+  WORKER_DEPLOYMENT_FORM,
+  WORKER_ENDPOINT_FORM,
+  WORKER_VERSION_FORM,
+} from "../src/edge/static-forms.ts";
 
 const manifestUrl = "https://artifacts.example/site/manifest.json";
 const toBytes = (value: string) => new TextEncoder().encode(value);
@@ -563,5 +573,201 @@ describe("StaticAssetBundle ingestion and WorkerVersion asset dispatch", () => {
         notFoundHandling: "none",
       }),
     ).rejects.toThrow("runWorkerFirst requires a fetch handler");
+  });
+
+  test("emits quoted SHA-256 ETag and returns 304 Not Modified on If-None-Match with zero blob reads", async () => {
+    const content = toBytes("body{color:red}");
+    const { verified, storage } = await assetBundle([
+      { path: "assets/app.css", bytes: content, mediaType: "text/css" },
+    ]);
+    const file = verified.files[0];
+    if (!file) throw new Error("expected file");
+    const etag = `"${file.sha256}"`;
+    let blobReads = 0;
+    const countingStorage: AssetBundleStorage = {
+      beginBundle: () => storage.beginBundle(),
+      openBlob: async (digest) => {
+        blobReads += 1;
+        return storage.openBlob(digest);
+      },
+    };
+    const options = { runWorkerFirst: false, notFoundHandling: "none" as const };
+
+    // GET emits quoted verified SHA-256 ETag and reads blob once.
+    const full = await dispatchAssetRequest(
+      new Request("https://site.example/assets/app.css"),
+      verified,
+      countingStorage,
+      options,
+    );
+    expect(full.status).toBe(200);
+    expect(full.headers.get("etag")).toBe(etag);
+    expect(await full.text()).toBe("body{color:red}");
+    expect(blobReads).toBe(1);
+
+    // HEAD emits ETag with zero blob reads.
+    const head = await dispatchAssetRequest(
+      new Request("https://site.example/assets/app.css", { method: "HEAD" }),
+      verified,
+      countingStorage,
+      options,
+    );
+    expect(head.status).toBe(200);
+    expect(head.headers.get("etag")).toBe(etag);
+    expect(blobReads).toBe(1);
+
+    // Matching If-None-Match (exact, weak, list, wildcard) returns 304 with zero blob reads.
+    for (const header of [etag, `W/${etag}`, `"other", ${etag}`, `"a,b", W/${etag}`, "*"]) {
+      const notModified = await dispatchAssetRequest(
+        new Request("https://site.example/assets/app.css", {
+          headers: { "If-None-Match": header },
+        }),
+        verified,
+        countingStorage,
+        options,
+      );
+      expect(notModified.status).toBe(304);
+      expect(notModified.headers.get("etag")).toBe(etag);
+      expect(notModified.body).toBeNull();
+      expect(blobReads).toBe(1);
+    }
+
+    // Non-matching If-None-Match serves 200 and reads blob.
+    const mismatch = await dispatchAssetRequest(
+      new Request("https://site.example/assets/app.css", {
+        headers: { "If-None-Match": `"${"0".repeat(64)}"` },
+      }),
+      verified,
+      countingStorage,
+      options,
+    );
+    expect(mismatch.status).toBe(200);
+    expect(mismatch.headers.get("etag")).toBe(etag);
+    expect(await mismatch.text()).toBe("body{color:red}");
+    expect(blobReads).toBe(2);
+
+    // Direct serveStaticAsset also honors If-None-Match with zero blob reads.
+    const direct304 = await serveStaticAsset(
+      { file, manifestSha256: verified.manifestSha256 },
+      countingStorage,
+      false,
+      new Request("https://site.example/assets/app.css", { headers: { "If-None-Match": etag } }),
+    );
+    expect(direct304.status).toBe(304);
+    expect(direct304.headers.get("etag")).toBe(etag);
+    expect(blobReads).toBe(2);
+
+    // Malformed If-None-Match values (trailing garbage, missing comma, lowercase w/) must NOT match.
+    for (const badHeader of [`${etag}garbage`, `"other" ${etag}`, `${etag} "other"`, `w/${etag}`]) {
+      const readsBefore = blobReads;
+      const res = await dispatchAssetRequest(
+        new Request("https://site.example/assets/app.css", {
+          headers: { "If-None-Match": badHeader },
+        }),
+        verified,
+        countingStorage,
+        options,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("etag")).toBe(etag);
+      expect(await res.text()).toBe("body{color:red}");
+      expect(blobReads).toBe(readsBefore + 1);
+    }
+
+    // A malformed comma-separated element is skipped cleanly while a valid sibling still matches.
+    const readsBeforeSkip = blobReads;
+    const skipped = await dispatchAssetRequest(
+      new Request("https://site.example/assets/app.css", {
+        headers: { "If-None-Match": `${etag}garbage, ${etag}` },
+      }),
+      verified,
+      countingStorage,
+      options,
+    );
+    expect(skipped.status).toBe(304);
+    expect(skipped.headers.get("etag")).toBe(etag);
+    expect(blobReads).toBe(readsBeforeSkip);
+  });
+
+  test("staticIngress forwards If-None-Match and returns 304 Not Modified with zero blob reads", async () => {
+    const content = toBytes("<h1>cached</h1>");
+    const { verified, storage } = await assetBundle([
+      { path: "index.html", bytes: content, mediaType: "text/html" },
+    ]);
+    const file = verified.files[0];
+    if (!file) throw new Error("expected file");
+    const etag = `"${file.sha256}"`;
+    let blobReads = 0;
+    const countingStorage: AssetBundleStorage = {
+      beginBundle: () => storage.beginBundle(),
+      openBlob: async (digest) => {
+        blobReads += 1;
+        return storage.openBlob(digest);
+      },
+      openManifest: async () => verified,
+    };
+    const plane = { selector: memoryStore(), partition: "ingress-304", storage: countingStorage };
+    const target = createStaticTarget({
+      ...plane,
+      organization: "org",
+      suffix: "apps.example",
+      ready: async () => true,
+      source: {
+        admit: async () => {
+          throw new Error("unused");
+        },
+        request: async () => {
+          throw new Error("unused");
+        },
+      },
+      resolveBundle: async () => verified,
+    });
+    const install = (resourceUid: string, form: string, spec: Record<string, unknown>) =>
+      target.execute(
+        {
+          organization: "org",
+          resourceUid,
+          operationId: `create-${resourceUid}`,
+          generation: 1,
+          action: "create",
+          form,
+          spec,
+        },
+        {},
+      );
+    const ref = (resourceUid: string) => ({ resourceUid });
+    await install("worker", MODULE_WORKER_FORM, {});
+    await install("bundle", STATIC_ASSET_BUNDLE_FORM, {
+      artifact: {
+        url: "https://artifacts.example/site/manifest.json",
+        sha256: verified.manifestSha256,
+      },
+    });
+    await install("version", WORKER_VERSION_FORM, {
+      worker: ref("worker"),
+      assets: { bundle: ref("bundle"), notFoundHandling: "none" },
+    });
+    await install("deploy", WORKER_DEPLOYMENT_FORM, {
+      worker: ref("worker"),
+      versions: [{ workerVersion: ref("version"), weight: 10000 }],
+    });
+    const endpoint = await install("endpoint", WORKER_ENDPOINT_FORM, { worker: ref("worker") });
+    if (endpoint.status !== "succeeded") throw new Error("expected endpoint");
+    const host = String(endpoint.observation.output.hostname);
+
+    const serve = staticIngress(plane);
+    const first = await serve(new Request(`https://${host}/`));
+    expect(first.status).toBe(200);
+    expect(first.headers.get("etag")).toBe(etag);
+    expect(await first.text()).toBe("<h1>cached</h1>");
+    expect(blobReads).toBe(1);
+
+    const cached = await serve(
+      new Request(`https://${host}/`, { headers: { "If-None-Match": etag } }),
+    );
+    expect(cached.status).toBe(304);
+    expect(cached.headers.get("etag")).toBe(etag);
+    expect(cached.body).toBeNull();
+    expect(blobReads).toBe(1);
   });
 });

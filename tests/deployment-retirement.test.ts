@@ -6,6 +6,7 @@ import { checkDelete } from "../src/core/records.ts";
 import { get, put, scan, type Store } from "../src/storage/transaction.ts";
 import {
   beginDeploymentDeletion,
+  nextDeploymentRetirementDueAt,
   reconcileDeploymentRetirements,
   recordRetirements,
   withDeploymentRetirement,
@@ -13,9 +14,16 @@ import {
   type RetirementProof,
   type RetirementWork,
 } from "../src/edge/deployment-retirement.ts";
+import { createApplicationCatalog } from "../src/edge/fetch-forms.ts";
+import { createFetchTarget } from "../src/edge/fetch-runtime.ts";
 import { ACTIVE, INSTALLED, type Active, type Installed } from "../src/edge/selector-state.ts";
 import { createStaticTarget } from "../src/edge/static-runtime.ts";
-import { WORKER_DEPLOYMENT_FORM, WORKER_VERSION_FORM } from "../src/edge/static-forms.ts";
+import {
+  MODULE_WORKER_FORM,
+  STATIC_ASSET_BUNDLE_FORM,
+  WORKER_DEPLOYMENT_FORM,
+  WORKER_VERSION_FORM,
+} from "../src/edge/static-forms.ts";
 import { memoryStore } from "./memory.ts";
 
 const org = "owner",
@@ -538,4 +546,262 @@ test("A stays weighted on a reconfiguration then leaves, so proof must retire A 
       });
   }
   await management.transact(org, () => checkDelete("A"));
+});
+
+test("WorkerDeployment UPDATE drains v1 retirement hold via target.reconcileRetirements so v1 Version DELETE succeeds without deleting deployment", async () => {
+  const management = memoryStore(),
+    selector = memoryStore();
+  const catalog = createApplicationCatalog({ retirement: true, sensitive: true });
+  expect(catalog.find((f) => f.form === WORKER_VERSION_FORM)?.privateInputs).toBe(true);
+  const listedForms = new Set([
+    MODULE_WORKER_FORM,
+    STATIC_ASSET_BUNDLE_FORM,
+    WORKER_VERSION_FORM,
+    WORKER_DEPLOYMENT_FORM,
+  ]);
+  const host = new Host({
+    store: management,
+    forms: catalog.map((f) => (listedForms.has(f.form) ? { ...f, listed: true } : f)),
+    capacity: 20,
+    keys: await HostKeys.fromBytes(new Uint8Array(32).fill(7), new Uint8Array(32).fill(8)),
+    authorize: function* () {
+      yield* get("auth", "noop");
+      return { write: true, billing: true };
+    },
+  });
+  const principal = { organization: org, actor: "owner", sessionId: null };
+  let clock = 10_000;
+  let allow = false;
+  const observedForces: boolean[] = [];
+  const bundleDigest = "a".repeat(64);
+  const manifest = {
+    manifestSha256: bundleDigest,
+    fileCount: 1,
+    totalBytes: 2,
+    files: [{ path: "index.html", sha256: "b".repeat(64), mediaType: "text/html", byteSize: 2 }],
+  };
+  const target = createStaticTarget({
+    selector,
+    partition,
+    organization: org,
+    now: () => clock,
+    storage: {
+      beginBundle: async () => {
+        throw new Error("unused");
+      },
+      openBlob: async () => null,
+      openManifest: async () => manifest,
+    },
+    source: {} as never,
+    resolveBundle: async () => manifest,
+    suffix: "example.test",
+    ready: async () => true,
+    retirement: {
+      management,
+      operator: {
+        async prove(work, force) {
+          observedForces.push(force);
+          return allow ? proof(work) : null;
+        },
+      },
+    },
+  });
+  const create = async (name: string, formUrl: string, itemSpec: Record<string, unknown>) => {
+    const result = await host.mutate(principal, `retirement-create-${name}`, {
+      action: "create",
+      body: {
+        form: formUrl,
+        name,
+        spec: itemSpec,
+      },
+    });
+    if (result.status !== 202) throw new Error("Expected 202 from create");
+    const done = await host.dispatch(org, result.body.id, target);
+    expect(done?.status).toBe("succeeded");
+    return result.body.resourceUid;
+  };
+  const workerUid = await create("app", MODULE_WORKER_FORM, {});
+  const bundleUid = await create("assets", STATIC_ASSET_BUNDLE_FORM, {
+    artifact: { url: "https://assets.example/manifest.json", sha256: bundleDigest },
+  });
+  const versionSpec = {
+    worker: ref(workerUid),
+    handlers: [],
+    assets: { bundle: ref(bundleUid), runWorkerFirst: false, notFoundHandling: "none" },
+  };
+  const v1 = await create("v1", WORKER_VERSION_FORM, versionSpec);
+  const v2 = await create("v2", WORKER_VERSION_FORM, versionSpec);
+  const dep = await create("dep", WORKER_DEPLOYMENT_FORM, {
+    worker: ref(workerUid),
+    versions: [{ workerVersion: ref(v1), weight: 10000 }],
+  });
+  expect(await target.nextRetirementDueAt()).toBeNull();
+
+  // UPDATE WorkerDeployment from v1 -> v2 without deleting the deployment.
+  clock = 20_000;
+  const updateOp = await host.mutate(principal, "retirement-update-dep-v2", {
+    action: "update",
+    uid: dep,
+    generation: 1,
+    body: {
+      spec: {
+        worker: ref(workerUid),
+        versions: [{ workerVersion: ref(v2), weight: 10000 }],
+      },
+    },
+  });
+  if (updateOp.status !== 202) throw new Error("Expected 202 from update");
+  expect((await host.dispatch(org, updateOp.body.id, target))?.status).toBe("succeeded");
+
+  // Pending retirement deadline is scheduled and blocks v1 WorkerVersion DELETE.
+  expect(await target.nextRetirementDueAt()).toBe(20_000 + WORKER_RETIREMENT_MS);
+  expect(await target.nextRetirementDueAt(dep)).toBe(20_000 + WORKER_RETIREMENT_MS);
+  await expect(
+    host.mutate(principal, "retirement-delete-v1-blocked", {
+      action: "delete",
+      uid: v1,
+      generation: 1,
+    }),
+  ).rejects.toMatchObject({ status: 409, code: "dependency-conflict" });
+
+  // Before proof is available, reconcileRetirements returns false and retains the hold.
+  expect(await target.reconcileRetirements(25_000)).toBe(false);
+  expect(observedForces).toEqual([false]);
+  expect(await target.nextRetirementDueAt()).toBe(20_000 + WORKER_RETIREMENT_MS);
+  await expect(
+    host.mutate(principal, "retirement-delete-v1-still-blocked", {
+      action: "delete",
+      uid: v1,
+      generation: 1,
+    }),
+  ).rejects.toMatchObject({ status: 409, code: "dependency-conflict" });
+
+  // Once the operator proves retirement (here at/after deadline), reconcileRetirements releases the hold.
+  allow = true;
+  expect(await target.reconcileRetirements(20_000 + WORKER_RETIREMENT_MS)).toBe(true);
+  expect(observedForces).toEqual([false, true]);
+  expect(await target.nextRetirementDueAt()).toBeNull();
+
+  // Now v1 WorkerVersion DELETE succeeds while WorkerDeployment stays live on v2.
+  const deleteV1 = await host.mutate(principal, "retirement-delete-v1-allowed", {
+    action: "delete",
+    uid: v1,
+    generation: 1,
+  });
+  if (deleteV1.status !== 202) throw new Error("Expected 202 from delete");
+  expect((await host.dispatch(org, deleteV1.body.id, target))?.status).toBe("succeeded");
+  const active = await selector.transact(partition, () => get<Active>(ACTIVE, workerUid));
+  expect(active?.uid).toBe(dep);
+  expect(active?.versions).toEqual([{ resourceUid: v2, weight: 10000 }]);
+});
+
+test("nextDeploymentRetirementDueAt picks earliest deadline across deployments, handles proven retries, rejects invalid IDs, and works through createFetchTarget", async () => {
+  const management = memoryStore(),
+    selector = memoryStore();
+  const dep1 = "dep-one",
+    dep2 = "dep-two";
+  await management.transact(org, () => admit({ ...resource(["A"], ["B"]), uid: dep1 }, "update"));
+  await management.transact(org, () => admit({ ...resource(["C"], ["D"]), uid: dep2 }, "update"));
+  await selector.transact(partition, () =>
+    recordRetirements(
+      org,
+      dep2,
+      worker,
+      { organization: org, uid: dep2, versions: [{ resourceUid: "C", weight: 10000 }] },
+      1,
+      new Set(["D"]),
+      5_000,
+    ),
+  );
+  await selector.transact(partition, () =>
+    recordRetirements(
+      org,
+      dep1,
+      worker,
+      { organization: org, uid: dep1, versions: [{ resourceUid: "A", weight: 10000 }] },
+      1,
+      new Set(["B"]),
+      2_000,
+    ),
+  );
+
+  // Org-wide query picks the earliest deadline (dep1 at 2_000 + WORKER_RETIREMENT_MS).
+  expect(await nextDeploymentRetirementDueAt(selector, partition, org)).toBe(
+    2_000 + WORKER_RETIREMENT_MS,
+  );
+  expect(await nextDeploymentRetirementDueAt(selector, partition, org, dep2)).toBe(
+    5_000 + WORKER_RETIREMENT_MS,
+  );
+
+  // Invalid/empty organization or deploymentUid fails closed with TypeError.
+  const retirementOptions = {
+    management,
+    operator: { prove: async (work: RetirementWork) => proof(work) },
+  };
+  await expect(nextDeploymentRetirementDueAt(selector, partition, org, "")).rejects.toThrow(
+    TypeError,
+  );
+  await expect(nextDeploymentRetirementDueAt(selector, partition, "")).rejects.toThrow(TypeError);
+  await expect(
+    reconcileDeploymentRetirements(selector, partition, org, "", retirementOptions, 10_000),
+  ).rejects.toThrow(TypeError);
+  await expect(
+    reconcileDeploymentRetirements(selector, partition, "", dep1, retirementOptions, 10_000),
+  ).rejects.toThrow(TypeError);
+
+  // A proven work item that crashed before hold release reports publishedAt for immediate retry.
+  let failOnce = true;
+  const flakyManagement: Store = {
+    transact(owner, run) {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("temporary management error");
+      }
+      return management.transact(owner, run);
+    },
+  };
+  await expect(
+    reconcileDeploymentRetirements(
+      selector,
+      partition,
+      org,
+      dep2,
+      { management: flakyManagement, operator: retirementOptions.operator },
+      6_000,
+    ),
+  ).rejects.toThrow("temporary management error");
+  expect(await nextDeploymentRetirementDueAt(selector, partition, org, dep2)).toBe(5_000);
+  expect(await nextDeploymentRetirementDueAt(selector, partition, org)).toBe(5_000);
+
+  // createFetchTarget forwards both nextRetirementDueAt and reconcileRetirements cleanly.
+  const noopTarget = {
+    execute: async () => ({ status: "unknown" as const }),
+    reconcile: async () => ({ status: "unknown" as const }),
+    observe: async () => ({ observed: {}, output: {}, observedAt: "2026-12-12T00:00:00.000Z" }),
+  };
+  const fetchTarget = createFetchTarget({
+    selector,
+    partition,
+    organization: org,
+    now: () => 10_000,
+    storage: {
+      beginBundle: async () => {
+        throw new Error("unused");
+      },
+      openBlob: async () => null,
+    },
+    source: {} as never,
+    suffix: "example.test",
+    ready: async () => true,
+    sqlite: noopTarget,
+    prepared: async () => false,
+    retirement: retirementOptions,
+  });
+  expect(await fetchTarget.nextRetirementDueAt()).toBe(5_000);
+  await expect(fetchTarget.nextRetirementDueAt("")).rejects.toThrow(TypeError);
+  await expect(fetchTarget.reconcileRetirements(10_000, "")).rejects.toThrow(TypeError);
+  expect(await fetchTarget.reconcileRetirements()).toBe(true);
+  expect(await fetchTarget.nextRetirementDueAt()).toBeNull();
+  await management.transact(org, () => checkDelete("A"));
+  await management.transact(org, () => checkDelete("C"));
 });

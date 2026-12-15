@@ -351,7 +351,7 @@ export function staticIngress(plane: StaticPlane, dispatchAsset?: AssetDispatch)
       const selected = await selectStaticDelivery(plane, hostname, rawPathname(request.url));
       if (!selected) return missing();
       const serve = () =>
-        serveStaticAsset(selected.asset, plane.storage, request.method === "HEAD");
+        serveStaticAsset(selected.asset, plane.storage, request.method === "HEAD", request);
       return dispatchAsset
         ? await dispatchAsset(selected.identity, selected.isCurrent, serve)
         : await serve();
