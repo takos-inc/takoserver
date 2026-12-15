@@ -1,50 +1,63 @@
 import { createHash } from "node:crypto";
-import {
-  ACTOR_START_MS,
-  ACTOR_CALLBACK_MS,
-  ActorDeadline,
-  watchActorTurn,
-  runActorPhase,
-} from "./actor-limits.ts";
-import { mkdirSync, readdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { Store } from "../storage/transaction.ts";
-import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { ActorSqliteStore } from "../sqlite/actor-storage.ts";
 import type { EdgeSqlValue, SqlResult, Statement } from "../sqlite/native.ts";
-import { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
+import type { Store } from "../storage/transaction.ts";
+import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
+import { type ActorNamespaceBinding, createActorNamespaceBinding } from "./actor-binding.ts";
 import {
-  claimActorExecution,
-  observedActorCount,
-  stageActorCompletion,
-  recordActorStop,
-  drainActorExecutions,
-  noActorSelected,
-  markActorFundedCommit,
-  resolveActorFundedCommit,
   type ActorExecution,
   type ActorFundedCommitProof,
-  type RecoverFundedUpgrade,
+  claimActorExecution,
+  drainActorExecutions,
+  markActorFundedCommit,
+  noActorSelected,
+  observedActorCount,
   type RecoverActorExecution,
+  type RecoverFundedUpgrade,
+  recordActorStop,
+  resolveActorFundedCommit,
+  stageActorCompletion,
 } from "./actor-execution.ts";
+import {
+  ACTOR_CALLBACK_MS,
+  ACTOR_START_MS,
+  ActorDeadline,
+  runActorPhase,
+  watchActorTurn,
+} from "./actor-limits.ts";
+
 export type {
   ActorExecution,
   ActorFundedCommitProof,
   ActorTerminationProof,
   RecoverActorExecution,
 } from "./actor-execution.ts";
+
 import {
-  closeActorMeter,
-  closeFundedActorRequests,
-  consumeActorRequest,
-  preflightActorRequest,
-  recheckActorRequest,
-  readActorMeter,
   type ActorMeasurement,
   type ActorMeterKind,
   type ActorRequestBudgetFor,
   type ActorRequestPermit,
+  actorStorageAllowance,
+  actorStoragePolicy,
+  checkActorStorageLimit,
+  closeActorMeter,
+  closeActorStorage,
+  closeFundedActorRequests,
+  consumeActorRequest,
+  ensureActorStorage,
+  hasActorStorageMeter,
+  openBucket,
+  preflightActorRequest,
+  readActorMeter,
+  recheckActorRequest,
+  retireActorStorage,
+  setActorStorageBytes,
+  startActorStorage,
+  updateActorStorage,
 } from "./actor-meter.ts";
 
 export type ActorTurn = Readonly<{ signal: AbortSignal }>;
@@ -153,6 +166,8 @@ export type ActorRuntimeOptions = {
   broker: ActorSocketBroker;
   now?: () => number;
   requestBudgetFor?: ActorRequestBudgetFor;
+  /** Optional durable actor-storage-byte-seconds/1.0.0 capacity limit for this runtime. */
+  storageMeter?: { maximumBytes: number };
 };
 export type ActorRuntimeObservation = {
   activeActorCount: number;
@@ -167,12 +182,14 @@ type UpgradeReservation = {
   primaryPermit?: ActorRequestPermit | null;
   measurement?: ActorMeasurement;
   paidUpgrade?: "pending" | "resolved";
+  markDraining: () => void;
 };
 type TurnState = {
   ticket: ActorExecution;
   controller: AbortController;
   terminate: () => Promise<number>;
   done: Promise<void>;
+  draining: boolean;
 };
 const alarmBucket = "actor-alarm-v1";
 const err = (name: string) => Object.assign(new Error(name), { name });
@@ -286,6 +303,35 @@ export class LocalActorRuntime {
   private storageScope(namespaceUid: string): string {
     return `${this.options.organization}\0${namespaceUid}`;
   }
+  private namespaceStorageDirectory(namespaceUid: string): string {
+    const name = createHash("sha256").update(this.storageScope(namespaceUid)).digest("hex");
+    return join(this.options.root, name);
+  }
+  private measureSqliteFile(file: string): number {
+    const main = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+    const wal = statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+    return main + wal;
+  }
+  private async hasStorageMetering(namespaceUid: string): Promise<boolean> {
+    if (this.options.storageMeter !== undefined) return true;
+    return this.options.store.transact(this.options.organization, () =>
+      hasActorStorageMeter(namespaceUid),
+    );
+  }
+  private async recordActorFileStorage(
+    namespaceUid: string,
+    actorKey: string,
+    file: string,
+  ): Promise<void> {
+    const maxBytes = this.options.storageMeter?.maximumBytes;
+    const now = this.now;
+    const bytes = this.measureSqliteFile(file);
+    await this.options.store.transact(this.options.organization, function* (): Transaction<void> {
+      const at = now();
+      if (maxBytes !== undefined) yield* ensureActorStorage(namespaceUid, at, maxBytes);
+      yield* updateActorStorage(namespaceUid, actorKey, at, bytes);
+    });
+  }
   private readonly options: ActorRuntimeOptions;
   constructor(options: ActorRuntimeOptions) {
     this.options = options;
@@ -298,6 +344,8 @@ export class LocalActorRuntime {
       !options.broker
     )
       throw new TypeError("invalid Actor runtime options");
+    if (options.storageMeter !== undefined)
+      checkActorStorageLimit(options.storageMeter.maximumBytes);
     this.now = options.now ?? Date.now;
   }
   binding(namespaceUid: string): ActorNamespaceBinding {
@@ -340,14 +388,88 @@ export class LocalActorRuntime {
   private async context(
     namespaceUid: string,
     actorId: string,
+    actorKey: string,
+    storageMetered: boolean,
     controller: AbortController,
     reservation: { response: Response | null },
     sockets: ActorSocket[],
     namespaceEpoch: number,
     upgradeRequest?: Request,
-  ): Promise<{ context: ActorContext; close: () => void }> {
-    const sql = ActorSqliteStore.open(this.options.root, this.storageScope(namespaceUid), actorId);
+  ): Promise<{ context: ActorContext; file: string; close: () => void }> {
+    let sql = ActorSqliteStore.open(this.options.root, this.storageScope(namespaceUid), actorId);
+    const file = sql.file;
     const key = keyOf(namespaceUid, actorId);
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      sql.close();
+    };
+    const reopen = () => {
+      sql = ActorSqliteStore.open(this.options.root, this.storageScope(namespaceUid), actorId);
+      closed = false;
+    };
+    const runMeteredWrite = async <R>(work: () => Promise<R>): Promise<R> => {
+      if (!storageMetered) return work();
+      const maxBytes = this.options.storageMeter?.maximumBytes;
+      const now = this.now;
+      const allowed = await this.options.store.transact(
+        this.options.organization,
+        function* (): Transaction<number | null> {
+          const at = now();
+          if (maxBytes !== undefined) yield* ensureActorStorage(namespaceUid, at, maxBytes);
+          return yield* actorStorageAllowance(namespaceUid, actorKey);
+        },
+      );
+      if (allowed === null) return work();
+      const mainBak = `${file}.bak`;
+      const walFile = `${file}-wal`;
+      const shmFile = `${file}-shm`;
+      const walBak = `${walFile}.bak`;
+      const hadMain = existsSync(file);
+      const hadWal = existsSync(walFile);
+      if (hadMain) copyFileSync(file, mainBak);
+      if (hadWal) copyFileSync(walFile, walBak);
+      const restoreBackup = () => {
+        close();
+        rmSync(shmFile, { force: true });
+        if (hadMain) copyFileSync(mainBak, file);
+        else rmSync(file, { force: true });
+        if (hadWal) copyFileSync(walBak, walFile);
+        else rmSync(walFile, { force: true });
+        reopen();
+      };
+      try {
+        const result = await work();
+        const afterBytes = this.measureSqliteFile(file);
+        if (afterBytes <= allowed) {
+          try {
+            await this.recordActorFileStorage(namespaceUid, actorKey, file);
+            return result;
+          } catch (error) {
+            if (!(error instanceof Error) || error.name !== "storage_full") throw error;
+          }
+        }
+        // Force a WAL checkpoint before declaring capacity overflow so harmless WAL frames
+        // on in-place updates do not trigger false positives.
+        close();
+        try {
+          await this.recordActorFileStorage(namespaceUid, actorKey, file);
+          reopen();
+          return result;
+        } catch (error) {
+          if (error instanceof Error && error.name === "storage_full") {
+            restoreBackup();
+            throw err("storage_full");
+          }
+          reopen();
+          throw error;
+        }
+      } finally {
+        rmSync(mainBak, { force: true });
+        rmSync(walBak, { force: true });
+      }
+    };
     const check = async () => {
       if (controller.signal.aborted || this.retiring.has(namespaceUid))
         throw err("backend_unavailable");
@@ -385,7 +507,7 @@ export class LocalActorRuntime {
       storage: {
         execute: async (statement: string, params?: EdgeSqlValue[]) => {
           await check();
-          return sql.execute(statement, params);
+          return runMeteredWrite(() => sql.execute(statement, params));
         },
         query: async (statement: string, params?: EdgeSqlValue[]) => {
           await check();
@@ -393,7 +515,7 @@ export class LocalActorRuntime {
         },
         transaction: async (statements: Statement[]) => {
           await check();
-          return sql.transaction(statements);
+          return runMeteredWrite(() => sql.transaction(statements));
         },
       },
       alarm: {
@@ -431,7 +553,7 @@ export class LocalActorRuntime {
       },
       sockets: registry,
     });
-    return { context, close: () => sql.close() };
+    return { context, file, close };
   }
   private async withInstance<T>(
     namespaceUid: string,
@@ -497,7 +619,6 @@ export class LocalActorRuntime {
       selection.cpuExhausted,
       caller?.timeout,
     );
-    const reservation: UpgradeReservation = { response: null, execution: ticket };
     const { promise: done, resolve: resolveDone } = Promise.withResolvers<void>();
     let stop: Promise<number> | undefined;
     const terminate = () =>
@@ -505,6 +626,14 @@ export class LocalActorRuntime {
         await selection.terminate();
         return this.now();
       }));
+    const turnState: TurnState = { ticket, controller, terminate, done, draining: false };
+    const reservation: UpgradeReservation = {
+      response: null,
+      execution: ticket,
+      markDraining: () => {
+        turnState.draining = true;
+      },
+    };
     // Cancellation must reach the physical owner even when the subsequent
     // journal write is slow. The same promise is awaited before release.
     const stopOnAbort = () => {
@@ -512,8 +641,10 @@ export class LocalActorRuntime {
     };
     controller.signal.addEventListener("abort", stopOnAbort, { once: true });
     if (controller.signal.aborted) stopOnAbort();
-    this.turns.set(key, { ticket, controller, terminate, done });
+    this.turns.set(key, turnState);
     let close: (() => void) | undefined;
+    let sqlFile: string | undefined;
+    let storageMetered = false;
     let measurement: ActorMeasurement | null = null;
     try {
       let sockets: ActorSocket[];
@@ -532,9 +663,12 @@ export class LocalActorRuntime {
       }
       if (controller.signal.aborted || this.retiring.has(namespaceUid))
         throw err("backend_unavailable");
+      storageMetered = await this.hasStorageMetering(namespaceUid);
       const opened = await this.context(
         namespaceUid,
         actorId,
+        ticket.actorKey,
+        storageMetered,
         controller,
         reservation,
         sockets,
@@ -542,6 +676,7 @@ export class LocalActorRuntime {
         upgradeRequest,
       );
       close = opened.close;
+      sqlFile = opened.file;
       if (
         controller.signal.aborted ||
         this.retiring.has(namespaceUid) ||
@@ -617,6 +752,7 @@ export class LocalActorRuntime {
         },
       );
     } finally {
+      turnState.draining = true;
       unwatch();
       controller.signal.removeEventListener("abort", stopOnAbort);
       controller.abort();
@@ -634,8 +770,14 @@ export class LocalActorRuntime {
             stoppedAt = await terminate();
           }
         }
-        if (reservation.paidUpgrade !== "pending")
-          await recordActorStop(store, ticket, stoppedAt, this.now());
+        close?.();
+        try {
+          if (storageMetered && sqlFile)
+            await this.recordActorFileStorage(namespaceUid, ticket.actorKey, sqlFile);
+        } finally {
+          if (reservation.paidUpgrade !== "pending")
+            await recordActorStop(store, ticket, stoppedAt, this.now());
+        }
       } finally {
         try {
           close?.();
@@ -783,6 +925,7 @@ export class LocalActorRuntime {
               response = new Response("Internal Server Error", { status: 500 });
             }
             if (!response.body) {
+              reservation.markDraining();
               resolveResponse(response);
               return;
             }
@@ -795,6 +938,7 @@ export class LocalActorRuntime {
             const finish = () => {
               if (!complete) {
                 complete = true;
+                reservation.markDraining();
                 finished();
               }
             };
@@ -1049,6 +1193,88 @@ export class LocalActorRuntime {
       this.now,
     );
   }
+  /** Initialize durable actor-storage-byte-seconds/1.0.0 tracking for a namespace. */
+  async startStorageMeter(
+    namespaceUid: string,
+    maximumBytes = this.options.storageMeter?.maximumBytes,
+  ): Promise<void> {
+    if (maximumBytes === undefined) throw new RangeError("Invalid Actor storage capacity");
+    checkActorStorageLimit(maximumBytes);
+    const now = this.now;
+    await this.options.store.transact(this.options.organization, () =>
+      startActorStorage(namespaceUid, now(), maximumBytes),
+    );
+  }
+  storagePolicy(namespaceUid: string) {
+    return this.options.store.transact(this.options.organization, () =>
+      actorStoragePolicy(namespaceUid),
+    );
+  }
+  /** Scan persisted actor SQLite files for this namespace while no turns are active. */
+  async syncStorage(namespaceUid: string): Promise<number> {
+    for (;;) {
+      if (this.retiring.has(namespaceUid))
+        throw new Error("Actor storage sync deferred while namespace is retiring");
+      const active = [...this.turns.values()].filter(
+        (turn) => turn.ticket.namespaceUid === namespaceUid,
+      );
+      if (active.length === 0) break;
+      if (active.some((turn) => !turn.draining))
+        throw new Error("Actor storage sync deferred while turn is active");
+      await Promise.all(active.map((turn) => turn.done));
+    }
+    const lockDir = this.lockDirectory(namespaceUid);
+    const lockFiles = existsSync(lockDir)
+      ? readdirSync(lockDir, { withFileTypes: true })
+          .filter((entry) => entry.isFile() && /^[a-f0-9]{64}\.sqlite$/.test(entry.name))
+          .map((entry) => join(lockDir, entry.name))
+          .sort()
+      : [];
+    const unlocks: (() => void)[] = [];
+    try {
+      for (const lockFile of lockFiles) unlocks.push(await this.fileLease(lockFile));
+      for (const turn of this.turns.values()) {
+        if (turn.ticket.namespaceUid === namespaceUid)
+          throw new Error("Actor storage sync deferred while turn is active");
+      }
+      const dir = this.namespaceStorageDirectory(namespaceUid);
+      const sizes = new Map<string, number>();
+      let total = 0;
+      try {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile() || !/^[a-f0-9]{64}\.sqlite$/.test(entry.name)) continue;
+          const actorKey = entry.name.slice(0, 64);
+          const bytes = this.measureSqliteFile(join(dir, entry.name));
+          sizes.set(actorKey, bytes);
+          total += bytes;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      }
+      const maxBytes = this.options.storageMeter?.maximumBytes;
+      const now = this.now;
+      await this.options.store.transact(this.options.organization, function* (): Transaction<void> {
+        if ((yield* scan(openBucket(namespaceUid), "", null, 1)).length > 0)
+          throw new Error("Actor storage sync deferred while turn is active");
+        const at = now();
+        if (maxBytes !== undefined) yield* ensureActorStorage(namespaceUid, at, maxBytes);
+        yield* setActorStorageBytes(namespaceUid, at, sizes);
+      });
+      return total;
+    } finally {
+      for (const unlock of unlocks.reverse()) unlock();
+    }
+  }
+  closeStorage(namespaceUid: string, minuteStart: number, cuts: readonly number[] = []) {
+    return closeActorStorage(
+      this.options.store,
+      this.options.organization,
+      namespaceUid,
+      minuteStart,
+      [...cuts],
+      this.now,
+    );
+  }
   async retire(namespaceUid: string): Promise<boolean> {
     this.retiring.add(namespaceUid);
     const turns = [...this.turns.entries()]
@@ -1093,9 +1319,11 @@ export class LocalActorRuntime {
         );
         await this.options.broker.closeNamespace(namespaceUid, 1001);
         ActorSqliteStore.deleteNamespace(this.options.root, this.storageScope(namespaceUid));
+        const now = this.now;
         await this.options.store.transact(
           this.options.organization,
           function* (): Transaction<void> {
+            yield* retireActorStorage(namespaceUid, now());
             let after: string | null = null;
             for (;;) {
               const page: { key: string; value: AlarmState }[] = yield* scan<AlarmState>(

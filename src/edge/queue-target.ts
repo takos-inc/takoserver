@@ -1,16 +1,28 @@
-import type { EventDelivery } from "./event-delivery.ts";
 import { canonical, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Target } from "../core/model.ts";
-import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import { get, put, remove, type Store, scan, type Transaction } from "../storage/transaction.ts";
+import type { EventDelivery } from "./event-delivery.ts";
 import {
   AT_LEAST_ONCE_QUEUE_FORM,
-  QUEUE_CONSUMER_FORM,
+  type ConsumerSpec,
   normalizeConsumerSpec,
   normalizeQueueSpec,
-  type ConsumerSpec,
+  QUEUE_CONSUMER_FORM,
   type QueueSpec,
 } from "./queue-forms.ts";
 import { batchInput, delay, queueError, sendInput } from "./queue-input.ts";
+import {
+  cancelQueueBatch,
+  closeQueueOperations,
+  completeQueueBatch,
+  hasOpenQueueBatches,
+  openQueueBatch,
+  queueOperationsPolicy,
+  readQueueOperations,
+  recordQueueOperation,
+  retireQueueOperations,
+  startQueueOperations,
+} from "./queue-meter.ts";
 
 type Retired = { generation: number; phase: "retired" };
 type QueueState =
@@ -46,6 +58,7 @@ type BatchRecord = {
   queueUid: string;
   token: string;
   leaseUntil: number;
+  claimedAt?: number;
   generation: number;
   spec: ConsumerSpec;
   ids: string[];
@@ -88,6 +101,8 @@ export type QueueTargetOptions = {
   now?: () => number;
   leaseMs?: number;
   pageSize?: number;
+  /** Enable durable queue-operations/1.0.0 metering on newly created queues. */
+  operationsMeter?: boolean;
 };
 
 const Q = "edge-queue-v1:state",
@@ -148,7 +163,7 @@ function* expired(uid: string, row: Message, at: number): Transaction<boolean> {
 }
 function* expirePage(uid: string, now: number, limit: number): Transaction<boolean> {
   const state = yield* get<QueueState>(Q, uid);
-  if (!state || state.phase !== "ready") return true;
+  if (state?.phase !== "ready") return true;
   const cutoff = now - state.spec.messageRetentionSeconds * 1000;
   const rows = yield* scan<boolean>(age(uid), "", null, limit);
   let processed = 0;
@@ -165,7 +180,15 @@ function* expirePage(uid: string, now: number, limit: number): Transaction<boole
 }
 
 export function localQueueTarget(options: QueueTargetOptions) {
-  const { store, organization, port, now = Date.now, leaseMs = 30_000, pageSize = 64 } = options;
+  const {
+    store,
+    organization,
+    port,
+    now = Date.now,
+    leaseMs = 30_000,
+    pageSize = 64,
+    operationsMeter = false,
+  } = options;
   if (
     !identifier(organization) ||
     !Number.isSafeInteger(leaseMs) ||
@@ -239,31 +262,33 @@ export function localQueueTarget(options: QueueTargetOptions) {
       if (mode !== "execute" && !resumed) {
         // No receipt and no in-progress DELETE in this atomic Store prove
         // no effect. Remember that only this never-created UID may be repaired.
-        if (!state && job.action === "create" && job.generation === 1)
+        if (!state && job.action === "create" && job.generation === 1 && spec)
           yield* put(Q, uid, {
             phase: "uncreated",
             generation: 1,
             count: 0,
-            spec: spec!,
+            spec,
             ...(identifier(job.resourceName) ? { name: job.resourceName } : {}),
           } satisfies QueueState);
         return yield* receipt(job.operationId, fingerprint, failed());
       }
-      if (job.action !== "delete") {
+      if (job.action !== "delete" && spec) {
         if (
           job.action === "create"
             ? state || job.generation !== 1
             : !state || (state.phase !== "uncreated" && state.phase !== "ready")
         )
           return yield* receipt(job.operationId, fingerprint, failed());
+        const wasAbsent = !state || state.phase === "uncreated";
         const next: QueueState = {
           ...(identifier(job.resourceName) ? { name: job.resourceName } : {}),
           ...state,
           generation: job.generation,
           phase: "ready",
-          spec: spec!,
+          spec,
           count: state?.count ?? 0,
         };
+        if (wasAbsent && operationsMeter) yield* startQueueOperations(uid, validNow(now));
         yield* put(Q, uid, next);
         return yield* receipt(job.operationId, fingerprint, {
           status: "succeeded",
@@ -286,6 +311,8 @@ export function localQueueTarget(options: QueueTargetOptions) {
         deletion: fingerprint,
       };
       yield* put(Q, uid, next);
+      // Wait for any in-flight batches to finalize or recover before removing backing rows.
+      if (yield* hasOpenQueueBatches(uid)) return { status: "unknown" };
       // Bounded pages, with a durable deletion fence before the first row disappears.
       const rows = yield* scan<Message>(messages(uid), "", null, pageSize);
       for (const { value } of rows) yield* removeMessage(uid, value);
@@ -296,6 +323,7 @@ export function localQueueTarget(options: QueueTargetOptions) {
       const ageRows = yield* scan(age(uid), "", null, pageSize);
       for (const { key } of ageRows) yield* remove(age(uid), key);
       if (ageRows.length === pageSize) return { status: "unknown" };
+      yield* retireQueueOperations(uid, validNow(now));
       yield* put(Q, uid, { generation: job.generation, phase: "retired" } satisfies Retired);
       return yield* receipt(job.operationId, fingerprint, {
         status: "succeeded",
@@ -325,9 +353,9 @@ export function localQueueTarget(options: QueueTargetOptions) {
       return previous.result;
     }
     let valid: "ready" | "dependency_conflict" | "handler_mismatch" = "ready";
-    if (job.action !== "delete" && mode === "execute") {
+    if (job.action !== "delete" && mode === "execute" && spec) {
       try {
-        valid = await port.verifyConsumer(spec!);
+        valid = await port.verifyConsumer(spec);
       } catch {
         return { status: "unknown" };
       }
@@ -348,16 +376,16 @@ export function localQueueTarget(options: QueueTargetOptions) {
           | "dependency_conflict"
           | "handler_mismatch" = "backend_unavailable",
       ): Transaction<Evidence> {
-        if (!state && job.action === "create" && job.generation === 1)
+        if (!state && job.action === "create" && job.generation === 1 && spec)
           yield* put(C, uid, {
             phase: "uncreated",
             generation: 1,
-            spec: spec!,
+            spec,
           } satisfies ConsumerState);
         return yield* receipt(job.operationId, fingerprint, failed(code));
       }
       if (mode !== "execute" && !resumed) return yield* reject();
-      if (job.action !== "delete") {
+      if (job.action !== "delete" && spec) {
         if (
           job.action === "create"
             ? state || job.generation !== 1
@@ -366,18 +394,18 @@ export function localQueueTarget(options: QueueTargetOptions) {
           return yield* reject();
         if (
           state &&
-          (spec!.queue.resourceUid !== state.spec.queue.resourceUid ||
-            spec!.worker.resourceUid !== state.spec.worker.resourceUid)
+          (spec.queue.resourceUid !== state.spec.queue.resourceUid ||
+            spec.worker.resourceUid !== state.spec.worker.resourceUid)
         )
           return yield* reject();
         if (valid !== "ready") return yield* reject(valid);
-        const source = yield* get<QueueState>(Q, spec!.queue.resourceUid);
-        const dlq = spec!.deadLetterQueue
-          ? yield* get<QueueState>(Q, spec!.deadLetterQueue.resourceUid)
+        const source = yield* get<QueueState>(Q, spec.queue.resourceUid);
+        const dlq = spec.deadLetterQueue
+          ? yield* get<QueueState>(Q, spec.deadLetterQueue.resourceUid)
           : null;
-        if (source?.phase !== "ready" || (spec!.deadLetterQueue && dlq?.phase !== "ready"))
+        if (source?.phase !== "ready" || (spec.deadLetterQueue && dlq?.phase !== "ready"))
           return yield* reject("dependency_conflict");
-        const next: ConsumerState = { phase: "ready", generation: job.generation, spec: spec! };
+        const next: ConsumerState = { phase: "ready", generation: job.generation, spec };
         yield* put(C, uid, next);
         return yield* receipt(job.operationId, fingerprint, {
           status: "succeeded",
@@ -434,7 +462,7 @@ export function localQueueTarget(options: QueueTargetOptions) {
       if (owner !== organization || r.form !== QUEUE_CONSUMER_FORM)
         throw new Error("Invalid queue scope");
       const state = await store.transact(organization, () => get<ConsumerState>(C, r.uid));
-      if (!state || state.phase !== "ready") return cObservation(undefined);
+      if (state?.phase !== "ready") return cObservation(undefined);
       const queue = await store.transact(organization, () =>
         get<QueueState>(Q, state.spec.queue.resourceUid),
       );
@@ -463,9 +491,9 @@ export function localQueueTarget(options: QueueTargetOptions) {
     async function sendRows(
       rows: { body: Uint8Array; delaySeconds?: number }[],
     ): Promise<string[]> {
-      const at = validNow(now);
       try {
         return await store.transact(organization, function* () {
+          const at = validNow(now);
           if (signal?.aborted) throw unavailable();
           const grant = authorize("write");
           if (grant !== undefined) yield* grant;
@@ -481,6 +509,7 @@ export function localQueueTarget(options: QueueTargetOptions) {
                 at + (row.delaySeconds ?? state.spec.deliveryDelaySeconds) * 1000,
               ),
             );
+          yield* recordQueueOperation(uid, at, "send", rows.length);
           return ids;
         });
       } catch {
@@ -505,35 +534,46 @@ export function localQueueTarget(options: QueueTargetOptions) {
   ): Promise<void> {
     try {
       await store.transact(organization, function* () {
+        const at = validNow(now);
         const batch = yield* get<BatchRecord>(B, batchId);
-        if (!batch || batch.token !== token || validNow(now) >= batch.leaseUntil)
+        if (!batch || batch.token !== token || at >= batch.leaseUntil)
           throw queueError("unknown_batch");
-        if (!all && !batch.ids.includes(id!)) throw queueError("unknown_message");
-        if (!all && batch.settled.includes(id!)) throw queueError("already_settled");
-        const ids = all ? batch.ids.filter((x) => !batch.settled.includes(x)) : [id!];
+        if (!all) {
+          if (id === undefined || !batch.ids.includes(id)) throw queueError("unknown_message");
+          if (batch.settled.includes(id)) throw queueError("already_settled");
+        }
+        const queueState = yield* get<QueueState>(Q, batch.queueUid);
+        const retiring =
+          !queueState || queueState.phase === "deleting" || queueState.phase === "retired";
+        const ids = all
+          ? batch.ids.filter((x) => !batch.settled.includes(x))
+          : id !== undefined
+            ? [id]
+            : [];
+        let deadLetters = 0;
         for (const current of ids) {
           const row = yield* get<Message>(messages(batch.queueUid), current);
           if (!row || row.batchId !== batchId) throw unavailable();
-          if (kind === "ack" || (yield* expired(batch.queueUid, row, validNow(now))))
+          if (retiring || kind === "ack" || (yield* expired(batch.queueUid, row, at)))
             yield* removeMessage(batch.queueUid, row);
           else if (row.attempts >= 1 + batch.spec.maxRetries) {
             if (batch.spec.deadLetterQueue) {
               const target = batch.spec.deadLetterQueue.resourceUid;
               const destination = yield* get<QueueState>(Q, target);
               if (destination?.phase !== "ready") throw unavailable();
-              const at = validNow(now);
               yield* addMessage(
                 target,
                 decode(row.body),
                 at,
                 at + destination.spec.deliveryDelaySeconds * 1000,
               );
+              deadLetters++;
             }
             yield* removeMessage(batch.queueUid, row);
           } else {
             const next = {
               ...row,
-              visibleAt: validNow(now) + (requestedDelay ?? batch.spec.retryDelaySeconds) * 1000,
+              visibleAt: at + (requestedDelay ?? batch.spec.retryDelaySeconds) * 1000,
               batchId: undefined,
             };
             yield* put(messages(batch.queueUid), current, next);
@@ -541,6 +581,9 @@ export function localQueueTarget(options: QueueTargetOptions) {
           }
           batch.settled.push(current);
         }
+        if (ids.length > 0) yield* recordQueueOperation(batch.queueUid, at, kind, ids.length);
+        if (deadLetters > 0)
+          yield* recordQueueOperation(batch.queueUid, at, "dead_letter", deadLetters);
         yield* put(B, batchId, batch);
       });
     } catch (error) {
@@ -599,22 +642,43 @@ export function localQueueTarget(options: QueueTargetOptions) {
   ): Promise<boolean> {
     try {
       const completed = await store.transact(organization, function* () {
+        const at = validNow(now);
         const current = yield* get<BatchRecord>(B, record.id);
         if (!current || current.token !== record.token) return false;
         if (kind === "not_invoked" && current.settled.length) {
           // Settlement contradicts the operator's refusal. Reject any later
           // use of this batch and require retirement before ordinary recovery.
-          current.leaseUntil = Math.min(current.leaseUntil, validNow(now));
+          current.leaseUntil = Math.min(current.leaseUntil, at);
           yield* put(B, current.id, current);
           return false;
         }
-        if (!fenced && kind !== "not_invoked" && validNow(now) >= current.leaseUntil)
+        if (!fenced && kind !== "not_invoked" && at >= current.leaseUntil)
           throw queueError("unknown_batch");
+        const queueState = yield* get<QueueState>(Q, current.queueUid);
         const ids = current.ids.filter((x) => !current.settled.includes(x));
+        let deadLetters = 0;
+        if (!queueState || queueState.phase === "deleting" || queueState.phase === "retired") {
+          for (const id of ids) {
+            const row = yield* get<Message>(messages(current.queueUid), id);
+            if (row && row.batchId === record.id) yield* removeMessage(current.queueUid, row);
+          }
+          if (kind === "not_invoked") {
+            yield* cancelQueueBatch(current.queueUid, record.id);
+          } else {
+            yield* completeQueueBatch(
+              current.queueUid,
+              record.id,
+              current.claimedAt ?? at,
+              current.ids.length,
+            );
+          }
+          yield* remove(B, record.id);
+          return true;
+        }
         for (const id of ids) {
           const row = yield* get<Message>(messages(current.queueUid), id);
           if (!row || row.batchId !== record.id) throw unavailable();
-          if (kind === "ack" || (yield* expired(current.queueUid, row, validNow(now))))
+          if (kind === "ack" || (yield* expired(current.queueUid, row, at)))
             yield* removeMessage(current.queueUid, row);
           else if (kind === "not_invoked") {
             // The operator refused this exact batch before invoking the
@@ -629,24 +693,36 @@ export function localQueueTarget(options: QueueTargetOptions) {
               const target = current.spec.deadLetterQueue.resourceUid,
                 destination = yield* get<QueueState>(Q, target);
               if (destination?.phase !== "ready") throw unavailable();
-              const at = validNow(now);
               yield* addMessage(
                 target,
                 decode(row.body),
                 at,
                 at + destination.spec.deliveryDelaySeconds * 1000,
               );
+              deadLetters++;
             }
             yield* removeMessage(current.queueUid, row);
           } else {
             const next = {
               ...row,
-              visibleAt: validNow(now) + current.spec.retryDelaySeconds * 1000,
+              visibleAt: at + current.spec.retryDelaySeconds * 1000,
               batchId: undefined,
             };
             yield* put(messages(current.queueUid), id, next);
             yield* put(due(current.queueUid), timeKey(next.visibleAt, id), true);
           }
+        }
+        if (kind === "not_invoked") {
+          yield* cancelQueueBatch(current.queueUid, record.id);
+        } else {
+          yield* completeQueueBatch(
+            current.queueUid,
+            record.id,
+            current.claimedAt ?? at,
+            current.ids.length,
+          );
+          if (deadLetters > 0)
+            yield* recordQueueOperation(current.queueUid, at, "dead_letter", deadLetters);
         }
         yield* remove(B, record.id);
         return true;
@@ -699,12 +775,14 @@ export function localQueueTarget(options: QueueTargetOptions) {
           else if (row) rows.push(row);
           else yield* remove(due(uid), candidate.key);
         }
-        if (!rows.length) return "empty";
+        const firstRow = rows[0];
+        if (!firstRow) return "empty";
         if (
           rows.length < consumer.spec.maxBatchSize &&
-          validNow(now) < rows[0]!.visibleAt + consumer.spec.maxBatchTimeoutSeconds * 1000
+          validNow(now) < firstRow.visibleAt + consumer.spec.maxBatchTimeoutSeconds * 1000
         )
           return "waiting";
+        const claimedAt = validNow(now);
         const id = consumerUid + ":batch-" + crypto.randomUUID(),
           token = crypto.randomUUID();
         const record: BatchRecord = {
@@ -712,12 +790,14 @@ export function localQueueTarget(options: QueueTargetOptions) {
           consumerUid,
           queueUid: uid,
           token,
-          leaseUntil: validNow(now) + leaseMs,
+          leaseUntil: claimedAt + leaseMs,
+          claimedAt,
           generation: consumer.generation,
           spec: consumer.spec,
           ids: rows.map((r) => r.id),
           settled: [],
         };
+        yield* openQueueBatch(uid, id, claimedAt);
         for (const row of rows) {
           row.attempts++;
           row.batchId = id;
@@ -803,8 +883,34 @@ export function localQueueTarget(options: QueueTargetOptions) {
         body: decode(value.body),
         attempts: value.attempts,
       })),
-      cursor: rows.length === limit ? rows[rows.length - 1]!.key : null,
+      cursor: rows.length === limit ? (rows.at(-1)?.key ?? null) : null,
     };
   }
-  return { queueTarget, consumerTarget, producer, dispatch, recover, collect, exportPage };
+  return {
+    queueTarget,
+    consumerTarget,
+    producer,
+    dispatch,
+    recover,
+    collect,
+    exportPage,
+    async operationsPolicy(owner: string, uid: string) {
+      if (owner !== organization) throw new Error("Invalid queue operations scope");
+      return store.transact(owner, () => queueOperationsPolicy(uid));
+    },
+    async readOperations(owner: string, uid: string, from: number, to: number) {
+      if (owner !== organization) throw new Error("Invalid queue operations scope");
+      return readQueueOperations(store, organization, uid, from, to);
+    },
+    async closeOperations(
+      owner: string,
+      uid: string,
+      minuteStart: number,
+      cuts: readonly number[] = [],
+    ) {
+      if (owner !== organization || !Array.isArray(cuts) || cuts.length > 64)
+        throw new Error("Invalid queue operations scope");
+      return closeQueueOperations(store, organization, uid, minuteStart, [...cuts], now);
+    },
+  };
 }

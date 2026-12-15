@@ -1,5 +1,4 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { changeBucketStorage } from "./bucket-meter.ts";
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import {
   BucketError,
@@ -10,12 +9,13 @@ import {
   type ObjectBody,
   type Page,
 } from "./bucket-input.ts";
+import { changeBucketStorage, recordBucketOperation } from "./bucket-meter.ts";
 import {
   type BucketData,
-  type Segment,
   expireKey,
   readChunk,
   runBucket,
+  type Segment,
   unavailable,
 } from "./bucket-storage.ts";
 
@@ -34,9 +34,10 @@ export function* replace(
   data: BucketData,
   key: string,
   next?: { head: StoredHead; segments: Segment[] },
+  at?: number,
 ): Transaction<void> {
   const prior = yield* current(data, key);
-  yield* changeBucketStorage(data.uid, next?.head.uploadedAtMillis ?? data.now(), {
+  yield* changeBucketStorage(data.uid, next?.head.uploadedAtMillis ?? at ?? data.now(), {
     previous: prior ? prior.size : 0,
     next: next ? next.head.size : 0,
   });
@@ -75,6 +76,7 @@ export function* listObjects(data: BucketData, options: ListOptions): Transactio
       throw new BucketError("invalid_cursor");
     after = saved.after;
   }
+  yield* recordBucketOperation(data.uid, data.now(), "list");
   const page: Page = {
     objects: [],
     truncated: false,
@@ -104,7 +106,7 @@ export function* listObjects(data: BucketData, options: ListOptions): Transactio
       const at = delimiter === undefined ? -1 : key.indexOf(delimiter, prefix.length);
       if (delimiter !== undefined && at !== -1) {
         const common = key.slice(0, at + delimiter.length);
-        page.prefixes!.push(common);
+        page.prefixes?.push(common);
         // g sorts after every hex digit, so skip even very large subtrees
         // with one indexed seek and never split a prefix across pages.
         after = headKey(common) + "g";
@@ -136,20 +138,21 @@ function* acquire(
   options: GetOptions,
 ): Transaction<Snapshot | null> {
   const head = yield* current(data, key);
-  if (!head) return null;
+  if (!head) {
+    yield* recordBucketOperation(data.uid, data.now(), "get");
+    return null;
+  }
   checkCondition(head, options);
   const offset = options.range?.offset ?? 0;
   if (options.range && offset >= head.size) throw new BucketError("range_not_satisfiable");
   const length = Math.min(head.size - offset, options.range?.length ?? head.size);
   const segments = yield* get<Segment[]>(data.table, "m:" + head.manifest);
-  if (
-    !segments ||
-    !segments.length ||
-    segments.reduce((sum, item) => sum + item.size, 0) !== head.size
-  )
+  if (!segments?.length || segments.reduce((sum, item) => sum + item.size, 0) !== head.size)
     throw unavailable();
+  const at = data.now();
   const lease = "r:" + head.manifest + ":" + crypto.randomUUID();
-  if (length) yield* put(data.table, lease, data.now() + lifetime);
+  if (length) yield* put(data.table, lease, at + lifetime);
+  yield* recordBucketOperation(data.uid, at, "get");
   return { head, segments, lease, offset, length };
 }
 
@@ -177,8 +180,10 @@ function reader(data: BucketData, snapshot: Snapshot): ReadableStream<Uint8Array
         if (closed) return;
         try {
           if (remaining > 0) {
-            while (index < segments.length && position >= segments[index]!.size) {
-              position -= segments[index]!.size;
+            for (;;) {
+              const current = segments[index];
+              if (!current || position < current.size) break;
+              position -= current.size;
               index++;
             }
             const segment = segments[index];

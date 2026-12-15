@@ -1,25 +1,26 @@
 import { canonical } from "../core/json.ts";
 import { get, put, remove, type Transaction } from "../storage/transaction.ts";
 import {
+  type BucketCall,
   BucketError,
   CHUNK_BYTES,
+  type Head,
+  type ObjectBucketBinding,
   parseBucketCall,
   stageBucketBody,
-  type BucketCall,
-  type ObjectBucketBinding,
-  type Head,
 } from "./bucket-input.ts";
+import { recordBucketOperation } from "./bucket-meter.ts";
 import { checkCondition, current, getObject, listObjects, replace } from "./bucket-objects.ts";
 import {
-  type BucketData,
-  type Segment,
-  type Write,
-  WRITE_IDLE_MS,
   abandon,
+  type BucketData,
   digest,
   expireKey,
   runBucket,
+  type Segment,
   unavailable,
+  WRITE_IDLE_MS,
+  type Write,
   writeChunk,
 } from "./bucket-storage.ts";
 
@@ -57,7 +58,7 @@ function* complete(
       !stored ||
       stored.etag !== part.etag ||
       (segments.length < parts.length - 1 &&
-        (stored.size < minimum || (segments.length > 0 && stored.size !== segments[0]!.size)))
+        (stored.size < minimum || (segments.length > 0 && stored.size !== segments[0]?.size)))
     )
       throw new BucketError("invalid_part");
     size += stored.size;
@@ -76,6 +77,7 @@ function* complete(
     uploadedAtMillis: data.now(),
   };
   yield* replace(data, key, { head, segments });
+  yield* recordBucketOperation(data.uid, head.uploadedAtMillis, "completeMultipartUpload");
   yield* discardUpload(data, uploadId);
   return { etag, size };
 }
@@ -117,20 +119,23 @@ async function ingest(data: BucketData, call: Ingest) {
         throw unavailable();
       if (call.method === "put") {
         checkCondition(yield* current(data, key), call.options);
+        const at = data.now();
         const head = {
           manifest: id,
           etag,
           size,
           contentType: call.options.contentType,
-          uploadedAtMillis: data.now(),
+          uploadedAtMillis: at,
         };
         yield* replace(data, key, { head, segments: [segment] });
+        yield* recordBucketOperation(data.uid, at, "put");
       } else {
         yield* upload(data, key, call.uploadId);
         const part = partKey(call.uploadId, call.partNumber);
         const prior = yield* get<Segment>(table, part);
         if (prior) yield* put(table, "g:chunk:" + prior.id, true);
         yield* put(table, part, segment);
+        yield* recordBucketOperation(data.uid, data.now(), "uploadPart");
       }
       // The same linearization point consumes the sole publish token and
       // records the original result. No second writer can re-use the token.
@@ -165,6 +170,7 @@ export function bucketBinding(data: BucketData): ObjectBucketBinding {
       const { key } = parse("head", args);
       return safe(() =>
         runBucket(data, "read", function* (): Transaction<Head | null> {
+          yield* recordBucketOperation(data.uid, data.now(), "head");
           const found = yield* current(data, key);
           if (!found) return null;
           const { manifest: _manifest, ...head } = found;
@@ -182,7 +188,13 @@ export function bucketBinding(data: BucketData): ObjectBucketBinding {
     },
     async delete(...args) {
       const { key } = parse("delete", args);
-      return safe(() => runBucket(data, "write", () => replace(data, key)));
+      return safe(() =>
+        runBucket(data, "write", function* () {
+          const at = data.now();
+          yield* replace(data, key, undefined, at);
+          yield* recordBucketOperation(data.uid, at, "delete");
+        }),
+      );
     },
     async list(...args) {
       const { options } = parse("list", args);
@@ -194,6 +206,7 @@ export function bucketBinding(data: BucketData): ObjectBucketBinding {
       return safe(() =>
         runBucket(data, "write", function* () {
           yield* put(data.table, "u:" + uploadId, { key, ...options } satisfies Upload);
+          yield* recordBucketOperation(data.uid, data.now(), "createMultipartUpload");
           return { uploadId };
         }),
       );
@@ -213,6 +226,7 @@ export function bucketBinding(data: BucketData): ObjectBucketBinding {
         runBucket(data, "write", function* () {
           yield* upload(data, key, uploadId);
           yield* discardUpload(data, uploadId);
+          yield* recordBucketOperation(data.uid, data.now(), "abortMultipartUpload");
         }),
       );
     },

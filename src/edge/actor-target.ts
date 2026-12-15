@@ -1,7 +1,8 @@
-import { canonical, identifier, type Document } from "../core/json.ts";
+import { canonical, type Document, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
 import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
 import { ACTOR_NAMESPACE_FORM, actorNamespaceObservation } from "./actor-form.ts";
+import { checkActorStorageLimit, ensureActorStorage } from "./actor-meter.ts";
 import type { LocalActorRuntime } from "./actor-runtime.ts";
 
 export type ActorPreparation = "ready" | "no-deployment" | "class-abi-mismatch" | "unavailable";
@@ -13,6 +14,8 @@ export type ActorTargetOptions = {
   prepare: (workerUid: string, className: string) => Promise<ActorPreparation>;
   servingReady?: (workerUid: string, className: string) => Promise<boolean>;
   now?: () => number;
+  /** Optional durable actor-storage-byte-seconds/1.0.0 capacity on newly created namespaces. */
+  storageMeter?: { maximumBytes: number };
 };
 export type ActorNamespaceState = Readonly<{
   workerUid: string;
@@ -45,9 +48,18 @@ export function* requireActorMeterOwner(uid: string): Transaction<void> {
 export function createActorTarget(options: ActorTargetOptions): Target & {
   assertActive: (namespaceUid: string, expectedEpoch?: number) => Promise<ActorNamespaceState>;
 } {
-  const { organization, store, runtime, prepare, servingReady, now = Date.now } = options;
+  const {
+    organization,
+    store,
+    runtime,
+    prepare,
+    servingReady,
+    now = Date.now,
+    storageMeter,
+  } = options;
   if (!identifier(organization) || !store || !runtime || typeof prepare !== "function")
     throw new TypeError("invalid Actor target options");
+  if (storageMeter !== undefined) checkActorStorageLimit(storageMeter.maximumBytes);
   const scope = (owner: string, uid: string, form: string) => {
     if (owner !== organization || !identifier(uid) || form !== ACTOR_NAMESPACE_FORM)
       throw new Error("invalid Actor target scope");
@@ -128,7 +140,11 @@ export function createActorTarget(options: ActorTargetOptions): Target & {
         }
         const actual = yield* get<State>(stateBucket, job.resourceUid);
         if (canonical(actual) !== canonical(expected)) return { status: "unknown" };
-        if (state) yield* put(stateBucket, job.resourceUid, state);
+        if (state) {
+          if (storageMeter && state.phase === "ready" && !expected?.everReady)
+            yield* ensureActorStorage(job.resourceUid, now(), storageMeter.maximumBytes);
+          yield* put(stateBucket, job.resourceUid, state);
+        }
         yield* put(receiptBucket, job.operationId, { fingerprint, evidence } satisfies Receipt);
         return evidence;
       });

@@ -1,10 +1,34 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import { get, put, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import { canonical, identifier } from "../core/json.ts";
+import { get, put, remove, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import { requireActorMeterOwner } from "./actor-target.ts";
 
 export const ACTOR_REQUESTS_METER = "https://edge.forms.takoform.com/meters/actor-requests/1.0.0";
 export const ACTOR_DURATION_METER =
   "https://edge.forms.takoform.com/meters/actor-duration-ms/1.0.0";
+export const ACTOR_STORAGE_METER =
+  "https://edge.forms.takoform.com/meters/actor-storage-byte-seconds/1.0.0";
+
+export type ActorStoragePolicy = {
+  resourceUid: string;
+  since: number;
+  maximumBytes: number;
+  retiredAt: number | null;
+};
+
+export type ActorStoragePart = {
+  from: number;
+  to: number;
+  byteMilliseconds: string;
+  quantity: string;
+};
+
+export type ActorStorageReading = ActorStoragePart & {
+  resourceUid: string;
+  meter: typeof ACTOR_STORAGE_METER;
+  maximumBytes: number;
+  parts: ActorStoragePart[];
+};
 
 export type ActorMeterKind = "fetch" | "connection" | "frame" | "alarm";
 export type ActorRequestPermit = {
@@ -486,6 +510,432 @@ export async function closeFundedActorRequests(
       if (closedThrough === null || to > closedThrough)
         yield* put(closedBucket, uid, { through: to } satisfies Closed);
       return { ...usage, requestHoldId: holdId };
+    })();
+  });
+}
+
+// --- Actor Storage Byte-Seconds Meter (actor-storage-byte-seconds/1.0.0) ---
+
+const STORAGE_POLICY = "actor-storage-policy-v1";
+const STORAGE_POSITION = "actor-storage-position-v1";
+const storageHistory = (uid: string) => `actor-storage-spans-v1:${uid}`;
+const storageActors = (uid: string) => `actor-storage-actor-v1:${uid}`;
+const storageEndKey = (at: number) => String(at).padStart(16, "0");
+const STORAGE_MINUTE = 60_000;
+const STORAGE_AREA_PATTERN = /^(0|[1-9][0-9]{0,20})$/;
+
+type StoragePolicyRow = { uid: string; since: number; maximumBytes: number };
+type StorageSpan = { from: number; bytes: number; integral: string };
+type StoragePositionRow = StorageSpan & {
+  lastAt: number;
+  closedThrough: number;
+  retiredAt: number | null;
+};
+
+function requireStorageValid(ok: unknown): asserts ok {
+  if (!ok) throw new Error("Unavailable Actor storage evidence");
+}
+function storageNatural(n: number) {
+  return Number.isSafeInteger(n) && n >= 0;
+}
+function validStorageSize(n: number, maximum: number) {
+  return storageNatural(n) && n <= maximum;
+}
+export function checkActorStorageLimit(maximum: number) {
+  if (!storageNatural(maximum) || maximum === 0)
+    throw new RangeError("Invalid Actor storage capacity");
+}
+function storageIntegralAt(span: StorageSpan, at: number) {
+  return BigInt(span.integral) + BigInt(span.bytes) * BigInt(at - span.from);
+}
+function validStorageSpan(policy: StoragePolicyRow, span: StorageSpan) {
+  requireStorageValid(
+    validTime(span.from) &&
+      span.from >= policy.since &&
+      validStorageSize(span.bytes, policy.maximumBytes) &&
+      typeof span.integral === "string" &&
+      /^(0|[1-9][0-9]{0,31})$/.test(span.integral) &&
+      BigInt(span.integral) <= BigInt(span.from - policy.since) * BigInt(policy.maximumBytes),
+  );
+}
+
+function* loadActorStorage(uid: string) {
+  const policy = yield* get<StoragePolicyRow>(STORAGE_POLICY, uid);
+  const position = yield* get<StoragePositionRow>(STORAGE_POSITION, uid);
+  if (policy === null && position === null) return null;
+  requireStorageValid(policy?.uid === uid && position && validTime(policy.since));
+  checkActorStorageLimit(policy.maximumBytes);
+  validStorageSpan(policy, position);
+  requireStorageValid(
+    validTime(position.closedThrough) &&
+      position.closedThrough >= policy.since &&
+      validTime(position.lastAt) &&
+      position.lastAt >= position.from &&
+      (position.retiredAt === null ||
+        (position.retiredAt === position.lastAt &&
+          position.retiredAt === position.from &&
+          position.closedThrough <= position.retiredAt &&
+          position.bytes === 0)),
+  );
+  return { policy, position };
+}
+
+export function* hasActorStorageMeter(uid: string): Transaction<boolean> {
+  if (!identifier(uid)) return false;
+  return (yield* get<StoragePolicyRow>(STORAGE_POLICY, uid)) !== null;
+}
+
+export function* actorStoragePolicy(uid: string): Transaction<ActorStoragePolicy> {
+  requireStorageValid(identifier(uid));
+  const meter = yield* loadActorStorage(uid);
+  requireStorageValid(meter);
+  return {
+    resourceUid: uid,
+    since: meter.policy.since,
+    maximumBytes: meter.policy.maximumBytes,
+    retiredAt: meter.position.retiredAt,
+  };
+}
+
+export function* startActorStorage(
+  uid: string,
+  now: number,
+  maximumBytes: number,
+): Transaction<void> {
+  checkActorStorageLimit(maximumBytes);
+  requireStorageValid(identifier(uid) && validTime(now) && !(yield* loadActorStorage(uid)));
+  requireStorageValid(!(yield* scan(storageHistory(uid), "", null, 1)).length);
+  yield* put(STORAGE_POLICY, uid, { uid, maximumBytes, since: now } satisfies StoragePolicyRow);
+  yield* put(STORAGE_POSITION, uid, {
+    from: now,
+    bytes: 0,
+    integral: "0",
+    lastAt: now,
+    closedThrough: now,
+    retiredAt: null,
+  } satisfies StoragePositionRow);
+}
+
+export function* ensureActorStorage(
+  uid: string,
+  now: number,
+  maximumBytes: number,
+): Transaction<void> {
+  if (yield* loadActorStorage(uid)) return;
+  yield* startActorStorage(uid, now, maximumBytes);
+}
+
+function* transitionActorStorage(
+  uid: string,
+  policy: StoragePolicyRow,
+  position: StoragePositionRow,
+  at: number,
+  next: number,
+  retiring: boolean,
+): Transaction<void> {
+  requireStorageValid(
+    validTime(at) &&
+      at >= position.lastAt &&
+      at >= position.closedThrough &&
+      position.retiredAt === null &&
+      validStorageSize(next, policy.maximumBytes),
+  );
+  if (retiring || position.bytes !== next) {
+    if (at > position.from) {
+      const { from, bytes, integral } = position;
+      const key = storageEndKey(at);
+      requireStorageValid((yield* get(storageHistory(uid), key)) === null);
+      yield* put(storageHistory(uid), key, { from, bytes, integral } satisfies StorageSpan);
+      position.integral = String(storageIntegralAt(position, at));
+      position.from = at;
+    }
+    position.bytes = next;
+    if (retiring) position.retiredAt = at;
+  }
+  position.lastAt = at;
+  yield* put(STORAGE_POSITION, uid, position);
+}
+
+const storageFull = () =>
+  Object.assign(new Error("Actor storage capacity exceeded"), { name: "storage_full" });
+
+export function* actorStorageAllowance(uid: string, actorKey: string): Transaction<number | null> {
+  const meter = yield* loadActorStorage(uid);
+  if (!meter) return null;
+  const { policy, position } = meter;
+  requireStorageValid(typeof actorKey === "string" && actorKey.length > 0);
+  const previous = (yield* get<number>(storageActors(uid), actorKey)) ?? 0;
+  requireStorageValid(validStorageSize(previous, position.bytes));
+  return Math.max(0, policy.maximumBytes - (position.bytes - previous));
+}
+
+/** Update one actor's persisted SQLite byte size within its ActorNamespace. */
+export function* updateActorStorage(
+  uid: string,
+  actorKey: string,
+  at: number,
+  actorBytes: number,
+): Transaction<void> {
+  const meter = yield* loadActorStorage(uid);
+  if (!meter) return;
+  const { policy, position } = meter;
+  requireStorageValid(
+    typeof actorKey === "string" && actorKey.length > 0 && storageNatural(actorBytes),
+  );
+  if (actorBytes > policy.maximumBytes) throw storageFull();
+  const previous = (yield* get<number>(storageActors(uid), actorKey)) ?? 0;
+  requireStorageValid(validStorageSize(previous, position.bytes));
+  const next = position.bytes - previous + actorBytes;
+  if (next > policy.maximumBytes) throw storageFull();
+  yield* transitionActorStorage(uid, policy, position, at, next, false);
+  if (actorBytes === 0) yield* remove(storageActors(uid), actorKey);
+  else yield* put(storageActors(uid), actorKey, actorBytes);
+}
+
+function* clearActorStorageMap(uid: string): Transaction<void> {
+  let after: string | null = null;
+  for (;;) {
+    const page: { key: string; value: number }[] = yield* scan<number>(
+      storageActors(uid),
+      "",
+      after,
+      256,
+    );
+    for (const row of page) yield* remove(storageActors(uid), row.key);
+    if (page.length < 256) return;
+    after = page.at(-1)?.key ?? null;
+  }
+}
+
+/** Reconcile persisted namespace storage bytes from an authoritative scan or exact total. */
+export function* setActorStorageBytes(
+  uid: string,
+  at: number,
+  sizes: ReadonlyMap<string, number> | number,
+): Transaction<void> {
+  const meter = yield* loadActorStorage(uid);
+  if (!meter) return;
+  const { policy, position } = meter;
+  if (typeof sizes === "number") {
+    requireStorageValid(storageNatural(sizes));
+    if (sizes > policy.maximumBytes) throw storageFull();
+    yield* transitionActorStorage(uid, policy, position, at, sizes, false);
+    // Clear per-actor map so subsequent updateActorStorage calls cannot underflow stale entries.
+    yield* clearActorStorageMap(uid);
+    return;
+  }
+  let total = 0;
+  for (const [key, bytes] of sizes) {
+    requireStorageValid(typeof key === "string" && key.length > 0 && storageNatural(bytes));
+    if (bytes > policy.maximumBytes) throw storageFull();
+    total += bytes;
+    if (total > policy.maximumBytes) throw storageFull();
+  }
+  yield* transitionActorStorage(uid, policy, position, at, total, false);
+  let after: string | null = null;
+  for (;;) {
+    const page: { key: string; value: number }[] = yield* scan<number>(
+      storageActors(uid),
+      "",
+      after,
+      256,
+    );
+    for (const row of page) {
+      if (!sizes.has(row.key)) yield* remove(storageActors(uid), row.key);
+    }
+    if (page.length < 256) break;
+    after = page.at(-1)?.key ?? null;
+  }
+  for (const [key, bytes] of sizes) {
+    if (bytes === 0) yield* remove(storageActors(uid), key);
+    else yield* put(storageActors(uid), key, bytes);
+  }
+}
+
+export function* retireActorStorage(uid: string, at: number): Transaction<void> {
+  const meter = yield* loadActorStorage(uid);
+  if (!meter || meter.position.retiredAt !== null) return;
+  yield* transitionActorStorage(uid, meter.policy, meter.position, at, 0, true);
+  yield* clearActorStorageMap(uid);
+}
+
+function* storageValueAt(
+  policy: StoragePolicyRow,
+  position: StoragePositionRow,
+  at: number,
+): Transaction<bigint> {
+  if (at >= position.from) return storageIntegralAt(position, at);
+  const [row] = yield* scan<StorageSpan>(storageHistory(policy.uid), "", storageEndKey(at), 1);
+  requireStorageValid(row);
+  const until = Number(row.key);
+  validStorageSpan(policy, row.value);
+  requireStorageValid(
+    validTime(until) &&
+      storageEndKey(until) === row.key &&
+      row.value.from <= at &&
+      at < until &&
+      until <= position.from &&
+      storageIntegralAt(row.value, until) <= BigInt(position.integral),
+  );
+  return storageIntegralAt(row.value, at);
+}
+
+type StorageSample = { at: number; value: bigint };
+
+function allocateActorStorage(samples: readonly StorageSample[], maximum: number) {
+  let prior: StorageSample | undefined;
+  let total = 0n;
+  let assigned = 0n;
+  const slices: { from: number; to: number; area: bigint; amount: bigint }[] = [];
+  for (const sample of samples) {
+    if (prior) {
+      const area = sample.value - prior.value;
+      requireStorageValid(area >= 0n && area <= BigInt(maximum) * BigInt(sample.at - prior.at));
+      const amount = area > 0n && area < 1000n ? 1n : area / 1000n;
+      slices.push({ from: prior.at, to: sample.at, area, amount });
+      total += area;
+      assigned += amount;
+    }
+    prior = sample;
+  }
+  const quantity = (total + 999n) / 1000n;
+  requireStorageValid(quantity <= maxQuantity);
+  const candidates = slices
+    .filter((part) => part.area > part.amount * 1000n)
+    .sort((a, b) => Number(b.area % 1000n) - Number(a.area % 1000n) || a.from - b.from);
+  for (const part of candidates) {
+    if (assigned >= quantity) break;
+    part.amount++;
+    assigned++;
+  }
+  if (assigned !== quantity) throw new RangeError("Unrepresentable Actor storage partition");
+  const parts = slices.map(({ from, to, area, amount }) => ({
+    from,
+    to,
+    byteMilliseconds: String(area),
+    quantity: String(amount),
+  }));
+  return { byteMilliseconds: String(total), quantity: String(quantity), parts };
+}
+
+export function verifyActorStorage(
+  reading: ActorStorageReading,
+  uid: string,
+  maximumBytes: number,
+  from: number,
+  to: number,
+  cuts: readonly number[],
+): void {
+  checkActorStorageLimit(maximumBytes);
+  requireStorageValid(
+    identifier(uid) &&
+      validTime(from) &&
+      validTime(to) &&
+      from < to &&
+      Math.floor(from / STORAGE_MINUTE) === Math.floor((to - 1) / STORAGE_MINUTE) &&
+      cuts.length <= 64 &&
+      Array.isArray(reading.parts) &&
+      reading.parts.length === cuts.length + 1,
+  );
+  const points: StorageSample[] = [{ at: from, value: 0n }];
+  let at = from;
+  let sum = 0n;
+  for (const [index, part] of reading.parts.entries()) {
+    const end = index < cuts.length ? cuts[index] : to;
+    requireStorageValid(
+      end !== undefined &&
+        validTime(end) &&
+        end > at &&
+        end <= to &&
+        part.from === at &&
+        part.to === end &&
+        typeof part.byteMilliseconds === "string" &&
+        STORAGE_AREA_PATTERN.test(part.byteMilliseconds),
+    );
+    sum += BigInt(part.byteMilliseconds);
+    at = end;
+    points.push({ at, value: sum });
+  }
+  const expected: ActorStorageReading = {
+    resourceUid: uid,
+    meter: ACTOR_STORAGE_METER,
+    maximumBytes,
+    from,
+    to,
+    ...allocateActorStorage(points, maximumBytes),
+  };
+  requireStorageValid(canonical(reading) === canonical(expected));
+}
+
+export function closeActorStorage(
+  store: Store,
+  organization: string,
+  uid: string,
+  minuteStart: number,
+  cuts: readonly number[],
+  now: () => number,
+): Promise<ActorStorageReading> {
+  return store.transact(organization, () => {
+    const observed = now();
+    const boundaries = [...cuts];
+    return (function* (): Transaction<ActorStorageReading> {
+      const end = minuteStart + STORAGE_MINUTE;
+      requireStorageValid(
+        identifier(organization) &&
+          identifier(uid) &&
+          validTime(minuteStart) &&
+          minuteStart % STORAGE_MINUTE === 0 &&
+          validTime(end) &&
+          validTime(observed) &&
+          boundaries.length <= 64,
+      );
+      const meter = yield* loadActorStorage(uid);
+      requireStorageValid(meter);
+      const { policy, position } = meter;
+      const from = Math.max(policy.since, minuteStart);
+      const to = Math.min(end, position.retiredAt ?? end);
+      requireStorageValid(
+        from < to &&
+          observed >= to &&
+          observed >= position.lastAt &&
+          observed >= position.closedThrough,
+      );
+      // Do not seal storage while an actor turn overlapping [from, to) is still unresolved.
+      let after: string | null = null;
+      for (;;) {
+        const page: { key: string; value: OpenTurn }[] = yield* scan<OpenTurn>(
+          openBucket(uid),
+          "",
+          after,
+          256,
+        );
+        for (const { value: turn } of page) {
+          if (!validTime(turn.startedAt) || turn.startedAt < to)
+            throw new Error("Actor meter has an unresolved turn");
+        }
+        if (page.length < 256) break;
+        after = page.at(-1)?.key ?? null;
+      }
+      const samples: StorageSample[] = [];
+      let prior = -1;
+      for (const at of [from, ...boundaries, to]) {
+        requireStorageValid(validTime(at) && at > prior && at <= to);
+        samples.push({ at, value: yield* storageValueAt(policy, position, at) });
+        prior = at;
+      }
+      const reading = {
+        resourceUid: uid,
+        meter: ACTOR_STORAGE_METER,
+        maximumBytes: policy.maximumBytes,
+        from,
+        to,
+        ...allocateActorStorage(samples, policy.maximumBytes),
+      } satisfies ActorStorageReading;
+      if (to > position.closedThrough) {
+        position.closedThrough = to;
+        yield* put(STORAGE_POSITION, uid, position);
+      }
+      return reading;
     })();
   });
 }

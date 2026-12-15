@@ -1,21 +1,21 @@
 import { canonical, identifier } from "../core/json.ts";
 import type { Store } from "../storage/transaction.ts";
 import { get } from "../storage/transaction.ts";
-import { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
+import { type ActorNamespaceBinding, createActorNamespaceBinding } from "./actor-binding.ts";
+import type { ActorRequestBudgetFor } from "./actor-meter.ts";
 import {
-  LocalActorRuntime,
   type ActorConstructor,
   type ActorExecution,
-  type RecoverActorExecution,
   type ActorSocketBroker,
+  LocalActorRuntime,
+  type RecoverActorExecution,
 } from "./actor-runtime.ts";
 import { createActorTarget } from "./actor-target.ts";
 import type { FetchIdentity } from "./fetch-plan.ts";
-import type { ActorRequestBudgetFor } from "./actor-meter.ts";
-import { checkHandlerVersions, selectHandler, type HandlerSelection } from "./ingress.ts";
+import { checkHandlerVersions, type HandlerSelection, selectHandler } from "./ingress.ts";
 import { INSTALLED, type Installed } from "./selector-state.ts";
-import type { StaticPlane } from "./static-runtime.ts";
 import { WORKER_VERSION_FORM } from "./static-forms.ts";
+import type { StaticPlane } from "./static-runtime.ts";
 
 export type ActorExecutionPort = {
   // The operator loads this class only from the selected immutable executable.
@@ -45,6 +45,7 @@ export type ActorServiceOptions = {
   broker: ActorSocketBroker;
   execution: ActorExecutionPort;
   requestBudgetFor?: ActorRequestBudgetFor;
+  storageMeter?: { maximumBytes: number };
 };
 const unavailable = () =>
   Object.assign(new Error("Actor service unavailable"), { name: "backend_unavailable" });
@@ -62,6 +63,7 @@ export function createActorService(options: ActorServiceOptions) {
     broker,
     now: plane.now,
     ...(options.requestBudgetFor ? { requestBudgetFor: options.requestBudgetFor } : {}),
+    ...(options.storageMeter ? { storageMeter: options.storageMeter } : {}),
     authorize: async (namespaceUid, _actorId, expectedEpoch) => {
       await target.assertActive(namespaceUid, expectedEpoch);
     },
@@ -113,6 +115,7 @@ export function createActorService(options: ActorServiceOptions) {
     store,
     runtime,
     now: plane.now,
+    ...(options.storageMeter ? { storageMeter: options.storageMeter } : {}),
     prepare: async (workerUid, className) => {
       const result = await checkHandlerVersions(plane, organization, workerUid, need(className));
       return result === "handler-mismatch" ? "unavailable" : result;

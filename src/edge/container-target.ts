@@ -1,8 +1,33 @@
-import { canonical, identifier, type Document } from "../core/json.ts";
+import { canonical, type Document, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
 import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
-import { containerRetirement, readContainerMeter, timelyStop } from "./container-retirement.ts";
-import { CONTAINER_FORM, normalizeContainerSpec, type ContainerSpec } from "./container-form.ts";
+import { CONTAINER_FORM, type ContainerSpec, normalizeContainerSpec } from "./container-form.ts";
+import {
+  activeContainerGenerationsTx,
+  type ContainerAllocation,
+  type ContainerMeterPolicy,
+  type ContainerMeterReading,
+  type ContainerMeterUsage,
+  type ContainerNativeTotals,
+  checkContainerAllocation,
+  checkContainerImageStorageLimit,
+  closeContainerLedger,
+  containerMeterPolicy,
+  DEFAULT_CONTAINER_ALLOCATION,
+  DEFAULT_CONTAINER_MAX_IMAGE_BYTES,
+  ensureContainerMeterTx,
+  readContainerLedger,
+  recordContainerSampleTx,
+  registerContainerGenerationTx,
+  retainContainerImageTx,
+  retireContainerMeterTx,
+} from "./container-meter.ts";
+import {
+  containerRetirement,
+  readContainerMeter,
+  readContainerStopTx,
+  timelyStop,
+} from "./container-retirement.ts";
 
 export type ContainerNativeFailure =
   | "private_inputs_expired"
@@ -21,7 +46,7 @@ export interface ContainerRuntimePort {
   resolveImage(
     job: Job,
     spec: ContainerSpec,
-  ): Promise<{ executableDigest: string; imageRef: string }>;
+  ): Promise<{ executableDigest: string; imageRef: string; imageBytes?: number }>;
   /** Stores a complete generation secret map in non-public custody. Repeated calls must return the same reference. */
   stageSecrets(
     job: Job,
@@ -48,10 +73,7 @@ export interface ContainerRuntimePort {
   /** Checks all live and pending WorkerVersion references with authoritative ownership. */
   noReferences(uid: string): Promise<boolean>;
   /** Cumulative native meters include running time and ingress/egress bytes, including drain. */
-  meter(
-    uid: string,
-    generation: number,
-  ): Promise<{ runningMillis: number; ingressBytes: number; egressBytes: number }>;
+  meter(uid: string, generation: number): Promise<ContainerNativeTotals>;
 }
 export type ContainerExecutionPlan = {
   job: Job;
@@ -76,6 +98,24 @@ export type ContainerTargetOptions = {
   organization: string;
   port: ContainerRuntimePort;
   now?: () => number;
+  /** Optional resource allocation and OCI image capacity used by the durable Container meter ledger. */
+  meter?: {
+    vcpuMillicores?: number;
+    memoryMib?: number;
+    maximumImageBytes?: number;
+  };
+};
+export type ContainerMeterTarget = Target & {
+  /** Poll active serving/running generations via port.meter and persist idempotent deltas into the ledger. */
+  sampleMeter(owner: string, uid: string): Promise<void>;
+  meterPolicy(owner: string, uid: string): Promise<ContainerMeterPolicy>;
+  readMeter(owner: string, uid: string, from: number, to: number): Promise<ContainerMeterUsage>;
+  closeMeter(
+    owner: string,
+    uid: string,
+    minuteStart: number,
+    cuts?: readonly number[],
+  ): Promise<ContainerMeterReading>;
 };
 
 type Serving = {
@@ -114,6 +154,7 @@ type Pending = {
   stage: Stage;
   candidate?: Pick<ContainerExecutionPlan, "executableDigest" | "imageRef"> & {
     secretRef?: string;
+    imageBytes?: number;
   };
   old: Serving | null;
   started: boolean;
@@ -203,8 +244,15 @@ function validateNative(native: ContainerNativeState): void {
     throw new Error("Untrusted Container observation");
 }
 
-export function createContainerTarget(options: ContainerTargetOptions): Target {
+export function createContainerTarget(options: ContainerTargetOptions): ContainerMeterTarget {
   const { store, organization, port, now = Date.now } = options;
+  const allocation: ContainerAllocation = {
+    vcpuMillicores: options.meter?.vcpuMillicores ?? DEFAULT_CONTAINER_ALLOCATION.vcpuMillicores,
+    memoryMib: options.meter?.memoryMib ?? DEFAULT_CONTAINER_ALLOCATION.memoryMib,
+  };
+  const maximumImageBytes = options.meter?.maximumImageBytes ?? DEFAULT_CONTAINER_MAX_IMAGE_BYTES;
+  checkContainerAllocation(allocation);
+  checkContainerImageStorageLimit(maximumImageBytes);
   if (
     !store ||
     !identifier(organization) ||
@@ -233,6 +281,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
   async function mutate(
     expected: Pending,
     change: (state: State, pending: Pending) => void,
+    effect?: () => Transaction<void>,
   ): Promise<Pending> {
     const uid = expected.job.resourceUid;
     return store.transact(organization, function* (): Transaction<Pending> {
@@ -242,6 +291,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
       change(state, state.pending);
       if (stageOrder[state.pending.stage] < stageOrder[expected.stage])
         throw new Error("Container stage regression");
+      if (effect) yield* effect();
       yield* put(STATE, uid, state);
       return state.pending;
     });
@@ -251,6 +301,7 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
     expected: Pending,
     evidence: Evidence,
     serving?: Serving | null,
+    effect?: () => Transaction<void>,
   ): Promise<Evidence> {
     const { fingerprint } = expected;
     return store.transact(organization, function* (): Transaction<Evidence> {
@@ -265,7 +316,11 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
       if (serving !== undefined) state.serving = serving;
       state.pending = null;
       if (evidence.status === "succeeded") state.unresolved = [];
-      if (job.action === "delete" && evidence.status === "succeeded") state.retired = true;
+      if (job.action === "delete" && evidence.status === "succeeded") {
+        state.retired = true;
+        yield* retireContainerMeterTx(job.resourceUid, now());
+      }
+      if (effect) yield* effect();
       yield* put(STATE, job.resourceUid, state);
       yield* put(RECEIPT, job.operationId, { fingerprint, evidence } satisfies Receipt);
       return evidence;
@@ -478,15 +533,42 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
       const spec = normalizeContainerSpec(job.spec);
       if (pending.stage === "intent") {
         const resolved = await port.resolveImage(job, spec);
-        if (!validDigest(resolved.executableDigest) || !identifier(resolved.imageRef))
+        if (
+          !validDigest(resolved.executableDigest) ||
+          !identifier(resolved.imageRef) ||
+          (resolved.imageBytes !== undefined &&
+            (!Number.isSafeInteger(resolved.imageBytes) || resolved.imageBytes < 0))
+        )
           return unknown();
-        pending = await mutate(pending, (_s, p) => {
-          p.candidate = {
-            executableDigest: resolved.executableDigest,
-            imageRef: resolved.imageRef,
-          };
-          p.stage = "resolved";
-        });
+        const acceptedAt = pending.acceptedAtMillis;
+        const imageBytes = resolved.imageBytes ?? 0;
+        pending = await mutate(
+          pending,
+          (_s, p) => {
+            p.candidate = {
+              executableDigest: resolved.executableDigest,
+              imageRef: resolved.imageRef,
+              ...(resolved.imageBytes === undefined ? {} : { imageBytes: resolved.imageBytes }),
+            };
+            p.stage = "resolved";
+          },
+          function* () {
+            const at = now();
+            yield* ensureContainerMeterTx(uid, acceptedAt, allocation, maximumImageBytes);
+            yield* registerContainerGenerationTx(uid, job.generation, {
+              ...allocation,
+              outboundInternet: spec.outboundInternet,
+              startedAt: at,
+            });
+            yield* retainContainerImageTx(
+              uid,
+              job.generation,
+              resolved.executableDigest,
+              imageBytes,
+              at,
+            );
+          },
+        );
       }
       if (pending.stage === "resolved") {
         const ref = await port.stageSecrets(
@@ -570,11 +652,18 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
         native.executions.some((row) => row.generation !== job.generation && row.physicallyPresent)
       )
         return unknown();
-      await readContainerMeter(port, uid, job.generation);
-      return finish(job, pending, {
-        status: "succeeded",
-        observation: observation(native.serving, now),
-      });
+      const sampledAt = now();
+      const totals = await readContainerMeter(port, uid, job.generation);
+      return finish(
+        job,
+        pending,
+        {
+          status: "succeeded",
+          observation: observation(native.serving, now),
+        },
+        undefined,
+        () => recordContainerSampleTx(uid, job.generation, sampledAt, totals, { terminal: false }),
+      );
     } catch (error) {
       const code = nativeError(error);
       return code && !pending.fencing ? failure(code, pending) : unknown();
@@ -657,6 +746,50 @@ export function createContainerTarget(options: ContainerTargetOptions): Target {
       const native = await verified(resource.uid);
       if (native.route === "closed") return observation(null, now);
       return observation(native.serving, now);
+    },
+    async sampleMeter(owner: string, uid: string) {
+      if (owner !== organization || !identifier(uid))
+        throw new Error("Invalid Container meter scope");
+      const active = await store.transact(organization, () => activeContainerGenerationsTx(uid));
+      for (const generation of active) {
+        const stop = await store.transact(organization, () => readContainerStopTx(uid, generation));
+        if (stop !== null) {
+          if (stop.totals !== null) {
+            const finalTotals = stop.totals;
+            await store.transact(organization, () =>
+              recordContainerSampleTx(uid, generation, stop.stoppedAt, finalTotals, {
+                terminal: true,
+              }),
+            );
+          }
+          continue;
+        }
+        const sampledAt = now();
+        const totals = await readContainerMeter(port, uid, generation);
+        await store.transact(organization, function* (): Transaction<void> {
+          // Recheck STOPS atomically so a concurrent retirement never spills usage past stoppedAt.
+          if ((yield* readContainerStopTx(uid, generation)) !== null) return;
+          yield* recordContainerSampleTx(uid, generation, sampledAt, totals, { terminal: false });
+        });
+      }
+    },
+    async meterPolicy(owner: string, uid: string) {
+      if (owner !== organization) throw new Error("Invalid Container meter scope");
+      return store.transact(owner, () => containerMeterPolicy(uid));
+    },
+    async readMeter(owner: string, uid: string, from: number, to: number) {
+      if (owner !== organization) throw new Error("Invalid Container meter scope");
+      return readContainerLedger(store, organization, uid, from, to);
+    },
+    async closeMeter(
+      owner: string,
+      uid: string,
+      minuteStart: number,
+      cuts: readonly number[] = [],
+    ) {
+      if (owner !== organization || !Array.isArray(cuts) || cuts.length > 64)
+        throw new Error("Invalid Container meter scope");
+      return closeContainerLedger(store, organization, uid, minuteStart, [...cuts], now);
     },
   };
 }

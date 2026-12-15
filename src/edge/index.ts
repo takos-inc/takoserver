@@ -1,141 +1,251 @@
+export type { ServingCandidate, ServingLease, ServingStop } from "../billing/serving.ts";
+export { type ActorNamespaceBinding, createActorNamespaceBinding } from "./actor-binding.ts";
 export {
-  createStaticTarget,
-  readServingSchedule,
-  staticIngress,
-  selectStaticAsset,
-  type StaticPlane,
-  type StaticTarget,
-  type StaticTargetOptions,
-} from "./static-runtime.ts";
-export { staticCatalog } from "./slots.ts";
-export {
-  withBundleReleases,
-  reclaimStoppedBundles,
-  type BundleScope,
-  type OfflineBundleOwner,
-  type OfflineReclamation,
-} from "./bundle-releases.ts";
-export { R2AssetStorage, type R2AssetOptions, type R2BucketLike } from "./r2.ts";
+  ACTOR_DURATION_METER,
+  ACTOR_REQUESTS_METER,
+  ACTOR_STORAGE_METER,
+  type ActorMeterUsage,
+  type ActorStoragePart,
+  type ActorStoragePolicy,
+  type ActorStorageReading,
+  actorStoragePolicy,
+  checkActorStorageLimit,
+  closeActorStorage,
+  ensureActorStorage,
+  retireActorStorage,
+  setActorStorageBytes,
+  startActorStorage,
+  updateActorStorage,
+  verifyActorStorage,
+} from "./actor-meter.ts";
+export { type ActorTargetOptions, createActorTarget } from "./actor-target.ts";
 export type {
   AssetBundleStorage,
   AssetSource,
-  VerifiedAssetManifest,
   FetchOutcome,
+  VerifiedAssetManifest,
 } from "./assets.ts";
-export { serveStaticAsset, type StaticSelection } from "./assets.ts";
-export {
-  WORKER_BUNDLE_FORM,
-  workerBundleForm,
-  stageWorkerBundle,
-  verifyWorkerBundle,
-  type VerifiedWorkerBundleManifest,
-} from "./worker-bundle.ts";
-export {
-  fetchCatalog,
-  fetchKvCatalog,
-  fetchStorageCatalog,
-  fetchDomainCatalog,
-  createApplicationCatalog,
-  applicationCatalog,
-  edgeCatalog,
-  type ApplicationCatalogOptions,
-} from "./fetch-forms.ts";
-export { localKvTarget, type KvTargetOptions } from "./kv-target.ts";
-export type { EdgeKvNamespaceBinding } from "./kv-binding.ts";
-export {
-  createFetchTarget,
-  type FetchPlan,
-  type FetchIdentity,
-  type FetchTargetOptions,
-} from "./fetch-runtime.ts";
-export { applicationIngress } from "./static-runtime.ts";
-export { deliverServingAccess } from "./serving.ts";
-export type { ServingCandidate, ServingLease, ServingStop } from "../billing/serving.ts";
-export { localBucketTarget, type BucketTargetOptions } from "./bucket-target.ts";
-export {
-  BUCKET_STORAGE_METER,
-  type BucketStoragePolicy,
-  type BucketStoragePart,
-  type BucketStorageReading,
-} from "./bucket-meter.ts";
+export { type StaticSelection, serveStaticAsset } from "./assets.ts";
 export type { ObjectBucketBinding } from "./bucket-input.ts";
 export {
-  workerCustomDomainForm,
-  createCustomDomainTarget,
-  type CustomDomainAuthority,
-  type DomainScope,
-} from "./custom-domain.ts";
-export { selectorDomainAuthority, type CertificateAuthority } from "./domain-selector.ts";
-
+  BUCKET_CLASS_A_OPS_METER,
+  BUCKET_CLASS_B_OPS_METER,
+  BUCKET_STORAGE_METER,
+  type BucketOperationClass,
+  type BucketOperationKind,
+  type BucketOperationsPart,
+  type BucketOperationsPolicy,
+  type BucketOperationsReading,
+  type BucketOperationsUsage,
+  type BucketStoragePart,
+  type BucketStoragePolicy,
+  type BucketStorageReading,
+  bucketOperationsPolicy,
+  bucketStoragePolicy,
+  classifyBucketOperation,
+  closeBucketOperations,
+  closeBucketStorage,
+  readBucketOperations,
+  recordBucketOperation,
+  retireBucketOperations,
+  startBucketOperations,
+  verifyBucketOperations,
+  verifyBucketStorage,
+} from "./bucket-meter.ts";
+export { type BucketTargetOptions, localBucketTarget } from "./bucket-target.ts";
 export {
-  selectHandler,
-  checkHandlerVersions,
-  type HandlerRequirement,
-  type HandlerSelection,
-  type FetchDispatch,
-  type IngressIdentity,
-  type AssetDispatch,
-  selectStaticDelivery,
-  type WorkerService,
-  type ServiceBindings,
-} from "./ingress.ts";
-export type { Preparation, VersionExports } from "./version-exports.ts";
+  type BundleScope,
+  type OfflineBundleOwner,
+  type OfflineReclamation,
+  reclaimStoppedBundles,
+  withBundleReleases,
+} from "./bundle-releases.ts";
+export { type ContainerBindingOptions, createContainerBinding } from "./container-binding.ts";
 export {
-  localQueueTarget,
-  type QueueRuntimePort,
-  type DeliveredBatch,
-  type QueueTargetOptions,
-} from "./queue-target.ts";
+  CONTAINER_EGRESS_BYTES_METER,
+  CONTAINER_IMAGE_STORAGE_METER,
+  CONTAINER_MEMORY_MIB_SECONDS_METER,
+  CONTAINER_VCPU_MS_METER,
+  type ContainerAllocation,
+  type ContainerMeterPart,
+  type ContainerMeterPolicy,
+  type ContainerMeterReading,
+  type ContainerMeterUsage,
+  type ContainerNativeTotals,
+  checkContainerAllocation,
+  checkContainerImageStorageLimit,
+  closeContainerLedger,
+  containerMeterPolicy,
+  DEFAULT_CONTAINER_ALLOCATION,
+  DEFAULT_CONTAINER_MAX_IMAGE_BYTES,
+  readContainerLedger,
+  verifyContainerLedger,
+} from "./container-meter.ts";
 export {
-  createCronTarget,
-  processCronTick,
+  type ContainerExecutionPlan,
+  type ContainerMeterTarget,
+  type ContainerNativeState,
+  type ContainerRuntimePort,
+  type ContainerTargetOptions,
+  createContainerTarget,
+} from "./container-target.ts";
+export {
   type CronEvent,
   type CronTargetOptions,
+  createCronTarget,
+  processCronTick,
 } from "./cron-runtime.ts";
 export {
-  localWorkflowTarget,
-  type WorkflowSelection,
-  type WorkflowTargetOptions,
-  type WorkflowBudget,
-  type WorkflowBudgetFor,
-} from "./workflow-target.ts";
+  type CustomDomainAuthority,
+  createCustomDomainTarget,
+  type DomainScope,
+  workerCustomDomainForm,
+} from "./custom-domain.ts";
+export {
+  nextDeploymentRetirementDueAt,
+  type RetirementIdentity,
+  type RetirementOperator,
+  type RetirementOptions,
+  type RetirementProof,
+  type RetirementWork,
+  reconcileDeploymentRetirements,
+  WORKER_RETIREMENT_MS,
+  withDeploymentRetirement,
+} from "./deployment-retirement.ts";
+export { type CertificateAuthority, selectorDomainAuthority } from "./domain-selector.ts";
+export type { EventDelivery } from "./event-delivery.ts";
+export {
+  createEventRuntime,
+  type EventExecution,
+  type EventRuntimeOptions,
+} from "./event-runtime.ts";
+export { createEventScheduler, type EventTickResult } from "./event-scheduler.ts";
+export {
+  type ApplicationCatalogOptions,
+  applicationCatalog,
+  createApplicationCatalog,
+  edgeCatalog,
+  fetchCatalog,
+  fetchDomainCatalog,
+  fetchKvCatalog,
+  fetchStorageCatalog,
+} from "./fetch-forms.ts";
+export {
+  createFetchTarget,
+  type FetchIdentity,
+  type FetchPlan,
+  type FetchTargetOptions,
+} from "./fetch-runtime.ts";
+export {
+  type AssetDispatch,
+  checkHandlerVersions,
+  type FetchDispatch,
+  type HandlerRequirement,
+  type HandlerSelection,
+  type IngressIdentity,
+  type ServiceBindings,
+  selectHandler,
+  selectStaticDelivery,
+  type WorkerService,
+} from "./ingress.ts";
+export {
+  collectExpiredEdgeKv,
+  collectExpiredEdgeKvPage,
+  type EdgeKvNamespaceBinding,
+  type KvExpireSweepResult,
+} from "./kv-binding.ts";
+export {
+  changeKvStorage,
+  checkKvStorageLimit,
+  closeKvOperations,
+  closeKvStorage,
+  KV_DELETES_METER,
+  KV_LISTS_METER,
+  KV_READS_METER,
+  KV_STORAGE_METER,
+  KV_WRITES_METER,
+  type KvOperationKind,
+  type KvOperationsPart,
+  type KvOperationsPolicy,
+  type KvOperationsReading,
+  type KvOperationsUsage,
+  type KvStoragePart,
+  type KvStoragePolicy,
+  type KvStorageReading,
+  kvOperationsPolicy,
+  kvStoragePolicy,
+  readKvOperations,
+  recordKvOperation,
+  retireKvOperations,
+  startKvOperations,
+  startKvStorage,
+  verifyKvOperations,
+  verifyKvStorage,
+} from "./kv-meter.ts";
+export { type KvTargetOptions, localKvTarget } from "./kv-target.ts";
+export {
+  cancelQueueBatch,
+  closeQueueOperations,
+  completeQueueBatch,
+  openQueueBatch,
+  QUEUE_OPERATIONS_METER,
+  type QueueOperationKind,
+  type QueueOperationsBreakdown,
+  type QueueOperationsPart,
+  type QueueOperationsPolicy,
+  type QueueOperationsReading,
+  type QueueOperationsUsage,
+  queueOperationsPolicy,
+  readQueueOperations,
+  recordQueueOperation,
+  retireQueueOperations,
+  startQueueOperations,
+  verifyQueueOperations,
+} from "./queue-meter.ts";
+export {
+  type DeliveredBatch,
+  localQueueTarget,
+  type QueueRuntimePort,
+  type QueueTargetOptions,
+} from "./queue-target.ts";
+export { type R2AssetOptions, R2AssetStorage, type R2BucketLike } from "./r2.ts";
+export { deliverServingAccess } from "./serving.ts";
+export { staticCatalog } from "./slots.ts";
+export {
+  applicationIngress,
+  createStaticTarget,
+  readServingSchedule,
+  type StaticPlane,
+  type StaticTarget,
+  type StaticTargetOptions,
+  selectStaticAsset,
+  staticIngress,
+} from "./static-runtime.ts";
+export type { Preparation, VersionExports } from "./version-exports.ts";
+export { type VersionInputVault, versionInputVault } from "./version-inputs.ts";
+export type { VersionLifecycle } from "./version-lifecycle.ts";
+export {
+  stageWorkerBundle,
+  type VerifiedWorkerBundleManifest,
+  verifyWorkerBundle,
+  WORKER_BUNDLE_FORM,
+  workerBundleForm,
+} from "./worker-bundle.ts";
+export {
+  type BindingSelection,
+  prepareWorkerEnvironment,
+  type WorkerBindingFactories,
+  type WorkerEnvironment,
+} from "./worker-environment.ts";
 export {
   WORKFLOW_STEPS_METER,
   type WorkflowMeterEvent,
   type WorkflowPermit,
 } from "./workflow-meter.ts";
-export { ACTOR_REQUESTS_METER, ACTOR_DURATION_METER, type ActorMeterUsage } from "./actor-meter.ts";
-export { createActorTarget, type ActorTargetOptions } from "./actor-target.ts";
-export { createActorNamespaceBinding, type ActorNamespaceBinding } from "./actor-binding.ts";
 export {
-  createContainerTarget,
-  type ContainerRuntimePort,
-  type ContainerTargetOptions,
-} from "./container-target.ts";
-export { createContainerBinding, type ContainerBindingOptions } from "./container-binding.ts";
-export type { EventDelivery } from "./event-delivery.ts";
-export {
-  createEventRuntime,
-  type EventRuntimeOptions,
-  type EventExecution,
-} from "./event-runtime.ts";
-export { createEventScheduler, type EventTickResult } from "./event-scheduler.ts";
-export { versionInputVault, type VersionInputVault } from "./version-inputs.ts";
-export type { VersionLifecycle } from "./version-lifecycle.ts";
-export {
-  prepareWorkerEnvironment,
-  type WorkerBindingFactories,
-  type WorkerEnvironment,
-  type BindingSelection,
-} from "./worker-environment.ts";
-export {
-  withDeploymentRetirement,
-  reconcileDeploymentRetirements,
-  nextDeploymentRetirementDueAt,
-  WORKER_RETIREMENT_MS,
-  type RetirementOptions,
-  type RetirementOperator,
-  type RetirementWork,
-  type RetirementProof,
-  type RetirementIdentity,
-} from "./deployment-retirement.ts";
+  localWorkflowTarget,
+  type WorkflowBudget,
+  type WorkflowBudgetFor,
+  type WorkflowSelection,
+  type WorkflowTargetOptions,
+} from "./workflow-target.ts";

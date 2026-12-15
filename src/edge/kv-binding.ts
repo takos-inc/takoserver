@@ -1,5 +1,6 @@
 import { canonical, identifier } from "../core/json.ts";
 import { get, put, remove, type Store, scan, type Transaction } from "../storage/transaction.ts";
+import { changeKvStorage, recordKvOperation } from "./kv-meter.ts";
 
 const MAX_KEY_BYTES = 467;
 const MAX_VALUE_BYTES = 26_214_400;
@@ -251,7 +252,28 @@ function* readBytes(bucket: string, id: string, chunks: number): Transaction<Uin
   return output;
 }
 
-function* deleteValue(bucket: string, id: string, chunks: number): Transaction<void> {
+function expiryKey(expiresAt: number, id: string): string {
+  return `x:${String(expiresAt).padStart(16, "0")}:${id}`;
+}
+
+function* storedBytes(bucket: string, id: string): Transaction<number> {
+  const storedSize = yield* get<number>(bucket, `s:${id}`);
+  if (
+    storedSize === null ||
+    !Number.isSafeInteger(storedSize) ||
+    storedSize < 0 ||
+    storedSize > MAX_VALUE_BYTES
+  )
+    throw new Error("Invalid KV value size");
+  return id.length / 2 + storedSize;
+}
+
+function* deleteValue(
+  bucket: string,
+  id: string,
+  chunks: number,
+  expiresAt?: number,
+): Transaction<void> {
   if (
     !Number.isSafeInteger(chunks) ||
     chunks < 0 ||
@@ -260,15 +282,23 @@ function* deleteValue(bucket: string, id: string, chunks: number): Transaction<v
     throw new Error("Invalid KV chunk count");
   yield* remove(bucket, `k:${id}`);
   yield* remove(bucket, `s:${id}`);
+  if (expiresAt !== undefined) yield* remove(bucket, expiryKey(expiresAt, id));
   for (let i = 0; i < chunks; i += 1)
     yield* remove(bucket, `v:${id}:${String(i).padStart(4, "0")}`);
 }
 
-function* getLiveRow(bucket: string, id: string, now: number): Transaction<ValueRow | null> {
+function* getLiveRow(
+  bucket: string,
+  resourceUid: string,
+  id: string,
+  now: number,
+): Transaction<ValueRow | null> {
   const row = yield* get<ValueRow>(bucket, `k:${id}`);
   if (!row) return null;
   if (row.expiresAt !== undefined && row.expiresAt <= now) {
-    yield* deleteValue(bucket, id, row.chunks);
+    const entryBytes = yield* storedBytes(bucket, id);
+    yield* changeKvStorage(resourceUid, now, { previous: entryBytes, next: 0 });
+    yield* deleteValue(bucket, id, row.chunks, row.expiresAt);
     return null;
   }
   if (
@@ -408,7 +438,9 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
       const key = validateKey(args[0]);
       const id = keyId(key);
       const result = await transact("read", function* () {
-        const row = yield* getLiveRow(bucket, id, now());
+        const currentTime = now();
+        const row = yield* getLiveRow(bucket, resourceUid, id, currentTime);
+        yield* recordKvOperation(resourceUid, currentTime, "read");
         if (!row) return null;
         return yield* readBytes(bucket, id, row.chunks);
       });
@@ -422,7 +454,9 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
       const key = validateKey(args[0]);
       const id = keyId(key);
       const result = await transact("read", function* () {
-        const row = yield* getLiveRow(bucket, id, now());
+        const currentTime = now();
+        const row = yield* getLiveRow(bucket, resourceUid, id, currentTime);
+        yield* recordKvOperation(resourceUid, currentTime, "read");
         if (!row) return null;
         const value = yield* readBytes(bucket, id, row.chunks);
         return { value, ...(row.metadata === undefined ? {} : { metadata: row.metadata }) };
@@ -444,8 +478,16 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
       const putOptions = validatePutOptions(args[2]);
       const id = keyId(key);
       await transact("write", function* () {
+        const currentTime = now();
         const old = yield* get<ValueRow>(bucket, `k:${id}`);
-        if (old) yield* deleteValue(bucket, id, old.chunks);
+        const oldBytes = old ? yield* storedBytes(bucket, id) : 0;
+        const nextBytes = id.length / 2 + bytes.byteLength;
+        yield* changeKvStorage(resourceUid, currentTime, {
+          previous: oldBytes,
+          next: nextBytes,
+        });
+        yield* recordKvOperation(resourceUid, currentTime, "write");
+        if (old) yield* deleteValue(bucket, id, old.chunks, old.expiresAt);
         const chunks = Math.ceil(bytes.byteLength / CHUNK_BYTES);
         for (let i = 0; i < chunks; i += 1) {
           const part = bytes.subarray(
@@ -455,15 +497,15 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
           yield* put(bucket, `v:${id}:${String(i).padStart(4, "0")}`, bytesToBase64(part));
         }
         yield* put(bucket, `s:${id}`, bytes.byteLength);
-        const currentTime = now();
+        const expiresAt =
+          putOptions.ttl === undefined ? undefined : currentTime + putOptions.ttl * 1000;
         const row: ValueRow = {
           chunks,
           ...(putOptions.metadata === undefined ? {} : { metadata: putOptions.metadata }),
-          ...(putOptions.ttl === undefined
-            ? {}
-            : { expiresAt: currentTime + putOptions.ttl * 1000 }),
+          ...(expiresAt === undefined ? {} : { expiresAt }),
         };
         yield* put(bucket, `k:${id}`, row);
+        if (expiresAt !== undefined) yield* put(bucket, expiryKey(expiresAt, id), true);
       });
     },
 
@@ -472,8 +514,14 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
       const key = validateKey(args[0]);
       const id = keyId(key);
       await transact("write", function* () {
+        const currentTime = now();
         const row = yield* get<ValueRow>(bucket, `k:${id}`);
-        if (row) yield* deleteValue(bucket, id, row.chunks);
+        if (row) {
+          const oldBytes = yield* storedBytes(bucket, id);
+          yield* changeKvStorage(resourceUid, currentTime, { previous: oldBytes, next: 0 });
+          yield* deleteValue(bucket, id, row.chunks, row.expiresAt);
+        }
+        yield* recordKvOperation(resourceUid, currentTime, "delete");
       });
     },
 
@@ -490,6 +538,7 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
           }
           after = row.after;
         }
+        yield* recordKvOperation(resourceUid, currentTime, "list");
         const page = yield* listNames(
           bucket,
           listOptions.prefix,
@@ -503,6 +552,79 @@ export function createEdgeKvBinding(options: EdgeKvBindingOptions): EdgeKvNamesp
       });
     },
   };
+}
+
+export type KvExpireSweepResult = {
+  removed: number;
+  freedBytes: number;
+  complete: boolean;
+};
+
+/** Remove at most `limit` expired KV entries and record the freed storage bytes atomically. */
+export function* collectExpiredEdgeKvPage(
+  resourceUid: string,
+  now: number,
+  limit = 64,
+): Transaction<KvExpireSweepResult> {
+  if (
+    !identifier(resourceUid) ||
+    !Number.isSafeInteger(now) ||
+    now < 0 ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit > PAGE_SIZE - 1
+  )
+    throw new RangeError("Invalid KV expiry sweep arguments");
+  const bucket = `edge-kv-v1:${resourceUid}`;
+  const rows = yield* scan<boolean>(bucket, "x:", null, limit + 1);
+  let processed = 0;
+  let removed = 0;
+  let freedBytes = 0;
+  let complete = true;
+  for (const item of rows) {
+    const stamp = item.key.slice(2, 18);
+    if (item.key.length <= 19 || item.key[18] !== ":" || !/^[0-9]{16}$/.test(stamp))
+      throw new Error("Invalid KV expiry key");
+    const expiresAt = Number(stamp);
+    if (
+      !Number.isSafeInteger(expiresAt) ||
+      expiresAt < 0 ||
+      String(expiresAt).padStart(16, "0") !== stamp
+    )
+      throw new Error("Invalid KV expiry key");
+    if (expiresAt > now) break;
+    if (processed >= limit) {
+      complete = false;
+      break;
+    }
+    const id = item.key.slice(19);
+    const row = yield* get<ValueRow>(bucket, `k:${id}`);
+    if (row && row.expiresAt === expiresAt && row.expiresAt <= now) {
+      const entryBytes = yield* storedBytes(bucket, id);
+      yield* deleteValue(bucket, id, row.chunks, row.expiresAt);
+      removed += 1;
+      freedBytes += entryBytes;
+    } else {
+      yield* remove(bucket, item.key);
+    }
+    processed += 1;
+  }
+  if (freedBytes > 0) {
+    yield* changeKvStorage(resourceUid, now, { previous: freedBytes, next: 0 });
+  }
+  return { removed, freedBytes, complete };
+}
+
+export function collectExpiredEdgeKv(
+  store: Store,
+  organization: string,
+  resourceUid: string,
+  now: number,
+  limit = 64,
+): Promise<KvExpireSweepResult> {
+  if (!store || typeof store.transact !== "function" || !identifier(organization))
+    throw new TypeError("Invalid KV expiry sweep scope");
+  return store.transact(organization, () => collectExpiredEdgeKvPage(resourceUid, now, limit));
 }
 
 /** Remove at most `limit` backing rows for a namespace; call again while false is returned. */

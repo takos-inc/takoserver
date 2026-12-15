@@ -1,23 +1,60 @@
 import { canonical } from "../core/json.ts";
 import { get, put, type Store, type Transaction } from "../storage/transaction.ts";
+import {
+  type ContainerNativeTotals,
+  recordContainerSampleTx,
+  releaseContainerImageTx,
+} from "./container-meter.ts";
 import type { ContainerNativeState, ContainerRuntimePort } from "./container-target.ts";
 
 // These are final native totals, not a customer invoice. An acknowledgement
 // lost after release must not require reopening the destroyed process.
-type Totals = Awaited<ReturnType<ContainerRuntimePort["meter"]>>;
-type Stop = {
+type Totals = ContainerNativeTotals;
+export type ContainerStopRecord = {
   stoppedAt: number;
   totals: Totals | null;
   released: boolean;
 };
+type Stop = ContainerStopRecord;
 const STOPS = "edge-container-v1:stop";
 const nonnegative = (n: number) => Number.isSafeInteger(n) && n >= 0;
 
+export function* readContainerStopTx(
+  uid: string,
+  generation: number,
+): Transaction<ContainerStopRecord | null> {
+  return yield* get<Stop>(STOPS, canonical([uid, generation]));
+}
+
 function checkedTotals(input: Totals): Totals {
-  const { runningMillis, ingressBytes, egressBytes } = input;
-  if (![runningMillis, ingressBytes, egressBytes].every(nonnegative))
+  const {
+    runningMillis,
+    ingressBytes,
+    egressBytes,
+    vcpuMillis,
+    outboundInternetEgressBytes,
+    httpResponseEgressBytes,
+  } = input;
+  if (
+    ![runningMillis, ingressBytes, egressBytes].every(nonnegative) ||
+    (vcpuMillis !== undefined && !nonnegative(vcpuMillis)) ||
+    (outboundInternetEgressBytes !== undefined &&
+      (!nonnegative(outboundInternetEgressBytes) || outboundInternetEgressBytes > egressBytes)) ||
+    (httpResponseEgressBytes !== undefined &&
+      (!nonnegative(httpResponseEgressBytes) || httpResponseEgressBytes > egressBytes)) ||
+    (outboundInternetEgressBytes !== undefined &&
+      httpResponseEgressBytes !== undefined &&
+      outboundInternetEgressBytes > egressBytes - httpResponseEgressBytes)
+  )
     throw new Error("Container native meter unavailable");
-  return { runningMillis, ingressBytes, egressBytes };
+  return {
+    runningMillis,
+    ingressBytes,
+    egressBytes,
+    ...(vcpuMillis === undefined ? {} : { vcpuMillis }),
+    ...(outboundInternetEgressBytes === undefined ? {} : { outboundInternetEgressBytes }),
+    ...(httpResponseEgressBytes === undefined ? {} : { httpResponseEgressBytes }),
+  };
 }
 
 export async function readContainerMeter(
@@ -72,13 +109,14 @@ export function containerRetirement({
     };
     // Native calls are idempotent by generation. Each checkpoint is
     // write-once and may only advance past its exact predecessor.
-    const advance = (expected: Stop | null, next: Stop) =>
+    const advance = (expected: Stop | null, next: Stop, effect?: () => Transaction<void>) =>
       store.transact(organization, function* (): Transaction<Stop> {
         const current = yield* get<Stop>(STOPS, key);
         if (canonical(current) !== canonical(expected)) {
           if (current && canonical(current) === canonical(next)) return current;
           throw new Error("Stale Container retirement");
         }
+        if (effect) yield* effect();
         yield* put(STOPS, key, next);
         return next;
       });
@@ -100,14 +138,24 @@ export function containerRetirement({
     if (stop.totals === null) {
       if (stop.released) return false;
       const totals = await readContainerMeter(port, uid, generation);
-      stop = await advance(stop, { ...stop, totals });
+      const stoppedAt = stop.stoppedAt;
+      stop = await advance(stop, { ...stop, totals }, () =>
+        recordContainerSampleTx(uid, generation, stoppedAt, totals, { terminal: true }),
+      );
     } else {
-      checkedTotals(stop.totals);
+      const totals = checkedTotals(stop.totals);
+      const stoppedAt = stop.stoppedAt;
+      // Idempotent reconciliation if stop.totals existed before ledger persistence.
+      await store.transact(organization, () =>
+        recordContainerSampleTx(uid, generation, stoppedAt, totals, { terminal: true }),
+      );
     }
     if (stop.released) return true;
     if (!(await absent()) || !(await port.release(uid, generation)) || !(await absent()))
       return false;
-    await advance(stop, { ...stop, released: true });
+    await advance(stop, { ...stop, released: true }, () =>
+      releaseContainerImageTx(uid, generation, now()),
+    );
     return true;
   };
 }

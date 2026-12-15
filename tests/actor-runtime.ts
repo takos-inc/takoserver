@@ -1,37 +1,39 @@
 import "./actor-service.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import {
+  claimActorExecution,
+  noActorSelected,
+  recordActorStop,
+  stageActorCompletion,
+} from "../src/edge/actor-execution.ts";
 import { ACTOR_NAMESPACE_FORM } from "../src/edge/actor-form.ts";
 import {
+  ACTOR_STORAGE_METER,
+  type ActorMeasurement,
+  type ActorRequestBudget,
   closeActorMeter,
   closeFundedActorRequests,
   completeActorMeasurement,
   consumeActorRequest,
   preflightActorRequest,
-  registerActorRequestWindow,
   readActorMeter,
-  type ActorMeasurement,
-  type ActorRequestBudget,
+  registerActorRequestWindow,
+  verifyActorStorage,
 } from "../src/edge/actor-meter.ts";
 import {
-  claimActorExecution,
-  noActorSelected,
-  stageActorCompletion,
-  recordActorStop,
-} from "../src/edge/actor-execution.ts";
-import { createActorTarget } from "../src/edge/actor-target.ts";
-import { get, put, type Store, type Transaction } from "../src/storage/transaction.ts";
-import {
-  LocalActorRuntime,
   type ActorContext,
   type ActorExecution,
-  type RecoverActorExecution,
   type ActorSocketBroker,
   type ActorTurn,
+  LocalActorRuntime,
+  type RecoverActorExecution,
 } from "../src/edge/actor-runtime.ts";
+import { createActorTarget } from "../src/edge/actor-target.ts";
+import { get, put, type Store, type Transaction } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const broker: ActorSocketBroker = {
@@ -2301,6 +2303,398 @@ test("LocalActorRuntime lock acquisition uses injected clock for timeout", async
   } finally {
     if (rival.isTransaction) rival.exec("ROLLBACK");
     rival.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("LocalActorRuntime tracks persisted SQLite storage byte-seconds across actors, restart, and retirement", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-storage-meter-"));
+  const store = memoryStore();
+  const minute = Date.UTC(2026, 11, 15, 0, 0);
+  let tick = minute + 1_000;
+  const maxBytes = 10_000_000;
+  class SqlStorageActor {
+    readonly context: ActorContext;
+    constructor(context: ActorContext) {
+      this.context = context;
+    }
+    async fetch(request: Request, _turn: ActorTurn): Promise<Response> {
+      const payload = await request.text();
+      await this.context.storage.execute(
+        "CREATE TABLE IF NOT EXISTS blobs(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)",
+      );
+      await this.context.storage.execute("INSERT INTO blobs(body) VALUES (?)", [payload]);
+      return new Response("stored");
+    }
+    async alarm(): Promise<void> {}
+    async socketMessage(): Promise<void> {}
+    async socketClose(): Promise<void> {}
+    async socketError(): Promise<void> {}
+  }
+  let target!: ReturnType<typeof createActorTarget>;
+  const openRuntime = (withMeter = false) =>
+    new LocalActorRuntime({
+      organization: "org-storage",
+      root,
+      store,
+      broker,
+      now: () => tick,
+      ...(withMeter ? { storageMeter: { maximumBytes: maxBytes } } : {}),
+      authorize: async (uid, _id, epoch) => {
+        await target.assertActive(uid, epoch);
+      },
+      select: async (uid) => {
+        const state = await target.assertActive(uid);
+        return {
+          constructor: SqlStorageActor,
+          env: {},
+          versionUid: "ver-1",
+          namespaceEpoch: state.epoch,
+          isCurrent: async () => true,
+          terminate: async () => {},
+        };
+      },
+    });
+  try {
+    const runtime = openRuntime(true);
+    target = createActorTarget({
+      organization: "org-storage",
+      store,
+      runtime,
+      now: () => tick,
+      storageMeter: { maximumBytes: maxBytes },
+      prepare: async () => "ready",
+    });
+    const createJob = {
+      organization: "org-storage",
+      resourceUid: "ns-sql",
+      form: ACTOR_NAMESPACE_FORM,
+      spec: { worker: { resourceUid: "w-1" }, className: "SqlStorageActor" },
+      action: "create" as const,
+      generation: 1,
+      operationId: "create-ns-sql",
+    };
+    assert.equal((await target.execute(createJob, {})).status, "succeeded");
+    assert.deepEqual(await runtime.storagePolicy("ns-sql"), {
+      resourceUid: "ns-sql",
+      since: minute + 1_000,
+      maximumBytes: maxBytes,
+      retiredAt: null,
+    });
+
+    // Actor 1 writes 32 KiB at +2s
+    tick = minute + 2_000;
+    const res1 = await runtime.fetch(
+      "ns-sql",
+      "actor-1",
+      new Request("https://actor.test/", { method: "POST", body: "a".repeat(32_768) }),
+    );
+    assert.equal(await res1.text(), "stored");
+    const sizeAfterActor1 = await runtime.syncStorage("ns-sql");
+    assert.ok(sizeAfterActor1 >= 32_768, `expected >= 32768 bytes, got ${sizeAfterActor1}`);
+
+    // Actor 2 writes 32 KiB at +10s using a restarted runtime (no storageMeter option needed!)
+    tick = minute + 10_000;
+    const restarted = openRuntime(false);
+    const res2 = await restarted.fetch(
+      "ns-sql",
+      "actor-2",
+      new Request("https://actor.test/", { method: "POST", body: "b".repeat(32_768) }),
+    );
+    assert.equal(await res2.text(), "stored");
+    const sizeAfterActor2 = await restarted.syncStorage("ns-sql");
+    assert.ok(
+      sizeAfterActor2 > sizeAfterActor1,
+      `expected total storage to grow (${sizeAfterActor2} > ${sizeAfterActor1})`,
+    );
+
+    // Retire namespace at +20s (deletes SQLite files and zeroes storage meter)
+    tick = minute + 20_000;
+    const deleteJob = {
+      ...createJob,
+      action: "delete" as const,
+      generation: 2,
+      operationId: "del-ns-sql",
+    };
+    assert.equal((await target.execute(deleteJob, {})).status, "succeeded");
+    assert.equal((await restarted.storagePolicy("ns-sql")).retiredAt, minute + 20_000);
+
+    tick = minute + 60_000;
+    const cuts = [minute + 10_000];
+    const reading = await restarted.closeStorage("ns-sql", minute, cuts);
+    assert.equal(reading.meter, ACTOR_STORAGE_METER);
+    assert.equal(reading.from, minute + 1_000);
+    assert.equal(reading.to, minute + 20_000);
+    const expectedPart1 = BigInt(sizeAfterActor1) * 8_000n;
+    const expectedPart2 = BigInt(sizeAfterActor2) * 10_000n;
+    assert.equal(reading.parts[0]?.byteMilliseconds, String(expectedPart1));
+    assert.equal(reading.parts[1]?.byteMilliseconds, String(expectedPart2));
+    assert.equal(reading.byteMilliseconds, String(expectedPart1 + expectedPart2));
+    verifyActorStorage(reading, "ns-sql", maxBytes, minute + 1_000, minute + 20_000, cuts);
+    // Idempotent replay after retirement
+    assert.deepEqual(await restarted.closeStorage("ns-sql", minute, cuts), reading);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("LocalActorRuntime enforces actor storage capacity with storage_full rollback and always records actor stop", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-storage-full-"));
+  const store = memoryStore();
+  const minute = Date.UTC(2026, 11, 15, 1, 0);
+  let tick = minute;
+  class OverflowActor {
+    readonly context: ActorContext;
+    constructor(context: ActorContext) {
+      this.context = context;
+    }
+    async fetch(request: Request, _turn: ActorTurn): Promise<Response> {
+      const url = new URL(request.url);
+      if (url.pathname === "/read") {
+        const res = await this.context.storage.query("SELECT body FROM items ORDER BY id ASC");
+        return Response.json(res.rows);
+      }
+      if (url.pathname === "/noop") {
+        await this.context.storage.query("SELECT 1 AS ok");
+        return new Response("noop");
+      }
+      const payload = await request.text();
+      try {
+        await this.context.storage.execute(
+          "CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)",
+        );
+        await this.context.storage.execute("INSERT INTO items(body) VALUES (?)", [payload]);
+        return new Response("written", { status: 200 });
+      } catch (error) {
+        if (error instanceof Error && error.name === "storage_full") {
+          return new Response("storage_full", { status: 507 });
+        }
+        throw error;
+      }
+    }
+    async alarm(): Promise<void> {}
+    async socketMessage(): Promise<void> {}
+    async socketClose(): Promise<void> {}
+    async socketError(): Promise<void> {}
+  }
+  let target!: ReturnType<typeof createActorTarget>;
+  const runtime = new LocalActorRuntime({
+    organization: "org-c1",
+    root,
+    store,
+    broker,
+    now: () => tick,
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
+    select: async (uid) => {
+      const state = await target.assertActive(uid);
+      return {
+        constructor: OverflowActor,
+        env: {},
+        versionUid: "ver-1",
+        namespaceEpoch: state.epoch,
+        isCurrent: async () => true,
+        terminate: async () => {},
+      };
+    },
+  });
+  target = createActorTarget({
+    organization: "org-c1",
+    store,
+    runtime,
+    now: () => tick,
+    prepare: async () => "ready",
+  });
+  try {
+    // 1a: Overflow during SQLite write returns storage_full, rolls back, and keeps meters closable.
+    const nsCap = "ns-cap";
+    const capBytes = 32_768;
+    const createCap = {
+      organization: "org-c1",
+      resourceUid: nsCap,
+      form: ACTOR_NAMESPACE_FORM,
+      spec: { worker: { resourceUid: "w-1" }, className: "OverflowActor" },
+      action: "create" as const,
+      generation: 1,
+      operationId: "create-ns-cap",
+    };
+    assert.equal((await target.execute(createCap, {})).status, "succeeded");
+    await runtime.startStorageMeter(nsCap, capBytes);
+
+    tick = minute + 1_000;
+    const okRes = await runtime.fetch(
+      nsCap,
+      "actor-1",
+      new Request("https://actor.test/write", { method: "POST", body: "small" }),
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(await okRes.text(), "written");
+
+    tick = minute + 2_000;
+    const fullRes = await runtime.fetch(
+      nsCap,
+      "actor-1",
+      new Request("https://actor.test/write", { method: "POST", body: "x".repeat(65_536) }),
+    );
+    assert.equal(fullRes.status, 507);
+    assert.equal(await fullRes.text(), "storage_full");
+
+    // Verify rollback preserved prior row and discarded oversized insert.
+    tick = minute + 3_000;
+    const readRes = await runtime.fetch(nsCap, "actor-1", new Request("https://actor.test/read"));
+    assert.deepEqual(await readRes.json(), [{ body: "small" }]);
+
+    // 1b: Even when recordActorFileStorage throws storage_full inside withInstance's finally
+    // (maximumBytes smaller than an empty SQLite page), recordActorStop still runs so meters close!
+    const nsTiny = "ns-tiny";
+    tick = minute + 5_000;
+    assert.equal(
+      (
+        await target.execute(
+          {
+            ...createCap,
+            resourceUid: nsTiny,
+            operationId: "create-ns-tiny",
+          },
+          {},
+        )
+      ).status,
+      "succeeded",
+    );
+    await runtime.startStorageMeter(nsTiny, 128);
+    tick = minute + 6_000;
+    const tinyRes = await runtime.fetch(
+      nsTiny,
+      "actor-tiny",
+      new Request("https://actor.test/noop"),
+    );
+    await tinyRes.text();
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (
+        (await runtime.observe(nsCap)).activeActorCount === 0 &&
+        (await runtime.observe(nsTiny)).activeActorCount === 0
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal((await runtime.observe(nsCap)).activeActorCount, 0);
+    assert.equal((await runtime.observe(nsTiny)).activeActorCount, 0);
+
+    // Advance past minute boundary and confirm BOTH closeMeter and closeStorage succeed for both namespaces!
+    tick = minute + 60_000;
+    const capMeter = await runtime.closeMeter(nsCap, minute, minute + 60_000);
+    assert.equal(capMeter.requests, "3");
+    const capStorage = await runtime.closeStorage(nsCap, minute);
+    assert.ok(BigInt(capStorage.byteMilliseconds) > 0n);
+    verifyActorStorage(capStorage, nsCap, capBytes, minute, minute + 60_000, []);
+
+    const tinyMeter = await runtime.closeMeter(nsTiny, minute, minute + 60_000);
+    assert.equal(tinyMeter.requests, "1");
+    const tinyStorage = await runtime.closeStorage(nsTiny, minute);
+    assert.equal(tinyStorage.byteMilliseconds, "0");
+    verifyActorStorage(tinyStorage, nsTiny, 128, minute + 5_000, minute + 60_000, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("LocalActorRuntime.syncStorage defers while a turn is actively streaming and succeeds once complete", async () => {
+  const root = mkdtempSync(join(tmpdir(), "actor-sync-guard-"));
+  const store = memoryStore();
+  const minute = Date.UTC(2026, 11, 15, 2, 0);
+  let tick = minute;
+  const gate = Promise.withResolvers<void>();
+  class StreamingActor {
+    readonly context: ActorContext;
+    constructor(context: ActorContext) {
+      this.context = context;
+    }
+    async fetch(): Promise<Response> {
+      await this.context.storage.execute("CREATE TABLE IF NOT EXISTS t(v TEXT)");
+      await this.context.storage.execute("INSERT INTO t(v) VALUES (?)", ["hello"]);
+      const body = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode("chunk-1"));
+          await gate.promise;
+          controller.close();
+        },
+      });
+      return new Response(body);
+    }
+    async alarm(): Promise<void> {}
+    async socketMessage(): Promise<void> {}
+    async socketClose(): Promise<void> {}
+    async socketError(): Promise<void> {}
+  }
+  let target!: ReturnType<typeof createActorTarget>;
+  const runtime = new LocalActorRuntime({
+    organization: "org-m8",
+    root,
+    store,
+    broker,
+    now: () => tick,
+    storageMeter: { maximumBytes: 1_000_000 },
+    authorize: async (uid, _id, epoch) => {
+      await target.assertActive(uid, epoch);
+    },
+    select: async (uid) => {
+      const state = await target.assertActive(uid);
+      return {
+        constructor: StreamingActor,
+        env: {},
+        versionUid: "ver-1",
+        namespaceEpoch: state.epoch,
+        isCurrent: async () => true,
+        terminate: async () => {},
+      };
+    },
+  });
+  target = createActorTarget({
+    organization: "org-m8",
+    store,
+    runtime,
+    now: () => tick,
+    storageMeter: { maximumBytes: 1_000_000 },
+    prepare: async () => "ready",
+  });
+  try {
+    assert.equal(
+      (
+        await target.execute(
+          {
+            organization: "org-m8",
+            resourceUid: "ns-stream",
+            form: ACTOR_NAMESPACE_FORM,
+            spec: { worker: { resourceUid: "w-1" }, className: "StreamingActor" },
+            action: "create",
+            generation: 1,
+            operationId: "create-ns-stream",
+          },
+          {},
+        )
+      ).status,
+      "succeeded",
+    );
+    tick = minute + 1_000;
+    const response = await runtime.fetch(
+      "ns-stream",
+      "actor-s",
+      new Request("https://actor.test/"),
+    );
+    // Turn is actively holding the open response stream -> syncStorage must reject immediately.
+    await assert.rejects(
+      () => runtime.syncStorage("ns-stream"),
+      /Actor storage sync deferred while turn is active/,
+    );
+    // Complete the stream and immediately syncStorage -> drains cleanup and succeeds.
+    gate.resolve();
+    assert.equal(await response.text(), "chunk-1");
+    tick = minute + 2_000;
+    const synced = await runtime.syncStorage("ns-stream");
+    assert.ok(synced > 0);
+  } finally {
+    gate.resolve();
     rmSync(root, { recursive: true, force: true });
   }
 });
