@@ -273,10 +273,10 @@ export type SqliteOperationMetrics = Readonly<{
   kind: SqliteOperationKind;
   /**
    * Returned/yielded output rows for this operation.
-   * Note: `node:sqlite` does not expose `sqlite3_stmt_status` / VDBE scan step
-   * counters, so this value is a lower bound on scanned rows.
+   * `node:sqlite` does not expose a scanned/read-row counter. Output rows may
+   * exceed or fall below scanned rows, so this is never billable as rows-read.
    */
-  rowsRead: number;
+  outputRows: number;
   rowsWritten: number;
   storageBytes?: number;
 }>;
@@ -1184,10 +1184,10 @@ export class NativeSqliteDatabase {
     }
     return this.db.prepare(sql.slice(offset));
   }
-  private migrationSql(sql: string): { rowsRead: number } {
+  private migrationSql(sql: string): { outputRows: number } {
     if (sql.includes("\0")) throw error("sql_error", "NUL in migration");
     this.migration = true;
-    let rowsRead = 0;
+    let outputRows = 0;
     try {
       let offset = statementStart(sql, 0);
       while (offset < sql.length) {
@@ -1200,12 +1200,12 @@ export class NativeSqliteDatabase {
         // Drain SELECT and RETURNING rows so even late errors roll back the file.
         this.migrationStepping = true;
         for (const _row of statement.iterate()) {
-          rowsRead++;
+          outputRows++;
         }
         this.migrationStepping = false;
         offset = statementStart(sql, offset + consumed);
       }
-      return { rowsRead };
+      return { outputRows };
     } finally {
       this.alterTable = null;
       this.migrationStepping = false;
@@ -1324,7 +1324,7 @@ export class NativeSqliteDatabase {
         invokeGuardCallback(() =>
           meter.record({
             kind: "execute",
-            rowsRead: result.rows.length,
+            outputRows: result.rows.length,
             rowsWritten: rowsWrittenDelta,
             ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
           }),
@@ -1361,7 +1361,7 @@ export class NativeSqliteDatabase {
         invokeGuardCallback(() =>
           meter.record({
             kind: "query",
-            rowsRead: output.rows.length,
+            outputRows: output.rows.length,
             rowsWritten: 0,
           }),
         );
@@ -1390,13 +1390,13 @@ export class NativeSqliteDatabase {
       const beforeChanges = trackChanges ? this.totalChanges() : 0;
       const results: SqlResult[] = [];
       let resultsBytes = 0;
-      let rowsRead = 0;
+      let outputRows = 0;
       for (const item of inputs) {
         const { result, resultBytes } = this.run(item);
         resultsBytes += resultBytes + (results.length ? 1 : 0);
         if (serializedTransactionBytes(resultsBytes) > 8_388_608)
           throw error("sql_error", "result too large");
-        rowsRead += result.rows.length;
+        outputRows += result.rows.length;
         results.push(result);
       }
       const rowsWrittenDelta = trackChanges ? this.totalChanges() - beforeChanges : 0;
@@ -1420,7 +1420,7 @@ export class NativeSqliteDatabase {
         invokeGuardCallback(() =>
           meter.record({
             kind: "transaction",
-            rowsRead,
+            outputRows,
             rowsWritten: rowsWrittenDelta,
             ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
           }),
@@ -1480,7 +1480,7 @@ export class NativeSqliteDatabase {
         invokeGuardCallback(() => guard.assertWritable());
       }
       const beforeChanges = this.meter ? this.totalChanges() : 0;
-      const { rowsRead } = this.migrationSql(sql);
+      const { outputRows } = this.migrationSql(sql);
       const rowsWrittenDelta = this.meter ? this.totalChanges() - beforeChanges : 0;
       this.internalLedger = true;
       this.db.prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)").run(path, hash);
@@ -1500,7 +1500,7 @@ export class NativeSqliteDatabase {
         invokeGuardCallback(() =>
           meter.record({
             kind: "migration",
-            rowsRead,
+            outputRows,
             rowsWritten: rowsWrittenDelta,
             ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
           }),
@@ -1551,7 +1551,7 @@ export class NativeSqliteDatabase {
         )
           throw error("migration_history_conflict", "ledger is not a prefix of the pinned set");
         let appliedThisStep = false;
-        let rowsRead = 0;
+        let outputRows = 0;
         let rowsWrittenDelta = 0;
         let projectedStorageBytes: number | undefined;
         if (applied.length === index) {
@@ -1560,7 +1560,7 @@ export class NativeSqliteDatabase {
             invokeGuardCallback(() => guard.assertWritable());
           }
           const beforeChanges = this.meter ? this.totalChanges() : 0;
-          ({ rowsRead } = this.migrationSql(set.sqlAt(index)));
+          ({ outputRows } = this.migrationSql(set.sqlAt(index)));
           rowsWrittenDelta = this.meter ? this.totalChanges() - beforeChanges : 0;
           this.internalLedger = true;
           this.db
@@ -1585,7 +1585,7 @@ export class NativeSqliteDatabase {
             invokeGuardCallback(() =>
               meter.record({
                 kind: "migration",
-                rowsRead,
+                outputRows,
                 rowsWritten: rowsWrittenDelta,
                 ...(projectedStorageBytes !== undefined
                   ? { storageBytes: projectedStorageBytes }

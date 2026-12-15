@@ -29,7 +29,8 @@ import {
   type SqliteMeterUrl,
   type SqliteMeterUsageSlice,
   type SqliteMinuteReading,
-  type SqliteRowsReadMeasurement,
+  type SqliteOutputRowsReading,
+  type SqliteRowsReadAvailability,
   type SqliteStoragePart,
   type SqliteStorageReading,
   toSqliteMeterUsageRecords,
@@ -96,7 +97,8 @@ export type {
   SqliteMeterUrl,
   SqliteMeterUsageSlice,
   SqliteMinuteReading,
-  SqliteRowsReadMeasurement,
+  SqliteOutputRowsReading,
+  SqliteRowsReadAvailability,
   SqliteRpoGuardOptions,
   SqliteRpoStatus,
   SqliteStoragePart,
@@ -388,7 +390,7 @@ export class LocalSqliteTarget implements Target {
             },
             record: (metrics: {
               kind: "query" | "execute" | "transaction" | "migration";
-              rowsRead: number;
+              outputRows: number;
               rowsWritten: number;
               storageBytes?: number;
             }) => {
@@ -667,7 +669,7 @@ export class LocalSqliteTarget implements Target {
     return this.#meter.policy(uid);
   }
 
-  /** Seal a finished UTC minute across all 3 Edge SQLite meters (idempotent on replay). */
+  /** Seal a finished UTC minute: writes/storage are billable, rows-read unavailable. */
   closeMeter(
     organization: string,
     uid: string,

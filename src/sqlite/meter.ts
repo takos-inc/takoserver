@@ -29,13 +29,9 @@ function canonicalJson(value: unknown): string {
 /**
  * Frozen Edge Meters 1.0.0 URL for SQLite rows read.
  *
- * Runtime limitation (`node:sqlite`): `node:sqlite` does not expose SQLite's
- * `sqlite3_stmt_status` / VDBE scan step counters, so this adapter currently
- * records returned output rows (`rowsReadMeasurement: "output-rows"`), which
- * is a strict lower bound on scanned rows (e.g. `SELECT count(*) FROM big_table`
- * reports 1 rather than the full table scan cardinality). Do not bill untrusted
- * workloads on `sqlite-rows-read/1.0.0` from this adapter alone until backed by
- * a native `sqlite3_stmt_status` scan counter (or explicitly operator-absorbed).
+ * This frozen meter counts scanned/read rows. The node:sqlite adapter cannot
+ * observe that count. Its output-row diagnostic must never be projected as
+ * this meter, including when the diagnostic value is zero.
  */
 export const SQLITE_ROWS_READ_METER =
   "https://edge.forms.takoform.com/meters/sqlite-rows-read/1.0.0";
@@ -51,7 +47,7 @@ export const SQLITE_METERS = [
 
 export type SqliteMeterUrl = (typeof SQLITE_METERS)[number];
 export type SqliteMeterOperationKind = "query" | "execute" | "transaction" | "migration";
-export type SqliteRowsReadMeasurement = "output-rows" | "scanned-rows";
+export type SqliteRowsReadAvailability = "unavailable";
 
 // Default 256 MiB matches NativeSqliteDatabase's default max_page_count (65,536 * 4096).
 export const DEFAULT_SQLITE_METER_MAX_BYTES = 256 * 1024 * 1024;
@@ -91,6 +87,9 @@ export type SqliteMeterEventReading<M extends SqliteMeterUrl = SqliteMeterUrl> =
   parts: readonly SqliteMeterEventPart[];
 }>;
 
+/** Diagnostic only: returned rows are not the frozen scanned-rows meter. */
+export type SqliteOutputRowsReading = Omit<SqliteMeterEventReading, "meter">;
+
 export type SqliteStoragePart = Readonly<{
   from: number;
   to: number;
@@ -114,12 +113,10 @@ export type SqliteMinuteReading = Readonly<{
   from: number;
   to: number;
   /**
-   * Indicates how `rowsRead` was measured. `"output-rows"` means the `node:sqlite`
-   * adapter counted returned output rows (a lower bound on scanned rows) because
-   * `sqlite3_stmt_status` is unavailable in `node:sqlite`.
+   * No rows-read UsageRecord is available from the node:sqlite adapter.
    */
-  rowsReadMeasurement: SqliteRowsReadMeasurement;
-  rowsRead: SqliteMeterEventReading<typeof SQLITE_ROWS_READ_METER>;
+  rowsReadAvailability: SqliteRowsReadAvailability;
+  outputRows: SqliteOutputRowsReading;
   rowsWritten: SqliteMeterEventReading<typeof SQLITE_ROWS_WRITTEN_METER>;
   storage: SqliteStorageReading;
 }>;
@@ -134,8 +131,10 @@ export type SqliteMeterUsageSlice = Readonly<{
 
 export type SqliteMeterOperationInput = {
   kind: SqliteMeterOperationKind;
-  /** Returned output rows for this operation (`node:sqlite` lacks VDBE scan counters). */
-  rowsRead: number;
+  /** Returned output rows, never a scanned-rows billing count. */
+  outputRows: number;
+  /** Only output-row diagnostics are accepted; scanned-row evidence needs a new durable representation. */
+  measurement?: "output-rows";
   rowsWritten: number;
   storageBytes?: number;
   eventId?: string;
@@ -326,14 +325,15 @@ export function verifySqliteStorageReading(
 /**
  * Project a closed SQLite minute reading into UsageRecord-compatible slices.
  *
- * Callers must inspect `reading.rowsReadMeasurement`: when `"output-rows"`,
- * `sqlite-rows-read/1.0.0` reflects returned output rows rather than VDBE
- * scanned rows and requires a native `sqlite3_stmt_status` counter (or an
- * operator-absorbed non-billing gate) before billing untrusted workloads.
+ * The frozen rows-read meter is unavailable here. Emit no rows-read record,
+ * including no zero record: zero would falsely claim a measured count.
  */
 export function toSqliteMeterUsageRecords(
   reading: SqliteMinuteReading,
 ): readonly SqliteMeterUsageSlice[] {
+  if (reading.rowsReadAvailability !== "unavailable") {
+    throw unavailable("SQLite scanned-rows evidence is unavailable");
+  }
   const slices: SqliteMeterUsageSlice[] = [];
   const pushParts = (
     meter: SqliteMeterUrl,
@@ -351,7 +351,6 @@ export function toSqliteMeterUsageRecords(
       });
     }
   };
-  pushParts(SQLITE_ROWS_READ_METER, reading.rowsRead.parts);
   pushParts(SQLITE_ROWS_WRITTEN_METER, reading.rowsWritten.parts);
   pushParts(SQLITE_STORAGE_METER, reading.storage.parts);
   return slices;
@@ -599,7 +598,11 @@ export class SqliteMeterStore {
   recordOperation(uid: string, at: number, input: SqliteMeterOperationInput): void {
     requireValid(identifier(uid) && validTime(at), "Invalid SQLite meter record arguments");
     requireValid(
-      natural(input.rowsRead) && natural(input.rowsWritten),
+      input.measurement === undefined || input.measurement === "output-rows",
+      "Unsupported SQLite row measurement",
+    );
+    requireValid(
+      natural(input.outputRows) && natural(input.rowsWritten),
       "Invalid SQLite row counters",
     );
     requireValid(
@@ -639,7 +642,7 @@ export class SqliteMeterStore {
         if (existing) {
           requireValid(
             existing.occurred_at === at &&
-              existing.rows_read === input.rowsRead &&
+              existing.rows_read === input.outputRows &&
               existing.rows_written === input.rowsWritten &&
               existing.kind === input.kind &&
               (existing.storage_bytes ?? null) === recordedStorageBytes,
@@ -657,7 +660,7 @@ export class SqliteMeterStore {
       const nextBytes = input.storageBytes ?? row.bytes;
       this.#applyStorageTransition(row, at, nextBytes, false);
 
-      if (input.rowsRead > 0 || input.rowsWritten > 0 || input.eventId !== undefined) {
+      if (input.outputRows > 0 || input.rowsWritten > 0 || input.eventId !== undefined) {
         const eventId = input.eventId ?? randomUUID();
         const minuteStart = Math.floor(at / MINUTE) * MINUTE;
         this.#db
@@ -670,7 +673,7 @@ export class SqliteMeterStore {
             eventId,
             at,
             minuteStart,
-            input.rowsRead,
+            input.outputRows,
             input.rowsWritten,
             input.kind,
             recordedStorageBytes,
@@ -744,7 +747,7 @@ export class SqliteMeterStore {
       const storageAllocated = allocateStorage(samples, policy.maximum_bytes);
 
       const partCount = points.length - 1;
-      const readTotals = Array.from({ length: partCount }, () => 0n);
+      const outputTotals = Array.from({ length: partCount }, () => 0n);
       const writeTotals = Array.from({ length: partCount }, () => 0n);
       // Include operations that completed in the exact same millisecond right
       // before retire(uid, T), since no subsequent minute window can cover T.
@@ -772,7 +775,7 @@ export class SqliteMeterStore {
       }[];
 
       let partIndex = 0;
-      let totalRead = 0n;
+      let totalOutput = 0n;
       let totalWritten = 0n;
       for (const event of events) {
         const withinRange =
@@ -788,14 +791,14 @@ export class SqliteMeterStore {
         while (partIndex < partCount - 1 && event.occurred_at >= (points[partIndex + 1] ?? to)) {
           partIndex++;
         }
-        const reads = BigInt(event.rows_read);
+        const outputRows = BigInt(event.rows_read);
         const writes = BigInt(event.rows_written);
-        readTotals[partIndex] = (readTotals[partIndex] ?? 0n) + reads;
+        outputTotals[partIndex] = (outputTotals[partIndex] ?? 0n) + outputRows;
         writeTotals[partIndex] = (writeTotals[partIndex] ?? 0n) + writes;
-        totalRead += reads;
+        totalOutput += outputRows;
         totalWritten += writes;
         requireValid(
-          totalRead <= MAX_QUANTITY && totalWritten <= MAX_QUANTITY,
+          totalOutput <= MAX_QUANTITY && totalWritten <= MAX_QUANTITY,
           "SQLite meter row count exceeds 18 digits",
         );
       }
@@ -805,12 +808,12 @@ export class SqliteMeterStore {
         this.#savePolicy(policy);
       }
 
-      const readParts: SqliteMeterEventPart[] = [];
+      const outputParts: SqliteMeterEventPart[] = [];
       const writtenParts: SqliteMeterEventPart[] = [];
       for (let i = 0; i < partCount; i++) {
         const partFrom = points[i] ?? from;
         const partTo = points[i + 1] ?? to;
-        readParts.push({ from: partFrom, to: partTo, quantity: String(readTotals[i] ?? 0n) });
+        outputParts.push({ from: partFrom, to: partTo, quantity: String(outputTotals[i] ?? 0n) });
         writtenParts.push({ from: partFrom, to: partTo, quantity: String(writeTotals[i] ?? 0n) });
       }
 
@@ -818,14 +821,13 @@ export class SqliteMeterStore {
         resourceUid: uid,
         from,
         to,
-        rowsReadMeasurement: "output-rows",
-        rowsRead: {
+        rowsReadAvailability: "unavailable",
+        outputRows: {
           resourceUid: uid,
-          meter: SQLITE_ROWS_READ_METER,
           from,
           to,
-          quantity: String(totalRead),
-          parts: readParts,
+          quantity: String(totalOutput),
+          parts: outputParts,
         },
         rowsWritten: {
           resourceUid: uid,
