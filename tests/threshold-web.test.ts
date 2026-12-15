@@ -8,6 +8,10 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   const baseUrl = "https://account.example/v1",
     pageUrl = "https://account.example/account";
   const csrfToken = "test-csrf-0123456789-0123456789-012345";
+  let paymentMethod: { id: string; label: string } | null = null;
+  let salesPaused = false;
+  if (!f.options.collection) throw new Error("Missing threshold fixture policy");
+  f.options.collection.availableServices = () => (salesPaused ? [] : ["management"]);
   const account = createAccountApi({
     baseUrl,
     checkout: f.checkout,
@@ -27,7 +31,8 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
       audience: "web",
       organizationLabel: "Example",
       csrfToken,
-      paymentMethod: { id: "mock", label: "test card" },
+      paymentMethod,
+      paymentMethodPath: "/account/payment-method",
     }),
     apiFetch: async (request) => {
       request.headers.set("Cookie", "test=fixture");
@@ -40,6 +45,18 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
     expect(response.status, content.slice(-320)).toBe(200);
     return content;
   };
+  salesPaused = true;
+  const paused = await get();
+  expect(paused).not.toContain('href="/account/payment-method"');
+  salesPaused = false;
+  const setup = await get();
+  expect(setup).toContain('href="/account/payment-method">支払い方法を登録する</a>');
+  expect(setup).toContain("登録だけでは請求は始まりません。");
+  expect(setup).not.toContain("入金");
+  expect(setup).not.toContain("アカウント管理者に確認");
+  expect(setup.match(/href="\/account\/payment-method"/g)).toHaveLength(1);
+  expect(await f.funded()).toBe(false);
+  paymentMethod = { id: "mock", label: "test card" };
   const post = async (fields: Record<string, string>) => {
     const res = await page(
       new Request(pageUrl, {
@@ -69,6 +86,7 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   const id = url.searchParams.get("order");
   if (!id) throw new Error("Missing order");
   await post({ action: "approve", orderId: id, confirm: "yes" });
+  expect(await get()).not.toContain('href="/account/payment-method"');
   expect(await get()).toContain("$2");
   let success = false;
   const rail: CollectionRail = {
@@ -80,10 +98,19 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
     },
   };
   await f.advance(rail);
+  paymentMethod = null;
+  salesPaused = true;
+  expect((await f.current()).availableServices).toEqual([]);
   const failed = await get(url.href);
   expect(failed).toContain("支払い");
+  expect(failed).toContain('href="/account/payment-method">支払いを確認する</a>');
   expect(failed).not.toContain("最低月額");
   expect(await f.funded()).toBe(false);
+  salesPaused = false;
+  const returned = await page(new Request(`${pageUrl}?return=success`));
+  expect(returned.status).toBe(400);
+  expect(await f.funded()).toBe(false);
+  paymentMethod = { id: "mock", label: "test card" };
   success = true;
   await f.checkout.retryCollection("org", 1);
   await f.advance(rail);
@@ -99,4 +126,47 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   expect(content).toContain("$12.00000053");
   expect(content).toContain("$13.39999947");
   expect(content).not.toContain("collect_");
+
+  const mobilePage = createAccountPage({
+    pageUrl,
+    apiBaseUrl: baseUrl,
+    authenticate: async () => ({ audience: "mobile-read", organizationLabel: "Example" }),
+    apiFetch: async (request) => {
+      request.headers.set("Cookie", "test=fixture");
+      return account(request);
+    },
+  });
+  const mobile = await mobilePage(new Request(pageUrl));
+  const mobileHtml = await mobile.text();
+  expect(mobile.status).toBe(200);
+  expect(mobileHtml).not.toContain("/account/payment-method");
+  expect(mobileHtml).not.toContain('name="action" value="quote"');
+});
+
+test("payment method path rejects queries, external destinations and funding path combinations", async () => {
+  const createPage = (session: Record<string, unknown>) =>
+    createAccountPage({
+      pageUrl: "https://account.example/account",
+      apiBaseUrl: "https://account.example/v1",
+      authenticate: async () => session as never,
+      apiFetch: async () => {
+        throw new Error("Invalid session must be rejected before API access");
+      },
+    });
+  for (const session of [
+    { paymentMethodPath: "/account/payment-method?done=1" },
+    { paymentMethodPath: "/account/payment-method#done" },
+    { paymentMethodPath: "https://payments.example/setup" },
+    { paymentMethodPath: "/account/payment-method", fundingPath: "/account/funding" },
+  ]) {
+    const page = createPage({
+      audience: "web",
+      organizationLabel: "Example",
+      csrfToken: "a".repeat(48),
+      paymentMethod: null,
+      ...session,
+    });
+    const response = await page(new Request("https://account.example/account"));
+    expect(response.status).toBe(503);
+  }
 });

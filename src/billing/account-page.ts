@@ -13,6 +13,7 @@ export type AccountPageSession =
       csrfToken: string;
       paymentMethod: { id: string; label: string } | null;
       fundingPath?: string;
+      paymentMethodPath?: string;
     }
   | { audience: "mobile-read"; organizationLabel: string };
 export type AccountPageOptions = {
@@ -298,6 +299,8 @@ function validSession(value: AccountPageSession): boolean {
     /^[A-Za-z0-9._~-]{32,256}$/.test(value.csrfToken) &&
     (value.fundingPath === undefined ||
       (typeof value.fundingPath === "string" && safeFundingPath(value.fundingPath))) &&
+    (value.paymentMethodPath === undefined ||
+      (value.paymentMethodPath === "/account/payment-method" && value.fundingPath === undefined)) &&
     (value.paymentMethod === null ||
       (safeId(value.paymentMethod.id) &&
         typeof value.paymentMethod.label === "string" &&
@@ -920,6 +923,25 @@ function walletCard(view: View, session: AccountPageSession): string {
       : undefined;
   return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div>${remainingBudget(view)}<div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div>${wallet.deficitMicros ? `<div class="row"><span>入金取消による不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div>` : ""}<p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。今期の利用には月間上限も適用します。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
 }
+function paymentLink(
+  view: View,
+  session: Extract<AccountPageSession, { audience: "web" }>,
+): string {
+  const path = session.paymentMethodPath;
+  const state = view.status.collection?.state;
+  if (!path || !state || state === "pending" || state === "due") return "";
+  if (state === "failed" || state === "action-required")
+    return `<section class="card"><h2>お支払い</h2><p>手続き後、この画面で支払い状況をご確認ください。結果が確定するまで、新しい有料処理は停止します。</p><a class="fund" href="${path}">支払いを確認する</a></section>`;
+  if (
+    !view.status.consent &&
+    (!session.paymentMethod ||
+      view.status.quoteUnavailable ||
+      view.status.availableServices?.length === 0)
+  )
+    return "";
+  return `<p class="small muted"><a href="${path}">支払い方法を確認</a></p>`;
+}
+
 function quoteForm(view: View, session: Extract<AccountPageSession, { audience: "web" }>): string {
   const consent = view.status.consent;
   const threshold = consent?.currency === "USD" && consent.collectionMode === "threshold-v1";
@@ -951,15 +973,27 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   if (["pending", "failed", "action-required", "due"].includes(view.status.collection?.state ?? ""))
     return '<p class="notice">支払いの確認が終わるまで新しい申込みを停止しています。明細と契約の終了は引き続き利用できます。</p>';
   if (view.status.active.management && view.status.active.runtime) return "";
+  if (view.status.quoteUnavailable && newThreshold)
+    return '<p class="notice">新しい申込みは停止中です。利用状況や明細の確認、契約の終了は引き続き行えます。</p>';
   if (view.status.quoteUnavailable)
     return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
   if (!available.length) {
     if (baseOnly && view.status.availableServices?.includes("runtime") !== false)
-      return baseOnlyNotice;
+      return baseOnlyNotice(threshold);
     return '<p class="notice">現在、新たに申し込めるサービスはありません。明細の確認や契約の終了は引き続き行えます。</p>';
   }
-  if (!session.paymentMethod || !view.paymentMethodAvailable)
-    return `<section class="card"><h2>サービスの追加</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}${cardTerms}<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p></section>`;
+  if (!session.paymentMethod || !view.paymentMethodAvailable) {
+    const setup =
+      newThreshold &&
+      !consent &&
+      !view.order &&
+      !session.paymentMethod &&
+      session.paymentMethodPath;
+    const action = setup
+      ? `<p>登録だけでは請求は始まりません。登録後に見積もりを確認し、承認すると基本料の支払いが始まります。</p><a class="fund" href="${setup}">支払い方法を登録する</a>`
+      : `<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p>`;
+    return `<section class="card"><h2>${setup ? "支払い方法" : "サービスの追加"}</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}${cardTerms}${action}</section>`;
+  }
   const choices = available
     .map(
       (name) =>
@@ -987,7 +1021,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
     <input id="maximum" name="maximum" type="text" inputmode="${currency === "JPY" ? "numeric" : "decimal"}" autocomplete="off" ${limit}>
-    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice : ""}
+    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice(threshold) : ""}
     <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
     <button type="submit">選択したサービスの見積もりへ</button>`;
   return `<section class="card" aria-labelledby="quote-title">
@@ -1088,8 +1122,10 @@ function orderPrices(order: CheckoutOrder): string {
   }
   return parts.join("");
 }
-const baseOnlyNotice =
-  '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。入金や再契約で上限は変わりません。</p>';
+const baseOnlyNotice = (automatic: boolean) =>
+  automatic
+    ? '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。再契約しても上限は変わりません。</p>'
+    : '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。入金や再契約で上限は変わりません。</p>';
 
 function orderNotice(
   { order, state }: CheckoutStatus,
@@ -1168,7 +1204,7 @@ function orderCard(
       : "";
   const meteredLimit =
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
-      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice : ""}`
+      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice(threshold) : ""}`
       : "";
   const orderTime =
     state === "approved" && order.approvedAt
@@ -1236,9 +1272,10 @@ function render(
   const blocked = view.usage.blocked
     ? '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
+  const paymentMethodLink = web ? paymentLink(view, session) : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
   );
 }
 
@@ -1314,6 +1351,13 @@ export function createAccountPage(
       throw new TypeError("Account API unavailable");
     const [status, usage] = await Promise.all([json(statusResponse), json(usageResponse)]);
     if (!validStatus(status) || !validUsage(usage)) throw new TypeError("Invalid account data");
+    if (
+      session.audience === "web" &&
+      session.paymentMethodPath !== undefined &&
+      !(status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1") &&
+      !(status.consent === null && status.collection)
+    )
+      throw new TypeError("Payment method path is only valid for USD threshold billing");
     const currency = status.consent?.currency ?? status.wallet?.currency ?? usage.currency;
     const threshold =
       status.consent?.currency === "USD" && status.consent.collectionMode === "threshold-v1";
