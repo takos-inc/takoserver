@@ -7,18 +7,23 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { createApi, HostKeys, type Operation, type Target } from "../src/index.ts";
 import {
+  localSqliteAdmission,
+  queueWaitLimit,
+  type SqliteTiming,
+} from "../src/sqlite/admission.ts";
+import { openSqliteConnection } from "../src/sqlite/execution-budget.ts";
+import {
   SQLITE_DATABASE_FORM,
   SQLITE_MIGRATION_APPLICATION_FORM,
   SQLITE_MIGRATION_SET_FORM,
   sqliteForms,
 } from "../src/sqlite/forms.ts";
 import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
-import { localSqliteAdmission, type SqliteTiming } from "../src/sqlite/admission.ts";
 import {
   LocalSqliteTarget,
+  type SqliteExecutionSample,
   SqliteInputBudget,
   type SqliteInputBytes,
-  type SqliteExecutionSample,
 } from "../src/sqlite/target.ts";
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
@@ -120,7 +125,7 @@ function argumentsFrom(argv: string[]) {
   const limit = values.get("--max-queue-wait-ms");
   if (limit !== undefined && !/^[1-9]\d*$/.test(limit))
     throw new Error("Expected a positive queue wait in milliseconds");
-  const maxQueueWaitMs = limit === undefined ? undefined : Number(limit);
+  const maxQueueWaitMs = queueWaitLimit(limit === undefined ? undefined : Number(limit));
   const executionSha256 = values.get("--execution-sha256");
   if (executionSha256 !== undefined && !/^[a-f0-9]{64}$/.test(executionSha256))
     throw new Error("Expected a lowercase SHA-256 digest for execution-budget.so");
@@ -162,6 +167,9 @@ async function installTargets(count: number, options: ReturnType<typeof argument
             if (sample.stop !== null) execution.stopped++;
           },
         };
+  // Report an unavailable engine before creating the first database.
+  // Each real connection still verifies its own open library descriptor.
+  if (executionBudget) openSqliteConnection(":memory:", executionBudget).close();
   const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "takos-sqlite-workload-"));
   const sets = new Map([[migrationSet.manifestSha256, migrationSet]]);
   const open = () =>
@@ -217,7 +225,8 @@ async function installTargets(count: number, options: ReturnType<typeof argument
       name: `workload-${crypto.randomUUID()}`,
     });
     const result = await api.host.dispatch(ORGANIZATION, op.id, adapter);
-    assert.equal(result?.status, "succeeded", JSON.stringify(result));
+    assert(result, `No final SQLite operation for ${form}`);
+    assert.equal(result.status, "succeeded", JSON.stringify(result));
     return op.resourceUid;
   };
 
