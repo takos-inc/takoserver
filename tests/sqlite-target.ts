@@ -703,6 +703,25 @@ test("an unresolved receipt holds closing and backup confirmation until the exac
   replaced.prepare("UPDATE _takos_write_receipt SET event=?").run(crypto.randomUUID());
   replaced.close();
   f.restart();
+  assert.throws(close, /Unresolved SQLite write receipt/);
+  assert.throws(
+    () => f.target.confirmBackup(organization, uid, {}),
+    /Unresolved SQLite write receipt/,
+  );
+  const rejectedSnapshot = join(f.root, "rejected.snapshot");
+  assert.throws(
+    () => f.target.exportSnapshotToFile(organization, uid, rejectedSnapshot),
+    /Unresolved SQLite write receipt/,
+  );
+  await assert.rejects(
+    f.target.onlineBackupToFile(organization, uid, rejectedSnapshot),
+    /Unresolved SQLite write receipt/,
+  );
+  assert.equal(existsSync(rejectedSnapshot), false);
+  assert.throws(
+    () => f.target.relocate(organization, uid, "stale", 1),
+    /Unresolved SQLite write receipt/,
+  );
   await assert.rejects(f.target.binding(organization, uid, () => true).query("SELECT 1"), {
     name: "backend_unavailable",
   });

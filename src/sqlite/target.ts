@@ -578,6 +578,7 @@ export class LocalSqliteTarget implements Target {
       // An unresolved management operation may have partially changed the
       // database. Resolve it before taking the frozen snapshot.
       this.#assertNoUnresolved(uid);
+      this.#verifyImage(uid);
       this.#tx(() =>
         this.#journal
           .prepare(
@@ -623,6 +624,7 @@ export class LocalSqliteTarget implements Target {
   #recovery(organization: string, uid: string): RecoveryAccess {
     this.#check(organization, uid);
     this.#live(uid, DATABASE);
+    this.#verifyImage(uid);
     return {
       root: this.#root,
       journal: this.#journal,
@@ -699,6 +701,7 @@ export class LocalSqliteTarget implements Target {
   ): SqliteMinuteReading {
     this.#check(organization, uid);
     if (!Array.isArray(cuts) || cuts.length > 64) throw new RangeError("Invalid SQLite meter cuts");
+    this.#verifyImage(uid);
     return this.#meter.closeMinute(uid, minuteStart, [...cuts], this.#now());
   }
 
@@ -718,6 +721,7 @@ export class LocalSqliteTarget implements Target {
     this.#check(organization, uid);
     this.#live(uid, DATABASE);
     if (!this.#rpoGuard) throw new Error("SQLite RPO guard is not enabled");
+    this.#verifyImage(uid);
     return this.#rpoGuard.confirmBackup(uid, options);
   }
 
@@ -738,7 +742,7 @@ export class LocalSqliteTarget implements Target {
       ? this.#rpoGuard.status(uid, backupAt).writeSeq
       : undefined;
     const maxBytes = options?.maxBytes ?? maxSnapshotBytesForPageCount(this.#options.maxPageCount);
-    const db = NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
+    const db = this.#db(uid);
     let receipt: SnapshotFileReceipt;
     try {
       receipt = db.exportSnapshotToFile(destinationPath, { ...options, maxBytes });
@@ -774,7 +778,7 @@ export class LocalSqliteTarget implements Target {
       ? this.#rpoGuard.status(uid, backupAt).writeSeq
       : undefined;
     const maxBytes = options?.maxBytes ?? maxSnapshotBytesForPageCount(this.#options.maxPageCount);
-    const db = NativeSqliteDatabase.open(this.#activeRoot(uid), uid, this.#nativeOptions());
+    const db = this.#db(uid);
     const handle = { uid, db, closed: false };
     this.#activeBackups.add(handle);
     let receipt: OnlineBackupReceipt;
@@ -804,6 +808,7 @@ export class LocalSqliteTarget implements Target {
           current.pending_id === null
         ) {
           this.#receipts.reconcile(uid);
+          this.#verifyImage(uid);
           this.#rpoGuard.confirmBackup(uid, {
             backupAt,
             sha256: receipt.sha256,
@@ -839,6 +844,22 @@ export class LocalSqliteTarget implements Target {
       output: {},
       observedAt: new Date((this.#options.now ?? Date.now)()).toISOString(),
     };
+  }
+  // A completed journal entry alone cannot attest to the file currently on
+  // disk. A frozen source may still be billed up to its retirement boundary.
+  #verifyImage(uid: string) {
+    if (!this.#meter.hasPolicy(uid) || this.#meter.policy(uid).retiredAt !== null) return;
+    const placement = this.#placement(uid);
+    const db = NativeSqliteDatabase.open(
+      this.#directory(placement.placement_id),
+      uid,
+      this.#nativeOptions(),
+    );
+    try {
+      this.#receipts.verify(uid, db.writeMarker());
+    } finally {
+      db.close();
+    }
   }
   #db(uid: string) {
     this.#live(uid, DATABASE);
