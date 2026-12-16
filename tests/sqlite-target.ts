@@ -34,7 +34,11 @@ import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
 import { NativeSqliteDatabase } from "../src/sqlite/native.ts";
 import type { RecoveryExpectation } from "../src/sqlite/recovery.ts";
 import { relocateSqlite } from "../src/sqlite/relocation.ts";
-import { LocalSqliteTarget } from "../src/sqlite/target.ts";
+import {
+  LocalSqliteTarget,
+  type LocalSqliteOptions,
+  SqliteRpoGuard,
+} from "../src/sqlite/target.ts";
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -63,12 +67,16 @@ function verified(...files: string[]) {
   );
   return ValidatedMigrationSet.verify(manifest, digest(manifest), content);
 }
-async function fixture(t: import("node:test").TestContext) {
+async function fixture(
+  t: import("node:test").TestContext,
+  extra: Pick<LocalSqliteOptions, "meter" | "rpoGuard" | "now"> = {},
+) {
   const root = mkdtempSync(join(tmpdir(), "ts-next-target-"));
   const sets = new Map<string, ValidatedMigrationSet>();
   const options = {
     root,
     organization,
+    ...extra,
     resolveSet: (org: string, _uid: string, hash: string) => {
       assert.equal(org, organization);
       return sets.get(hash) ?? null;
@@ -538,6 +546,304 @@ test("WAL shutdown retries a failed close without releasing the placement lease"
   f.restart();
   assert.equal(existsSync(`${dbFile(f.root, a)}-wal`), false);
   await assert.rejects(binding.query("SELECT 1"));
+});
+
+const meteredMinute = Date.UTC(2026, 11, 12, 1);
+async function meteredFixture(t: import("node:test").TestContext) {
+  let at = meteredMinute + 100;
+  const f = await fixture(t, { meter: true, rpoGuard: true, now: () => at });
+  const uid = await f.install(DATABASE);
+  const child = (boundary: string, code: number, job?: Job) => {
+    f.target.close();
+    at += 1_000;
+    const result = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./interrupt.mjs", import.meta.url)),
+        f.root,
+        `--meter-${boundary}`,
+        organization,
+        uid,
+        String(at),
+        ...(job ? [JSON.stringify(job)] : []),
+      ],
+      { encoding: "utf8" },
+    );
+    assert.equal(result.status, code, result.stderr);
+    f.restart();
+  };
+  const close = () => {
+    at = meteredMinute + 60_000;
+    return f.target.closeMeter(organization, uid, meteredMinute);
+  };
+  return { f, uid, child, close };
+}
+
+test("meter recovers each side of app COMMIT and journal COMMIT without replaying SQL", async (t) => {
+  const { f, uid, child, close } = await meteredFixture(t);
+  await f.install(APPLICATION, specFor(uid, await f.store(verified(initial))));
+  for (const [boundary, code, value, sequence] of [
+    ["prepared", 51, 1, 1],
+    ["committed", 52, 2, 2],
+    ["settling", 53, 4, 3],
+    ["finished", 54, 5, 4],
+  ] as const) {
+    child(boundary, code);
+    assert.equal(f.target.rpoStatus(organization, uid).writeSeq, sequence);
+    f.restart();
+    assert.equal(f.target.rpoStatus(organization, uid).writeSeq, sequence);
+    const row = await f.target
+      .binding(organization, uid, () => true)
+      .query("SELECT n FROM counter");
+    assert.equal(row.rows[0]?.n, value);
+  }
+  const summary = close();
+  // 1 migration row + one execute + two transaction rows + one execute.
+  assert.equal(summary.rowsWritten.quantity, "5");
+  assert.equal(summary.outputRows.quantity, "5");
+  assert.equal(summary.rowsReadAvailability, "unavailable");
+  f.restart();
+  assert.deepEqual(close(), summary);
+  const db = new DatabaseSync(join(f.root, digest(organization), "journal.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const rows = db
+      .prepare(
+        "SELECT id,rows_written FROM meter_events WHERE uid=? AND rows_written>0 ORDER BY occurred_at",
+      )
+      .all(uid);
+    assert.deepEqual(
+      rows.map((r) => r.rows_written),
+      [1, 1, 2, 1],
+    );
+    assert.equal(new Set(rows.map((r) => r.id)).size, 4);
+    assert.equal(
+      db.prepare("SELECT pending FROM meter_write_head WHERE uid=?").get(uid)?.pending,
+      null,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("receipt settlement survives an interrupted migration file and resumes the remaining prefix", async (t) => {
+  const { f, uid, child, close } = await meteredFixture(t);
+  const set = await f.store(verified(initial, "UPDATE counter SET n=n+4"));
+  const job: Job = {
+    organization,
+    resourceUid: "receipt-application",
+    operationId: "receipt-apply",
+    generation: 1,
+    form: APPLICATION,
+    action: "create",
+    spec: specFor(uid, set),
+  };
+  child("committed", 52, job);
+  assert.equal(f.target.rpoStatus(organization, uid).writeSeq, 1);
+  const receipt = await f.target.reconcile(job);
+  assert.equal(receipt.status, "succeeded");
+  f.restart();
+  assert.deepEqual(await f.target.reconcile(job), receipt);
+  assert.equal(f.target.rpoStatus(organization, uid).writeSeq, 2);
+  const row = await f.target.binding(organization, uid, () => true).query("SELECT n FROM counter");
+  assert.equal(row.rows[0]?.n, 5);
+  assert.equal(close().rowsWritten.quantity, "2");
+});
+
+test("an unresolved receipt holds closing and backup confirmation until the exact file is present", async (t) => {
+  const { f, uid, child, close } = await meteredFixture(t);
+  await f.install(APPLICATION, specFor(uid, await f.store(verified(initial))));
+  const neighbor = await f.install(DATABASE);
+  child("committed", 52);
+  const file = dbFile(f.root, uid);
+  const direct = new DatabaseSync(file);
+  const prior = direct.prepare("SELECT event FROM _takos_write_receipt").get()?.event;
+  assert.equal(typeof prior, "string");
+  direct.prepare("UPDATE _takos_write_receipt SET event=?").run(crypto.randomUUID());
+  direct.close();
+  assert.throws(close, /Unresolved SQLite write receipt/);
+  const other = f.target.binding(organization, neighbor, () => true);
+  assert.equal((await other.query("SELECT 1 AS n")).rows[0]?.n, 1);
+  await assert.rejects(
+    f.target.execute(
+      {
+        organization,
+        resourceUid: uid,
+        operationId: "no-premature-delete",
+        form: DATABASE,
+        action: "delete",
+        generation: 2,
+        spec: {},
+      },
+      {},
+    ),
+    /Unresolved SQLite write receipt/,
+  );
+  assert.throws(
+    () => f.target.binding(organization, uid, () => true),
+    /Unresolved SQLite write receipt/,
+  );
+  assert.throws(
+    () => f.target.confirmBackup(organization, uid, {}),
+    /Unresolved SQLite write receipt/,
+  );
+  assert.throws(
+    () => f.target.relocate(organization, uid, "replacement", 1),
+    /Unresolved SQLite write receipt/,
+  );
+  const repair = new DatabaseSync(file);
+  repair.prepare("UPDATE _takos_write_receipt SET event=?").run(String(prior));
+  repair.close();
+  assert.equal(close().rowsWritten.quantity, "2");
+  assert.equal(f.target.rpoStatus(organization, uid).writeSeq, 2);
+  // Even without a pending intent the owner detects a regressed image.
+  f.target.close();
+  const replaced = new DatabaseSync(file);
+  replaced.prepare("UPDATE _takos_write_receipt SET event=?").run(crypto.randomUUID());
+  replaced.close();
+  f.restart();
+  await assert.rejects(f.target.binding(organization, uid, () => true).query("SELECT 1"), {
+    name: "backend_unavailable",
+  });
+});
+
+test("the private commit marker never changes guest row counts and cannot be used by migrations", async (t) => {
+  const { f, uid, close } = await meteredFixture(t);
+  await f.install(APPLICATION, specFor(uid, await f.store(verified(initial))));
+  const binding = f.target.binding(organization, uid, () => true);
+  for (const statement of [
+    "SELECT * FROM _takos_write_receipt",
+    "UPDATE _takos_write_receipt SET event='bad'",
+    "DELETE FROM _TAKOS_WRITE_RECEIPT",
+  ]) {
+    await assert.rejects(binding.execute(statement), { name: "sql_error" });
+  }
+  for (const [index, statement] of [
+    "DROP TABLE _takos_write_receipt",
+    "SELECT event FROM _TAKOS_WRITE_RECEIPT",
+    "PRAGMA table_info('_takos_write_receipt')",
+    "CREATE TRIGGER marker_hook AFTER UPDATE ON _takos_write_receipt BEGIN UPDATE counter SET n=2; END",
+  ].entries()) {
+    const set = await f.store(verified(initial, statement));
+    const result = await f.target.execute(
+      {
+        organization,
+        resourceUid: `marker-forbidden-${index}`,
+        operationId: `marker-op-${index}`,
+        generation: 1,
+        action: "create",
+        form: APPLICATION,
+        spec: specFor(uid, set),
+      },
+      {},
+    );
+    assert.equal(result.status, "failed");
+    assert.equal(result.code, "migration_sql_error");
+  }
+  const step = await binding.transaction([
+    { sql: "UPDATE counter SET n=3" },
+    { sql: "SELECT changes() AS c,total_changes() AS t" },
+  ]);
+  assert.equal(step.results[0]?.rowsWritten, 1);
+  assert.deepEqual({ ...step.results[1]?.rows[0] }, { c: 1, t: 1 });
+  assert.equal(close().rowsWritten.quantity, "2");
+});
+
+test("a metered restore binds its source marker without inheriting the source charge", async (t) => {
+  let now = meteredMinute + 10_000;
+  const options = { meter: true, rpoGuard: true, now: () => now };
+  const source = await fixture(t, options),
+    destination = await fixture(t, options);
+  const from = await source.install(DATABASE);
+  const to = await destination.install(DATABASE);
+  await source.install(APPLICATION, specFor(from, await source.store(verified(initial))));
+  const image = source.target.prepareRecovery({
+    source: { organization, uid: from, placementId: "initial", generation: 1 },
+    destination: { organization, uid: to, placementId: "restored", generation: 1 },
+  });
+  const expected = { plan: image.plan, sha256: image.sha256, appliedEntries: image.appliedEntries };
+  destination.target.stageRecovery(organization, to, image, expected);
+  // Fail after the placement update has begun. Both placement and
+  // storage accounting must remain at the original destination.
+  const database = join(destination.root, digest(organization), "journal.sqlite");
+  const inspect = new DatabaseSync(database);
+  try {
+    const before = destination.target.meterPolicy(organization, to);
+    inspect.exec(
+      "CREATE TRIGGER interrupt_promotion BEFORE UPDATE OF state ON recovery_destination BEGIN SELECT RAISE(ABORT,'stop before confirmation'); END",
+    );
+    now += 1000;
+    assert.throws(
+      () => destination.target.confirmRecovery(organization, to, expected),
+      /stop before confirmation/,
+    );
+    assert.deepEqual(destination.target.meterPolicy(organization, to), before);
+    assert.equal(
+      inspect.prepare("SELECT token FROM meter_write_head WHERE uid=?").get(to)?.token,
+      null,
+    );
+    assert.throws(() => destination.target.binding(organization, to, () => true));
+    inspect.exec("DROP TRIGGER interrupt_promotion");
+  } finally {
+    inspect.close();
+  }
+  destination.restart();
+  destination.target.confirmRecovery(organization, to, expected);
+  const size = destination.target.meterPolicy(organization, to).currentBytes;
+  assert.equal(size, source.target.meterPolicy(organization, from).currentBytes);
+  const db = destination.target.binding(organization, to, () => true);
+  assert.equal((await db.query("SELECT n FROM counter")).rows[0]?.n, 1);
+  assert.equal((await db.execute("UPDATE counter SET n=n+1")).rowsWritten, 1);
+  destination.restart();
+  destination.target.confirmRecovery(organization, to, expected);
+  destination.target.relocate(organization, to, "new-placement", 2);
+  destination.restart();
+  assert.equal(
+    (await destination.target.binding(organization, to, () => true).query("SELECT n FROM counter"))
+      .rows[0]?.n,
+    2,
+  );
+  now = meteredMinute + 60_000;
+  assert.equal(
+    source.target.closeMeter(organization, from, meteredMinute).rowsWritten.quantity,
+    "1",
+  );
+  assert.equal(
+    destination.target.closeMeter(organization, to, meteredMinute).rowsWritten.quantity,
+    "1",
+  );
+  assert.equal(destination.target.rpoStatus(organization, to).writeSeq, 1);
+});
+
+test("a missing journal head never turns an existing metered file into a fresh database", async (t) => {
+  const { f, uid, close } = await meteredFixture(t);
+  await f.install(APPLICATION, specFor(uid, await f.store(verified(initial))));
+  f.target.close();
+  const journal = new DatabaseSync(join(f.root, digest(organization), "journal.sqlite"));
+  const removed = journal.prepare("DELETE FROM meter_write_head WHERE uid=?").run(uid);
+  journal.close();
+  assert.equal(removed.changes, 1);
+  f.restart();
+  assert.throws(close, /Unresolved SQLite write receipt/);
+  assert.throws(
+    () => f.target.binding(organization, uid, () => true),
+    /Unresolved SQLite write receipt/,
+  );
+});
+
+test("metering cannot use a separate external write sequence journal", async (t) => {
+  const f = await fixture(t);
+  const guard = new SqliteRpoGuard();
+  f.target.close();
+  try {
+    assert.throws(
+      () => new LocalSqliteTarget({ ...f.options, meter: true, rpoGuard: guard }),
+      /journal-backed RPO/,
+    );
+  } finally {
+    guard.close();
+  }
 });
 
 test("a committed WAL survives process loss and moves with the fenced snapshot", async (t) => {

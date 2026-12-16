@@ -33,6 +33,7 @@ import {
   utf8,
 } from "./input.ts";
 import { ValidatedMigrationSet } from "./migration-set.ts";
+import { advanceWriteMarker, readWriteMarker, WRITE_MARKER } from "./write-marker.ts";
 import { serializedSqlResultBytes, serializedTransactionBytes } from "./result-size.ts";
 
 export type { EdgeSqlBlobValue, EdgeSqlValue, Statement } from "./input.ts";
@@ -260,6 +261,7 @@ const system = new Set([
   "sqlite_temp_master",
   "sqlite_temp_schema",
   "_takos_migrations",
+  WRITE_MARKER,
 ]);
 const migrationReadPragmas = new Set([
   "table_info",
@@ -282,6 +284,12 @@ export type SqliteOperationMetrics = Readonly<{
 }>;
 export type SqliteMeterObserver = {
   beforeCommit?: (kind: SqliteOperationKind, projectedStorageBytes?: number) => void;
+  /** Persist the matching intent outside the user transaction before allowing COMMIT. */
+  prepareWrite?: (
+    previous: string | null,
+    eventId: string,
+    metrics: SqliteOperationMetrics,
+  ) => void;
   record: (metrics: SqliteOperationMetrics) => void;
   onAbort?: () => void;
 };
@@ -666,7 +674,12 @@ export class NativeSqliteDatabase {
       if (action === constants.SQLITE_PRAGMA && this.migration) {
         const name = arg1?.toLowerCase();
         if (database && database.toLowerCase() !== "main") return constants.SQLITE_DENY;
-        if (name && migrationReadPragmas.has(name) && arg2?.toLowerCase() !== "_takos_migrations")
+        if (
+          name &&
+          migrationReadPragmas.has(name) &&
+          arg2?.toLowerCase() !== "_takos_migrations" &&
+          arg2?.toLowerCase() !== WRITE_MARKER
+        )
           return constants.SQLITE_OK;
         if (
           name === "quick_check" &&
@@ -717,6 +730,7 @@ export class NativeSqliteDatabase {
         (this.migration
           ? [
               "_takos_migrations",
+              WRITE_MARKER,
               "sqlite_temp_master",
               "sqlite_temp_schema",
               "pragma_data_version",
@@ -1222,6 +1236,53 @@ export class NativeSqliteDatabase {
     }
   }
 
+  /** Read only on an owner connection. Not part of the guest binding. */
+  writeMarker(): string | null {
+    this.maintenance = true;
+    try {
+      return readWriteMarker(this.db);
+    } finally {
+      this.maintenance = false;
+    }
+  }
+
+  // Capture application counts before either private ledger changes. Finish
+  // the marker before measuring storage, so even its first page is counted.
+  private commitMeasured(
+    kind: Exclude<SqliteOperationKind, "query">,
+    outputRows: number,
+    rowsWritten: number,
+  ): void {
+    const meter = this.meter;
+    const didWrite = kind === "migration" || rowsWritten > 0;
+    let change: { previous: string | null; eventId: string } | undefined;
+    if (didWrite && meter?.prepareWrite) {
+      change = { previous: this.writeMarker(), eventId: randomUUID() };
+      this.maintenance = true;
+      try {
+        advanceWriteMarker(this.db, change.previous, change.eventId);
+      } finally {
+        this.maintenance = false;
+      }
+    }
+    const metrics: SqliteOperationMetrics = {
+      kind,
+      outputRows,
+      rowsWritten,
+      ...(didWrite && meter ? { storageBytes: this.storageBytes() } : {}),
+    };
+    if (meter?.beforeCommit)
+      invokeGuardCallback(() => meter.beforeCommit?.(kind, metrics.storageBytes));
+    if (meter?.prepareWrite && change) {
+      const { previous, eventId } = change;
+      invokeGuardCallback(() => meter.prepareWrite?.(previous, eventId, metrics));
+    }
+    this.tx("COMMIT");
+    const guard = this.writeGuard;
+    if (didWrite && guard?.recordWrite) invokeGuardCallback(() => guard.recordWrite?.());
+    if (meter) invokeGuardCallback(() => meter.record(metrics));
+  }
+
   private notifyAbort(): void {
     try {
       this.meter?.onAbort?.();
@@ -1308,28 +1369,7 @@ export class NativeSqliteDatabase {
         const guard = this.writeGuard;
         invokeGuardCallback(() => guard.assertWritable());
       }
-      const projectedStorageBytes =
-        this.meter && rowsWrittenDelta > 0 ? this.storageBytes() : undefined;
-      if (this.meter?.beforeCommit) {
-        const meter = this.meter;
-        invokeGuardCallback(() => meter.beforeCommit?.("execute", projectedStorageBytes));
-      }
-      this.tx("COMMIT");
-      if (rowsWrittenDelta > 0 && this.writeGuard?.recordWrite) {
-        const guard = this.writeGuard;
-        invokeGuardCallback(() => guard.recordWrite?.());
-      }
-      if (this.meter) {
-        const meter = this.meter;
-        invokeGuardCallback(() =>
-          meter.record({
-            kind: "execute",
-            outputRows: result.rows.length,
-            rowsWritten: rowsWrittenDelta,
-            ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
-          }),
-        );
-      }
+      this.commitMeasured("execute", result.rows.length, rowsWrittenDelta);
       return result;
     } catch (e) {
       if (this.db.isTransaction) this.tx("ROLLBACK");
@@ -1404,28 +1444,7 @@ export class NativeSqliteDatabase {
         const guard = this.writeGuard;
         invokeGuardCallback(() => guard.assertWritable());
       }
-      const projectedStorageBytes =
-        this.meter && rowsWrittenDelta > 0 ? this.storageBytes() : undefined;
-      if (this.meter?.beforeCommit) {
-        const meter = this.meter;
-        invokeGuardCallback(() => meter.beforeCommit?.("transaction", projectedStorageBytes));
-      }
-      this.tx("COMMIT");
-      if (rowsWrittenDelta > 0 && this.writeGuard?.recordWrite) {
-        const guard = this.writeGuard;
-        invokeGuardCallback(() => guard.recordWrite?.());
-      }
-      if (this.meter) {
-        const meter = this.meter;
-        invokeGuardCallback(() =>
-          meter.record({
-            kind: "transaction",
-            outputRows,
-            rowsWritten: rowsWrittenDelta,
-            ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
-          }),
-        );
-      }
+      this.commitMeasured("transaction", outputRows, rowsWrittenDelta);
       return { results };
     } catch (e) {
       if (this.db.isTransaction) this.tx("ROLLBACK");
@@ -1485,27 +1504,7 @@ export class NativeSqliteDatabase {
       this.internalLedger = true;
       this.db.prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)").run(path, hash);
       this.internalLedger = false;
-      const projectedStorageBytes = this.meter ? this.storageBytes() : undefined;
-      if (this.meter?.beforeCommit) {
-        const meter = this.meter;
-        invokeGuardCallback(() => meter.beforeCommit?.("migration", projectedStorageBytes));
-      }
-      this.tx("COMMIT");
-      if (this.writeGuard?.recordWrite) {
-        const guard = this.writeGuard;
-        invokeGuardCallback(() => guard.recordWrite?.());
-      }
-      if (this.meter) {
-        const meter = this.meter;
-        invokeGuardCallback(() =>
-          meter.record({
-            kind: "migration",
-            outputRows,
-            rowsWritten: rowsWrittenDelta,
-            ...(projectedStorageBytes !== undefined ? { storageBytes: projectedStorageBytes } : {}),
-          }),
-        );
-      }
+      this.commitMeasured("migration", outputRows, rowsWrittenDelta);
     } catch (e) {
       this.migration = false;
       this.internalLedger = false;
@@ -1553,7 +1552,6 @@ export class NativeSqliteDatabase {
         let appliedThisStep = false;
         let outputRows = 0;
         let rowsWrittenDelta = 0;
-        let projectedStorageBytes: number | undefined;
         if (applied.length === index) {
           if (this.writeGuard) {
             const guard = this.writeGuard;
@@ -1567,33 +1565,10 @@ export class NativeSqliteDatabase {
             .prepare("INSERT INTO _takos_migrations(path, hash) VALUES (?, ?)")
             .run(target.path, target.sha256);
           this.internalLedger = false;
-          projectedStorageBytes = this.meter ? this.storageBytes() : undefined;
-          if (this.meter?.beforeCommit) {
-            const meter = this.meter;
-            invokeGuardCallback(() => meter.beforeCommit?.("migration", projectedStorageBytes));
-          }
           appliedThisStep = true;
         }
-        this.tx("COMMIT");
-        if (appliedThisStep) {
-          if (this.writeGuard?.recordWrite) {
-            const guard = this.writeGuard;
-            invokeGuardCallback(() => guard.recordWrite?.());
-          }
-          if (this.meter) {
-            const meter = this.meter;
-            invokeGuardCallback(() =>
-              meter.record({
-                kind: "migration",
-                outputRows,
-                rowsWritten: rowsWrittenDelta,
-                ...(projectedStorageBytes !== undefined
-                  ? { storageBytes: projectedStorageBytes }
-                  : {}),
-              }),
-            );
-          }
-        }
+        if (appliedThisStep) this.commitMeasured("migration", outputRows, rowsWrittenDelta);
+        else this.tx("COMMIT");
       } catch (e) {
         this.migration = false;
         this.internalLedger = false;

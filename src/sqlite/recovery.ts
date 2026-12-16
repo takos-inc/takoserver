@@ -26,6 +26,7 @@ export type RecoveryAccess = {
   assertIdle(uid: string): void;
   assertUnapplied(uid: string): void;
   assertMeteredSize?(uid: string, storageBytes: number): void;
+  promoteMeter?(uid: string, storageBytes: number, marker: string | null): void;
 };
 
 // Local, operator-only recovery evidence. This is not a Form or a guest API.
@@ -356,19 +357,19 @@ export function confirmRecovery(
       throw new Error("Recovered image changed");
     if (readFileSync(fence, "utf8") !== intent) throw new Error("Recovery fence changed");
     // Validate destination meter capacity BEFORE promoting placement.
-    if (local.assertMeteredSize) {
+    let promoted: { bytes: number; marker: string | null } | undefined;
+    if (local.assertMeteredSize || local.promoteMeter) {
       const probe = NativeSqliteDatabase.open(
         local.directory(destination.placementId),
         uid,
         nativeOptions,
       );
-      let recoveredBytes: number;
       try {
-        recoveredBytes = probe.storageBytes();
+        promoted = { bytes: probe.storageBytes(), marker: probe.writeMarker() };
       } finally {
         probe.close();
       }
-      local.assertMeteredSize(uid, recoveredBytes);
+      local.assertMeteredSize?.(uid, promoted.bytes);
     }
     const current = local.placement(uid);
     if (
@@ -378,6 +379,7 @@ export function confirmRecovery(
     )
       throw new Error("Stale SQLite recovery");
     local.transaction(() => {
+      if (promoted) local.promoteMeter?.(uid, promoted.bytes, promoted.marker);
       local.journal
         .prepare(
           "UPDATE placement SET placement_id=?,generation=2,pending_id=NULL,pending_from=NULL WHERE uid=?",
