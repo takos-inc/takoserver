@@ -33,9 +33,16 @@ import {
   utf8,
 } from "./input.ts";
 import { ValidatedMigrationSet } from "./migration-set.ts";
+import {
+  captureExecutionPolicy,
+  openSqliteConnection,
+  SqliteExecution,
+  type SqliteExecutionPolicy,
+} from "./execution-budget.ts";
 import { advanceWriteMarker, readWriteMarker, WRITE_MARKER } from "./write-marker.ts";
 import { serializedSqlResultBytes, serializedTransactionBytes } from "./result-size.ts";
 
+export type { SqliteExecutionPolicy, SqliteExecutionSample } from "./execution-budget.ts";
 export type { EdgeSqlBlobValue, EdgeSqlValue, Statement } from "./input.ts";
 export type Row = Record<string, EdgeSqlValue>;
 export type SqlResult = { rows: Row[]; rowsWritten: number };
@@ -302,6 +309,7 @@ export type SqliteWriteGuard = {
 export type NativeSqliteOptions = {
   busyTimeoutMs?: number;
   maxPageCount?: number;
+  executionBudget?: SqliteExecutionPolicy;
   meter?: SqliteMeterObserver;
   writeGuard?: SqliteWriteGuard;
 };
@@ -608,6 +616,7 @@ export class NativeSqliteDatabase {
   private readonly db: DatabaseSync;
   private readonly file: string;
   private readonly meter: SqliteMeterObserver | undefined;
+  private readonly execution: SqliteExecution | undefined;
   private readonly writeGuard: SqliteWriteGuard | undefined;
   private internalTransaction = false;
   private internalLedger = false;
@@ -618,10 +627,16 @@ export class NativeSqliteDatabase {
   private alterTable: string | null = null;
   private topLevelWrite = false;
   private anyWrite = false;
-  private constructor(db: DatabaseSync, file: string, options?: NativeSqliteOptions) {
+  private constructor(
+    db: DatabaseSync,
+    file: string,
+    options: NativeSqliteOptions | undefined,
+    policy: SqliteExecutionPolicy | undefined,
+  ) {
     const { busyTimeoutMs, maxPageCount } = normalizeOptions(options);
     this.db = db;
     this.file = file;
+    this.execution = policy && new SqliteExecution(db, policy);
     this.meter = options?.meter;
     this.writeGuard = options?.writeGuard;
     db.enableDefensive(true);
@@ -649,6 +664,8 @@ export class NativeSqliteDatabase {
       return randomBytes(Math.max(1, count));
     });
     db.setAuthorizer((action, arg1, arg2, database, source) => {
+      if (action === constants.SQLITE_FUNCTION && this.execution?.denies(arg2, source))
+        return constants.SQLITE_DENY;
       if (this.maintenance) return constants.SQLITE_OK;
       if (action === constants.SQLITE_TRANSACTION && this.internalTransaction)
         return constants.SQLITE_OK;
@@ -757,19 +774,39 @@ export class NativeSqliteDatabase {
   }
   static create(root: string, uid: string, options?: NativeSqliteOptions): NativeSqliteDatabase {
     normalizeOptions(options);
+    const policy = captureExecutionPolicy(options?.executionBudget);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const path = NativeSqliteDatabase.path(root, uid);
     if (existsSync(`${path}.fence`))
       throw error("backend_unavailable", "database placement is fenced");
+    let descriptor: number;
     try {
-      closeSync(openSync(path, "wx", 0o600));
+      descriptor = openSync(path, "wx", 0o600);
     } catch {
       throw error("backend_unavailable", "database exists or cannot be created");
     }
-    const db = new DatabaseSync(path);
+    let db: DatabaseSync;
+    try {
+      db = openSqliteConnection(path, policy);
+    } catch (e) {
+      // A missing or rejected operator extension must not strand a new UID.
+      // Only remove the untouched, exclusively created placeholder.
+      const created = fstatSync(descriptor);
+      const current = lstatSync(path, { throwIfNoEntry: false });
+      if (
+        current &&
+        created.dev === current.dev &&
+        created.ino === current.ino &&
+        current.size === 0
+      )
+        unlinkSync(path);
+      throw e;
+    } finally {
+      closeSync(descriptor);
+    }
     try {
       db.exec("CREATE TABLE _takos_migrations(path TEXT PRIMARY KEY, hash TEXT NOT NULL)");
-      return new NativeSqliteDatabase(db, path, options);
+      return new NativeSqliteDatabase(db, path, options, policy);
     } catch (e) {
       db.close();
       throw e;
@@ -779,9 +816,10 @@ export class NativeSqliteDatabase {
     normalizeOptions(options);
     const path = NativeSqliteDatabase.path(root, uid);
     if (!existsSync(path)) throw error("backend_unavailable", "database absent");
-    const db = new DatabaseSync(path);
+    const policy = captureExecutionPolicy(options?.executionBudget);
+    const db = openSqliteConnection(path, policy);
     try {
-      return new NativeSqliteDatabase(db, path, options);
+      return new NativeSqliteDatabase(db, path, options, policy);
     } catch (error) {
       db.close();
       throw error;
@@ -1191,14 +1229,22 @@ export class NativeSqliteDatabase {
       try {
         const first = this.db.prepare(sql.slice(offset, offset + window));
         if (first.sourceSQL.length < window) return first;
-      } catch {
+      } catch (cause) {
+        // An interrupted prepare must not be retried as an unbudgeted parse.
+        if (cause instanceof Error && "errcode" in cause && cause.errcode === 9) throw cause;
         // Resolve any truncated token and report the complete parser error.
       }
       this.alterTable = null;
     }
     return this.db.prepare(sql.slice(offset));
   }
+  private limited<T>(kind: SqliteOperationKind, body: () => T): T {
+    return this.execution ? this.execution.run(kind, body) : body();
+  }
   private migrationSql(sql: string): { outputRows: number } {
+    return this.limited("migration", () => this.applyStatements(sql));
+  }
+  private applyStatements(sql: string): { outputRows: number } {
     if (sql.includes("\0")) throw error("sql_error", "NUL in migration");
     this.migration = true;
     let outputRows = 0;
@@ -1217,6 +1263,7 @@ export class NativeSqliteDatabase {
           outputRows++;
         }
         this.migrationStepping = false;
+        this.execution?.checkpoint();
         offset = statementStart(sql, offset + consumed);
       }
       return { outputRows };
@@ -1363,7 +1410,7 @@ export class NativeSqliteDatabase {
       this.checkFence();
       const trackChanges = this.meter !== undefined || this.writeGuard !== undefined;
       const beforeChanges = trackChanges ? this.totalChanges() : 0;
-      const { result } = this.run(statement);
+      const { result } = this.limited("execute", () => this.run(statement));
       const rowsWrittenDelta = trackChanges ? this.totalChanges() - beforeChanges : 0;
       if (rowsWrittenDelta > 0 && this.writeGuard) {
         const guard = this.writeGuard;
@@ -1388,7 +1435,7 @@ export class NativeSqliteDatabase {
     try {
       this.tx("BEGIN DEFERRED");
       this.checkFence();
-      const { result } = this.run(statement, true);
+      const { result } = this.limited("query", () => this.run(statement, true));
       this.checkFence();
       if (this.meter?.beforeCommit) {
         const meter = this.meter;
@@ -1431,14 +1478,17 @@ export class NativeSqliteDatabase {
       const results: SqlResult[] = [];
       let resultsBytes = 0;
       let outputRows = 0;
-      for (const item of inputs) {
-        const { result, resultBytes } = this.run(item);
-        resultsBytes += resultBytes + (results.length ? 1 : 0);
-        if (serializedTransactionBytes(resultsBytes) > 8_388_608)
-          throw error("sql_error", "result too large");
-        outputRows += result.rows.length;
-        results.push(result);
-      }
+      this.limited("transaction", () => {
+        for (const item of inputs) {
+          const { result, resultBytes } = this.run(item);
+          resultsBytes += resultBytes + (results.length ? 1 : 0);
+          if (serializedTransactionBytes(resultsBytes) > 8_388_608)
+            throw error("sql_error", "result too large");
+          outputRows += result.rows.length;
+          results.push(result);
+          this.execution?.checkpoint();
+        }
+      });
       const rowsWrittenDelta = trackChanges ? this.totalChanges() - beforeChanges : 0;
       if (rowsWrittenDelta > 0 && this.writeGuard) {
         const guard = this.writeGuard;

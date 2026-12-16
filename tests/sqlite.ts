@@ -33,6 +33,33 @@ function fixture() {
   };
 }
 
+test("invalid execution policies fail before database creation without loading an extension", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ts-budget-options-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const base = {
+    library: join(root, "unused.so"),
+    sha256: "0".repeat(64),
+    maxProgressCalls: 20,
+    maxCpuMs: 150,
+    maxWallMs: 300,
+  };
+  for (const invalid of [
+    { library: "relative.so" },
+    { sha256: "unknown" },
+    { maxCpuMs: 0 },
+    { maxWallMs: 0.5 },
+    { maxProgressCalls: 2 ** 31 },
+    { maxProgressCalls: Number.NaN },
+  ]) {
+    assert.throws(
+      () => NativeSqliteDatabase.create(root, "db", { executionBudget: { ...base, ...invalid } }),
+      TypeError,
+    );
+  }
+  // No partial file, no native library required by the default path.
+  NativeSqliteDatabase.create(root, "db").close();
+});
+
 test("UID isolation, durable reopen, direct changes, BLOB and FTS5", async () => {
   const f = fixture();
   try {

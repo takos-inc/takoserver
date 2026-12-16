@@ -16,6 +16,7 @@ import {
 } from "./forms.ts";
 import { captureStatement, captureTransaction, type CapturedStatement } from "./input.ts";
 import { SqliteInputBudget, type SqliteInputBytes } from "./input-budget.ts";
+import { captureExecutionPolicy, type SqliteExecutionPolicy } from "./execution-budget.ts";
 import {
   checkSqliteMeterLimit,
   DEFAULT_SQLITE_METER_MAX_BYTES,
@@ -136,6 +137,7 @@ export {
   verifySqliteStorageReading,
 };
 
+export type { SqliteExecutionPolicy, SqliteExecutionSample } from "./execution-budget.ts";
 export type LocalSqliteOptions = {
   root: string;
   organization: string;
@@ -149,6 +151,8 @@ export type LocalSqliteOptions = {
   meter?: boolean | SqliteMeterOptions;
   /** Shared by every target on this execution node. No guest control. */
   inputBudget?: SqliteInputBudget;
+  /** Optional private operator policy for each runtime call and migration file. */
+  executionBudget?: SqliteExecutionPolicy;
   rpoGuard?: boolean | SqliteRpoGuardOptions | SqliteRpoGuard;
 };
 export type SqliteBinding = Pick<NativeSqliteDatabase, "execute" | "query" | "transaction">;
@@ -228,7 +232,10 @@ export class LocalSqliteTarget implements Target {
     } else {
       this.#meterMaximumBytes = null;
     }
-    this.#options = { ...options };
+    this.#options = {
+      ...options,
+      executionBudget: captureExecutionPolicy(options.executionBudget),
+    };
     this.#root = join(
       options.root,
       createHash("sha256").update(options.organization).digest("hex"),
@@ -464,6 +471,7 @@ export class LocalSqliteTarget implements Target {
         : undefined;
 
     return {
+      ...(this.#options.executionBudget ? { executionBudget: this.#options.executionBudget } : {}),
       ...(this.#options.busyTimeoutMs !== undefined
         ? { busyTimeoutMs: this.#options.busyTimeoutMs }
         : {}),

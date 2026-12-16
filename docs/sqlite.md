@@ -58,7 +58,7 @@ const target = new LocalSqliteTarget({ ...placementOptions, inputBudget });
 
 All three binding methods reserve the UTF-8 byte length of the validated, normalized JSON statement array, with omitted parameters represented by an empty array. Each string is measured after JSON escaping and blobs include their base64 representation. A transaction must fit as one unit. Excess calls reject with `backend_unavailable` before dispatch. Invalid arguments still produce `TypeError`. Capacity returns after success, revocation, a queue refusal or an execution failure. The operator can query `inputBudget.pending(organization, uid)` without exposing query contents.
 
-This is an admission limit for retained input. It adds no billable units and does not reserve heap overhead, decoded values, results, migrations or unrelated buffers. Limit incoming transport size and CPU, wall time, process memory, WAL and disk separately. Long statements run synchronously and cannot be preempted by this scheduler.
+This is an admission limit for retained input. It adds no billable units and does not reserve heap overhead, decoded values, results, migrations or unrelated buffers. Limit incoming transport size and CPU, wall time, process memory, WAL and disk separately. Long statements run synchronously. On Linux the [optional execution budget](#optional-execution-budget-on-linux) can interrupt work inside the engine.
 
 The Worker projection copies and validates arguments before its first asynchronous grant check. The local binding also captures arguments before queueing. An operator must supply a live grant callback. The binding checks it at admission and again at dispatch. Waiting acquires no native connection or placement lease. Closing a target, retiring a UID, or revoking the grant prevents a queued call from opening a database. A process crash can discard waiting calls. The queue provides neither persistent receipts nor automatic replay.
 
@@ -68,6 +68,38 @@ Every binding call rechecks authorization, pending operations and UID ownership,
 To avoid a final WAL checkpoint on every call, one target can keep up to 16 additional connections open, one per recently used database. They never run application SQL or hold a transaction. A full set leaves other UIDs on the ordinary open-and-close path. Every 30 seconds an unreferenced timer closes entries idle for at least 30 seconds. This is a per-target bound. Provision file descriptors and WAL storage across all targets, and account for checkpoint work during cleanup. Use SQLite snapshots for backup while the service is running.
 
 DELETE closes the retained handle before unlinking files. Shutdown refuses new calls, attempts every close and keeps the exclusive placement lease if a handle could not be closed. Retry `close()` in that case. An interrupted process relies on SQLite WAL recovery. The [workload](sqlite-workload.md) measures the complete local binding path.
+
+## Optional execution budget on Linux
+
+An operator can give the native Node target an `executionBudget` for each query, execute, transaction or migration file. This local implementation uses a small [C extension](../src/sqlite/execution-budget.c) and SQLite's [progress callback](https://www.sqlite.org/c3ref/progress_handler.html). [Node's loader](https://nodejs.org/api/sqlite.html#databaseloadextensionpath) is enabled only on the private connection during installation and disabled before application SQL. Omit the policy to retain the portable path with no extension.
+
+Build and test the selected Node 26 runtime on a Linux host with a C11 compiler, SQLite development headers, a mounted `/proc` and an executable private build directory. The qualification command compiles the extension and runs actual SQLite operations in a disposable directory.
+
+```sh
+env -u NODE_ENV TMPDIR=/root/dev/tmp bun run test:sqlite-execution
+```
+
+For an operator build, compile `src/sqlite/execution-budget.c` with the same options as [the qualification script](../scripts/test-sqlite-execution.ts). The extension uses the connection's SQLite API table. Do not link another SQLite library. Install a single verified build in an immutable, operator-controlled location outside tenant data, with no group or other write access. Pin the lowercase SHA-256 of the binary in independent operator configuration and restart the process to replace the build. An application cannot supply the library, its digest or the limits.
+
+```ts
+const target = new LocalSqliteTarget({
+  ...placementOptions,
+  executionBudget: {
+    library: approvedAbsolutePath,
+    sha256: approvedLibraryDigest,
+    maxProgressCalls: testedProgressLimit,
+    maxCpuMs: testedThreadCpuLimit,
+    maxWallMs: testedBodyTimeLimit,
+    observe: reportDiagnostic,
+  },
+});
+```
+
+Each limit must be an integer from 1 through 2,147,483,647. With a policy, an unavailable or mismatched library blocks the connection. The runtime checks a regular file up to 4 MiB and loads the same open descriptor. Protect both the configuration and installation against modification for the life of the process. A hash cannot establish who authorized a binary.
+
+One budget covers the complete SQL body, including statement preparation, execution and output validation. A transaction shares a single budget across statements. Each new migration file gets its own budget. The native handler checks thread CPU and monotonic time about every 1,000 VM instructions. The Host also checks time after each group of 16 statements and on exit. Reaching a limit rejects the call before recording a write, a migration entry or a meter event. The normal error path rolls back the current transaction. Earlier committed migration files remain applied. The observer receives diagnostic counts and elapsed microseconds after execution. An observed statement may later be rolled back. These samples grant no billable quantity.
+
+The clock limits cover the SQL body. Queueing, opening the database, waiting for the writer lock, checking the fence, updating journals and meters, committing and flushing storage take additional time. Native work between callbacks can overrun a threshold. Progress frequency is approximate and cannot bound every allocation, blocking operation or temporary file. Retain independent process memory, CPU, wall-time and disk limits. This local test establishes interruption and recovery behavior, without qualifying a sales rate or production capacity.
 
 ## Write receipts for metered databases
 
