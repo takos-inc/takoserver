@@ -18,6 +18,8 @@ type Task = {
   uid: string;
   invoke: () => Promise<unknown>;
   acceptedAt: number;
+  expiresAt?: number;
+  timer?: ReturnType<typeof setTimeout>;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
 };
@@ -33,8 +35,15 @@ type OrganizationQueue = {
   queued: boolean;
 };
 
-const unavailable = () =>
-  Object.assign(new Error("SQLite admission capacity exceeded"), { name: "backend_unavailable" });
+const unavailable = (message = "SQLite admission capacity exceeded") =>
+  Object.assign(new Error(message), { name: "backend_unavailable" });
+const expired = () => unavailable("SQLite queue wait limit exceeded");
+
+export function queueWaitLimit(ms?: number): number | undefined {
+  if (ms !== undefined && (!Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647))
+    throw new RangeError("Invalid SQLite queue wait limit");
+  return ms;
+}
 
 export class SqliteAdmission {
   readonly #limits: AdmissionLimits;
@@ -62,7 +71,13 @@ export class SqliteAdmission {
     this.#limits = { ...limits };
   }
 
-  submit<T>(organization: string, uid: string, invoke: () => Promise<T>): Promise<T> {
+  submit<T>(
+    organization: string,
+    uid: string,
+    invoke: () => Promise<T>,
+    maxQueueWaitMs?: number,
+  ): Promise<T> {
+    const wait = queueWaitLimit(maxQueueWaitMs);
     const organizationCount = this.#organizationCounts.get(organization) ?? 0;
     const databaseCount = this.#databaseCounts.get(organization)?.get(uid) ?? 0;
     if (
@@ -94,6 +109,7 @@ export class SqliteAdmission {
       organizationQueue.databases.set(uid, databaseQueue);
     }
     databaseQueue.tasks.push(task);
+    if (wait !== undefined) this.#watch(task, databaseQueue, wait);
     if (!databaseQueue.active && !databaseQueue.queued) {
       databaseQueue.queued = true;
       organizationQueue.readyUids.push(uid);
@@ -113,6 +129,27 @@ export class SqliteAdmission {
     organizationDatabases.set(uid, databaseCount + 1);
     this.#scheduleDispatch();
     return promise as Promise<T>;
+  }
+
+  // A write that exceeds its queue limit must never run later. Unlink it
+  // even when the preceding task is still active, releasing its input bytes
+  // through the ordinary promise rejection path.
+  #watch(task: Task, queue: DatabaseQueue, wait: number): void {
+    const expiresAt = task.acceptedAt + wait;
+    task.expiresAt = expiresAt;
+    const expire = () => {
+      const index = queue.tasks.indexOf(task);
+      if (index < 0) return;
+      const remaining = expiresAt - performance.now();
+      if (remaining > 0) {
+        task.timer = setTimeout(expire, Math.ceil(remaining));
+        return;
+      }
+      queue.tasks.splice(index, 1);
+      this.#release(task, "waiting");
+      task.reject(expired());
+    };
+    task.timer = setTimeout(expire, wait);
   }
 
   observe(callback: (timing: SqliteTiming) => void): () => void {
@@ -175,7 +212,16 @@ export class SqliteAdmission {
     // Schedule remaining idle databases/organizations without waiting for this DB to finish.
     this.#scheduleDispatch();
 
+    // Timers can run late while synchronous SQLite is busy. Check the
+    // monotonic deadline again before opening a connection. Once selected,
+    // the statement owns its outcome and cannot be timed out by the queue.
+    if (task.timer !== undefined) clearTimeout(task.timer);
     const startedAt = performance.now();
+    if (task.expiresAt !== undefined && startedAt >= task.expiresAt) {
+      this.#release(task, "selected");
+      task.reject(expired());
+      return;
+    }
     let result: Promise<unknown>;
     try {
       result = Promise.resolve(task.invoke());
@@ -208,6 +254,12 @@ export class SqliteAdmission {
       }
     }
 
+    this.#release(task, "selected");
+    if (fulfilled) task.resolve(outcome);
+    else task.reject(outcome);
+  }
+
+  #release(task: Task, phase: "waiting" | "selected") {
     this.#nodeCount--;
     const organizationCount = (this.#organizationCounts.get(task.organization) ?? 1) - 1;
     if (organizationCount === 0) this.#organizationCounts.delete(task.organization);
@@ -221,7 +273,8 @@ export class SqliteAdmission {
     const organizationQueue = this.#organizations.get(task.organization);
     const databaseQueue = organizationQueue?.databases.get(task.uid);
     if (organizationQueue && databaseQueue) {
-      databaseQueue.active = false;
+      if (phase === "selected") databaseQueue.active = false;
+      if (databaseQueue.active) return;
       if (databaseQueue.tasks.length > 0) {
         if (!databaseQueue.queued) {
           databaseQueue.queued = true;
@@ -233,13 +286,21 @@ export class SqliteAdmission {
         }
       } else {
         organizationQueue.databases.delete(task.uid);
+        // The last task can expire before its UID or organization is selected.
+        if (databaseQueue.queued)
+          organizationQueue.readyUids = organizationQueue.readyUids.filter(
+            (uid) => uid !== task.uid,
+          );
+        if (organizationQueue.queued && !organizationQueue.readyUids.length) {
+          organizationQueue.queued = false;
+          const index = this.#readyOrganizations.indexOf(task.organization);
+          if (index >= 0) this.#readyOrganizations.splice(index, 1);
+        }
         if (organizationQueue.databases.size === 0 && !organizationQueue.queued)
           this.#organizations.delete(task.organization);
       }
     }
 
-    if (fulfilled) task.resolve(outcome);
-    else task.reject(outcome);
     this.#scheduleDispatch();
   }
 }

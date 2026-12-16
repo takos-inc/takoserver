@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { canonical, type Document, identifier } from "../core/json.ts";
 import type { Evidence, Job, Observation, Resource, Target } from "../core/model.ts";
 import type { AssetSource } from "../edge/assets.ts";
-import { localSqliteAdmission } from "./admission.ts";
+import { localSqliteAdmission, queueWaitLimit } from "./admission.ts";
 import { SqliteWriteReceipts } from "./write-receipts.ts";
 import { present, sync, unlink } from "./files.ts";
 import {
@@ -151,6 +151,8 @@ export type LocalSqliteOptions = {
   meter?: boolean | SqliteMeterOptions;
   /** Shared by every target on this execution node. No guest control. */
   inputBudget?: SqliteInputBudget;
+  /** Maximum time to wait for a turn. Never cancels an active write. */
+  maxQueueWaitMs?: number;
   /** Optional private operator policy for each runtime call and migration file. */
   executionBudget?: SqliteExecutionPolicy;
   rpoGuard?: boolean | SqliteRpoGuardOptions | SqliteRpoGuard;
@@ -234,6 +236,7 @@ export class LocalSqliteTarget implements Target {
     }
     this.#options = {
       ...options,
+      maxQueueWaitMs: queueWaitLimit(options.maxQueueWaitMs),
       executionBudget: captureExecutionPolicy(options.executionBudget),
     };
     this.#root = join(
@@ -1414,24 +1417,29 @@ export class LocalSqliteTarget implements Target {
     ) => {
       check();
       const enqueue = () =>
-        localSqliteAdmission.submit(organization, uid, () => {
-          // The queue reserves input capacity, never authorization. A stop,
-          // delete, rotation, or closure still takes precedence at dispatch.
-          check();
-          try {
-            const db = this.#db(uid);
+        localSqliteAdmission.submit(
+          organization,
+          uid,
+          () => {
+            // The queue reserves input capacity, never authorization. A stop,
+            // delete, rotation, or closure still takes precedence at dispatch.
+            check();
             try {
-              this.#keepWalOpen(uid);
-              // NativeSqliteDatabase completes the entire transaction on this
-              // stack and reports SQL failures as rejected Promises.
-              return fn(db);
-            } finally {
-              db.close();
+              const db = this.#db(uid);
+              try {
+                this.#keepWalOpen(uid);
+                // NativeSqliteDatabase completes the entire transaction on this
+                // stack and reports SQL failures as rejected Promises.
+                return fn(db);
+              } finally {
+                db.close();
+              }
+            } catch {
+              throw unavailable();
             }
-          } catch {
-            throw unavailable();
-          }
-        });
+          },
+          this.#options.maxQueueWaitMs,
+        );
       const budget = this.#options.inputBudget;
       return budget ? budget.run(organization, uid, statements, enqueue) : enqueue();
     };

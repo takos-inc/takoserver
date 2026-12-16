@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import { createApi, HostKeys, type Operation, type Target } from "../src/index.ts";
 import {
   SQLITE_DATABASE_FORM,
@@ -17,6 +18,7 @@ import {
   LocalSqliteTarget,
   SqliteInputBudget,
   type SqliteInputBytes,
+  type SqliteExecutionSample,
 } from "../src/sqlite/target.ts";
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
@@ -73,7 +75,14 @@ function argumentsFrom(argv: string[]) {
   for (let i = 0; i < argv.length; i++) {
     const arg = required(argv[i]);
     if (
-      !["--databases", "--workload", "--concurrency", "--input-bytes"].includes(arg) ||
+      ![
+        "--databases",
+        "--workload",
+        "--concurrency",
+        "--input-bytes",
+        "--max-queue-wait-ms",
+        "--execution-sha256",
+      ].includes(arg) ||
       values.has(arg)
     )
       throw new Error(`Unknown or repeated argument: ${arg}`);
@@ -108,17 +117,59 @@ function argumentsFrom(argv: string[]) {
       node: required(node),
     };
   }
-  return { databases: [...new Set(databases)], workload, concurrency, inputBytes };
+  const limit = values.get("--max-queue-wait-ms");
+  if (limit !== undefined && !/^[1-9]\d*$/.test(limit))
+    throw new Error("Expected a positive queue wait in milliseconds");
+  const maxQueueWaitMs = limit === undefined ? undefined : Number(limit);
+  const executionSha256 = values.get("--execution-sha256");
+  if (executionSha256 !== undefined && !/^[a-f0-9]{64}$/.test(executionSha256))
+    throw new Error("Expected a lowercase SHA-256 digest for execution-budget.so");
+  return {
+    databases: [...new Set(databases)],
+    workload,
+    concurrency,
+    inputBytes,
+    maxQueueWaitMs,
+    executionSha256,
+  };
 }
 
-async function installTargets(count: number, inputBytes?: SqliteInputBytes) {
+const emptyExecution = () => ({
+  samples: 0,
+  cpuMicros: 0,
+  wallMicros: 0,
+  progressCalls: 0,
+  stopped: 0,
+});
+async function installTargets(count: number, options: ReturnType<typeof argumentsFrom>) {
+  const { inputBytes, maxQueueWaitMs, executionSha256 } = options;
   const inputBudget = inputBytes && new SqliteInputBudget(inputBytes);
+  const execution = emptyExecution();
+  const executionBudget =
+    executionSha256 === undefined
+      ? undefined
+      : {
+          library: fileURLToPath(new URL("./execution-budget.so", import.meta.url)),
+          sha256: executionSha256,
+          maxProgressCalls: 64,
+          maxCpuMs: 30_000,
+          maxWallMs: 60_000,
+          observe(sample: SqliteExecutionSample) {
+            execution.samples++;
+            execution.cpuMicros += sample.cpuMicros;
+            execution.wallMicros += sample.wallMicros;
+            execution.progressCalls += sample.progressCalls;
+            if (sample.stop !== null) execution.stopped++;
+          },
+        };
   const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "takos-sqlite-workload-"));
   const sets = new Map([[migrationSet.manifestSha256, migrationSet]]);
   const open = () =>
     new LocalSqliteTarget({
       root,
       inputBudget,
+      maxQueueWaitMs,
+      executionBudget,
       organization: ORGANIZATION,
       resolveSet: (organization, _uid, digest) =>
         organization === ORGANIZATION ? (sets.get(digest) ?? null) : null,
@@ -208,6 +259,7 @@ async function installTargets(count: number, inputBytes?: SqliteInputBytes) {
       uids,
       bindings,
       inputBudget,
+      execution: executionBudget ? execution : undefined,
       close: () => target.close(),
       reopen() {
         target.close();
@@ -355,6 +407,9 @@ async function runScenario(
       sampledNodeBytes = Math.max(sampledNodeBytes, pending.node);
     }
   });
+  // Exclude migrations, seed data, resetting tables and durable readback.
+  if (fixture.execution) Object.assign(fixture.execution, emptyExecution());
+  const beforeCpu = process.threadCpuUsage();
   const started = performance.now();
   try {
     await Promise.all(
@@ -393,6 +448,12 @@ async function runScenario(
     unsubscribe();
   }
   const elapsedMs = performance.now() - started;
+  const cpu = process.threadCpuUsage(beforeCpu);
+  const execution = fixture.execution && { ...fixture.execution };
+  if (execution && !errors.length) {
+    assert.equal(execution.samples, scenario.operations.length);
+    assert.equal(execution.stopped, 0);
+  }
   assert(timings.every((t) => t.organization === ORGANIZATION && samplesByUid.has(t.uid)));
   assert(timings.length >= samples.length && timings.length <= scenario.operations.length);
   if (!errors.length) {
@@ -459,6 +520,8 @@ async function runScenario(
   }
   return {
     summary: stats(samples, errors.length, elapsedMs),
+    threadCpuMicros: cpu.user + cpu.system,
+    execution,
     dispatch: {
       all: phases(timings),
       neighbors: neighbors.length ? phases(timings.filter((t) => t.uid !== fixture.uids[0])) : null,
@@ -507,7 +570,7 @@ async function main() {
   const results = [];
   const comparisons = [];
   for (const databaseCount of options.databases) {
-    const fixture = await installTargets(databaseCount, options.inputBytes);
+    const fixture = await installTargets(databaseCount, options);
     try {
       for (const noisyNeighbor of [false, true]) {
         await resetWorkload(fixture);

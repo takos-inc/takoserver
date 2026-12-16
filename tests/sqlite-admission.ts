@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { performance } from "node:perf_hooks";
 import { SqliteAdmission } from "../src/sqlite/admission.ts";
 import { SqliteInputBudget } from "../src/sqlite/input-budget.ts";
 import { captureTransaction } from "../src/sqlite/input.ts";
@@ -183,6 +184,97 @@ test("per-database queues do not serialize unrelated orgs or DBs while keeping p
   assert.equal(await heldDb.promise, "first-done");
   assert.equal(await sameDbSecond, "same-db-second");
   assert.equal(sameDbSecondStarted, true);
+});
+
+test("invalid queue limits are rejected before any work is admitted", async () => {
+  const scheduler = new SqliteAdmission({ database: 1, organization: 1, node: 1 });
+  for (const value of [0, -1, 1.5, NaN, Infinity, 2_147_483_648]) {
+    assert.throws(() => scheduler.submit("o", "d", async () => "invalid", value), RangeError);
+  }
+  assert.equal(await scheduler.submit("o", "d", async () => "ok", 2_147_483_647), "ok");
+});
+
+function queueClock(t: import("node:test").TestContext) {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  return (elapsed: number, timerStep = elapsed) => {
+    now += elapsed;
+    t.mock.timers.tick(timerStep);
+  };
+}
+
+test("expiry releases a queued slot without interrupting active work or losing FIFO", async (t) => {
+  const advance = queueClock(t);
+  const scheduler = new SqliteAdmission({ database: 3, organization: 3, node: 3 });
+  const gate = deferred<string>();
+  const started = deferred<void>();
+  const order: string[] = [];
+  const selected: string[] = [];
+  scheduler.observe((t) => selected.push(t.uid));
+  const active = scheduler.submit(
+    "a",
+    "hot",
+    () => {
+      started.resolve();
+      order.push("active");
+      return gate.promise;
+    },
+    2,
+  );
+  await started.promise;
+  const late = scheduler.submit("a", "hot", async () => order.push("late"), 5);
+  const next = scheduler.submit("a", "hot", async () => order.push("next"));
+  const refused = assert.rejects(late, { name: "backend_unavailable" });
+  advance(3, 5); // Early timer. The actual wait is still below the limit.
+  await assert.rejects(
+    scheduler.submit("b", "free", async () => false),
+    { name: "backend_unavailable" },
+  );
+  advance(2);
+  await refused;
+  assert.deepEqual(selected, []);
+  assert.equal(await scheduler.submit("b", "free", async () => true), true);
+  const last = scheduler.submit("a", "hot", async () => order.push("last"));
+  assert.deepEqual(order, ["active"]);
+  gate.resolve("completed");
+  assert.equal(await active, "completed");
+  await Promise.all([next, last]);
+  assert.deepEqual(order, ["active", "next", "last"]);
+  assert.deepEqual(selected, ["free", "hot", "hot", "hot"]);
+});
+
+test("expiry removes a waiting UID and organization before their first turn", async (t) => {
+  const advance = queueClock(t);
+  const scheduler = new SqliteAdmission({ database: 2, organization: 2, node: 3 });
+  const order: string[] = [];
+  const run = (org: string, uid: string, wait?: number) =>
+    scheduler.submit(org, uid, async () => order.push(org + uid), wait);
+  const expired = Promise.all([
+    assert.rejects(run("a", "one", 7), { name: "backend_unavailable" }),
+    assert.rejects(run("b", "one", 7), { name: "backend_unavailable" }),
+  ]);
+  const keep = run("b", "two");
+  advance(7);
+  await expired;
+  await Promise.all([keep, run("a", "one"), run("b", "one")]);
+  assert.deepEqual(order, ["btwo", "aone", "bone"]);
+});
+
+test("dispatch enforces the exact queue boundary when timer delivery is late", async (t) => {
+  const advance = queueClock(t);
+  const scheduler = new SqliteAdmission({ database: 2, organization: 2, node: 2 });
+  const calls: string[] = [];
+  const late = assert.rejects(
+    scheduler.submit("a", "db", async () => calls.push("late"), 10),
+    { name: "backend_unavailable" },
+  );
+  const onTime = scheduler.submit("a", "db", async () => calls.push("valid"), 11);
+  advance(10, 0);
+  await Promise.all([late, onTime]);
+  advance(10);
+  assert.deepEqual(calls, ["valid"]);
+  assert.equal(await scheduler.submit("a", "db", async () => true), true);
 });
 
 test("input capacity uses exact normalized UTF-8 bytes across all values and statements", async () => {

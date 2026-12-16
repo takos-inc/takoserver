@@ -70,7 +70,10 @@ function verified(...files: string[]) {
 }
 async function fixture(
   t: import("node:test").TestContext,
-  extra: Pick<LocalSqliteOptions, "meter" | "rpoGuard" | "now" | "inputBudget"> = {},
+  extra: Pick<
+    LocalSqliteOptions,
+    "meter" | "rpoGuard" | "now" | "inputBudget" | "maxQueueWaitMs"
+  > = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "ts-next-target-"));
   const sets = new Map<string, ValidatedMigrationSet>();
@@ -971,6 +974,53 @@ test("revocation, shutdown and deletion fence previously queued work", async (t)
   }
   await late;
   assert.equal(existsSync(dbFile(f.root, uid)), false);
+});
+
+test("expired calls release bytes and never change data, write receipts or usage", async (t) => {
+  const inputBudget = new SqliteInputBudget({ database: 4096, organization: 4096, node: 4096 });
+  let at = meteredMinute + 100;
+  const f = await fixture(t, {
+    inputBudget,
+    maxQueueWaitMs: 100,
+    meter: true,
+    rpoGuard: true,
+    now: () => at,
+  });
+  const uid = await f.install(DATABASE);
+  await f.install(APPLICATION, specFor(uid, await f.store(verified(initial))));
+  const db = f.target.binding(organization, uid, () => true);
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const held = localSqliteAdmission.submit(organization, uid, () => {
+    started.resolve();
+    return gate.promise;
+  });
+  await started.promise;
+  try {
+    const rejected = { name: "backend_unavailable", message: "SQLite queue wait limit exceeded" };
+    const waiting = Promise.all([
+      assert.rejects(db.execute("UPDATE counter SET n=99"), rejected),
+      assert.rejects(db.query("SELECT n FROM counter"), rejected),
+      assert.rejects(db.transaction([{ sql: "UPDATE counter SET n=100" }]), rejected),
+    ]);
+    assert.ok(inputBudget.pending(organization, uid).node > 0);
+    await waiting;
+    assert.deepEqual(inputBudget.pending(organization, uid), {
+      node: 0,
+      organization: 0,
+      database: 0,
+    });
+  } finally {
+    gate.resolve();
+    await held;
+  }
+  assert.equal((await db.query("SELECT n FROM counter")).rows[0]?.n, 1);
+  assert.equal(f.target.rpoStatus(organization, uid).writeSeq, 1);
+  f.restart();
+  at = meteredMinute + 60_000;
+  const report = f.target.closeMeter(organization, uid, meteredMinute);
+  assert.equal(report.reportedChanges.quantity, "1"); // migration only
+  assert.equal(report.outputRows.quantity, "1"); // the fresh query
 });
 
 test("local admission bounds one database and still dispatches its neighbor", async (t) => {

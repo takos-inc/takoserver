@@ -26,6 +26,23 @@ TMPDIR=/root/dev/tmp node "$task_scratch/sqlite-workload.mjs" \
 
 To exercise the optional queue payload limit, add `--input-bytes 65536,262144,1048576`. This example bounds input to 64 KiB per database, 256 KiB per organization and 1 MiB for the isolate. These values are synthetic. The same [input budget](sqlite.md) remains in effect when the target reopens. Each scenario checks that all reservations are returned and records the maximum node payload sampled at dispatch completion. This sample excludes transport, validation and JavaScript object overhead. It is neither a heap measurement nor a customer charge. Omit the argument to keep the existing count-only behavior.
 
+## Queue and execution limits
+
+Use `--max-queue-wait-ms 30000` to reject work that waited too long to start. A rejected task has no dispatch timing. To include the [Linux execution budget](sqlite.md#optional-execution-budget-on-linux), build the library in the same private directory as the Node bundle and pass its digest. Omit the digest for the ordinary SQLite path. Keep all other inputs identical when comparing the two paths.
+
+```sh
+umask 077
+task_scratch=$(mktemp -d /root/dev/tmp/sqlite-workload.XXXXXX)
+bun build tests/sqlite-workload.ts --target node --outfile "$task_scratch/sqlite-workload.mjs"
+cc -std=c11 -O2 -shared -fPIC -Wall -Wextra -Werror -pedantic \
+  src/sqlite/execution-budget.c -o "$task_scratch/execution-budget.so"
+digest=$(sha256sum "$task_scratch/execution-budget.so" | cut -d ' ' -f1)
+TMPDIR="$task_scratch" node "$task_scratch/sqlite-workload.mjs" \
+  --input-bytes 65536,262144,1048576 --max-queue-wait-ms 30000 --execution-sha256 "$digest"
+```
+
+The synthetic SQL limits are 64 progress callbacks, 30 seconds of thread CPU and 60 seconds of elapsed time per call or migration file. They also apply during setup and readback. Each scenario reports the calling thread's user and system CPU combined in `threadCpuMicros`. This covers the harness, queue, binding and embedded database during the measured loop. The optional `execution` object totals the narrower in-engine observations over those same operations. A successful run requires one sample per operation and zero stops. Short statements can finish with zero callbacks. These measurements do not cover other threads or servers. They cannot establish a customer price, a billable row count or an enforceable whole-process limit.
+
 ## Synthetic work and comparison
 
 Each operation cycles through three paths:

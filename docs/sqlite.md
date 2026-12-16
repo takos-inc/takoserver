@@ -60,6 +60,8 @@ All three binding methods reserve the UTF-8 byte length of the validated, normal
 
 This is an admission limit for retained input. It adds no billable units and does not reserve heap overhead, decoded values, results, migrations or unrelated buffers. Limit incoming transport size and CPU, wall time, process memory, WAL and disk separately. Long statements run synchronously. On Linux the [optional execution budget](#optional-execution-budget-on-linux) can interrupt work inside the engine.
 
+Set the optional operator field `maxQueueWaitMs` on the target to limit how long a binding call may wait for a turn. It takes an integer from 1 to 2,147,483,647 milliseconds. The default has no deadline. The queue removes expired work, rejects with `backend_unavailable`, and returns the task and input reservations. Dispatch checks the monotonic deadline again before opening the database, even if the event loop delayed the timer. Expired calls produce no SQL, usage or dispatch timing. A timer cannot interrupt a synchronous operation or undo a selected write. The bound controls whether work may start, and does not guarantee a response by the deadline. A caller disconnect does not itself cancel queued work.
+
 The Worker projection copies and validates arguments before its first asynchronous grant check. The local binding also captures arguments before queueing. An operator must supply a live grant callback. The binding checks it at admission and again at dispatch. Waiting acquires no native connection or placement lease. Closing a target, retiring a UID, or revoking the grant prevents a queued call from opening a database. A process crash can discard waiting calls. The queue provides neither persistent receipts nor automatic replay.
 
 
