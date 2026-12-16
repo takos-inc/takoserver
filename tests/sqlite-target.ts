@@ -599,7 +599,7 @@ test("meter recovers each side of app COMMIT and journal COMMIT without replayin
   }
   const summary = close();
   // 1 migration row + one execute + two transaction rows + one execute.
-  assert.equal(summary.rowsWritten.quantity, "5");
+  assert.equal(summary.reportedChanges.quantity, "5");
   assert.equal(summary.outputRows.quantity, "5");
   assert.equal(summary.rowsReadAvailability, "unavailable");
   f.restart();
@@ -648,7 +648,7 @@ test("receipt settlement survives an interrupted migration file and resumes the 
   assert.equal(f.target.rpoStatus(organization, uid).writeSeq, 2);
   const row = await f.target.binding(organization, uid, () => true).query("SELECT n FROM counter");
   assert.equal(row.rows[0]?.n, 5);
-  assert.equal(close().rowsWritten.quantity, "2");
+  assert.equal(close().reportedChanges.quantity, "2");
 });
 
 test("an unresolved receipt holds closing and backup confirmation until the exact file is present", async (t) => {
@@ -695,7 +695,7 @@ test("an unresolved receipt holds closing and backup confirmation until the exac
   const repair = new DatabaseSync(file);
   repair.prepare("UPDATE _takos_write_receipt SET event=?").run(String(prior));
   repair.close();
-  assert.equal(close().rowsWritten.quantity, "2");
+  assert.equal(close().reportedChanges.quantity, "2");
   assert.equal(f.target.rpoStatus(organization, uid).writeSeq, 2);
   // Even without a pending intent the owner detects a regressed image.
   f.target.close();
@@ -766,7 +766,7 @@ test("the private commit marker never changes guest row counts and cannot be use
   ]);
   assert.equal(step.results[0]?.rowsWritten, 1);
   assert.deepEqual({ ...step.results[1]?.rows[0] }, { c: 1, t: 1 });
-  assert.equal(close().rowsWritten.quantity, "2");
+  assert.equal(close().reportedChanges.quantity, "2");
 });
 
 test("a metered restore binds its source marker without inheriting the source charge", async (t) => {
@@ -825,11 +825,11 @@ test("a metered restore binds its source marker without inheriting the source ch
   );
   now = meteredMinute + 60_000;
   assert.equal(
-    source.target.closeMeter(organization, from, meteredMinute).rowsWritten.quantity,
+    source.target.closeMeter(organization, from, meteredMinute).reportedChanges.quantity,
     "1",
   );
   assert.equal(
-    destination.target.closeMeter(organization, to, meteredMinute).rowsWritten.quantity,
+    destination.target.closeMeter(organization, to, meteredMinute).reportedChanges.quantity,
     "1",
   );
   assert.equal(destination.target.rpoStatus(organization, to).writeSeq, 1);

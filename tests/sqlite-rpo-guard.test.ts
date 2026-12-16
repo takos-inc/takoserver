@@ -271,7 +271,7 @@ describe("5-Minute SQLite RPO Lag Guard", () => {
       now = resumedWriteAt;
       const pausedMinuteMeter = target.closeMeter(organization, "db-a", blockedMinuteStart);
       // Only the 'at-5m' insert at t0+5m00s (= blockedMinuteStart) was committed; blocked writes charged 0!
-      expect(pausedMinuteMeter.rowsWritten.quantity).toBe("1");
+      expect(pausedMinuteMeter.reportedChanges.quantity).toBe("1");
 
       expect(
         (await bindingARestarted.execute("INSERT INTO items(label) VALUES ('resumed-exec')"))

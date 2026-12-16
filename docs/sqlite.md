@@ -65,7 +65,9 @@ For a new metered UID, the operator journal records a head alongside its initial
 
 The [interruption tests](../tests/sqlite-target.ts) exercise loss on both sides of both commits, rollback, recovery, relocation, conflicting evidence and a second database in the same organization. These checks assume a single lease holder and intact durable files. They do not reconstruct a lost journal, make an ambiguous client retry safe, or upgrade an older metered image with no receipt head. Unmetered legacy UIDs remain unmetered. An unavailable head needs operator reconciliation.
 
-The write counter uses SQLite's [total changes](https://sqlite.org/c3ref/total_changes.html). It includes trigger effects but omits implicit deletes from conflict replacement. The counter is not yet qualified for billing every supported SQL operation. Output rows are diagnostics only. The adapter emits no scanned-row usage and does not infer zero reads from an empty result.
+The adapter exposes SQLite's [total changes](https://sqlite.org/c3ref/total_changes.html) as `reportedChanges` for diagnostics. This counter includes trigger effects and virtual-table shadow-table work while omitting implicit deletes from conflict replacement. The returned `outputRows` count also cannot establish how many rows were scanned. Both availability fields are `unavailable`. The conversion to usage records preserves measured storage byte-seconds and each interval boundary, including zero storage. It emits no read or write row records.
+
+Existing write receipts still use the original counter to reconcile commits after a crash. The public SQL result field `rowsWritten` keeps its prior per-statement semantics. An operator with an outstanding row-priced agreement must reconcile the missing quantities independently before settling it.
 
 ## Remaining qualification work
 

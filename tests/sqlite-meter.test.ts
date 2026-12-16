@@ -74,7 +74,30 @@ function makeJob(
 }
 
 describe("Edge SQLite 1.0.0 metering", () => {
-  test("keeps output-row diagnostics unbilled while metering writes, storage, and rollbacks", async () => {
+  test("keeps total_changes replacement and trigger observations diagnostic", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE item (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b TEXT UNIQUE);
+        CREATE TABLE audit (value TEXT);
+        CREATE TRIGGER item_audit AFTER INSERT ON item BEGIN
+          INSERT INTO audit(value) VALUES (new.a);
+        END;
+        INSERT INTO item(id, a, b) VALUES (1, 'left', 'x'), (2, 'right', 'y');
+      `);
+      db.exec("DELETE FROM audit");
+      const beforeReplace = Number(db.prepare("SELECT total_changes() AS n").get()?.n);
+      db.exec("INSERT OR REPLACE INTO item(id, a, b) VALUES (3, 'left', 'y')");
+      const afterReplace = Number(db.prepare("SELECT total_changes() AS n").get()?.n);
+      expect(afterReplace - beforeReplace).toBe(2); // replacement + trigger, implicit deletes omitted
+      expect(Number(db.prepare("SELECT count(*) AS n FROM item").get()?.n)).toBe(1);
+      expect(Number(db.prepare("SELECT count(*) AS n FROM audit").get()?.n)).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("records committed row diagnostics and projects only storage across rollbacks", async () => {
     const root = makeTempDir("ts-sqlite-meter-");
     let at = minute + 1_000;
     const sets = new Map<string, ValidatedMigrationSet>();
@@ -208,15 +231,14 @@ describe("Edge SQLite 1.0.0 metering", () => {
         ],
       });
 
-      // Expected rowsWritten:
+      // Expected reported changes:
       //   Part 1 [1s, 30s): migration 2 inserts + 2 trigger inserts = 4 (ledger row excluded!);
       //                     execute 1 insert + 1 trigger insert = 2 -> subtotal 6
-      //                     (query INSERT RETURNING and rolled-back tx charged 0!)
+      //                     (the rollback-only query and failed transaction do not contribute)
       //   Part 2 [30s, 60s): transaction 1 update = 1
       //   Total: 7
-      expect(closed.rowsWritten).toEqual({
+      expect(closed.reportedChanges).toEqual({
         resourceUid: "db-1",
-        meter: SQLITE_ROWS_WRITTEN_METER,
         from: minute + 1_000,
         to: minute + 60_000,
         quantity: "7",
@@ -252,12 +274,11 @@ describe("Edge SQLite 1.0.0 metering", () => {
         cuts,
       );
 
-      // Only the two measured meters can become UsageRecords. No read slice,
-      // including a zero slice, may claim a scanned-row measurement.
+      // Storage is the only measured quantity, even when row diagnostics are zero.
       const slices = toSqliteMeterUsageRecords(closed);
-      expect(slices).toHaveLength(4); // 2 available meters * 2 parts
+      expect(slices).toHaveLength(2); // Storage only; row counts are diagnostics.
       expect(slices.some((slice) => slice.meter === SQLITE_ROWS_READ_METER)).toBe(false);
-      expect(slices.filter((slice) => slice.meter === SQLITE_ROWS_WRITTEN_METER)).toHaveLength(2);
+      expect(slices.filter((slice) => slice.meter === SQLITE_ROWS_WRITTEN_METER)).toHaveLength(0);
       expect(slices.filter((slice) => slice.meter === SQLITE_STORAGE_METER)).toHaveLength(2);
       for (const slice of slices) {
         expect(slice.quantity).toMatch(/^(0|[1-9][0-9]{0,17})$/);
@@ -300,7 +321,7 @@ describe("Edge SQLite 1.0.0 metering", () => {
           (slice) => slice.meter === SQLITE_ROWS_READ_METER,
         ),
       ).toBe(false);
-      expect(secondMinute.rowsWritten.quantity).toBe("0");
+      expect(secondMinute.reportedChanges.quantity).toBe("0");
       expect(secondMinute.storage.byteMilliseconds).toBe(
         String(BigInt(afterLargeInsertBytes) * 15_000n),
       );
@@ -371,7 +392,7 @@ describe("Edge SQLite 1.0.0 metering", () => {
       expect(
         toSqliteMeterUsageRecords(reading).some((slice) => slice.meter === SQLITE_ROWS_READ_METER),
       ).toBe(false);
-      expect(reading.rowsWritten.quantity).toBe("4");
+      expect(reading.reportedChanges.quantity).toBe("4");
       expect(reading.storage.byteMilliseconds).toBe("6000");
       expect(reading.storage.quantity).toBe("6");
       expect(reading.storage.parts).toEqual([
@@ -386,8 +407,43 @@ describe("Edge SQLite 1.0.0 metering", () => {
       expect(idle.outputRows.quantity).toBe("0");
       expect(idle.rowsReadAvailability).toBe("unavailable");
       expect(toSqliteMeterUsageRecords(idle).map((slice) => slice.meter)).toEqual([
-        SQLITE_ROWS_WRITTEN_METER,
         SQLITE_STORAGE_METER,
+      ]);
+      expect(() =>
+        toSqliteMeterUsageRecords({
+          ...idle,
+          rowsWrittenAvailability: "available" as "unavailable",
+        }),
+      ).toThrow();
+      expect(() =>
+        toSqliteMeterUsageRecords({
+          ...idle,
+          rowsReadAvailability: "available" as "unavailable",
+        }),
+      ).toThrow();
+      expect(() =>
+        toSqliteMeterUsageRecords({
+          ...idle,
+          rowsWritten: idle.reportedChanges,
+        } as typeof idle),
+      ).toThrow();
+
+      expect(idle.rowsWrittenAvailability).toBe("unavailable");
+      expect("meter" in idle.reportedChanges).toBe(false);
+      for (const patch of [
+        { reportedChanges: { ...idle.reportedChanges, quantity: "1" } },
+        { reportedChanges: { ...idle.reportedChanges, meter: SQLITE_ROWS_WRITTEN_METER } },
+        { outputRows: { ...idle.outputRows, meter: SQLITE_ROWS_READ_METER } },
+        { storage: { ...idle.storage, quantity: "99999" } },
+        { storage: { ...idle.storage, to: idle.to + 1 } },
+        { storage: { ...idle.storage, resourceUid: "other-db" } },
+      ])
+        expect(() => toSqliteMeterUsageRecords({ ...idle, ...patch })).toThrow();
+      store.start("empty-bytes", minute, 0, 100);
+      const empty = store.closeMinute("empty-bytes", minute, [minute + 1000], minute + 60_000);
+      expect(toSqliteMeterUsageRecords(empty).map((r) => [r.meter, r.quantity])).toEqual([
+        [SQLITE_STORAGE_METER, "0"],
+        [SQLITE_STORAGE_METER, "0"],
       ]);
 
       // Unrepresentable split (1 byte for 1s = 1000 byte-ms split into two nonzero halves requiring 1+1 > 1) throws RangeError.
@@ -430,7 +486,7 @@ describe("Edge SQLite 1.0.0 metering", () => {
       rawStore.retire("db-same-ms", minute + 10_000);
       const sameMsClosed = rawStore.closeMinute("db-same-ms", minute, [], minute + 10_000);
       expect(sameMsClosed.outputRows.quantity).toBe("3");
-      expect(sameMsClosed.rowsWritten.quantity).toBe("5");
+      expect(sameMsClosed.reportedChanges.quantity).toBe("5");
 
       // Exact minute-boundary operation + retire(uid, minute + 60_000) is also preserved!
       rawStore.start("db-boundary-retire", minute, 4096, 1_000_000);
@@ -448,7 +504,7 @@ describe("Edge SQLite 1.0.0 metering", () => {
         minute + 60_000,
       );
       expect(boundaryClosed.outputRows.quantity).toBe("1");
-      expect(boundaryClosed.rowsWritten.quantity).toBe("2");
+      expect(boundaryClosed.reportedChanges.quantity).toBe("2");
     } finally {
       rawDb.close();
     }
@@ -521,7 +577,8 @@ describe("Edge SQLite 1.0.0 metering", () => {
       ]);
       expect(() => meteredDb.applyMigrationSet(partialSet)).toThrow();
       const closed = store.closeMinute("capped-db", minute, [], minute + 60_000);
-      expect(closed.rowsWritten.quantity).toBe("2");
+      expect(closed.reportedChanges.quantity).toBe("2");
+      expect(closed.rowsWrittenAvailability).toBe("unavailable");
     } finally {
       meteredDb.close();
       store.close();

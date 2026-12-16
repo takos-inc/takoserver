@@ -31,7 +31,9 @@ import {
   type SqliteMeterUsageSlice,
   type SqliteMinuteReading,
   type SqliteOutputRowsReading,
+  type SqliteRowDiagnostic,
   type SqliteRowsReadAvailability,
+  type SqliteRowsWrittenAvailability,
   type SqliteStoragePart,
   type SqliteStorageReading,
   toSqliteMeterUsageRecords,
@@ -100,7 +102,9 @@ export type {
   SqliteMeterUsageSlice,
   SqliteMinuteReading,
   SqliteOutputRowsReading,
+  SqliteRowDiagnostic,
   SqliteRowsReadAvailability,
+  SqliteRowsWrittenAvailability,
   SqliteRpoGuardOptions,
   SqliteRpoStatus,
   SqliteStoragePart,
@@ -692,7 +696,7 @@ export class LocalSqliteTarget implements Target {
     return this.#meter.policy(uid);
   }
 
-  /** Seal a finished UTC minute: writes/storage are billable, rows-read unavailable. */
+  /** Seal a UTC interval with row diagnostics and measured storage byte-seconds. */
   closeMeter(
     organization: string,
     uid: string,

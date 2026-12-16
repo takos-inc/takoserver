@@ -48,6 +48,7 @@ export const SQLITE_METERS = [
 export type SqliteMeterUrl = (typeof SQLITE_METERS)[number];
 export type SqliteMeterOperationKind = "query" | "execute" | "transaction" | "migration";
 export type SqliteRowsReadAvailability = "unavailable";
+export type SqliteRowsWrittenAvailability = "unavailable";
 
 // Default 256 MiB matches NativeSqliteDatabase's default max_page_count (65,536 * 4096).
 export const DEFAULT_SQLITE_METER_MAX_BYTES = 256 * 1024 * 1024;
@@ -87,8 +88,9 @@ export type SqliteMeterEventReading<M extends SqliteMeterUrl = SqliteMeterUrl> =
   parts: readonly SqliteMeterEventPart[];
 }>;
 
-/** Diagnostic only: returned rows are not the frozen scanned-rows meter. */
-export type SqliteOutputRowsReading = Omit<SqliteMeterEventReading, "meter">;
+/** Neither counter carries a meter URL or represents billable row usage. */
+export type SqliteRowDiagnostic = Omit<SqliteMeterEventReading, "meter">;
+export type SqliteOutputRowsReading = SqliteRowDiagnostic;
 
 export type SqliteStoragePart = Readonly<{
   from: number;
@@ -117,7 +119,9 @@ export type SqliteMinuteReading = Readonly<{
    */
   rowsReadAvailability: SqliteRowsReadAvailability;
   outputRows: SqliteOutputRowsReading;
-  rowsWritten: SqliteMeterEventReading<typeof SQLITE_ROWS_WRITTEN_METER>;
+  /** SQLite total_changes() is diagnostic only and is not a logical write count. */
+  rowsWrittenAvailability: SqliteRowsWrittenAvailability;
+  reportedChanges: SqliteRowDiagnostic;
   storage: SqliteStorageReading;
 }>;
 
@@ -135,6 +139,7 @@ export type SqliteMeterOperationInput = {
   outputRows: number;
   /** Only output-row diagnostics are accepted; scanned-row evidence needs a new durable representation. */
   measurement?: "output-rows";
+  /** Durable diagnostic retained for replay and write recovery. */
   rowsWritten: number;
   storageBytes?: number;
   eventId?: string;
@@ -322,38 +327,56 @@ export function verifySqliteStorageReading(
   requireValid(canonicalJson(reading) === canonicalJson(expected));
 }
 
-/**
- * Project a closed SQLite minute reading into UsageRecord-compatible slices.
- *
- * The frozen rows-read meter is unavailable here. Emit no rows-read record,
- * including no zero record: zero would falsely claim a measured count.
- */
+/** Only the storage integral is a qualified quantity. Preserve every
+ * boundary, including a measured zero. A missing row count is never zero. */
 export function toSqliteMeterUsageRecords(
   reading: SqliteMinuteReading,
 ): readonly SqliteMeterUsageSlice[] {
-  if (reading.rowsReadAvailability !== "unavailable") {
-    throw unavailable("SQLite scanned-rows evidence is unavailable");
-  }
-  const slices: SqliteMeterUsageSlice[] = [];
-  const pushParts = (
-    meter: SqliteMeterUrl,
-    parts: readonly { from: number; to: number; quantity: string }[],
-  ) => {
-    for (const part of parts) {
-      if (!QUANTITY_RE.test(part.quantity))
-        throw new RangeError("Invalid SQLite meter quantity string");
-      slices.push({
-        resourceUid: reading.resourceUid,
-        meter,
-        periodStart: new Date(part.from).toISOString(),
-        periodEnd: new Date(part.to).toISOString(),
-        quantity: part.quantity,
-      });
+  requireValid(
+    reading.rowsWrittenAvailability === "unavailable" &&
+      reading.rowsReadAvailability === "unavailable" &&
+      !("rowsWritten" in reading) &&
+      !("rowsRead" in reading) &&
+      reading.storage &&
+      Array.isArray(reading.storage.parts),
+    "SQLite row counts are diagnostic only",
+  );
+  const { storage, resourceUid, from, to } = reading;
+  const cuts = storage.parts.slice(0, -1).map((part) => part.to);
+  verifySqliteStorageReading(storage, resourceUid, storage.maximumBytes, from, to, cuts);
+  for (const diagnostic of [reading.outputRows, reading.reportedChanges]) {
+    requireValid(
+      diagnostic &&
+        !("meter" in diagnostic) &&
+        diagnostic.resourceUid === resourceUid &&
+        diagnostic.from === from &&
+        diagnostic.to === to &&
+        Array.isArray(diagnostic.parts) &&
+        diagnostic.parts.length === storage.parts.length &&
+        typeof diagnostic.quantity === "string" &&
+        QUANTITY_RE.test(diagnostic.quantity),
+    );
+    let total = 0n;
+    for (const [index, part] of diagnostic.parts.entries()) {
+      const slice = storage.parts[index];
+      requireValid(
+        slice &&
+          part.from === slice.from &&
+          part.to === slice.to &&
+          typeof part.quantity === "string" &&
+          QUANTITY_RE.test(part.quantity),
+      );
+      total += BigInt(part.quantity);
     }
-  };
-  pushParts(SQLITE_ROWS_WRITTEN_METER, reading.rowsWritten.parts);
-  pushParts(SQLITE_STORAGE_METER, reading.storage.parts);
-  return slices;
+    requireValid(String(total) === diagnostic.quantity);
+  }
+  return storage.parts.map((part) => ({
+    resourceUid,
+    meter: SQLITE_STORAGE_METER,
+    periodStart: new Date(part.from).toISOString(),
+    periodEnd: new Date(part.to).toISOString(),
+    quantity: part.quantity,
+  }));
 }
 
 /** Durable, idempotent minute-window meter store for Edge SQLite 1.0.0 meters. */
@@ -822,6 +845,7 @@ export class SqliteMeterStore {
         from,
         to,
         rowsReadAvailability: "unavailable",
+        rowsWrittenAvailability: "unavailable",
         outputRows: {
           resourceUid: uid,
           from,
@@ -829,9 +853,8 @@ export class SqliteMeterStore {
           quantity: String(totalOutput),
           parts: outputParts,
         },
-        rowsWritten: {
+        reportedChanges: {
           resourceUid: uid,
-          meter: SQLITE_ROWS_WRITTEN_METER,
           from,
           to,
           quantity: String(totalWritten),
