@@ -186,10 +186,8 @@ describe("durable custom-domain admission", () => {
   test("same-key concurrent calls retain one operation through takeover", async () => {
     const store = memoryStore(),
       backing = memoryStore();
-    let resume!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      resume = resolve;
-    });
+    const reserved = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     let firstReserve = true;
     const reservations: Store = {
       async transact(owner, run) {
@@ -202,7 +200,8 @@ describe("durable custom-domain admission", () => {
           value.state === "provisional"
         ) {
           firstReserve = false;
-          await gate;
+          reserved.resolve();
+          await release.promise;
         }
         return value;
       },
@@ -210,11 +209,18 @@ describe("durable custom-domain admission", () => {
     const a = await fixture("org-a", store, reservations);
     const input = request("first", "api.example.net");
     const pending = a.host.mutate(a.principal, key("race"), input);
-    await Promise.resolve();
-    const second = await a.host.mutate(a.principal, key("race"), input);
-    resume();
-    const first = await pending;
-    expect(first).toEqual(second);
+    // Start takeover only after the first call has reserved the hostname.
+    // A single microtask yield cannot order asynchronous digest operations.
+    await Promise.race([
+      reserved.promise,
+      pending.then(() => {
+        throw new Error("first call never paused at its provisional claim");
+      }),
+    ]);
+    const second = await a.host
+      .mutate(a.principal, key("race"), input)
+      .finally(() => release.resolve());
+    expect(await pending).toEqual(second);
   });
 
   test("effect-free failure reacquires on recovery PUT without changing UID or generation on conflict", async () => {
