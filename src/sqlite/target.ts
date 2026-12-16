@@ -14,7 +14,8 @@ import {
   SQLITE_MIGRATION_SET_FORM as SET,
   sqliteForms,
 } from "./forms.ts";
-import { captureStatement, captureTransaction } from "./input.ts";
+import { captureStatement, captureTransaction, type CapturedStatement } from "./input.ts";
+import { SqliteInputBudget, type SqliteInputBytes } from "./input-budget.ts";
 import {
   checkSqliteMeterLimit,
   DEFAULT_SQLITE_METER_MAX_BYTES,
@@ -94,6 +95,7 @@ export type {
   RecoveryFileEvidence,
   RelocateSqliteOptions,
   SnapshotFileReceipt,
+  SqliteInputBytes,
   SqliteMeterEventPart,
   SqliteMeterEventReading,
   SqliteMeterOptions,
@@ -126,6 +128,7 @@ export {
   SQLITE_ROWS_READ_METER,
   SQLITE_ROWS_WRITTEN_METER,
   SQLITE_STORAGE_METER,
+  SqliteInputBudget,
   SqliteMeterStore,
   SqliteRpoGuard,
   stageMigrationSetFromHttp,
@@ -144,6 +147,8 @@ export type LocalSqliteOptions = {
   busyTimeoutMs?: number;
   maxPageCount?: number;
   meter?: boolean | SqliteMeterOptions;
+  /** Shared by every target on this execution node. No guest control. */
+  inputBudget?: SqliteInputBudget;
   rpoGuard?: boolean | SqliteRpoGuardOptions | SqliteRpoGuard;
 };
 export type SqliteBinding = Pick<NativeSqliteDatabase, "execute" | "query" | "transaction">;
@@ -1395,39 +1400,45 @@ export class LocalSqliteTarget implements Target {
       }
       throw unavailable();
     };
-    const call = <T>(fn: (db: NativeSqliteDatabase) => Promise<T>) => {
+    const call = <T>(
+      statements: readonly CapturedStatement[],
+      fn: (db: NativeSqliteDatabase) => Promise<T>,
+    ) => {
       check();
-      return localSqliteAdmission.submit(organization, uid, () => {
-        // Nothing is reserved while waiting. A stop, delete, rotation, or
-        // closed target must take precedence over an older queued call.
-        check();
-        try {
-          const db = this.#db(uid);
+      const enqueue = () =>
+        localSqliteAdmission.submit(organization, uid, () => {
+          // The queue reserves input capacity, never authorization. A stop,
+          // delete, rotation, or closure still takes precedence at dispatch.
+          check();
           try {
-            this.#keepWalOpen(uid);
-            // NativeSqliteDatabase completes the entire transaction on this
-            // stack and reports SQL failures as rejected Promises.
-            return fn(db);
-          } finally {
-            db.close();
+            const db = this.#db(uid);
+            try {
+              this.#keepWalOpen(uid);
+              // NativeSqliteDatabase completes the entire transaction on this
+              // stack and reports SQL failures as rejected Promises.
+              return fn(db);
+            } finally {
+              db.close();
+            }
+          } catch {
+            throw unavailable();
           }
-        } catch {
-          throw unavailable();
-        }
-      });
+        });
+      const budget = this.#options.inputBudget;
+      return budget ? budget.run(organization, uid, statements, enqueue) : enqueue();
     };
     const binding: SqliteBinding = {
       execute: async (sql, params, ...extra) => {
         const stmt = captureStatement(sql, params, extra);
-        return call((db) => db.execute(stmt.sql, stmt.params));
+        return call([stmt], (db) => db.execute(stmt.sql, stmt.params));
       },
       query: async (sql, params, ...extra) => {
         const stmt = captureStatement(sql, params, extra);
-        return call((db) => db.query(stmt.sql, stmt.params));
+        return call([stmt], (db) => db.query(stmt.sql, stmt.params));
       },
       transaction: async (statements, ...extra) => {
         const inputs = captureTransaction(statements, extra);
-        return call((db) => db.transaction(inputs));
+        return call(inputs, (db) => db.transaction(inputs));
       },
     };
     return Object.freeze(binding);

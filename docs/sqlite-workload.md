@@ -24,6 +24,8 @@ TMPDIR=/root/dev/tmp node "$task_scratch/sqlite-workload.mjs" \
 
 `--databases` accepts unique counts from 1 through 100. `--workload` is the total number of operations in each scenario (6–100,000). `--concurrency` is the number of async workload loops (1–128); `node:sqlite` itself is synchronous in this process, so this is not a multi-core or simultaneous-writer test.
 
+To exercise the optional queue payload limit, add `--input-bytes 65536,262144,1048576`. This example bounds input to 64 KiB per database, 256 KiB per organization and 1 MiB for the isolate. These values are synthetic. The same [input budget](sqlite.md) remains in effect when the target reopens. Each scenario checks that all reservations are returned and records the maximum node payload sampled at dispatch completion. This sample excludes transport, validation and JavaScript object overhead. It is neither a heap measurement nor a customer charge. Omit the argument to keep the existing count-only behavior.
+
 ## Synthetic work and comparison
 
 Each operation cycles through three paths:

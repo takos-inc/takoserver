@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SqliteAdmission } from "../src/sqlite/admission.ts";
+import { SqliteInputBudget } from "../src/sqlite/input-budget.ts";
+import { captureTransaction } from "../src/sqlite/input.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -181,4 +183,109 @@ test("per-database queues do not serialize unrelated orgs or DBs while keeping p
   assert.equal(await heldDb.promise, "first-done");
   assert.equal(await sameDbSecond, "same-db-second");
   assert.equal(sameDbSecondStarted, true);
+});
+
+test("input capacity uses exact normalized UTF-8 bytes across all values and statements", async () => {
+  const rows = captureTransaction([
+    {
+      sql: "SELECT '魚', ? AS txt, ? AS bin",
+      params: ['a"\\\n\u0000🦑', { encoding: "base64", data: "AP8=" }],
+    },
+    { sql: "SELECT ?, ?, ?, ?", params: [null, -0, 1e-7, -123.25] },
+    { sql: "SELECT 1" },
+  ]);
+  const bytes = Buffer.byteLength(JSON.stringify(rows));
+  const budget = new SqliteInputBudget({ database: bytes, organization: bytes, node: bytes });
+  const pending = () => budget.pending("one", "db");
+  let reached = 0;
+  await budget.run("one", "db", rows, async () => {
+    assert.deepEqual(pending(), { node: bytes, organization: bytes, database: bytes });
+    reached++;
+  });
+  assert.equal(pending().node, 0);
+  const small = new SqliteInputBudget({ database: bytes - 1, organization: bytes, node: bytes });
+  await assert.rejects(
+    small.run("one", "db", rows, async () => reached++),
+    { name: "backend_unavailable" },
+  );
+  assert.equal(reached, 1);
+  assert.equal(small.pending("one", "db").node, 0);
+});
+
+test("byte budgets count active and queued calls by tenant and UID and release in any order", async () => {
+  const input = captureTransaction([{ sql: "SELECT 1" }]);
+  const bytes = Buffer.byteLength(JSON.stringify(input));
+  const capacity = { database: bytes * 2, organization: bytes * 3, node: bytes * 4 };
+  const budget = new SqliteInputBudget(capacity);
+  capacity.database = bytes * 4; // The original limits were captured at construction.
+  const hold = (org: string, uid: string) => {
+    const gate = deferred<number>();
+    const task = budget.run(org, uid, input, () => gate.promise);
+    return async () => {
+      gate.resolve(1);
+      assert.equal(await task, 1);
+    };
+  };
+  const reject = (org: string, uid: string) =>
+    assert.rejects(
+      budget.run(org, uid, input, async () => assert.fail("over-budget task started")),
+      { name: "backend_unavailable" },
+    );
+  const first = hold("a", "shared"),
+    second = hold("a", "shared");
+  await reject("a", "shared");
+  const third = hold("a", "other");
+  await reject("a", "new");
+  const fourth = hold("b", "shared");
+  await reject("c", "new");
+  assert.deepEqual(budget.pending("b", "shared"), {
+    node: 4 * bytes,
+    organization: bytes,
+    database: bytes,
+  });
+  await second();
+  const replacement = hold("c", "new");
+  await third();
+  await first();
+  assert.deepEqual(budget.pending("a", "shared"), {
+    node: 2 * bytes,
+    organization: 0,
+    database: 0,
+  });
+  await Promise.all([replacement(), fourth()]);
+  assert.deepEqual(budget.pending("b", "shared"), { node: 0, organization: 0, database: 0 });
+});
+
+test("invalid byte policies fail and all enqueue failures release their capacity", async () => {
+  const limits = { database: 100, organization: 200, node: 300 };
+  for (const patch of [
+    { database: 0 },
+    { database: 300 },
+    { organization: 301 },
+    { node: 1.5 },
+    { database: -1 },
+    { node: Infinity },
+    { node: Number.MAX_SAFE_INTEGER + 1 },
+  ])
+    assert.throws(() => new SqliteInputBudget({ ...limits, ...patch }), RangeError);
+  const budget = new SqliteInputBudget(limits);
+  const request = captureTransaction([{ sql: "SELECT 1" }]);
+  const scheduler = new SqliteAdmission({ database: 1, organization: 1, node: 1 });
+  const first = held(scheduler, "org", "db");
+  await assert.rejects(
+    budget.run("org", "db", request, () => scheduler.submit("org", "db", async () => 2)),
+    { name: "backend_unavailable" },
+  );
+  assert.equal(budget.pending("org", "db").node, 0);
+  first.gate.resolve("done");
+  await first.promise;
+  for (const mode of ["synchronous", "asynchronous"]) {
+    const failure = new Error(mode);
+    const fail = () => {
+      if (mode === "synchronous") throw failure;
+      return Promise.reject(failure);
+    };
+    await assert.rejects(budget.run("org", "db", request, fail), (error) => error === failure);
+    assert.deepEqual(budget.pending("org", "db"), { node: 0, organization: 0, database: 0 });
+  }
 });

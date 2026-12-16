@@ -13,7 +13,11 @@ import {
 } from "../src/sqlite/forms.ts";
 import { ValidatedMigrationSet } from "../src/sqlite/migration-set.ts";
 import { localSqliteAdmission, type SqliteTiming } from "../src/sqlite/admission.ts";
-import { LocalSqliteTarget } from "../src/sqlite/target.ts";
+import {
+  LocalSqliteTarget,
+  SqliteInputBudget,
+  type SqliteInputBytes,
+} from "../src/sqlite/target.ts";
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -68,7 +72,10 @@ function argumentsFrom(argv: string[]) {
   const values = new Map<string, string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = required(argv[i]);
-    if (!["--databases", "--workload", "--concurrency"].includes(arg) || values.has(arg))
+    if (
+      !["--databases", "--workload", "--concurrency", "--input-bytes"].includes(arg) ||
+      values.has(arg)
+    )
       throw new Error(`Unknown or repeated argument: ${arg}`);
     const value = argv[++i];
     if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
@@ -89,15 +96,29 @@ function argumentsFrom(argv: string[]) {
   ) {
     throw new Error("Expected database counts 1..100, workload 6..100000, concurrency 1..128");
   }
-  return { databases: [...new Set(databases)], workload, concurrency };
+  const capacity = values.get("--input-bytes");
+  let inputBytes: SqliteInputBytes | undefined;
+  if (capacity !== undefined) {
+    if (!/^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$/.test(capacity))
+      throw new Error("Expected --input-bytes database,organization,node");
+    const [database, organization, node] = capacity.split(",").map(Number);
+    inputBytes = {
+      database: required(database),
+      organization: required(organization),
+      node: required(node),
+    };
+  }
+  return { databases: [...new Set(databases)], workload, concurrency, inputBytes };
 }
 
-async function installTargets(count: number) {
+async function installTargets(count: number, inputBytes?: SqliteInputBytes) {
+  const inputBudget = inputBytes && new SqliteInputBudget(inputBytes);
   const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "takos-sqlite-workload-"));
   const sets = new Map([[migrationSet.manifestSha256, migrationSet]]);
   const open = () =>
     new LocalSqliteTarget({
       root,
+      inputBudget,
       organization: ORGANIZATION,
       resolveSet: (organization, _uid, digest) =>
         organization === ORGANIZATION ? (sets.get(digest) ?? null) : null,
@@ -186,6 +207,7 @@ async function installTargets(count: number) {
       root,
       uids,
       bindings,
+      inputBudget,
       close: () => target.close(),
       reopen() {
         target.close();
@@ -325,7 +347,14 @@ async function runScenario(
   ]);
   let cursor = 0;
   const timings: SqliteTiming[] = [];
-  const unsubscribe = localSqliteAdmission.observe((timing) => timings.push(timing));
+  let sampledNodeBytes = 0;
+  const unsubscribe = localSqliteAdmission.observe((timing) => {
+    timings.push(timing);
+    if (fixture.inputBudget) {
+      const pending = fixture.inputBudget.pending(timing.organization, timing.uid);
+      sampledNodeBytes = Math.max(sampledNodeBytes, pending.node);
+    }
+  });
   const started = performance.now();
   try {
     await Promise.all(
@@ -420,12 +449,21 @@ async function runScenario(
   }
 
   const neighbors = fixture.uids.slice(1);
+  if (fixture.inputBudget) {
+    for (const uid of fixture.uids)
+      assert.deepEqual(fixture.inputBudget.pending(ORGANIZATION, uid), {
+        node: 0,
+        organization: 0,
+        database: 0,
+      });
+  }
   return {
     summary: stats(samples, errors.length, elapsedMs),
     dispatch: {
       all: phases(timings),
       neighbors: neighbors.length ? phases(timings.filter((t) => t.uid !== fixture.uids[0])) : null,
       notDispatched: scenario.operations.length - timings.length,
+      ...(fixture.inputBudget ? { maxSampledPendingInputBytes: sampledNodeBytes } : {}),
     },
     neighbors:
       neighbors.length === 0
@@ -469,7 +507,7 @@ async function main() {
   const results = [];
   const comparisons = [];
   for (const databaseCount of options.databases) {
-    const fixture = await installTargets(databaseCount);
+    const fixture = await installTargets(databaseCount, options.inputBytes);
     try {
       for (const noisyNeighbor of [false, true]) {
         await resetWorkload(fixture);

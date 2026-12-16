@@ -37,6 +37,7 @@ import { relocateSqlite } from "../src/sqlite/relocation.ts";
 import {
   LocalSqliteTarget,
   type LocalSqliteOptions,
+  SqliteInputBudget,
   SqliteRpoGuard,
 } from "../src/sqlite/target.ts";
 import { get } from "../src/storage/transaction.ts";
@@ -69,7 +70,7 @@ function verified(...files: string[]) {
 }
 async function fixture(
   t: import("node:test").TestContext,
-  extra: Pick<LocalSqliteOptions, "meter" | "rpoGuard" | "now"> = {},
+  extra: Pick<LocalSqliteOptions, "meter" | "rpoGuard" | "now" | "inputBudget"> = {},
 ) {
   const root = mkdtempSync(join(tmpdir(), "ts-next-target-"));
   const sets = new Map<string, ValidatedMigrationSet>();
@@ -1540,4 +1541,70 @@ test("DELETE of a database without a placement row succeeds and cleans its initi
       .sort(),
     [],
   );
+});
+
+test("input budgets reject excess queued payload before SQL and return capacity on revocation", async (t) => {
+  const sql = "UPDATE counter SET n=n+?";
+  const bytes = Buffer.byteLength(JSON.stringify([{ sql, params: [1] }]));
+  const inputBudget = new SqliteInputBudget({
+    node: 3 * bytes,
+    organization: 2 * bytes,
+    database: bytes,
+  });
+  const f = await fixture(t, { inputBudget });
+  const uid = await f.install(DATABASE);
+  const schema = await f.store(verified(initial));
+  await f.install(APPLICATION, specFor(uid, schema));
+  let allowed = true;
+  const db = f.target.binding(organization, uid, () => allowed);
+  const pending = () => inputBudget.pending(organization, uid).database;
+  const read = async () => (await db.query("SELECT n FROM counter")).rows[0]?.n;
+  const params = [1];
+  const first = db.execute(sql, params);
+  params[0] = 8;
+  assert.equal(pending(), bytes);
+  const rejected = db.execute(sql, [2]);
+  const query = db.query("SELECT 1");
+  const transaction = db.transaction([
+    { sql, params: [3] },
+    { sql, params: [4] },
+  ]);
+  const invalid = db.execute(sql, [Number.NaN]);
+  await Promise.all([
+    assert.rejects(rejected, { name: "backend_unavailable" }),
+    assert.rejects(query, { name: "backend_unavailable" }),
+    assert.rejects(transaction, { name: "backend_unavailable" }),
+    assert.rejects(invalid, TypeError),
+  ]);
+  assert.equal((await first).rowsWritten, 1);
+  assert.equal(pending(), 0);
+  assert.equal(await read(), 2);
+  await assert.rejects(
+    db.transaction([
+      { sql, params: [3] },
+      { sql, params: [4] },
+    ]),
+    { name: "backend_unavailable" },
+  );
+  assert.equal(pending(), 0);
+  const waiting = db.execute(sql, [3]);
+  allowed = false;
+  await assert.rejects(waiting, { name: "backend_unavailable" });
+  assert.equal(pending(), 0);
+  allowed = true;
+  await assert.rejects(db.query("invalid"), { name: "sql_error" });
+  assert.equal(pending(), 0);
+  assert.equal((await db.transaction([{ sql, params: [1] }])).results[0]?.rowsWritten, 1);
+  assert.equal(await read(), 3);
+  f.restart();
+  assert.equal(
+    (await f.target.binding(organization, uid, () => true).query("SELECT n FROM counter")).rows[0]
+      ?.n,
+    3,
+  );
+  assert.deepEqual(inputBudget.pending(organization, uid), {
+    node: 0,
+    organization: 0,
+    database: 0,
+  });
 });

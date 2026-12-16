@@ -43,7 +43,22 @@ Application records the initial ledger length before native writes. After a cras
 
 ### Local scheduling and connection lifetime
 
-Every local target in a Node isolate submits binding calls to one in-memory queue. A turn chooses an organization and then a database in round-robin order, preserving FIFO order for each pair. It starts one call per event-loop turn and waits for completion. Limits include the active call and currently allow 64 calls per database, 256 per organization, and 1,024 in this isolate. Excess calls reject with `backend_unavailable` before executing SQL. The queue never retries a write. These provisional limits bound task counts only. Operators still need to limit request bytes, CPU and time separately. Long statements run synchronously and cannot be preempted by this scheduler.
+Every local target in a Node isolate submits binding calls to one in-memory queue. A turn chooses an organization and then a database in round-robin order, preserving FIFO order for each pair. It starts one call per event-loop turn and waits for completion. Limits include the active call and currently allow 64 calls per database, 256 per organization, and 1,024 in this isolate. Excess calls reject with `backend_unavailable` before executing SQL. The queue never retries a write. These limits count tasks. For an additional payload limit, supply the same `SqliteInputBudget` object to every `LocalSqliteTarget` in the isolate. Its three positive safe-integer limits are in bytes and require `database <= organization <= node`. The database limit is scoped to both the organization and UID. Omit the budget to retain the count-only configuration.
+
+```ts
+import { LocalSqliteTarget, SqliteInputBudget } from "takoserver-next/sqlite/target";
+
+const inputBudget = new SqliteInputBudget({
+  database: databasePayloadBytes,
+  organization: organizationPayloadBytes,
+  node: processPayloadBytes,
+});
+const target = new LocalSqliteTarget({ ...placementOptions, inputBudget });
+```
+
+All three binding methods reserve the UTF-8 byte length of the validated, normalized JSON statement array, with omitted parameters represented by an empty array. Each string is measured after JSON escaping and blobs include their base64 representation. A transaction must fit as one unit. Excess calls reject with `backend_unavailable` before dispatch. Invalid arguments still produce `TypeError`. Capacity returns after success, revocation, a queue refusal or an execution failure. The operator can query `inputBudget.pending(organization, uid)` without exposing query contents.
+
+This is an admission limit for retained input. It adds no billable units and does not reserve heap overhead, decoded values, results, migrations or unrelated buffers. Limit incoming transport size and CPU, wall time, process memory, WAL and disk separately. Long statements run synchronously and cannot be preempted by this scheduler.
 
 The Worker projection copies and validates arguments before its first asynchronous grant check. The local binding also captures arguments before queueing. An operator must supply a live grant callback. The binding checks it at admission and again at dispatch. Waiting acquires no native connection or placement lease. Closing a target, retiring a UID, or revoking the grant prevents a queued call from opening a database. A process crash can discard waiting calls. The queue provides neither persistent receipts nor automatic replay.
 
