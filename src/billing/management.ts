@@ -21,10 +21,11 @@ export type ManagementPriceCatalog = {
   currency?: "USD" | "JPY";
   priceVersion: string;
   runnerUnit: string;
-  stateUnit: string;
   runnerUnitMicros: number;
-  stateUnitMicros: number;
-};
+} & (
+  | { stateUnit: string; stateUnitMicros: number }
+  | { stateUnit?: never; stateUnitMicros?: never }
+);
 export type ManagementWork = { workId: string; appId: string; meter: ManagementMeter };
 export type ManagementQuote = ManagementWork & {
   id: string;
@@ -88,6 +89,11 @@ function priceFor(catalog: ManagementPriceCatalog, meter: ManagementMeter): numb
     fail(422, "invalid-spec");
   validId(catalog.priceVersion);
   integer(catalog.runnerUnitMicros, true);
+  if (catalog.stateUnit === undefined && catalog.stateUnitMicros === undefined) {
+    if (meter === "hosted-state") fail(409, "billing-conflict");
+    return catalog.runnerUnitMicros;
+  }
+  if (!catalog.stateUnit?.trim()) fail(422, "invalid-spec");
   integer(catalog.stateUnitMicros, true);
   return meter === "hosted-runner" ? catalog.runnerUnitMicros : catalog.stateUnitMicros;
 }

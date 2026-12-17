@@ -169,7 +169,7 @@ export async function billingContract(store: Store, organization: string) {
   const rates = order.terms.rates;
   check(
     rates.management?.runner.unitMicros === 500_000 &&
-      rates.management.state.unitMicros === stateUnitMicros &&
+      rates.management.state?.unitMicros === stateUnitMicros &&
       rates.management.state.unit === "MiB-hour",
     "both management rates are pinned",
   );
@@ -221,7 +221,7 @@ export async function billingContract(store: Store, organization: string) {
   check(
     history.state === "approved" &&
       "rates" in history.order.terms &&
-      history.order.terms.rates.management?.state.unitMicros === 20,
+      history.order.terms.rates.management?.state?.unitMicros === 20,
     "approved order retains its original rate",
   );
   stateUnitMicros--;
@@ -503,7 +503,7 @@ export async function billingContract(store: Store, organization: string) {
   check(
     replacement.id !== order.id &&
       "rates" in replacement.terms &&
-      replacement.terms.rates.management?.state.unitMicros === 30 &&
+      replacement.terms.rates.management?.state?.unitMicros === 30 &&
       replacement.terms.priceVersion === priceVersion,
     "fresh order shows new rates",
   );

@@ -1070,9 +1070,11 @@ function orderPrices(order: CheckoutOrder): string {
   const { management, runtime } = terms.rates;
   const parts: string[] = [];
   if (management) {
-    parts.push(`<h3>Takosumi の管理費</h3>`);
+    parts.push(management.state ? "<h3>Takosumi の管理費</h3>" : "<h3>Runner の利用料</h3>");
     for (const key of ["runner", "state"] as const) {
-      const { unit, unitMicros } = management[key];
+      const rate = management[key];
+      if (!rate) continue;
+      const { unit, unitMicros } = rate;
       const label = key === "runner" ? "Runner の実行" : "管理データの保存";
       const stateMonthly = key === "state" && unit === "state-86400000000000-byte-ms";
       const quantity =

@@ -59,7 +59,7 @@ export function wholeCents(v: unknown): v is number {
   return positive(v) && v % 10_000 === 0;
 }
 type UnitPrice = { unit: string; unitMicros: number };
-export type ManagementRates = { runner: UnitPrice; state: UnitPrice };
+export type ManagementRates = { runner: UnitPrice; state?: UnitPrice };
 export type RuntimeRate = {
   id: string;
   revision: string;
@@ -98,9 +98,8 @@ function unitPrice(value: unknown, legacy = false): value is UnitPrice {
 function management(value: unknown): value is ManagementRates {
   return (
     object(value) &&
-    exact(value, ["runner", "state"]) &&
     unitPrice(value.runner) &&
-    unitPrice(value.state)
+    (exact(value, ["runner"]) || (exact(value, ["runner", "state"]) && unitPrice(value.state)))
   );
 }
 function component(value: unknown): value is Component {
@@ -285,7 +284,9 @@ export function validCheckoutAgreement(
 export function managementRates(catalog: ManagementPriceCatalog): ManagementRates {
   const rates = {
     runner: { unit: catalog.runnerUnit, unitMicros: catalog.runnerUnitMicros },
-    state: { unit: catalog.stateUnit, unitMicros: catalog.stateUnitMicros },
+    ...(catalog.stateUnit === undefined && catalog.stateUnitMicros === undefined
+      ? {}
+      : { state: { unit: catalog.stateUnit, unitMicros: catalog.stateUnitMicros } }),
   };
   if (!management(rates)) invalid();
   return rates;

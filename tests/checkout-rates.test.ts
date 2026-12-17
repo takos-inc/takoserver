@@ -230,7 +230,8 @@ test("orders pin both management units and exactly the selected postpaid Offerin
   expect(validCheckoutTerms(terms, ["runtime"])).toBe(false);
   for (const bad of [
     { ...terms, prices: {} },
-    { ...terms, rates: { ...terms.rates, management: { runner: terms.rates.management?.runner } } },
+    { ...terms, rates: { ...terms.rates, management: { state: terms.rates.management?.state } } },
+    { ...terms, rates: { ...terms.rates, management: { ...terms.rates.management, state: null } } },
     { ...terms, rates: { ...terms.rates, runtime: [expected, expected] } },
     { ...terms, rates: { ...terms.rates, runtime: [{ ...expected, billingPrecision: 8 }] } },
     {
@@ -313,6 +314,28 @@ test("old approved orders remain readable and replayable, and only outstanding o
   expect((await checkout.approve(buyer, org, approval(fresh))).active.management).toBe(true);
 });
 
+test("runner-only approval excludes State and rejects adding it under the same version", async () => {
+  const f = fixture();
+  const checkout = f.checkout();
+  const { stateUnit, stateUnitMicros } = f.management;
+  Reflect.deleteProperty(f.management, "stateUnit");
+  Reflect.deleteProperty(f.management, "stateUnitMicros");
+  const order = await checkout.quote(buyer, org, selected(["management"]));
+  expect("rates" in order.terms && order.terms.rates.management).toEqual({
+    runner: { unit: "minute", unitMicros: 720 },
+  });
+  await checkout.approve(buyer, org, approval(order));
+  const work = (meter: string) => f.work("", { workId: meter, appId: "site", meter, maxUnits: 3 });
+  expect((await work("hosted-state")).status).toBe(409);
+  const runner = await work("hosted-runner");
+  expect(runner.status).toBe(201);
+  const { id } = (await runner.json()) as { id: string };
+  expect((await f.work(`/${id}/reserve`)).status).toBe(200);
+  Object.assign(f.management, { stateUnit, stateUnitMicros });
+  expect((await work("hosted-state")).status).toBe(409);
+  expect((await checkout.status(buyer, org, order.id)).order.terms).toEqual(order.terms);
+});
+
 test("same-version state repricing refuses new work but preserves reserved management usage", async () => {
   const f = fixture();
   const checkout = f.checkout();
@@ -332,6 +355,9 @@ test("same-version state repricing refuses new work but preserves reserved manag
   expect((await reserve(b.id)).status).toBe(409);
   f.management.stateUnitMicros--;
   f.management.stateUnit = "GiB-hour";
+  expect((await reserve(b.id)).status).toBe(409);
+  Reflect.deleteProperty(f.management, "stateUnit");
+  Reflect.deleteProperty(f.management, "stateUnitMicros");
   expect((await reserve(b.id)).status).toBe(409);
   const finish = () => f.work(`/${a.id}/finalize`, { units: 2 });
   expect(await (await finish()).json()).toMatchObject({ unitMicros: 23, settledMicros: 46 });
