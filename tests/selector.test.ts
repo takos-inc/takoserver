@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { createStaticTarget, selectStaticAsset, serveStaticAsset } from "../src/edge/index.ts";
+import { createPaidStaticLookup } from "../src/edge/ingress.ts";
 import {
   STATIC_ASSET_BUNDLE_FORM,
   MODULE_WORKER_FORM,
@@ -90,6 +91,36 @@ test("selector only returns one file, ingress owns HEAD and stream, invalid path
   expect(reads()).toBe(0);
   expect(await (await serveStaticAsset(result, storage, false)).text()).toBe("ok");
   expect(reads()).toBe(1);
+});
+
+test("paid static lookup keeps path and time validation inside the selector transaction", async () => {
+  const { install, plane } = fixture();
+  const ref = (resourceUid: string) => ({ resourceUid });
+  await install("worker", MODULE_WORKER_FORM, {});
+  await install("bundle", STATIC_ASSET_BUNDLE_FORM, bundle);
+  await install("version", WORKER_VERSION_FORM, {
+    worker: ref("worker"),
+    assets: { bundle: ref("bundle"), notFoundHandling: "single_page_application" },
+  });
+  await install("deploy", WORKER_DEPLOYMENT_FORM, {
+    worker: ref("worker"),
+    versions: [{ workerVersion: ref("version"), weight: 10000 }],
+  });
+  const endpoint = await install("endpoint", WORKER_ENDPOINT_FORM, { worker: ref("worker") });
+  if (endpoint.status !== "succeeded") throw new Error("Publication failed");
+  const host = String(endpoint.observation.output.hostname);
+
+  const read = createPaidStaticLookup(host, "/missing");
+  const invalidHostRead = createPaidStaticLookup("bad host", "/");
+  const invalidPathRead = createPaidStaticLookup(host, "/bad?query");
+  expect(await plane.selector.transact("worker", () => read(1_800_000_000_000))).toBeNull();
+  expect(await plane.selector.transact("worker", () => read(Number.NaN))).toBeNull();
+  expect(
+    await plane.selector.transact("worker", () => invalidHostRead(1_800_000_000_000)),
+  ).toBeNull();
+  expect(
+    await plane.selector.transact("worker", () => invalidPathRead(1_800_000_000_000)),
+  ).toBeNull();
 });
 
 test("stored verification requires the exact accepted manifest and falls back only if unsupported", async () => {

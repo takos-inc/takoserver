@@ -296,16 +296,14 @@ export async function selectHandler(
   };
 }
 
-export async function selectStaticDelivery(plane: Plane, hostname: string, pathname: string) {
-  if (
-    normalizeHostname(hostname) !== hostname ||
-    !pathname.startsWith("/") ||
-    /[?#]/.test(pathname)
-  )
-    return null;
-  const result = await draw(plane, { hostname }, true);
-  if (!result || result.selection.version.executable || !result.selection.manifest) return null;
-  const { manifest, version } = result.selection;
+function validStaticPath(hostname: string, pathname: string) {
+  const normalized = normalizeHostname(hostname);
+  if (normalized !== hostname || !pathname.startsWith("/") || /[?#]/.test(pathname)) return false;
+  return true;
+}
+function staticSelection(result: Selection | null, pathname: string) {
+  if (!result || result.version.executable || !result.manifest) return null;
+  const { manifest, version } = result;
   const match = lookupAsset(pathname, manifest);
   if (!match.valid) return null;
   const config = version.spec.assets as Assets;
@@ -315,8 +313,50 @@ export async function selectStaticDelivery(plane: Plane, hostname: string, pathn
       ? manifest.files.find((entry) => entry.path === "index.html")
       : null);
   if (!file) return null;
+  return { asset: { manifestSha256: manifest.manifestSha256, file } satisfies StaticSelection };
+}
+
+/** Internal paid admission read. Construct outside a transaction; the draw is
+ * fixed for this lookup and all state reads happen in the caller's transaction. */
+export function createPaidStaticLookup(hostname: string, pathname: string) {
+  const slot = randomSlot();
+  let validPath = false;
+  try {
+    validPath = validStaticPath(hostname, pathname);
+  } catch {
+    // Invalid hostnames fail closed for this internal lookup.
+  }
+  return function* (at: number): Transaction<{
+    identity: IngressIdentity;
+    asset: StaticSelection;
+    endpointUid: string;
+    allowanceId: string;
+    issuedAt: number;
+    expiresAt: number;
+  } | null> {
+    if (!validPath || !Number.isSafeInteger(at)) return null;
+    const selection = yield* select({ hostname }, slot, at, true);
+    if (!selection?.lease || !selection.endpointUid || !withinLease(selection, at)) return null;
+    const picked = staticSelection(selection, pathname);
+    if (!picked) return null;
+    return {
+      identity: ingressIdentity(selection, "http"),
+      asset: picked.asset,
+      endpointUid: selection.endpointUid,
+      allowanceId: selection.lease.allowanceId,
+      issuedAt: selection.lease.issuedAt,
+      expiresAt: selection.lease.expiresAt,
+    };
+  };
+}
+
+export async function selectStaticDelivery(plane: Plane, hostname: string, pathname: string) {
+  if (!validStaticPath(hostname, pathname)) return null;
+  const result = await draw(plane, { hostname }, true);
+  const picked = staticSelection(result?.selection ?? null, pathname);
+  if (!result || !picked) return null;
   return {
-    asset: { manifestSha256: manifest.manifestSha256, file } satisfies StaticSelection,
+    asset: picked.asset,
     identity: ingressIdentity(result.selection, "http"),
     isCurrent: result.isCurrent,
   };

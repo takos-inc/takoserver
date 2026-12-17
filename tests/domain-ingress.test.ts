@@ -20,6 +20,7 @@ import {
   WORKER_VERSION_FORM,
 } from "../src/edge/static-forms.ts";
 import { memoryStore } from "./memory.ts";
+import { createPaidStaticLookup } from "../src/edge/ingress.ts";
 
 const hash = "a".repeat(64);
 const asset = { path: "index.html", sha256: "b".repeat(64), mediaType: "text/html", byteSize: 2 };
@@ -187,6 +188,8 @@ async function site() {
   return {
     host,
     principal,
+    plane,
+    now,
     worker,
     workerUid,
     accept,
@@ -231,6 +234,15 @@ test("custom hostname uses the exact selector and paid gate, coexists with the m
   expect(f.state()).toMatchObject({ issued: 1, tls: true });
   expect((await f.request()).status).toBe(404);
   await f.grant(1);
+  const paidLookup = createPaidStaticLookup(name, "/deep/link");
+  const paidSelection = await f.plane.selector.transact(f.plane.partition, () =>
+    paidLookup(f.now()),
+  );
+  expect(paidSelection).toMatchObject({ endpointUid: operation.resourceUid, allowanceId: "paid" });
+  expect(paidSelection?.asset.file).toEqual(asset);
+  expect(
+    await f.plane.selector.transact(f.plane.partition, () => paidLookup(paidSelection!.expiresAt)),
+  ).toBeNull();
   expect(await (await f.request()).text()).toBe("ok");
   expect(await (await f.request(official)).text()).toBe("ok");
   const result = await f.host.mutate(f.principal, crypto.randomUUID(), {
@@ -264,9 +276,14 @@ test("custom hostname uses the exact selector and paid gate, coexists with the m
   expect((await f.request()).status).toBe(200);
   await expect(f.remove(f.deploymentUid)).rejects.toMatchObject({ code: "dependency-conflict" });
   await f.stop(2);
+  expect(await f.plane.selector.transact(f.plane.partition, () => paidLookup(f.now()))).toBeNull();
   expect((await f.request()).status).toBe(404);
   const prior = f.state().active!;
   await f.remove(uid, 2);
+  const afterWithdrawal = createPaidStaticLookup(name, "/deep/link");
+  expect(
+    await f.plane.selector.transact(f.plane.partition, () => afterWithdrawal(f.now())),
+  ).toBeNull();
   expect(f.state()).toMatchObject({ tls: false, retired: 1 });
   await expect(f.authority.ensureRoute(prior)).rejects.toThrow();
   await expect(f.authority.ensureTls(prior)).rejects.toThrow();
