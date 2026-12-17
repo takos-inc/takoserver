@@ -17,6 +17,19 @@ The [qualification notes](docs/qualification.md) describe the pinned upstream in
 ## Embedding the Host
 
 - `src/index.ts` exposes the Web API, Host and commercial modules. Supply an explicitly verified Form catalog, stable independent keys, an authorization adapter, durable storage and an execution target. Only expose the returned fetch handler publicly. Membership changes, target dispatch, recovery and accounting are trusted operator capabilities.
+- For a new, dedicated single-writer PostgreSQL Store, the operator can call
+  `claimPostgresWriter(sql, null)` once and keep the returned Store and generation together.
+  A planned handoff calls it with the exact previous generation. The transition
+  waits for admitted transactions. Stale handles fail before running their generator.
+  Reconcile a lost acknowledgement with `postgresWriterGeneration(sql)` before
+  making another explicit decision. A generation is a compare-and-swap value,
+  never a credential or a way to reconstruct a handle. This opt-in layout has
+  its own schema marker (-1) and writer row. Ordinary Stores remain version 1.
+  Neither can open the other. Never convert an existing database in place.
+  Only the operator may claim ownership. Fence former primaries, verify synchronous
+  replication, stop old issuers and drain external operations before moving traffic.
+  The transaction guard operates within one authoritative database and cannot
+  prevent split brain between independently writable copies.
 - `src/selfhost.ts` connects those services to a caller-owned PostgreSQL 17 connection. The operator provides the browser identity verifier and session context. The [standalone account](docs/selfhost-account.md) is opt-in. [The self-host test](tests/selfhost.ts) runs approval, execution after restart and revocation with a disposable identity.
 - `src/storage/durable.ts` adapts one named SQLite-backed Durable Object to the same local transaction interface. The [local Worker](tests/durable-worker.ts) exercises the storage and Host contract. It is test code and must never be published.
 - `src/core/accept.ts` persists an operation, its idempotency receipt, capacity, references, applicable holds and delivery intent together. The target must permanently fence superseded attempts and reconcile by the same operation ID. Recovery drains persisted work after notification loss. Unknown effects stay reserved.
