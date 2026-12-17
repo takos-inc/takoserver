@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sha256 } from "@noble/hashes/sha2.js";
 import {
@@ -9,6 +9,7 @@ import {
   type VerifiedAssetManifest,
 } from "../src/edge/assets.ts";
 import { FileAssets } from "../src/edge/files.ts";
+import { removeAssetFixture } from "./file-asset-fixture.ts";
 
 function digest(bytes: Uint8Array): string {
   return Array.from(sha256(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -102,17 +103,81 @@ async function fixture(): Promise<{
   return { root, storage, rawManifest, asset, manifest };
 }
 
-async function removeTree(root: string): Promise<void> {
-  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) {
-      await chmod(path, 0o700).catch(() => undefined);
-      await removeTree(path);
-    } else await chmod(path, 0o600).catch(() => undefined);
+test("publish a sealed directory beside its private stage without changing parent", async () => {
+  const { root, storage, rawManifest, asset, manifest } = await fixture();
+  const bundles = join(root, "bundles");
+  const digest = manifest.manifestSha256;
+  const dest = join(bundles, digest);
+  const hash = onlyFile(manifest).sha256;
+  try {
+    const transaction = await storage.beginBundle();
+    await stageBlob(transaction, rawManifest, digest);
+    await stageBlob(transaction, asset, hash);
+    const pending = await readdir(bundles);
+    expect(pending).toHaveLength(1);
+    const [stage] = pending;
+    if (!stage) throw new Error("missing private stage");
+    expect(stage).toStartWith(".stage-");
+    const before = await stat(join(bundles, stage));
+    expect(await storage.openBlob(hash)).toBeNull();
+    expect(await storage.openManifest(digest)).toBeNull();
+    expect(await storage.recover()).toEqual([]);
+
+    const publishing = transaction.commit(manifest);
+    await expect(transaction.abort()).rejects.toThrow("commit in progress");
+    await publishing;
+    await transaction.abort();
+    expect(await readdir(bundles)).toEqual([digest]);
+    const after = await stat(dest);
+    expect(after.ino).toBe(before.ino);
+    if (process.platform !== "win32") {
+      expect(before.mode & 0o777).toBe(0o700);
+      expect(after.mode & 0o777).toBe(0o555);
+      expect((await stat(join(dest, "blobs"))).mode & 0o777).toBe(0o555);
+      expect((await stat(join(dest, "manifest.json"))).mode & 0o777).toBe(0o444);
+      expect((await stat(join(dest, "blobs", hash))).mode & 0o777).toBe(0o444);
+    }
+    expect(await storage.openManifest(digest)).toEqual(manifest);
+  } finally {
+    await removeAssetFixture(root);
   }
-  await rm(root, { recursive: true, force: true });
-}
+});
+
+test("reopening never reads or deletes incomplete or sealed but unpublished stages", async () => {
+  const { root, storage, rawManifest, asset, manifest } = await fixture();
+  const bundles = join(root, "bundles");
+  const legacy = join(root, "staging", "old-stage");
+  const digest = manifest.manifestSha256;
+  const hash = onlyFile(manifest).sha256;
+  try {
+    const transaction = await storage.beginBundle();
+    await stageBlob(transaction, rawManifest, digest);
+    await stageBlob(transaction, asset, hash);
+    await transaction.commit(manifest);
+    // Recreate a crash between sealing the last file and publishing the name.
+    await rename(join(bundles, digest), join(bundles, ".stage-interrupted"));
+    await mkdir(legacy);
+    await writeFile(join(legacy, "marker"), "previous");
+    const active = await storage.beginBundle();
+    const reopened = await FileAssets.open(root);
+    expect(await reopened.openBlob(hash)).toBeNull();
+    expect(await reopened.openBlob(hash, digest)).toBeNull();
+    expect(await reopened.openManifest(digest)).toBeNull();
+    expect(await reopened.recover()).toEqual([]);
+    await active.abort();
+    expect(await readdir(bundles)).toEqual([".stage-interrupted"]);
+    expect(await readdir(legacy)).toEqual(["marker"]);
+
+    const retry = await reopened.beginBundle();
+    await stageBlob(retry, rawManifest, digest);
+    await stageBlob(retry, asset, hash);
+    await retry.commit(manifest);
+    expect(await storage.recover()).toEqual([manifest]);
+    expect(await readStream(await storage.openBlob(hash))).toEqual(asset);
+  } finally {
+    await removeAssetFixture(root);
+  }
+});
 
 test("staged blobs stay private and committed bundles recover after reopen", async () => {
   const { root, storage, rawManifest, asset, manifest } = await fixture();
@@ -137,7 +202,7 @@ test("staged blobs stay private and committed bundles recover after reopen", asy
     ).toEqual(rawManifest);
     expect(await recovered.openBlob("../manifest.json")).toBeNull();
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 }, 15_000);
 
@@ -169,7 +234,7 @@ test("StaticAssetBundle uses the file backend and returns committed content", as
       await readStream(await reopened.openBlob(onlyFile(manifest).sha256, manifest.manifestSha256)),
     ).toEqual(asset);
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 }, 15_000);
 
@@ -243,7 +308,7 @@ test("large blobs stream to disk and read back in bounded chunks", async () => {
     expect(total).toBe(chunkSize * chunkCount);
     expect(readDigest).toBe(blobDigest);
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 });
 
@@ -270,7 +335,7 @@ test("abort removes private staged files and digest mismatch cannot publish", as
     expect(await readdir(join(root, "staging"))).toEqual([]);
     expect(await readdir(join(root, "bundles"))).toEqual([]);
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 });
 
@@ -300,7 +365,7 @@ test("concurrent identical commits are idempotent and corrupted blobs fail close
     ).rejects.toThrow("corrupt");
     await expect(storage.recover()).rejects.toThrow("corrupt");
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 });
 
@@ -334,7 +399,7 @@ test("openBlob verifies and serves from a single file read without re-opening on
       storage.openBlob(onlyFile(manifest).sha256, manifest.manifestSha256),
     ).rejects.toThrow("corrupt");
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 });
 
@@ -388,6 +453,6 @@ test("large blobs above 256 KiB stream with O(1) memory and fail closed on same-
     await writeFile(blobPath, corrupted);
     await expect(storage.openBlob(largeDigest, manifestDigest)).rejects.toThrow("corrupt");
   } finally {
-    await removeTree(root);
+    await removeAssetFixture(root);
   }
 });

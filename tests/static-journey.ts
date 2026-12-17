@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
   type Store,
 } from "../src/index.ts";
 import { FileAssets } from "../src/edge/files.ts";
+import { removeAssetFixture } from "./file-asset-fixture.ts";
 import { staticCatalog } from "../src/edge/slots.ts";
 import { createStaticTarget, staticIngress } from "../src/edge/static-runtime.ts";
 import {
@@ -317,6 +318,6 @@ export async function staticJourney(backend: Store, restart: () => Promise<Store
       false,
     );
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await removeAssetFixture(root);
   }
 }

@@ -236,6 +236,7 @@ export class FileAssets implements AssetBundleStorage {
 
   static async open(root: string): Promise<FileAssets> {
     const absolute = resolve(root);
+    // Retain the legacy staging directory without adopting or deleting old uploads.
     await mkdir(join(absolute, "staging"), { recursive: true, mode: 0o700 });
     await mkdir(join(absolute, "bundles"), { recursive: true, mode: 0o700 });
     await chmod(absolute, 0o700);
@@ -246,20 +247,32 @@ export class FileAssets implements AssetBundleStorage {
   }
 
   async beginBundle(): Promise<AssetBundleTransaction> {
-    const stage = join(this.root, "staging", randomUUID());
+    // Moving a sealed directory to a different parent can require write
+    // access to the directory itself. Publish by renaming within one parent.
+    // Readers and recovery only consider names that are complete digests.
+    const bundles = join(this.root, "bundles");
+    const stage = join(bundles, `.stage-${randomUUID()}`);
     const blobs = join(stage, "blobs");
-    await mkdir(blobs, { recursive: true, mode: 0o700 });
+    await mkdir(stage, { mode: 0o700 });
+    try {
+      await mkdir(blobs, { mode: 0o700 });
+    } catch (error) {
+      await rm(stage, { recursive: true, force: true });
+      throw error;
+    }
     const staged = new Map<string, number>();
     const sinks = new Set<BlobSink>();
     let state: "open" | "committing" | "committed" | "aborted" = "open";
 
     const abort = async (): Promise<void> => {
       if (state === "committed" || state === "aborted") return;
+      // Never unseal the directory while commit can publish it.
+      if (state === "committing") throw new Error("bundle commit in progress");
       state = "aborted";
       await Promise.all(Array.from(sinks, (sink) => sink.abort()));
       await makeWritable(stage);
       await rm(stage, { recursive: true, force: true });
-      await syncDirectory(join(this.root, "staging"));
+      await syncDirectory(bundles);
     };
 
     return {
@@ -299,7 +312,7 @@ export class FileAssets implements AssetBundleStorage {
           await syncDirectory(blobs);
           await syncDirectory(stage);
 
-          const destination = join(this.root, "bundles", checked.manifestSha256);
+          const destination = join(bundles, checked.manifestSha256);
           try {
             await rename(stage, destination);
           } catch (error) {
@@ -313,8 +326,7 @@ export class FileAssets implements AssetBundleStorage {
             await rm(stage, { recursive: true, force: true });
           }
           state = "committed";
-          await syncDirectory(join(this.root, "bundles"));
-          await syncDirectory(join(this.root, "staging"));
+          await syncDirectory(bundles);
         } catch (error) {
           if (state !== "committed") state = "open";
           throw error;

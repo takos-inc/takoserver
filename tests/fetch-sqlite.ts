@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import {
   type FetchPlan,
 } from "../src/edge/index.ts";
 import { FileAssets } from "../src/edge/files.ts";
+import { removeAssetFixture } from "./file-asset-fixture.ts";
 import {
   MODULE_WORKER_FORM,
   WORKER_DEPLOYMENT_FORM,
@@ -87,7 +88,7 @@ test("closed fetch WorkerBundle uses selected SQLite, KV and ObjectBucket across
   });
   t.after(async () => {
     sqlite.close();
-    await rm(root, { recursive: true, force: true });
+    await removeAssetFixture(root);
   });
   const source = {
     async admit(url: URL) {
