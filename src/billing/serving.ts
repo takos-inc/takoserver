@@ -190,7 +190,91 @@ export async function hasServingStops(store: Store, organization: string): Promi
   });
 }
 
-/** Trusted operator call; send is at-least-once and the receiver must dedupe sequence. */
+// These positions are only scheduling hints. Older stores start at the first
+// key. Stops and delivery acknowledgements remain the only sources of truth.
+const POSITION = "billing-serving-delivery";
+const AFTER_ALLOWANCE = "allowance";
+const afterWorker = (allowanceId: string) => `worker:${allowanceId}`;
+
+function* rotatingPage<T>(
+  bucket: string,
+  prefix: string,
+  position: string,
+  limit: number,
+): Transaction<{ key: string; value: T }[]> {
+  const last = yield* get<string>(POSITION, position);
+  const after = identifier(last) ? prefix + last : null;
+  const rows = yield* scan<T>(bucket, prefix, after, limit);
+  if (after && rows.length < limit) {
+    const first = yield* scan<T>(bucket, prefix, null, limit - rows.length);
+    // The cursor can point to a recipient that already acknowledged.
+    for (const row of first) {
+      if (row.key > after) break;
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+function* finishStop(allowanceId: string): Transaction<void> {
+  yield* remove(STOP, allowanceId);
+  yield* remove(POSITION, afterWorker(allowanceId));
+  if (!(yield* scan(STOP, "", null, 1)).length) yield* remove(POSITION, AFTER_ALLOWANCE);
+}
+
+type StopAttempt = { event: StopEvent; recipient: Recipient };
+
+function* planStops(organization: string, limit: number): Transaction<StopAttempt[]> {
+  const events = yield* rotatingPage<StopEvent>(STOP, "", AFTER_ALLOWANCE, limit);
+  const attempts: StopAttempt[] = [];
+  for (const { key: id, value: event } of events) {
+    if (event.organization !== organization || !identifier(id) || id !== event.allowanceId)
+      throw new Error("Serving stop outbox mismatch");
+    const recipients = yield* rotatingPage<Recipient>(
+      LEASE,
+      `${id}:`,
+      afterWorker(id),
+      limit - attempts.length,
+    );
+    const last = recipients.at(-1);
+    if (!last) {
+      yield* finishStop(id);
+      continue;
+    }
+    for (const { key: index, value: recipient } of recipients) {
+      if (
+        recipient.organization !== organization ||
+        recipient.allowanceId !== id ||
+        !identifier(recipient.workerUid) ||
+        index !== key(id, recipient.workerUid)
+      )
+        throw new Error("Serving lease index mismatch");
+      attempts.push({ event, recipient });
+    }
+    if (attempts.length === limit) {
+      // Advance before sending. A lost process or a whole page of failed
+      // recipients must not pin the next wake to this allowance or page.
+      yield* put(POSITION, AFTER_ALLOWANCE, id);
+      yield* put(POSITION, afterWorker(id), last.value.workerUid);
+      break;
+    }
+  }
+  return attempts;
+}
+
+function* acknowledgeStop({ event, recipient }: StopAttempt): Transaction<void> {
+  const id = event.allowanceId;
+  const current = yield* get<StopEvent>(STOP, id);
+  if (!current || current.sequence !== event.sequence) return;
+  const index = key(id, recipient.workerUid);
+  const lease = yield* get<Recipient>(LEASE, index);
+  if (!lease || lease.sequence !== recipient.sequence) return;
+  yield* remove(LEASE, index);
+  if (!(yield* scan(LEASE, `${id}:`, null, 1)).length) yield* finishStop(id);
+}
+
+/** One page of independent, at-least-once deliveries. The transport must
+ * bound its own waiting time. Receivers deduplicate by scope and sequence. */
 export async function deliverServingStops(
   store: Store,
   organization: string,
@@ -199,39 +283,16 @@ export async function deliverServingStops(
 ): Promise<number> {
   if (!identifier(organization) || !Number.isSafeInteger(limit) || limit < 1 || limit > 256)
     invalid();
-  const rows = await store.transact(organization, () => scan<StopEvent>(STOP, "", null, limit));
-  let delivered = 0;
-  for (const row of rows) {
-    const event = row.value;
-    if (event.organization !== organization || row.key !== event.allowanceId)
-      throw new Error("Serving stop outbox mismatch");
-    const prefix = `${event.allowanceId}:`;
-    const leases = await store.transact(organization, () =>
-      scan<Recipient>(LEASE, prefix, null, limit - delivered),
-    );
-    for (const leaseRow of leases) {
-      const lease = leaseRow.value;
-      if (
-        lease.organization !== organization ||
-        lease.allowanceId !== event.allowanceId ||
-        leaseRow.key !== key(event.allowanceId, lease.workerUid)
-      )
-        throw new Error("Serving lease index mismatch");
-      await send({ ...event, workerUid: lease.workerUid });
-      await store.transact(organization, function* () {
-        const current = yield* get<Recipient>(LEASE, leaseRow.key);
-        if (current?.sequence === lease.sequence) yield* remove(LEASE, leaseRow.key);
-      });
-      delivered++;
-    }
-    await store.transact(organization, function* () {
-      const current = yield* get<StopEvent>(STOP, row.key);
-      if (current?.sequence === event.sequence && !(yield* scan(LEASE, prefix, null, 1)).length)
-        yield* remove(STOP, row.key);
-    });
-    if (delivered >= limit) break;
-  }
-  return delivered;
+  const page = await store.transact(organization, () => planStops(organization, limit));
+  const results = await Promise.allSettled(
+    page.map(async (attempt) => {
+      await send({ ...attempt.event, workerUid: attempt.recipient.workerUid });
+      await store.transact(organization, () => acknowledgeStop(attempt));
+    }),
+  );
+  const failure = results.find((outcome) => outcome.status === "rejected");
+  if (failure) throw failure.reason;
+  return page.length;
 }
 
 // A candidate can be installed only by this exact, already claimed

@@ -338,10 +338,10 @@ test("cancel queues one stop, delivery pages worker leases and retries dropped a
   expect(await f.checkout.deliverRuntimeStops(organization, async () => {})).toBe(0);
   expect(await f.checkout.hasRuntimeStops(organization)).toBe(false);
   expect(received).toHaveLength(3);
-  expect(received[0]).toEqual(received[1]);
-  expect(new Set(received.map((stop) => stop.workerUid))).toEqual(
-    new Set(["worker-1", "worker-2"]),
-  );
+  // A one-slot page still lets the second Worker stop before replaying
+  // the unacknowledged first message with its original sequence and cutoff.
+  expect(received.map((stop) => stop.workerUid)).toEqual(["worker-1", "worker-2", "worker-1"]);
+  expect(received[2]).toEqual(received[0]);
   expect(
     received.every((stop) => stop.sequence > first.sequence && stop.sequence > second.sequence),
   ).toBe(true);

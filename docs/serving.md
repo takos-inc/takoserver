@@ -53,10 +53,22 @@ blocks a newly selected generation until a separate grant arrives.
 Runtime cancellation closes the current allowance and persists a stop event
 in the same organization transaction. Management cancellation does neither.
 An operator calls `checkout.deliverRuntimeStops(organization, send, limit)`
-in bounded batches. The protected callback delivers to each named selector.
-The durable event and per-Worker index allow restart after acknowledgement
-loss. A higher sequence supersedes earlier leases and duplicates are safe.
+in bounded batches. The limit counts attempts, including rejected deliveries.
+The protected callback can run concurrently for up to that many selectors.
+Supply a transport with a finite deadline. Each successful acknowledgement
+retires only the matching event and recipient revision. If a delivery fails,
+the call rejects after its siblings finish. An absent reply leaves the
+recipient pending. Retrying a stop reuses the original sequence and cutoff.
 The selector checks authorization for both static and dynamic selections.
+
+For a full page the Host records where to continue, first between allowances
+and then between Workers on each allowance. The positions in
+`billing-serving-delivery` advance before any send. They only affect the
+order of work. A restart or a missing position can cause another attempt,
+never an acknowledgement. Each page wraps to earlier keys at most once.
+A one-slot page may reach another Worker before retrying the first one.
+The Host clears the positions as the stop outbox drains. Older stores can
+start without these rows and use the same stop and lease records.
 
 A stop prevents new selection when received. If notification is lost, the
 previous grant can still admit requests until its deadline, subject to clock
