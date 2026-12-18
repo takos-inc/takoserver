@@ -7,7 +7,7 @@ import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import { Settlement, type MeterReading } from "../src/settlement/domain.ts";
 import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
-import { get, put, remove } from "../src/storage/transaction.ts";
+import { get, put, remove, scan } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const anchor = "2026-01-31T12:30:00.000Z",
@@ -795,4 +795,34 @@ test("a surviving reservation and hold cannot be adopted by a replacement alloca
   expect(await f.store.transact("org", () => get("billing-meter-allocation", input.id))).toBeNull();
   expect((await f.balance()).heldAmount).toBe("0.000001");
   expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(1);
+});
+
+test("a clipped receipt is read-only on replay and cannot recreate a missing range", async () => {
+  const f = await fixture();
+  const cutoff = "2026-01-31T12:31:23.000Z";
+  await f.allocator.reserve(principal, "org", request());
+  await f.store.transact("org", () => f.settlement.cutoff("res_1", cutoff));
+  const r = reading("clipped-replay", "1", { periodEnd: cutoff });
+  const first = await f.allocator.record("org", "grant_1", r, r.recordedAt);
+  const replay = await f.store.transact("org", function* () {
+    const tx = f.allocator.recordTransaction("grant_1", r, r.recordedAt);
+    let step = tx.next();
+    while (!step.done) {
+      if (step.value.op === "put" || step.value.op === "remove")
+        throw Error("replay mutated " + step.value.bucket);
+      step = tx.next(yield step.value);
+    }
+    return step.value;
+  });
+  expect(replay).toEqual(first);
+  await f.store.transact("org", function* () {
+    const [range] = yield* scan<RuntimeGrantRequest>("billing-meter-range", "", null, 1);
+    if (!range) throw Error("missing cutoff");
+    expect(range.value.periodEnd).toBe(cutoff);
+    yield* remove("billing-meter-range", range.key);
+  });
+  await expect(f.allocator.record("org", "grant_1", r, r.recordedAt)).rejects.toThrow(
+    "Inconsistent metered cutoff",
+  );
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
 });

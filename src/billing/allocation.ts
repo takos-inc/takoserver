@@ -92,12 +92,13 @@ function originalRate(id: string, grant: RuntimeGrant, hold: StoredMeteredHold) 
 
 // Early funded windows already stored the trusted price on the allocation.
 // Restore it only after matching the original hold and its full money trail.
-function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<void> {
+function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<boolean> {
   const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
-  if (hold?.status !== "held") return;
+  if (hold?.status !== "held") return false;
   const heldRate = originalRate(id, grant, hold);
   if (!hold.heldRate)
     yield* put("settlement_meter_hold", id, { ...hold, heldRate } satisfies StoredMeteredHold);
+  return true;
 }
 
 // A prior allocation is a readback. Never recreate a missing half of the
@@ -345,7 +346,7 @@ export class RuntimeMeterAllocator {
       trustedReading.periodEnd > grant.request.periodEnd
     )
       invalidSpec();
-    yield* ensureHeldRate(id, grant);
+    const wasHeld = yield* ensureHeldRate(id, grant);
     const usage = yield* this.settlement.recordMeteredAgainstHold(id, trustedReading, now);
     if (
       !usage ||
@@ -362,11 +363,16 @@ export class RuntimeMeterAllocator {
       trustedReading.recordedAt,
       charged.submicros,
     );
-    if (trustedReading.periodEnd < grant.request.periodEnd)
-      yield* put(RANGE, rangeKey(grant.request), {
-        ...grant.request,
-        periodEnd: trustedReading.periodEnd,
-      });
+    if (trustedReading.periodEnd < grant.request.periodEnd) {
+      const key = rangeKey(grant.request);
+      const clipped = { ...grant.request, periodEnd: trustedReading.periodEnd };
+      // A replay must observe the committed cutoff. Never rewrite a
+      // missing or mismatched range from a previously settled reading.
+      const range = yield* get<RuntimeGrantRequest>(RANGE, key);
+      if (!range || canonical(range) !== canonical(wasHeld ? grant.request : clipped))
+        throw new Error("Inconsistent metered cutoff");
+      if (wasHeld) yield* put(RANGE, key, clipped);
+    }
     const measured = ceilCharge(
       trustedReading.quantity,
       grant.unitPrice,
