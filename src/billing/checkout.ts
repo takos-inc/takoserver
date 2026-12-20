@@ -52,7 +52,7 @@ import {
   type ServingStop,
 } from "./serving.ts";
 
-import { ORDER } from "./approved-rates.ts";
+import { activeRunnerOnly, ORDER } from "./approved-rates.ts";
 import {
   abandonFailedActivationAttempt,
   collectionEnrollment,
@@ -130,6 +130,7 @@ export type CheckoutStatus = {
   active: Record<Service, boolean>;
 };
 export type CheckoutCurrent = {
+  activeRunnerOnly?: true;
   collection?: ThresholdSummary;
   availableServices?: Service[];
   consent: Consent | null;
@@ -1093,8 +1094,13 @@ export class SubscriptionCheckout {
       const terms = consent ?? catalog;
       if (isThreshold(terms)) {
         const runtimeRenewal = active.runtime ? yield* renewalStatus() : undefined;
+        const runnerOnly =
+          active.management &&
+          consent &&
+          (yield* activeRunnerOnly(organization, consent.priceVersion));
         return {
           ...state,
+          ...(runnerOnly ? { activeRunnerOnly: true as const } : {}),
           ...(runtimeRenewal ? { runtimeRenewal } : {}),
           availableServices: changed
             ? []

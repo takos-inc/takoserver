@@ -30,7 +30,7 @@ const authorize: Authorize = function* (p) {
   return rights;
 };
 
-async function fixture() {
+async function fixture(runnerOnly = false) {
   const store = memoryStore();
   await store.transact("acme", function* () {
     yield* put("test-grants", "owner", { write: true, billing: true });
@@ -48,13 +48,14 @@ async function fixture() {
     paymentMethod: { id: "mock-pm", label: "カード **** 4242 <安全>" },
   };
   const checkout = new SubscriptionCheckout(store, authorize, {
-    management: () => ({
-      priceVersion: catalog.priceVersion,
-      runnerUnit: "Runner-minute",
-      runnerUnitMicros,
-      stateUnit: "MiB-hour",
-      stateUnitMicros: 20_000,
-    }),
+    management: () => {
+      const runner = {
+        priceVersion: catalog.priceVersion,
+        runnerUnit: "Runner-minute",
+        runnerUnitMicros,
+      };
+      return runnerOnly ? runner : { ...runner, stateUnit: "MiB-hour", stateUnitMicros: 20_000 };
+    },
     terms: () => catalog,
     get collection() {
       return catalog.collectionMode === "threshold-v1"
@@ -314,6 +315,27 @@ async function approve(f: Awaited<ReturnType<typeof fixture>>, url: string) {
 }
 
 describe("server-rendered account page", () => {
+  test("ending official Runner leaves free management available", async () => {
+    const f = await fixture(true);
+    f.sellCard();
+    expect(await (await f.get()).text()).toContain('value="management">公式 Runner');
+    const approved = await approve(f, (await quote(f, ["management"])).url);
+    expect(approved.screen).toContain('<h2 id="order-title">公式 Runner</h2>');
+    expect(approved.response.status).toBe(303);
+    await f.checkout.advanceCollection("acme", {
+      async lookup() {
+        return null;
+      },
+      async collect(request) {
+        return { ...request, eventId: crypto.randomUUID(), outcome: "paid" };
+      },
+    });
+    const active = await (await f.get()).text();
+    expect(active).toContain("公式 Runnerを終了");
+    expect(active).toContain("自前 Runner は引き続き利用できます");
+    expect(active).not.toContain("Takosumi の管理機能を終了します");
+  });
+
   test("a dashboard GET recovers a lost quote redirect in a new browser session", async () => {
     const f = await fixture();
     const original = await quote(f);

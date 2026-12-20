@@ -59,6 +59,7 @@ type Status = {
   active: Record<Service, boolean>;
   anchor: string | null;
   quoteUnavailable?: true;
+  activeRunnerOnly?: true;
   availableServices?: Service[];
   collection?: ThresholdSummary;
   wallet?: {
@@ -317,6 +318,9 @@ function safeFundingPath(value: string): boolean {
     value.split("/").every((part) => part !== "." && part !== "..")
   );
 }
+function activeServiceName(status: Status, name: Service) {
+  return name === "management" && status.activeRunnerOnly ? "公式 Runner" : serviceNames[name];
+}
 function validStatus(value: unknown): value is Status {
   if (
     !object(value) ||
@@ -332,6 +336,14 @@ function validStatus(value: unknown): value is Status {
       Object.hasOwn(value, "wallet") ||
       (value.consent === null &&
         (value.collection.state === "current" || value.collection.state === "due")))
+  )
+    return false;
+  if (
+    Object.hasOwn(value, "activeRunnerOnly") &&
+    (value.activeRunnerOnly !== true ||
+      !value.active.management ||
+      !object(value.consent) ||
+      value.consent.collectionMode !== "threshold-v1")
   )
     return false;
   if (Object.hasOwn(value, "availableServices")) {
@@ -791,7 +803,7 @@ function usageCard(view: View): string {
   const products = (["management", "runtime"] as const)
     .map(
       (name) =>
-        `<div class="row"><span>${serviceNames[name]} <span class="pill ${status.active[name] ? "" : "off"}">${status.active[name] ? "利用中" : "停止"}</span></span><span>${shown(usage.byService[name].usageMicros, usage.byService[name].usageSubmicros)}<br><small class="muted">予約 ${shown(usage.byService[name].reservedMicros, usage.byService[name].reservedSubmicros)}</small></span></div>`,
+        `<div class="row"><span>${activeServiceName(status, name)} <span class="pill ${status.active[name] ? "" : "off"}">${status.active[name] ? "利用中" : "停止"}</span></span><span>${shown(usage.byService[name].usageMicros, usage.byService[name].usageSubmicros)}<br><small class="muted">予約 ${shown(usage.byService[name].reservedMicros, usage.byService[name].reservedSubmicros)}</small></span></div>`,
     )
     .join("");
   const apps =
@@ -1005,7 +1017,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const choices = available
     .map(
       (name) =>
-        `<label><input type="checkbox" name="service" value="${name}">${serviceNames[name]}</label>`,
+        `<label><input type="checkbox" name="service" value="${name}">${name === "management" && newThreshold ? "公式 Runner" : serviceNames[name]}</label>`,
     )
     .join("");
   const currency = consent?.currency ?? view.status.wallet?.currency ?? "USD";
@@ -1187,8 +1199,15 @@ function orderCard(
   view: View,
 ): string {
   const { order, state } = orderStatus;
-  const labels = order.services.map((name) => serviceNames[name]).join("、");
   const terms = order.terms;
+  const runnerOnly =
+    terms.collectionMode === "threshold-v1" &&
+    "rates" in terms &&
+    terms.rates.management &&
+    !terms.rates.management.state;
+  const labels = order.services
+    .map((name) => (name === "management" && runnerOnly ? "公式 Runner" : serviceNames[name]))
+    .join("、");
   const threshold = terms.collectionMode === "threshold-v1";
   const cardMinimum = threshold ? terms.cardMinimumMicros : undefined;
   const cardTerms =
@@ -1236,14 +1255,16 @@ function cancelCards(
       const other = name === "management" ? "runtime" : "management";
       const impact =
         name === "management"
-          ? "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
+          ? view.status.activeRunnerOnly
+            ? "公式 Runner の利用を終了します。Takosumi の無料のアプリ管理、State の保存、自前 Runner は引き続き利用できます。"
+            : "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
           : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
-        ? `終了後も ${serviceNames[other]} は利用中です。`
+        ? `終了後も ${activeServiceName(view.status, other)} は利用中です。`
         : view.status.wallet || view.status.consent?.collectionMode === "threshold-v1"
           ? "両方の有料サービスが終了すると、次の期間から月額基本料はかかりません。"
           : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
-      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${serviceNames[name]}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${serviceNames[name]}を終了する</button>`)}</form></section>`;
+      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${activeServiceName(view.status, name)}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${activeServiceName(view.status, name)}を終了する</button>`)}</form></section>`;
     })
     .join("");
 }

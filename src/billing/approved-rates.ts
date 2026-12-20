@@ -35,6 +35,22 @@ function* approved(organization: string, service: Service, priceVersion: string)
   return { id, terms: order.terms };
 }
 
+// Display only. A missing historical checkout must not block account reads
+// or cancellation. New work still requires the full rate check below.
+export function* activeRunnerOnly(
+  organization: string,
+  priceVersion: string,
+): Transaction<boolean> {
+  try {
+    const purchase = yield* approved(organization, "management", priceVersion);
+    const rates = purchase?.terms.rates.management;
+    return purchase?.terms.collectionMode === "threshold-v1" && !!rates && !rates.state;
+  } catch (error) {
+    if (error instanceof Problem && error.code === "billing-conflict") return false;
+    throw error;
+  }
+}
+
 export function* requireManagementRates(
   organization: string,
   catalog: ManagementPriceCatalog,

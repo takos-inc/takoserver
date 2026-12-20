@@ -89,3 +89,33 @@ test("missing risk allowance or malformed sales selections can only disable new 
     ).rejects.toMatchObject({ code: "billing-conflict" });
   }
 });
+
+test("Runner-only status follows the approved order across catalog changes and cancellation", async () => {
+  for (const runnerOnly of [true, false]) {
+    const f = fixture(memoryStore());
+    const legacy = f.options.management;
+    if (!legacy) throw Error("missing fixture rates");
+    const runner = () => ({
+      priceVersion: "new-usd",
+      runnerUnit: "runner-minute",
+      runnerUnitMicros: 10_000,
+    });
+    f.options.management = runnerOnly ? runner : legacy;
+    const order = await f.quote();
+    await f.approve(order);
+    expect(await f.current()).not.toHaveProperty("activeRunnerOnly");
+    await f.advance({
+      async lookup() {
+        return null;
+      },
+      async collect(request) {
+        return { ...request, eventId: crypto.randomUUID(), outcome: "paid" };
+      },
+    });
+    f.options.management = runnerOnly ? legacy : runner;
+    expect((await f.current()).activeRunnerOnly).toBe(runnerOnly ? true : undefined);
+    f.clock.at = new Date(Date.parse(first) + 1000).toISOString();
+    await f.cancel();
+    expect(await f.current()).not.toHaveProperty("activeRunnerOnly");
+  }
+});

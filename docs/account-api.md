@@ -200,3 +200,12 @@ limit minus base plus the confirmed increase, using exact decimal arithmetic.
 Without the option no increase may be inferred. Recheck at the next read if
 the snapshots differ during renewal. A canceled grant has no current renewal
 status. These reads perform no funding.
+
+### Runner-only subscriptions
+
+An optional `activeRunnerOnly: true` on account status means the active
+threshold management order covers Runner time without a State rate. Runtime
+can be active independently. The marker comes from the approved order and
+is omitted after cancellation or when the order cannot be identified.
+Clients must not infer historical prices, access or new sales eligibility
+from this display hint.
