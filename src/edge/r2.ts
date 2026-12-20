@@ -78,6 +78,11 @@ function failClosed(): never {
   throw new AssetBundleError("backend_unavailable");
 }
 
+async function rejectUnreadBody(object: R2BodyObject): Promise<never> {
+  await object.body.cancel().catch(() => undefined);
+  return failClosed();
+}
+
 function digestHex(bytes: Uint8Array): string {
   return Array.from(sha256(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
@@ -398,7 +403,12 @@ export class R2AssetStorage implements AssetBundleStorage {
       }
       const verified = await this.verifyBlob(key, digest, file?.byteSize);
       const object = await this.retry(() => this.bucket.get(key));
-      if (!object || (verified.etag && object.etag !== verified.etag)) return failClosed();
+      if (!object) return failClosed();
+      if (
+        object.etag !== verified.etag ||
+        (object.size !== undefined && object.size !== file?.byteSize)
+      )
+        return rejectUnreadBody(object);
       return object.body;
     }
     return null;
@@ -740,8 +750,8 @@ export class R2AssetStorage implements AssetBundleStorage {
     return this.retry(async () => {
       const object = await this.bucket.get(key);
       if (!object) return failClosed();
-      if (!object.etag) return failClosed();
-      if (object.size !== undefined && object.size !== size) return failClosed();
+      if (!object.etag) return rejectUnreadBody(object);
+      if (object.size !== undefined && object.size !== size) return rejectUnreadBody(object);
       const hash = sha256.create();
       const chunks: Uint8Array[] = [];
       let bytes = 0;
@@ -783,9 +793,9 @@ export class R2AssetStorage implements AssetBundleStorage {
     digest: string,
     size?: number,
   ): Promise<{ etag: string }> {
-    if (!object.etag) return failClosed();
+    if (!object.etag) return rejectUnreadBody(object);
     if (size !== undefined && object.size !== undefined && object.size !== size)
-      return failClosed();
+      return rejectUnreadBody(object);
     const hash = sha256.create();
     let bytes = 0;
     const reader = object.body.getReader();
@@ -794,7 +804,10 @@ export class R2AssetStorage implements AssetBundleStorage {
         const part = await reader.read();
         if (part.done) break;
         bytes += part.value.byteLength;
-        if (bytes > FILE_LIMIT) return failClosed();
+        if (bytes > FILE_LIMIT || (size !== undefined && bytes > size)) {
+          await reader.cancel().catch(() => undefined);
+          return failClosed();
+        }
         hash.update(part.value);
       }
     } finally {
@@ -809,7 +822,7 @@ export class R2AssetStorage implements AssetBundleStorage {
     return this.retry(async () => {
       const object = await this.bucket.get(key);
       if (!object) return null;
-      if (object.size !== undefined && object.size > limit) return failClosed();
+      if (object.size !== undefined && object.size > limit) return rejectUnreadBody(object);
       return readStream(object.body, limit);
     });
   }

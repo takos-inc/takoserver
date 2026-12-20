@@ -864,3 +864,43 @@ test("blobs above 256 KiB use bounded-memory streaming verification and fail clo
     code: "backend_unavailable",
   });
 });
+
+for (const fault of ["metadata", "inline", "verification", "reopened"] as const) {
+  test(`R2 cancels an unread body on ${fault} rejection and leaves the published bundle intact`, async () => {
+    const bucket = new MemoryR2();
+    const storage = new R2AssetStorage(bucket, { prefix: "cancel-read", attempts: 1 });
+    const label = fault === "reopened" ? "x".repeat(262145) : "small";
+    const { manifest, asset } = await commit(storage, label, "page");
+    const file = onlyFile(manifest);
+    const original = bucket.get.bind(bucket);
+    let reads = 0;
+    let cancelled = 0;
+    bucket.get = async (key) => {
+      const target = fault === "metadata" ? key.endsWith(".json") : key.endsWith(file.sha256);
+      if (!target || ++reads !== (fault === "reopened" ? 2 : 1)) return original(key);
+      return {
+        etag: fault === "verification" ? "" : "changed",
+        size:
+          fault === "metadata"
+            ? Number.MAX_SAFE_INTEGER
+            : asset.byteLength + (fault === "inline" ? 1 : 0),
+        body: new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelled++;
+            throw new Error("cleanup failed");
+          },
+        }),
+      };
+    };
+    const read =
+      fault === "verification"
+        ? storage.openManifest(manifest.manifestSha256)
+        : storage.openBlob(file.sha256, manifest.manifestSha256);
+    await expect(read).rejects.toMatchObject({ code: "backend_unavailable" });
+    expect(cancelled).toBe(1);
+    bucket.get = original;
+    expect(await readStream(await storage.openBlob(file.sha256, manifest.manifestSha256))).toEqual(
+      asset,
+    );
+  });
+}
