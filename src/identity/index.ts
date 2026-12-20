@@ -21,6 +21,7 @@ type Attempt = {
   status: "pending" | "approved" | "denied" | "expired" | "collected";
   organization: string | null;
   actor: string | null;
+  memberGeneration?: number;
   badCodes: number;
   badPolls: number;
 };
@@ -201,6 +202,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
     await store.transact(organization, function* () {
       const previous = yield* get<StoredMember>(MEMBER, enc(subject));
       const generation = (previous?.generation ?? 0) + 1;
+      if (!Number.isSafeInteger(generation) || generation < 1) return invalid();
       if (membership) {
         if (typeof membership.write !== "boolean" || typeof membership.billing !== "boolean")
           return invalid();
@@ -286,10 +288,14 @@ export function createIdentity(store: Store, options: IdentityOptions) {
     // The adapter authenticates proof server-side. No caller-supplied actor is trusted.
     const trusted = await options.verifyIdentity(input.proof);
     if (!validId(trusted.actor)) return badAuth();
+    let memberGeneration: number | undefined;
     if (decision === "approved") {
       if (!validId(input.organization) || input.organization === LOGIN) return invalid();
-      await store.transact(input.organization, function* () {
-        if (!(yield* get<StoredMember>(MEMBER, enc(trusted.actor)))?.active) return forbidden();
+      memberGeneration = await store.transact(input.organization, function* () {
+        const member = yield* get<StoredMember>(MEMBER, enc(trusted.actor));
+        if (!member?.active || !Number.isSafeInteger(member.generation) || member.generation < 1)
+          return forbidden();
+        return member.generation;
       });
     }
     const outcome = await store.transact(LOGIN, function* () {
@@ -307,6 +313,7 @@ export function createIdentity(store: Store, options: IdentityOptions) {
         return "rate-limited";
       }
       a.status = decision;
+      if (memberGeneration !== undefined) a.memberGeneration = memberGeneration;
       a.actor = trusted.actor;
       a.organization = decision === "approved" ? (input.organization ?? null) : null;
       yield* put(ATTEMPT, a.id, a);
@@ -353,7 +360,14 @@ export function createIdentity(store: Store, options: IdentityOptions) {
     // same token and session ID; no second credential or Principal is minted.
     const session = await store.transact(org, function* () {
       const member = yield* get<StoredMember>(MEMBER, enc(actor));
-      if (!member?.active) return forbidden();
+      // A removed and re-added member must approve again, even with the
+      // same roles. An older attempt without a recorded generation is stale.
+      if (
+        !member?.active ||
+        a.memberGeneration === undefined ||
+        member.generation !== a.memberGeneration
+      )
+        return null;
       const old = yield* get<StoredSession>(SESSION, a.sessionId);
       if (old) {
         if (
@@ -381,26 +395,44 @@ export function createIdentity(store: Store, options: IdentityOptions) {
       yield* put(ORDER, `${fresh.createdAt}:${fresh.id}`, fresh.id);
       return fresh;
     });
-    const label = await store.transact(org, function* () {
-      return yield* get<string | null>(ORG, "label");
-    });
+    const delivery =
+      session &&
+      (await store.transact(org, function* () {
+        const member = yield* get<StoredMember>(MEMBER, enc(actor));
+        if (!member?.active || member.generation !== a.memberGeneration) return null;
+        const current = yield* get<StoredSession>(SESSION, a.sessionId);
+        if (
+          !current ||
+          !active(current, time) ||
+          current.memberGeneration !== member.generation ||
+          current.actor !== actor ||
+          !same(current.tokenHash, tokenHash)
+        )
+          return null;
+        return { label: yield* get<string | null>(ORG, "label") };
+      }));
     // The collected transition is the one-time delivery fence. A crash after
     // this commit can lose the response; the user can start a fresh login.
     await store.transact(LOGIN, function* () {
       const current = yield* get<Attempt>(ATTEMPT, input.id);
       if (
         current?.status !== "approved" ||
+        current.memberGeneration !== a.memberGeneration ||
+        current.organization !== org ||
+        current.actor !== actor ||
+        current.sessionId !== a.sessionId ||
         time >= current.expiresAt ||
         !same(current.secretHash, secretHash)
       )
         return notFound();
-      current.status = "collected";
+      current.status = delivery ? "collected" : "denied";
       yield* put(ATTEMPT, current.id, current);
     });
+    if (!session || !delivery) return { id: a.id, status: "denied" };
     return {
       id: a.id,
       status: "approved",
-      session: display(session, label, session.id),
+      session: display(session, delivery.label, session.id),
       credential: { scheme: "Bearer", token },
     };
   }

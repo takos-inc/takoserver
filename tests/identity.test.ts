@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createIdentity, type Identity } from "../src/identity/index.ts";
-import type { Store } from "../src/storage/transaction.ts";
+import { get, put, type Store } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
 const t0 = new Date("2026-12-12T00:00:00.000Z");
@@ -123,6 +123,51 @@ describe("direct identity", () => {
     });
     const second = await login(i);
     expect(second.principal.organization).toBe("acme");
+  });
+
+  test("pending approvals remain bound to the membership confirmed in the browser across restart", async () => {
+    for (const change of ["none", "rejoined", "removed", "permissions", "legacy"]) {
+      const store = memoryStore();
+      const open = () =>
+        createIdentity(store, {
+          baseUrl: "https://host.example/api/v1",
+          verifyIdentity: async () => ({ actor: "alice" }),
+        });
+      const before = open();
+      await setup(before);
+      const start = await before.startLogin({}, t0);
+      await before.approveLogin(
+        { id: start.id, userCode: start.userCode, proof: "trusted", organization: "acme" },
+        t0,
+      );
+      if (change === "removed" || change === "rejoined")
+        await before.setMembership("acme", null, "alice");
+      if (change === "rejoined") await setup(before);
+      if (change === "permissions")
+        await before.setMembership("acme", { actor: "alice", write: true, billing: true });
+      if (change === "legacy")
+        await store.transact("__takoserver_login__", function* () {
+          const saved = yield* get<Record<string, unknown>>("identity-attempt", start.id);
+          if (!saved) throw Error("missing approval");
+          const { memberGeneration: _, ...legacy } = saved;
+          yield* put("identity-attempt", start.id, legacy);
+        });
+      const after = open();
+      const poll = () => after.pollLogin({ id: start.id, pollSecret: start.pollSecret }, t1);
+      const result = await poll();
+      if (change === "none") {
+        expect(result.status).toBe("approved");
+        continue;
+      }
+      expect(result.status, change).toBe("denied");
+      expect(result).not.toHaveProperty("credential");
+      await setup(after);
+      expect((await poll()).status).toBe("denied");
+      const fresh = await login(after, "acme", t1);
+      expect(
+        (await after.listSessions(fresh.principal, {}, new Date(t1.getTime() + 2000))).items,
+      ).toHaveLength(1);
+    }
   });
 
   test("session order and revocation visibility", async () => {
