@@ -133,6 +133,7 @@ export type CheckoutCurrent = {
   activeRunnerOnly?: true;
   collection?: ThresholdSummary;
   availableServices?: Service[];
+  rateCard?: CheckoutTerms;
   consent: Consent | null;
   active: Record<Service, boolean>;
   anchor: string | null;
@@ -264,12 +265,11 @@ function availableForPurchase(
   return available;
 }
 
-function purchaseTerms(
+function catalogTerms(
   options: CheckoutOptions,
   organization: string,
   services: Service[],
-  maximumMicros: number,
-  base = options.terms(organization),
+  base: CheckoutCatalog,
 ): CheckoutTerms {
   const threshold = isThreshold(base);
   if (
@@ -301,6 +301,19 @@ function purchaseTerms(
   }
   const terms: CheckoutTerms = { ...base, rates };
   if (!validCheckoutTerms(terms, services) || terms.runtimeAllowance !== undefined) invalid();
+  return terms;
+}
+
+function purchaseTerms(
+  options: CheckoutOptions,
+  organization: string,
+  services: Service[],
+  maximumMicros: number,
+  base = options.terms(organization),
+): CheckoutTerms {
+  const terms = catalogTerms(options, organization, services, base);
+  const threshold = isThreshold(base);
+  const runtime = options.runtime;
   if (!runtime || !services.includes("runtime")) return terms;
   const origin = new URL(runtime.hostOrigin);
   const method = new URL(runtime.method);
@@ -1043,7 +1056,11 @@ export class SubscriptionCheckout {
     });
   }
 
-  async current(principal: Principal, organization: string): Promise<CheckoutCurrent> {
+  async current(
+    principal: Principal,
+    organization: string,
+    includeRateCard = false,
+  ): Promise<CheckoutCurrent> {
     const now = this.now(),
       grant = this.grant,
       options = this.options;
@@ -1098,14 +1115,34 @@ export class SubscriptionCheckout {
           active.management &&
           consent &&
           (yield* activeRunnerOnly(organization, consent.priceVersion));
+        const collection = yield* collectionSummary(organization, terms, now);
+        const availableServices = changed
+          ? []
+          : availableForPurchase(options, organization, catalog, now);
+        let rateCard: CheckoutTerms | undefined;
+        if (
+          includeRateCard &&
+          !consent &&
+          collection.state === "unstarted" &&
+          availableServices.length
+        ) {
+          // Read the same catalog as quote(), before a method or spending cap exists.
+          // A missing price must never hide account history or create a partial offer.
+          try {
+            const preview = catalogTerms(options, organization, availableServices, catalog);
+            if (new TextEncoder().encode(canonical(preview)).length <= 65_536) rateCard = preview;
+          } catch {
+            // An inconsistent catalog cannot be offered for purchase.
+          }
+          if (!rateCard) availableServices.length = 0;
+        }
         return {
           ...state,
           ...(runnerOnly ? { activeRunnerOnly: true as const } : {}),
           ...(runtimeRenewal ? { runtimeRenewal } : {}),
-          availableServices: changed
-            ? []
-            : availableForPurchase(options, organization, catalog, now),
-          collection: yield* collectionSummary(organization, terms, now),
+          availableServices,
+          collection,
+          ...(rateCard ? { rateCard } : {}),
         };
       }
       if (terms.currency === "JPY") {

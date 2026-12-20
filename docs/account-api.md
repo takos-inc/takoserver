@@ -67,6 +67,15 @@ start. No mobile purchase flow is added.
 
 ### Catalog and organization currency
 
+Before first approval, a Web or service `GET /account/status` can include
+`rateCard` for an unstarted USD threshold account. It contains the current
+quote terms for exactly `availableServices`, without a runtime allowance,
+payment method, reservation or order. A price read never starts service.
+The checkout must still obtain a new quote and approve its exact terms.
+Mobile reads, paused sales and existing agreements omit the preview.
+If the initial rate card cannot be validated or exceeds 65,536 bytes,
+the response retains account information with no new offers.
+
 `GET /account/status` uses the approved currency and monthly base while
 the customer views, replays or cancels an existing agreement. The optional
 `quoteUnavailable: true` flag prevents the UI from offering a new purchase

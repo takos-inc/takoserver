@@ -418,7 +418,11 @@ export function createAccountApi(
         );
       }
       if (route === "status") {
-        const current = await options.checkout.current(principal, organization);
+        const current = await options.checkout.current(
+          principal,
+          organization,
+          auth.audience !== "mobile-read",
+        );
         return respond(
           200,
           { ...current, consent: publicConsent(current.consent) },

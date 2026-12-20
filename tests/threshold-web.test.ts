@@ -48,10 +48,17 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   salesPaused = true;
   const paused = await get();
   expect(paused).not.toContain('href="/account/payment-method"');
+  expect(paused).not.toContain("従量料金の単価");
   salesPaused = false;
   const setup = await get();
   expect(setup).toContain('href="/account/payment-method">支払い方法を登録する</a>');
   expect(setup).toContain("登録だけでは請求は始まりません。");
+  expect(setup).toContain("料金のバージョン new-usd");
+  expect(setup).toContain("Runner の実行 · 1分あたり</span><span>$0.01");
+  expect(setup).toContain("管理データの保存 · 1 GB・30日あたり</span><span>$0.03");
+  expect(setup.indexOf("Runner の実行")).toBeLessThan(setup.indexOf("支払い方法を登録する"));
+  expect(setup).not.toContain('name="orderId"');
+  expect(setup).not.toContain('name="action" value="approve"');
   expect(setup).not.toContain("入金");
   expect(setup).not.toContain("アカウント管理者に確認");
   expect(setup.match(/href="\/account\/payment-method"/g)).toHaveLength(1);
@@ -73,7 +80,13 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
     if (!location) throw new Error("Missing redirect");
     return new URL(location, pageUrl);
   };
-  expect(await get()).toContain("$2");
+  const beforeQuote = await get();
+  expect(beforeQuote).toContain("$2");
+  expect(beforeQuote).toContain("Runner の実行 · 1分あたり</span><span>$0.01");
+  expect(beforeQuote).toContain("選択したサービスの見積もりへ");
+  expect(beforeQuote.indexOf("Runner の実行")).toBeLessThan(
+    beforeQuote.indexOf("選択したサービスの見積もりへ"),
+  );
   const url = await post({
     action: "quote",
     service: "management",
@@ -82,6 +95,8 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   });
   const review = await get(url.href);
   expect(review).toContain("$10");
+  expect(review).not.toContain("従量料金の単価");
+  expect(review.match(/Runner の実行 · 1分あたり/g)).toHaveLength(1);
   expect(review).not.toContain("最低月額");
   const id = url.searchParams.get("order");
   if (!id) throw new Error("Missing order");
@@ -145,6 +160,108 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   expect(mobile.status).toBe(200);
   expect(mobileHtml).not.toContain("/account/payment-method");
   expect(mobileHtml).not.toContain('name="action" value="quote"');
+});
+
+test("initial rates require matching services and collection terms and are hidden on mobile", async () => {
+  const f = fixture(memoryStore());
+  const baseUrl = "https://account.example/v1";
+  const pageUrl = "https://account.example/account";
+  const csrfToken = "test-csrf-0123456789-0123456789-012345";
+  const account = createAccountApi({
+    baseUrl,
+    checkout: f.checkout,
+    ledger: f.ledger,
+    now: () => f.clock.at,
+    authenticate: async () => ({
+      principal: f.who,
+      audience: "web",
+      credential: "cookie",
+      csrfToken,
+    }),
+  });
+  const read = (patch: Record<string, unknown>, mobile = false) =>
+    createAccountPage({
+      pageUrl,
+      apiBaseUrl: baseUrl,
+      authenticate: async () =>
+        mobile
+          ? { audience: "mobile-read", organizationLabel: "Example" }
+          : {
+              audience: "web",
+              organizationLabel: "Example",
+              csrfToken,
+              paymentMethod: null,
+              paymentMethodPath: "/account/payment-method",
+            },
+      apiFetch: async (request) => {
+        request.headers.set("Cookie", "test=fixture");
+        const response = await account(request);
+        if (!request.url.endsWith("/status")) return response;
+        const data = (await response.json()) as Record<string, unknown>;
+        return Response.json({ ...data, ...patch });
+      },
+    })(new Request(pageUrl));
+  const { rateCard, collection } = await f.checkout.current(f.who, f.organization, true);
+  if (!rateCard || !collection) throw Error("Expected an initial rate card");
+  const mobile = await read({}, true);
+  expect(mobile.status).toBe(200);
+  expect(await mobile.text()).not.toContain("Runner の実行");
+  const legacy = await read({ rateCard: undefined });
+  expect(legacy.status).toBe(200);
+  expect(await legacy.text()).not.toContain("従量料金の単価");
+  const runtime = {
+    ...rateCard,
+    rates: {
+      runtime: [
+        {
+          id: "worker",
+          revision: "v1",
+          form: "worker",
+          billingPrecision: 8,
+          components: [
+            {
+              id: "requests",
+              kind: "metered",
+              meter: "requests",
+              unitQuantity: "1000000",
+              unitPrice: "0.50000001",
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const offered = await read({ availableServices: ["runtime"], rateCard: runtime });
+  expect(offered.status).toBe(200);
+  const offeredHtml = await offered.text();
+  expect(offeredHtml).toContain("USD 0.50000001");
+  expect(offeredHtml).not.toContain("実行サービスの利用枠");
+  for (const patch of [
+    {
+      availableServices: ["runtime"],
+      rateCard: {
+        ...runtime,
+        runtimeAllowance: {
+          method: "https://billing.example",
+          asset: "USD",
+          maximumAmount: "5",
+          renewal: "monthly-usage-v1",
+        },
+      },
+    },
+    { availableServices: [] },
+    { availableServices: ["runtime"] },
+    { collection: { ...collection, state: "pending" } },
+    { rateCard: { ...rateCard, monthlyBaseMicros: 3_000_000 } },
+    { rateCard: { ...rateCard, thresholdMicros: 5_000_000 } },
+    { rateCard: { ...rateCard, cardMinimumMicros: 500_000 } },
+    { rateCard: { ...rateCard, rates: {} } },
+  ]) {
+    const response = await read(patch);
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("/account/payment-method");
+  }
+  expect(await f.funded()).toBe(false);
 });
 
 test("payment method path rejects queries, external destinations and funding path combinations", async () => {

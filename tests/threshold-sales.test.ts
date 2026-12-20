@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { SubscriptionCheckout, type CheckoutOptions, type CollectionRail } from "../src/index.ts";
+import {
+  createAccountApi,
+  SubscriptionCheckout,
+  type CheckoutOptions,
+  type CollectionRail,
+} from "../src/index.ts";
 import { agreement, fixture, first, next } from "./threshold-contract.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -118,4 +123,54 @@ test("Runner-only status follows the approved order across catalog changes and c
     await f.cancel();
     expect(await f.current()).not.toHaveProperty("activeRunnerOnly");
   }
+});
+
+test("status shows the same initial rates as a quote, without ordering or requiring a payment method", async () => {
+  const f = fixture(memoryStore());
+  const baseUrl = "https://account.example/v1";
+  let mobile = false;
+  const api = createAccountApi({
+    baseUrl,
+    checkout: f.checkout,
+    ledger: f.ledger,
+    now: () => f.clock.at,
+    authenticate: async () => ({
+      principal: f.who,
+      credential: "bearer",
+      audience: mobile ? "mobile-read" : "service",
+    }),
+  });
+  const status = async () => {
+    const response = await api(
+      new Request(baseUrl + "/account/status", { headers: { authorization: "Bearer fixture" } }),
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as { rateCard?: unknown; availableServices: string[] };
+  };
+  const eligible = f.options.paymentMethodUsable;
+  let reads = 0;
+  f.options.paymentMethodUsable = function* (...args) {
+    reads++;
+    return yield* eligible(...args);
+  };
+  const initial = await status();
+  expect(initial.availableServices).toEqual(["management"]);
+  expect(initial.rateCard).toMatchObject({
+    monthlyBaseMicros: 2000000,
+    thresholdMicros: 10000000,
+    rates: { management: { runner: { unit: "runner-minute", unitMicros: 10000 } } },
+  });
+  expect(reads).toBe(0);
+  expect(await f.funded()).toBe(false);
+  mobile = true;
+  expect((await status()).rateCard).toBeUndefined();
+  mobile = false;
+  const original = f.options.management!;
+  f.options.management = (org) => ({ ...original(org), priceVersion: "wrong" });
+  expect(await status()).toMatchObject({ availableServices: [], consent: null });
+  f.options.management = original;
+  const order = await f.quote();
+  expect(initial.rateCard).toEqual(order.terms);
+  await f.approve(order);
+  expect((await status()).rateCard).toBeUndefined();
 });

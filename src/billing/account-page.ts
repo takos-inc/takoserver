@@ -3,7 +3,12 @@ import { canonical, identifier, object } from "../core/json.ts";
 import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
 import type { StatementPayment, ThresholdStatement } from "./threshold-statements.ts";
-import { type RuntimeRate, validCheckoutAgreement, validCheckoutTerms } from "./rates.ts";
+import {
+  type CheckoutTerms,
+  type RuntimeRate,
+  validCheckoutAgreement,
+  validCheckoutTerms,
+} from "./rates.ts";
 import { validCardStatement } from "./card-settlement.ts";
 import { constantEqual } from "./http.ts";
 
@@ -61,6 +66,7 @@ type Status = {
   quoteUnavailable?: true;
   activeRunnerOnly?: true;
   availableServices?: Service[];
+  rateCard?: CheckoutTerms;
   collection?: ThresholdSummary;
   wallet?: {
     currency: "JPY";
@@ -354,6 +360,24 @@ function validStatus(value: unknown): value is Status {
       services.length > 2 ||
       services.some((s) => s !== "management" && s !== "runtime") ||
       (services.length === 2 && (services[0] !== "management" || services[1] !== "runtime"))
+    )
+      return false;
+  }
+  if (Object.hasOwn(value, "rateCard")) {
+    const { rateCard, collection, availableServices } = value;
+    if (
+      value.consent !== null ||
+      value.anchor !== null ||
+      value.quoteUnavailable ||
+      !object(collection) ||
+      collection.state !== "unstarted" ||
+      !Array.isArray(availableServices) ||
+      !validCheckoutTerms(rateCard, availableServices) ||
+      rateCard.collectionMode !== "threshold-v1" ||
+      Object.hasOwn(rateCard, "runtimeAllowance") ||
+      rateCard.monthlyBaseMicros !== collection.monthlyBaseMicros ||
+      rateCard.thresholdMicros !== collection.thresholdMicros ||
+      rateCard.cardMinimumMicros !== collection.cardMinimumMicros
     )
       return false;
   }
@@ -1062,8 +1086,7 @@ function matchingRates(offers: readonly RuntimeRate[]) {
   }
   return groups.values();
 }
-function orderPrices(order: CheckoutOrder): string {
-  const { terms } = order;
+function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string {
   const currency = terms.currency;
   const row = (label: string, value: string) =>
     `<div class="row"><span>${label}</span><span>${value}</span></div>`;
@@ -1071,7 +1094,7 @@ function orderPrices(order: CheckoutOrder): string {
     return (["management", "runtime"] as const)
       .map((service) => {
         const price = terms.prices[service];
-        const selected = order.services.includes(service) ? "" : "（未選択）";
+        const selected = services.includes(service) ? "" : "（未選択）";
         return row(
           `${serviceNames[service]}${selected} / ${esc(price.unit)}`,
           money(price.unitMicros, currency),
@@ -1214,7 +1237,7 @@ function orderCard(
     cardMinimum === undefined
       ? ""
       : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。両方を解約しても締め日までは再開分を合算します。締め日に契約がなく、残額が ${money(cardMinimum, "USD")} 未満なら運営が負担します。継続する場合は、残額を翌月の基本料とまとめて請求します。月間上限は端数を引く前の金額で判定します。</p>`;
-  const prices = orderPrices(order);
+  const prices = orderPrices(order.terms, order.services);
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
@@ -1303,10 +1326,15 @@ function render(
   const blocked = view.usage.blocked
     ? '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
+  const { rateCard, availableServices } = view.status;
+  const preview =
+    web && signup && rateCard && availableServices?.length
+      ? `<section class="card"><h2>従量料金の単価（税込み）</h2><p class="small muted">料金のバージョン ${esc(rateCard.priceVersion)}</p>${orderPrices(rateCard, availableServices)}</section>`
+      : "";
   const paymentMethodLink = web ? paymentLink(view, session) : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${preview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
   );
 }
 
