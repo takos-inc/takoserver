@@ -8,6 +8,7 @@ import { get, put, remove, type Store, type Transaction } from "../storage/trans
 import {
   AssetBundleError,
   stageAssetBundle,
+  validateSpec,
   type AssetBundleStorage,
   type AssetSource,
   type VerifiedAssetManifest,
@@ -24,6 +25,7 @@ import {
 import {
   WORKER_BUNDLE_FORM,
   stageWorkerBundle,
+  validStoredWorkerManifest,
   verifyWorkerBundle,
   type VerifiedWorkerBundleManifest,
 } from "./worker-bundle.ts";
@@ -79,6 +81,13 @@ export type StaticTargetOptions = StaticPlane & {
     uid: string,
     sha256: string,
   ) => Promise<VerifiedAssetManifest | null>;
+  // Selector-only mode. The authorized organization has already staged the
+  // code. Reopen verified bytes from shared Host storage, never an origin.
+  authorizeStoredWorkerBundle?: (
+    organization: string,
+    uid: string,
+    sha256: string,
+  ) => Promise<boolean>;
   suffix: string;
   // The operator must verify actual TLS coverage and ingress ownership.
   ready: (hostname: string) => Promise<boolean>;
@@ -527,7 +536,26 @@ export function createSelectorTarget(
         (job.form === STATIC_ASSET_BUNDLE_FORM || job.form === WORKER_BUNDLE_FORM)
       ) {
         const old = await run(job.organization, () => existing(job.resourceUid, job.form));
-        if (old && job.form === WORKER_BUNDLE_FORM) {
+        if (job.form === WORKER_BUNDLE_FORM && options.authorizeStoredWorkerBundle) {
+          const { expectedSha256 } = validateSpec(job.spec);
+          if (
+            (old && canonical(old.spec) !== canonical(job.spec)) ||
+            (await options.authorizeStoredWorkerBundle(
+              job.organization,
+              job.resourceUid,
+              expectedSha256,
+            )) !== true
+          )
+            return run(job.organization, () => record(job, denied));
+          if (!storage.openManifest) throw new AssetBundleError("backend_unavailable");
+          const verified = await storage.openManifest(expectedSha256);
+          if (!validStoredWorkerManifest(verified))
+            return run(job.organization, () => record(job, denied));
+          const { entrypoint: _entrypoint, ...metadata } = verified;
+          if (!validBundleMetadata(job.spec, metadata, false))
+            return run(job.organization, () => record(job, denied));
+          manifest = verified;
+        } else if (old && job.form === WORKER_BUNDLE_FORM) {
           if (canonical(old.spec) !== canonical(job.spec))
             return run(job.organization, () => record(job, denied));
           const failedRecheck = await run(job.organization, () =>

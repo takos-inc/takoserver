@@ -172,6 +172,54 @@ describe("WorkerBundle 1.0.0", () => {
     }
   });
 
+  test("a separate selector requires an assigned Worker manifest and never downloads on a miss", async () => {
+    const { source, storage, spec, requests } = fixture();
+    const committed = await stageWorkerBundle(spec, { source, storage });
+    let reads = 0;
+    const target = createStaticTarget({
+      organization: "org",
+      selector: memoryStore(),
+      partition: "assigned",
+      source,
+      suffix: "apps.example",
+      ready: async () => true,
+      storage: {
+        ...storage,
+        async openManifest(digest) {
+          reads++;
+          if (reads === 1) return null;
+          if (reads === 2) return { ...committed, manifestSha256: "0".repeat(64) };
+          return storage.openManifest?.(digest) ?? null;
+        },
+      },
+      authorizeStoredWorkerBundle: async (owner, uid, digest) =>
+        owner === "org" && uid === "bundle" && digest === spec.artifact.sha256,
+    });
+    const apply = (resourceUid: string, generation: number) =>
+      target.execute(
+        {
+          operationId: "op" + generation,
+          resourceUid,
+          organization: "org",
+          generation,
+          form: workerBundleForm.form,
+          spec,
+          action: generation === 1 ? "create" : "update",
+        },
+        {},
+      );
+    expect((await apply("unassigned", 1)).status).toBe("failed");
+    expect(reads).toBe(0);
+    expect((await apply("bundle", 2)).status).toBe("failed");
+    expect((await apply("bundle", 3)).status).toBe("failed");
+    expect(await apply("bundle", 4)).toMatchObject({
+      status: "succeeded",
+      observation: { observed: committed },
+    });
+    expect(reads).toBe(3);
+    expect(requests).toEqual([manifestUrl, fileUrl]);
+  });
+
   test("selector stages, rechecks on update, refreshes, replays and fences without static dispatch", async () => {
     const { source, storage, spec, requests } = fixture();
     const selector = memoryStore();
