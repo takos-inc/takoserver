@@ -38,6 +38,19 @@ intents are proven. A successful proof first marks an intent as proven, then
 releases its management holds, then removes the selector work row. A crash
 between these steps is resumable and leaves holds in place until cleanup.
 
+## Version deletion during publication
+
+With a Version lifecycle installed, the selector rechecks each execution
+plan inside the transaction that publishes a Version or distribution.
+If deletion has begun while the operator was inspecting a candidate or
+preparing its lease, the prior route stays in place. If publication wins,
+a late DELETE for a selected Version receives a durable failure before
+any operator cleanup. Replay preserves that decision after a rollback.
+Remove the Version from the distribution before a new deletion attempt.
+
+These checks protect selection. Existing contexts and streams still
+require the operator proof below.
+
 ## Operator proof
 
 The operator port must authenticate the exact identity and obtain evidence

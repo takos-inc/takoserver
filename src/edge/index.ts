@@ -223,7 +223,7 @@ export {
 } from "./static-runtime.ts";
 export type { Preparation, VersionExports } from "./version-exports.ts";
 export { type VersionInputVault, versionInputVault } from "./version-inputs.ts";
-export type { VersionLifecycle } from "./version-lifecycle.ts";
+export { versionSelectionStopped, type VersionLifecycle } from "./version-lifecycle.ts";
 export {
   stageWorkerBundle,
   type VerifiedWorkerBundleManifest,

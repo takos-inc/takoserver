@@ -54,6 +54,7 @@ type Version = {
 };
 type Deployment = { worker: Ref; versions: { workerVersion: Ref; weight: number }[] };
 type Selection = Ref & { weight: number };
+type CheckedApproval = Approval & { plan?: FetchPlan };
 type Receipt = { request: string; result: Evidence };
 import {
   ACTIVE,
@@ -142,7 +143,7 @@ function* install(
   at: string,
   manifest?: VerifiedAssetManifest,
   hostname?: string,
-  approvals?: ReadonlyMap<string, Approval>,
+  approvals?: ReadonlyMap<string, CheckedApproval>,
   requireLease = false,
   candidate?: ServingCandidate,
   retirement = false,
@@ -154,6 +155,13 @@ function* install(
   const installed = yield* get<Installed>(INSTALLED, uid);
   if (installed && (installed.form !== form || installed.organization !== job.organization))
     return yield* record(job, denied);
+  // Inspection and lease preparation can both yield to a Version DELETE.
+  // Recheck its intent in the same transaction that changes the selection.
+  if (approvals) {
+    for (const { plan } of approvals.values()) {
+      if (plan && !(yield* inspectVersion(plan))) return yield* record(job, denied);
+    }
+  }
   const old = yield* existing(uid, form);
   if (job.action === "delete") {
     if (old?.form === WORKER_ENDPOINT_FORM) {
@@ -446,7 +454,8 @@ export function createSelectorTarget(
       }
     }
     const result = await (lifecycle && !staging ? lifecycle.inspect(plan) : prepared(plan));
-    return approval(identity, spec, result);
+    const approved = approval(identity, spec, result);
+    return approved && lifecycle ? { ...approved, plan } : approved;
   }
   async function retire(
     job: Job,
@@ -470,7 +479,8 @@ export function createSelectorTarget(
       )
         return { prior: yield* record(job, denied) };
       const intent = yield* beginRetirement(job, mode !== "execute");
-      if (!intent && mode === "fence") return { prior: yield* record(job, denied) };
+      if (intent === "selected" || (!intent && mode === "fence"))
+        return { prior: yield* record(job, denied) };
       return { intent };
     });
     if (check.prior) return check.prior;
@@ -626,7 +636,7 @@ export function createSelectorTarget(
         if (!(await options.ready(hostname)))
           return run(job.organization, () => record(job, denied));
       }
-      const approvals = new Map<string, Approval>();
+      const approvals = new Map<string, CheckedApproval>();
       if (
         job.action !== "delete" &&
         job.form === WORKER_VERSION_FORM &&

@@ -1,10 +1,10 @@
 import { canonical } from "../core/json.ts";
 import type { Job } from "../core/model.ts";
 import { get, put, type Transaction } from "../storage/transaction.ts";
-import type { FetchPlan } from "./fetch-plan.ts";
+import type { FetchIdentity, FetchPlan } from "./fetch-plan.ts";
 import type { Preparation } from "./version-exports.ts";
 import type { VersionInputVault } from "./version-inputs.ts";
-import { existing } from "./selector-state.ts";
+import { ACTIVE, type Active, existing } from "./selector-state.ts";
 import { WORKER_VERSION_FORM } from "./static-forms.ts";
 
 export interface VersionLifecycle {
@@ -37,13 +37,47 @@ export function* inspectVersion(plan: FetchPlan): Transaction<boolean> {
   return state?.phase === "prepared-or-pending" && canonical(state.plan) === canonical(plan);
 }
 
+// Only the selector that committed the exact Version DELETE can attest
+// that this script is no longer eligible for selection. This says nothing
+// about existing context or stream termination.
+export function* versionSelectionStopped(identity: FetchIdentity): Transaction<boolean> {
+  const state = yield* get<Intent>(scope, identity.versionUid);
+  if (state?.phase !== "retiring" || !state.plan) return false;
+  const plan = state.plan;
+  if (
+    plan.organization !== identity.organization ||
+    plan.workerUid !== identity.workerUid ||
+    plan.versionUid !== identity.versionUid ||
+    plan.fingerprint !== identity.fingerprint ||
+    plan.bundleUid !== identity.bundleUid ||
+    plan.manifestSha256 !== identity.manifestSha256
+  )
+    return false;
+  return !(yield* selected(plan));
+}
+
+function* selected(plan: FetchPlan): Transaction<boolean> {
+  const active = yield* get<Active>(ACTIVE, plan.workerUid);
+  return (
+    !!active &&
+    (active.organization !== plan.organization ||
+      active.versions.some((version) => version.resourceUid === plan.versionUid))
+  );
+}
+
 export function* beginRetirement(
   job: Job,
   resumeOnly: boolean,
-): Transaction<{ plan: FetchPlan | null } | null> {
+): Transaction<{ plan: FetchPlan | null } | "selected" | null> {
   const uid = job.resourceUid;
   const state = yield* get<Intent>(scope, uid);
   if (state?.phase === "retired") return null;
+  // A publication can win while the deletion request is in transit. Do
+  // not call the execution owner or disturb its inputs while still routed.
+  if (state?.plan && (yield* selected(state.plan))) {
+    if (state.phase === "retiring") throw new Error("Retiring Version still selected");
+    return "selected";
+  }
   if (state?.phase === "retiring")
     return state.operation === canonical(job) ? { plan: state.plan } : null;
   if (resumeOnly) return null;
