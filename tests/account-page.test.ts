@@ -315,12 +315,17 @@ async function approve(f: Awaited<ReturnType<typeof fixture>>, url: string) {
 }
 
 describe("server-rendered account page", () => {
-  test("ending official Runner leaves free management available", async () => {
+  test("ending Takoserver execution leaves free management available", async () => {
     const f = await fixture(true);
     f.sellCard();
-    expect(await (await f.get()).text()).toContain('value="management">公式 Runner');
+    const signup = await (await f.get()).text();
+    expect(signup).toContain('value="management">Takoserver での実行');
+    expect(signup).toContain("基本料は組織ごとに月に一度だけ");
+    expect(signup).toContain("実行先とアプリの配備先は別々に選べます");
     const approved = await approve(f, (await quote(f, ["management"])).url);
-    expect(approved.screen).toContain('<h2 id="order-title">公式 Runner</h2>');
+    expect(approved.screen).toContain('<h2 id="order-title">Takoserver での実行</h2>');
+    expect(approved.screen).toContain("Takoserver での実行費");
+    expect(approved.screen).toContain("実行時間 · 1 Runner-minuteあたり");
     expect(approved.response.status).toBe(303);
     await f.checkout.advanceCollection("acme", {
       async lookup() {
@@ -331,8 +336,8 @@ describe("server-rendered account page", () => {
       },
     });
     const active = await (await f.get()).text();
-    expect(active).toContain("公式 Runnerを終了");
-    expect(active).toContain("自前 Runner は引き続き利用できます");
+    expect(active).toContain("Takoserver での実行を終了");
+    expect(active).toContain("実行先は設定から対応クラウドや Docker に変更できます");
     expect(active).not.toContain("Takosumi の管理機能を終了します");
   });
 

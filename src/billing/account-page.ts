@@ -125,6 +125,7 @@ type View = {
     payments: StatementPayment[];
   } | null;
 };
+const executionName = "Takoserver での実行";
 const serviceNames: Record<Service, string> = {
   management: "Takosumi の管理",
   runtime: "Takoserver の稼働",
@@ -325,7 +326,11 @@ function safeFundingPath(value: string): boolean {
   );
 }
 function activeServiceName(status: Status, name: Service) {
-  return name === "management" && status.activeRunnerOnly ? "公式 Runner" : serviceNames[name];
+  if (name === "management" && status.collection) {
+    if (status.activeRunnerOnly) return executionName;
+    if (!status.active.management) return "Takoserver での実行（旧契約の管理費を含む）";
+  }
+  return serviceNames[name];
 }
 function validStatus(value: unknown): value is Status {
   if (
@@ -926,7 +931,7 @@ function thresholdStatementCard(view: View): string {
       const cardAdjustment = statement.cardAdjustment
         ? `<p class="small muted">カード最低額 ${money(statement.cardAdjustment.minimumMicros, "USD")} · 精算間隔 ${money(statement.cardAdjustment.thresholdMicros, "USD")} · ${statement.cardAdjustment.final ? "締め日に有料契約なし" : "契約継続"}</p><p class="small">1セント未満の運営負担 ${usdText(statement.cardAdjustment.subcent)} · 最低額未満の運営負担 ${usdText(statement.cardAdjustment.belowMinimum)}</p>`
         : "";
-      return `<div class="row"><span>${date(statement.start)} から<br>${date(statement.end)} まで</span><strong>${usdText(statement.total)}</strong></div><p class="small">基本料 ${money(statement.baseMicros, "USD")} · 管理 ${usdText(statement.managementAmount)} · 稼働 ${usdText(statement.runtimeAmount)}</p>${cardAdjustment}<p class="small muted">支払い配賦 ${statement.paymentCount} 件 · <a href="?statement=${Date.parse(statement.start)}&amp;after=0">内訳を見る</a></p>${payments}`;
+      return `<div class="row"><span>${date(statement.start)} から<br>${date(statement.end)} まで</span><strong>${usdText(statement.total)}</strong></div><p class="small">基本料 ${money(statement.baseMicros, "USD")} · Takoserver での実行（旧契約の管理費を含む） ${usdText(statement.managementAmount)} · 稼働 ${usdText(statement.runtimeAmount)}</p>${cardAdjustment}<p class="small muted">支払い配賦 ${statement.paymentCount} 件 · <a href="?statement=${Date.parse(statement.start)}&amp;after=0">内訳を見る</a></p>${payments}`;
     })
     .join("");
   return `<section class="card"><h2>確定した月次明細</h2><p class="small muted">直近6期間の利用料と支払いを表示します。決済全体の金額と、この期間へ充当した金額、カード決済の調整額を分けています。</p>${summaries || '<p class="muted">確定した明細はまだありません。</p>'}</section>`;
@@ -1041,7 +1046,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const choices = available
     .map(
       (name) =>
-        `<label><input type="checkbox" name="service" value="${name}">${name === "management" && newThreshold ? "公式 Runner" : serviceNames[name]}</label>`,
+        `<label><input type="checkbox" name="service" value="${name}">${name === "management" && newThreshold ? executionName : serviceNames[name]}</label>`,
     )
     .join("");
   const currency = consent?.currency ?? view.status.wallet?.currency ?? "USD";
@@ -1072,6 +1077,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
     <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
+    ${newThreshold ? '<p class="small">Takosumi のアプリ管理は無料です。実行先とアプリの配備先は別々に選べます。Takoserver では実行と稼働の両方を使っても基本料は組織ごとに月に一度だけで、それぞれの利用分が加算されます。他のクラウドの利用料は接続先にお支払いください。</p>' : ""}
     <form method="post">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
@@ -1105,12 +1111,13 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
   const { management, runtime } = terms.rates;
   const parts: string[] = [];
   if (management) {
-    parts.push(management.state ? "<h3>Takosumi の管理費</h3>" : "<h3>Runner の利用料</h3>");
+    parts.push(management.state ? "<h3>Takosumi の管理費</h3>" : "<h3>Takoserver での実行費</h3>");
     for (const key of ["runner", "state"] as const) {
       const rate = management[key];
       if (!rate) continue;
       const { unit, unitMicros } = rate;
-      const label = key === "runner" ? "Runner の実行" : "管理データの保存";
+      const label =
+        key === "state" ? "管理データの保存" : management.state ? "Runner の実行" : "実行時間";
       const stateMonthly = key === "state" && unit === "state-86400000000000-byte-ms";
       const quantity =
         unit === "runner-minute" || unit === "minute"
@@ -1229,7 +1236,7 @@ function orderCard(
     terms.rates.management &&
     !terms.rates.management.state;
   const labels = order.services
-    .map((name) => (name === "management" && runnerOnly ? "公式 Runner" : serviceNames[name]))
+    .map((name) => (name === "management" && runnerOnly ? executionName : serviceNames[name]))
     .join("、");
   const threshold = terms.collectionMode === "threshold-v1";
   const cardMinimum = threshold ? terms.cardMinimumMicros : undefined;
@@ -1241,7 +1248,7 @@ function orderCard(
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
-      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
+      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料と他の利用分を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
       : "";
   const notice = orderNotice(orderStatus, session, view);
   const message =
@@ -1279,7 +1286,7 @@ function cancelCards(
       const impact =
         name === "management"
           ? view.status.activeRunnerOnly
-            ? "公式 Runner の利用を終了します。Takosumi の無料のアプリ管理、State の保存、自前 Runner は引き続き利用できます。"
+            ? "Takoserver での実行を終了します。Takosumi のアプリ管理と State の保存は引き続き無料です。実行先は設定から対応クラウドや Docker に変更できます。"
             : "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
           : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
