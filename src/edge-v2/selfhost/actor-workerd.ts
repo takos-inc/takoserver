@@ -1,0 +1,655 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { Observation, Resource } from "../../core/model.ts";
+import {
+  EDGE_REQUESTS_METER,
+  type EdgeV2MeterCollector,
+  STORAGE_OPERATIONS_METER,
+} from "../meters.ts";
+import type { ActorExportState, ActorPort, PortContext } from "../ports.ts";
+
+const HEX_64_RE = /^[0-9a-f]{64}$/;
+
+export interface EdgeV2ActorId {
+  toString(): string;
+  equals(other: EdgeV2ActorId): boolean;
+  readonly name?: string;
+}
+
+export interface EdgeV2SqlCursor<T = Record<string, unknown>> extends Iterable<T> {
+  readonly columnNames: string[];
+  readonly rowsRead: number;
+  readonly rowsWritten: number;
+  toArray(): T[];
+  one(): T;
+}
+
+export interface EdgeV2ActorSql {
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): EdgeV2SqlCursor<T>;
+  readonly databaseSize: number;
+}
+
+export interface EdgeV2ActorStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  get<T = unknown>(keys: string[]): Promise<Map<string, T>>;
+  put<T = unknown>(key: string, value: T): Promise<void>;
+  put<T = unknown>(entries: Record<string, T>): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  delete(keys: string[]): Promise<number>;
+  deleteAll(): Promise<void>;
+  list<T = unknown>(options?: {
+    prefix?: string;
+    start?: string;
+    startAfter?: string;
+    end?: string;
+    limit?: number;
+    reverse?: boolean;
+  }): Promise<Map<string, T>>;
+  transaction<T>(closure: (txn: EdgeV2ActorStorage) => Promise<T>): Promise<T>;
+  transactionSync<T>(closure: () => T): T;
+  getAlarm(): Promise<number | null>;
+  setAlarm(scheduledTime: number | Date): Promise<void>;
+  deleteAlarm(): Promise<void>;
+  readonly sql: EdgeV2ActorSql;
+}
+
+export interface EdgeV2HibernatableWebSocket {
+  readonly id: string;
+  send(message: string | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+  serializeAttachment(value: unknown): void;
+  deserializeAttachment(): unknown;
+}
+
+export interface EdgeV2ActorState {
+  readonly id: EdgeV2ActorId;
+  readonly storage: EdgeV2ActorStorage;
+  blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T>;
+  waitUntil(promise: Promise<unknown>): void;
+  acceptWebSocket(ws: EdgeV2HibernatableWebSocket, tags?: string[]): void;
+  getWebSockets(tag?: string): EdgeV2HibernatableWebSocket[];
+  getTags(ws: EdgeV2HibernatableWebSocket): string[];
+}
+
+export interface EdgeV2ActorHandler {
+  fetch?(request: Request, state: EdgeV2ActorState): Promise<Response> | Response;
+  alarm?(state: EdgeV2ActorState): Promise<void> | void;
+  webSocketMessage?(
+    ws: EdgeV2HibernatableWebSocket,
+    message: string | Uint8Array,
+    state: EdgeV2ActorState,
+  ): Promise<void> | void;
+  webSocketClose?(
+    ws: EdgeV2HibernatableWebSocket,
+    code: number,
+    reason: string,
+    wasClean: boolean,
+    state: EdgeV2ActorState,
+  ): Promise<void> | void;
+}
+
+export interface EdgeV2ActorStub {
+  readonly id: EdgeV2ActorId;
+  fetch(input: Request | URL | string, init?: RequestInit): Promise<Response>;
+  /** Delivers a due alarm or hibernated WebSocket message through the actor's single-threaded queue. */
+  triggerAlarm(): Promise<void>;
+  deliverWebSocketMessage(
+    ws: EdgeV2HibernatableWebSocket,
+    message: string | Uint8Array,
+  ): Promise<void>;
+  state(): EdgeV2ActorState;
+}
+
+export interface EdgeV2ActorNamespace {
+  idFromName(name: string): EdgeV2ActorId;
+  idFromString(hexId: string): EdgeV2ActorId;
+  newUniqueId(): EdgeV2ActorId;
+  get(id: EdgeV2ActorId): EdgeV2ActorStub;
+  getByName(name: string): EdgeV2ActorStub;
+}
+
+function nsHash(org: string, uid: string): string {
+  return createHash("sha256").update(`${org}\0${uid}`).digest("hex");
+}
+
+function makeActorId(hex: string, name?: string): EdgeV2ActorId {
+  return {
+    ...(name !== undefined ? { name } : {}),
+    toString() {
+      return hex;
+    },
+    equals(other) {
+      return other.toString() === hex;
+    },
+  };
+}
+
+function normalizeSqlBind(v: unknown): SQLInputValue {
+  if (v === null) return null;
+  if (typeof v === "string" || typeof v === "number") return v;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (v instanceof Uint8Array) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  throw new TypeError(`Unsupported actor SQL bind parameter type: ${typeof v}`);
+}
+
+function encodeCursor(lastId: string): string {
+  return Buffer.from(lastId, "utf8").toString("base64url");
+}
+
+function decodeCursor(cursor: string): string {
+  const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+  if (encodeCursor(decoded) !== cursor) throw new TypeError("Invalid ActorNamespace cursor");
+  return decoded;
+}
+
+export interface SelfHostActorOptions {
+  readonly rootDir: string;
+  readonly meters?: EdgeV2MeterCollector;
+  readonly now?: () => number;
+}
+
+export interface SelfHostActorPort extends ActorPort {
+  classNameFor(organization: string, resourceUid: string): string | null;
+  namespace(
+    organization: string,
+    resourceUid: string,
+    handler?: EdgeV2ActorHandler,
+  ): EdgeV2ActorNamespace;
+  createHibernatableSocket(
+    onSend?: (msg: string | Uint8Array) => void,
+  ): EdgeV2HibernatableWebSocket;
+  close(): void;
+}
+
+export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHostActorPort {
+  const root = join(options.rootDir, "actors");
+  mkdirSync(root, { recursive: true });
+  const now = options.now ?? Date.now;
+  const namespaces = new Map<string, { className: string; dir: string }>();
+  const actorDbs = new Map<string, { db: DatabaseSync; path: string }>();
+  const actorLocks = new Map<string, Promise<void>>();
+  const actorSockets = new Map<
+    string,
+    Map<string, { ws: EdgeV2HibernatableWebSocket; tags: string[] }>
+  >();
+
+  const nsKey = (org: string, uid: string) => `${org}\0${uid}`;
+
+  const openActorDb = (org: string, uid: string, actorId: string, createIfMissing: boolean) => {
+    const cacheKey = `${org}\0${uid}\0${actorId}`;
+    const existing = actorDbs.get(cacheKey);
+    if (existing) return existing;
+    const nsDir = join(root, nsHash(org, uid));
+    const path = join(nsDir, `${actorId}.sqlite`);
+    if (!createIfMissing) {
+      try {
+        statSync(path);
+      } catch {
+        return null;
+      }
+    }
+    mkdirSync(nsDir, { recursive: true });
+    const db = new DatabaseSync(path);
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS _actor_kv (
+        k TEXT PRIMARY KEY COLLATE BINARY,
+        v TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS _actor_meta (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS _actor_ws_attachments (
+        ws_id TEXT PRIMARY KEY,
+        tags TEXT NOT NULL,
+        attachment TEXT
+      );
+    `);
+    const handle = { db, path };
+    actorDbs.set(cacheKey, handle);
+    return handle;
+  };
+
+  const enqueueActorTurn = async <T>(lockKey: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = actorLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    actorLocks.set(
+      lockKey,
+      prev.then(() => next),
+    );
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const buildActorState = (org: string, uid: string, id: EdgeV2ActorId): EdgeV2ActorState => {
+    const actorId = id.toString();
+    const handle = openActorDb(org, uid, actorId, true)!;
+    const { db, path } = handle;
+    const socketKey = `${org}\0${uid}\0${actorId}`;
+    const recordOp = () => {
+      options.meters?.record(org, uid, STORAGE_OPERATIONS_METER, 1, now());
+    };
+
+    const sql: EdgeV2ActorSql = {
+      exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): EdgeV2SqlCursor<T> {
+        recordOp();
+        const before = Number(
+          (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
+        );
+        const stmt = db.prepare(query);
+        const cols = stmt.columns().map((c) => c.name);
+        const params = bindings.map(normalizeSqlBind);
+        let rows: T[] = [];
+        if (cols.length > 0) {
+          rows = (stmt.all(...params) as Record<string, unknown>[]).map((r) => ({ ...r }) as T);
+        } else {
+          stmt.run(...params);
+        }
+        const after = Number(
+          (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
+        );
+        const rowsWritten = Math.max(0, after - before);
+        return {
+          columnNames: cols,
+          rowsRead: rows.length,
+          rowsWritten,
+          toArray() {
+            return [...rows];
+          },
+          one() {
+            if (rows.length !== 1) {
+              throw new Error(`Expected exactly 1 row, got ${rows.length}`);
+            }
+            return rows[0]!;
+          },
+          [Symbol.iterator]() {
+            return rows[Symbol.iterator]();
+          },
+        };
+      },
+      get databaseSize() {
+        return statSync(path).size;
+      },
+    };
+
+    const storage: EdgeV2ActorStorage = {
+      sql,
+      async get(keyOrKeys: string | string[]): Promise<never> {
+        recordOp();
+        if (Array.isArray(keyOrKeys)) {
+          const map = new Map<string, unknown>();
+          for (const k of keyOrKeys) {
+            const row = db.prepare("SELECT v FROM _actor_kv WHERE k = ?").get(k) as
+              | { v: string }
+              | undefined;
+            if (row) map.set(k, JSON.parse(row.v));
+          }
+          return map as never;
+        }
+        const row = db.prepare("SELECT v FROM _actor_kv WHERE k = ?").get(keyOrKeys) as
+          | { v: string }
+          | undefined;
+        return (row ? JSON.parse(row.v) : undefined) as never;
+      },
+      async put(keyOrEntries: string | Record<string, unknown>, value?: unknown) {
+        recordOp();
+        if (typeof keyOrEntries === "string") {
+          db.prepare(
+            "INSERT INTO _actor_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+          ).run(keyOrEntries, JSON.stringify(value));
+          return;
+        }
+        const stmt = db.prepare(
+          "INSERT INTO _actor_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        );
+        for (const [k, v] of Object.entries(keyOrEntries)) {
+          stmt.run(k, JSON.stringify(v));
+        }
+      },
+      async delete(keyOrKeys: string | string[]): Promise<never> {
+        recordOp();
+        if (Array.isArray(keyOrKeys)) {
+          let removed = 0;
+          for (const k of keyOrKeys) {
+            const info = db.prepare("DELETE FROM _actor_kv WHERE k = ?").run(k);
+            removed += Number(info.changes);
+          }
+          return removed as never;
+        }
+        const info = db.prepare("DELETE FROM _actor_kv WHERE k = ?").run(keyOrKeys);
+        return (Number(info.changes) > 0) as never;
+      },
+      async deleteAll() {
+        recordOp();
+        db.exec("DELETE FROM _actor_kv; DELETE FROM _actor_meta;");
+      },
+      async list<T = unknown>(opts?: {
+        prefix?: string;
+        start?: string;
+        startAfter?: string;
+        end?: string;
+        limit?: number;
+        reverse?: boolean;
+      }) {
+        recordOp();
+        const order = opts?.reverse ? "DESC" : "ASC";
+        const rows = db.prepare(`SELECT k, v FROM _actor_kv ORDER BY k ${order}`).all() as Array<{
+          k: string;
+          v: string;
+        }>;
+        const map = new Map<string, T>();
+        for (const row of rows) {
+          if (opts?.prefix !== undefined && !row.k.startsWith(opts.prefix)) continue;
+          if (opts?.start !== undefined && row.k < opts.start) continue;
+          if (opts?.startAfter !== undefined && row.k <= opts.startAfter) continue;
+          if (opts?.end !== undefined && row.k >= opts.end) continue;
+          map.set(row.k, JSON.parse(row.v) as T);
+          if (opts?.limit !== undefined && map.size >= opts.limit) break;
+        }
+        return map;
+      },
+      async transaction<T>(closure: (txn: EdgeV2ActorStorage) => Promise<T>): Promise<T> {
+        db.exec("SAVEPOINT actor_txn");
+        try {
+          const result = await closure(storage);
+          db.exec("RELEASE SAVEPOINT actor_txn");
+          return result;
+        } catch (err) {
+          try {
+            db.exec("ROLLBACK TO SAVEPOINT actor_txn");
+            db.exec("RELEASE SAVEPOINT actor_txn");
+          } catch {
+            // Ignore rollback error
+          }
+          throw err;
+        }
+      },
+      transactionSync<T>(closure: () => T): T {
+        db.exec("SAVEPOINT actor_txn_sync");
+        try {
+          const result = closure();
+          db.exec("RELEASE SAVEPOINT actor_txn_sync");
+          return result;
+        } catch (err) {
+          try {
+            db.exec("ROLLBACK TO SAVEPOINT actor_txn_sync");
+            db.exec("RELEASE SAVEPOINT actor_txn_sync");
+          } catch {
+            // Ignore
+          }
+          throw err;
+        }
+      },
+      async getAlarm() {
+        const row = db.prepare("SELECT v FROM _actor_meta WHERE k = 'alarm'").get() as
+          | { v: string }
+          | undefined;
+        return row ? Number(row.v) : null;
+      },
+      async setAlarm(scheduledTime: number | Date) {
+        const ms = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+        if (!Number.isFinite(ms)) throw new RangeError("Invalid alarm timestamp");
+        db.prepare(
+          "INSERT INTO _actor_meta (k, v) VALUES ('alarm', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        ).run(String(Math.floor(ms)));
+      },
+      async deleteAlarm() {
+        db.prepare("DELETE FROM _actor_meta WHERE k = 'alarm'").run();
+      },
+    };
+
+    let sockets = actorSockets.get(socketKey);
+    if (!sockets) {
+      sockets = new Map();
+      actorSockets.set(socketKey, sockets);
+    }
+    const activeSockets = sockets;
+
+    const wrapSocketPersistence = (ws: EdgeV2HibernatableWebSocket, tags: string[]) => {
+      db.prepare(
+        "INSERT INTO _actor_ws_attachments (ws_id, tags, attachment) VALUES (?, ?, NULL) ON CONFLICT(ws_id) DO UPDATE SET tags = excluded.tags",
+      ).run(ws.id, JSON.stringify(tags));
+      const origSerialize = ws.serializeAttachment.bind(ws);
+      const origDeserialize = ws.deserializeAttachment.bind(ws);
+      ws.serializeAttachment = (value: unknown) => {
+        origSerialize(value);
+        db.prepare("UPDATE _actor_ws_attachments SET attachment = ? WHERE ws_id = ?").run(
+          JSON.stringify(value),
+          ws.id,
+        );
+      };
+      ws.deserializeAttachment = () => {
+        const row = db
+          .prepare("SELECT attachment FROM _actor_ws_attachments WHERE ws_id = ?")
+          .get(ws.id) as { attachment: string | null } | undefined;
+        if (row && row.attachment !== null) return JSON.parse(row.attachment);
+        return origDeserialize();
+      };
+    };
+
+    return {
+      id,
+      storage,
+      async blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T> {
+        return fn();
+      },
+      waitUntil(_promise: Promise<unknown>) {},
+      acceptWebSocket(ws: EdgeV2HibernatableWebSocket, tags: string[] = []) {
+        const copyTags = [...tags];
+        wrapSocketPersistence(ws, copyTags);
+        activeSockets.set(ws.id, { ws, tags: copyTags });
+      },
+      getWebSockets(tag?: string) {
+        const out: EdgeV2HibernatableWebSocket[] = [];
+        for (const entry of activeSockets.values()) {
+          if (tag === undefined || entry.tags.includes(tag)) out.push(entry.ws);
+        }
+        return out;
+      },
+      getTags(ws: EdgeV2HibernatableWebSocket) {
+        const entry = activeSockets.get(ws.id);
+        return entry ? [...entry.tags] : [];
+      },
+    };
+  };
+
+  return {
+    classNameFor(organization, resourceUid) {
+      return namespaces.get(nsKey(organization, resourceUid))?.className ?? null;
+    },
+
+    createHibernatableSocket(onSend) {
+      let attachment: unknown = null;
+      return {
+        id: randomUUID(),
+        send(message) {
+          onSend?.(message);
+        },
+        close() {},
+        serializeAttachment(value) {
+          attachment = structuredClone(value);
+        },
+        deserializeAttachment() {
+          return attachment === null ? null : structuredClone(attachment);
+        },
+      };
+    },
+
+    namespace(organization, resourceUid, handler): EdgeV2ActorNamespace {
+      const idFromName = (name: string): EdgeV2ActorId => {
+        const hex = createHash("sha256")
+          .update(`${organization}\0${resourceUid}\0${name}`)
+          .digest("hex");
+        return makeActorId(hex, name);
+      };
+      const idFromString = (hexId: string): EdgeV2ActorId => {
+        if (!HEX_64_RE.test(hexId)) {
+          throw new TypeError("Actor ID must be 64 lowercase hexadecimal characters");
+        }
+        return makeActorId(hexId);
+      };
+      const newUniqueId = (): EdgeV2ActorId => makeActorId(randomBytes(32).toString("hex"));
+
+      const get = (id: EdgeV2ActorId): EdgeV2ActorStub => {
+        const lockKey = `${organization}\0${resourceUid}\0${id.toString()}`;
+        const state = buildActorState(organization, resourceUid, id);
+        return {
+          id,
+          state: () => state,
+          async fetch(input, init) {
+            const req = input instanceof Request ? input : new Request(input, init);
+            return enqueueActorTurn(lockKey, async () => {
+              options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
+              if (!handler?.fetch)
+                return new Response("Actor fetch not implemented", { status: 501 });
+              return handler.fetch(req, state);
+            });
+          },
+          async triggerAlarm() {
+            return enqueueActorTurn(lockKey, async () => {
+              const alarmMs = await state.storage.getAlarm();
+              if (alarmMs === null || alarmMs > now()) return;
+              await state.storage.deleteAlarm();
+              options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
+              if (handler?.alarm) await handler.alarm(state);
+            });
+          },
+          async deliverWebSocketMessage(ws, message) {
+            return enqueueActorTurn(lockKey, async () => {
+              options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
+              if (handler?.webSocketMessage) await handler.webSocketMessage(ws, message, state);
+            });
+          },
+        };
+      };
+
+      return {
+        idFromName,
+        idFromString,
+        newUniqueId,
+        get,
+        getByName(name: string) {
+          return get(idFromName(name));
+        },
+      };
+    },
+
+    close() {
+      for (const h of actorDbs.values()) {
+        try {
+          h.db.close();
+        } catch {
+          // Ignore
+        }
+      }
+      actorDbs.clear();
+    },
+
+    async create(ctx: PortContext): Promise<Observation> {
+      const className = String(ctx.job.spec.className);
+      const nsDir = join(root, nsHash(ctx.job.organization, ctx.job.resourceUid));
+      mkdirSync(nsDir, { recursive: true });
+      namespaces.set(nsKey(ctx.job.organization, ctx.job.resourceUid), { className, dir: nsDir });
+      return {
+        observed: { exists: true, className },
+        output: {},
+        observedAt: new Date(ctx.now()).toISOString(),
+      };
+    },
+
+    async remove(ctx: PortContext): Promise<void> {
+      const prefix = `${ctx.job.organization}\0${ctx.job.resourceUid}\0`;
+      for (const [k, handle] of actorDbs) {
+        if (k.startsWith(prefix)) {
+          try {
+            handle.db.close();
+          } catch {
+            // Ignore
+          }
+          actorDbs.delete(k);
+        }
+      }
+      for (const k of actorSockets.keys()) {
+        if (k.startsWith(prefix)) actorSockets.delete(k);
+      }
+      namespaces.delete(nsKey(ctx.job.organization, ctx.job.resourceUid));
+      rmSync(join(root, nsHash(ctx.job.organization, ctx.job.resourceUid)), {
+        recursive: true,
+        force: true,
+      });
+    },
+
+    async observe(organization: string, resource: Resource): Promise<Observation> {
+      const ns = namespaces.get(nsKey(organization, resource.uid));
+      if (!ns) {
+        return {
+          observed: { exists: false },
+          output: {},
+          observedAt: new Date(now()).toISOString(),
+        };
+      }
+      return {
+        observed: { exists: true, className: ns.className },
+        output: {},
+        observedAt: new Date(now()).toISOString(),
+      };
+    },
+
+    async exportIndex(organization, resourceUid, cursor, limit) {
+      const ns = namespaces.get(nsKey(organization, resourceUid));
+      if (!ns) return null;
+      const after = cursor !== null ? decodeCursor(cursor) : null;
+      let ids: string[];
+      try {
+        ids = readdirSync(ns.dir)
+          .filter((name) => name.endsWith(".sqlite") && !name.startsWith("."))
+          .map((name) => name.slice(0, -".sqlite".length))
+          .filter((id) => HEX_64_RE.test(id))
+          .sort();
+      } catch {
+        ids = [];
+      }
+      const filtered = after !== null ? ids.filter((id) => id > after) : ids;
+      const page = filtered.slice(0, limit);
+      const hasMore = filtered.length > limit;
+      const last = page.at(-1);
+      return {
+        actors: page.map((actorId) => ({ actorId })),
+        nextCursor: hasMore && last !== undefined ? encodeCursor(last) : null,
+      };
+    },
+
+    async exportActor(organization, resourceUid, actorId): Promise<ActorExportState | null> {
+      if (!HEX_64_RE.test(actorId)) return null;
+      const handle = openActorDb(organization, resourceUid, actorId, false);
+      if (!handle) return null;
+      const nsDir = join(root, nsHash(organization, resourceUid));
+      const tempPath = join(nsDir, `.export-${randomUUID()}.sqlite`);
+      try {
+        handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        handle.db.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
+        return {
+          contentType: "application/vnd.sqlite3",
+          body: new Uint8Array(readFileSync(tempPath)),
+        };
+      } finally {
+        rmSync(tempPath, { force: true });
+      }
+    },
+  };
+}

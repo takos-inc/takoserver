@@ -1,0 +1,410 @@
+import { describe, expect, test } from "bun:test";
+import { Host } from "../src/core/host.ts";
+import { HostKeys } from "../src/core/keys.ts";
+import { Problem } from "../src/core/problem.ts";
+import {
+  EDGE_V2_ACTOR_NAMESPACE_FORM,
+  EDGE_V2_CONTAINER_FORM,
+  EDGE_V2_CRON_TRIGGER_FORM,
+  EDGE_V2_CUSTOM_DOMAIN_FORM,
+  EDGE_V2_FORM_URLS,
+  EDGE_V2_INTERFACE_URLS,
+  EDGE_V2_KV_NAMESPACE_FORM,
+  EDGE_V2_OBJECT_BUCKET_FORM,
+  EDGE_V2_QUEUE_CONSUMER_FORM,
+  EDGE_V2_QUEUE_FORM,
+  EDGE_V2_SQLITE_DATABASE_FORM,
+  EDGE_V2_SQLITE_MIGRATION_FORM,
+  EDGE_V2_WORKER_FORM,
+  edgeV2Forms,
+  isValidEdgeCron,
+  matchesEdgeCron,
+  normalizeContainerSpec,
+  normalizeWorkerSpec,
+} from "../src/edge-v2/index.ts";
+import { get } from "../src/storage/transaction.ts";
+import { memoryStore } from "./memory.ts";
+
+const SHA = "a".repeat(64);
+const MANIFEST = { url: "https://artifacts.cloudflare.net/app/manifest.json", sha256: SHA };
+const IMAGE = `ghcr.io/takos/example:v1@sha256:${SHA}`;
+
+async function createHostFixture() {
+  const store = memoryStore();
+  const domainReservations = memoryStore();
+  const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2));
+  const host = new Host({
+    store,
+    domainReservations,
+    keys,
+    forms: edgeV2Forms(),
+    capacity: 100,
+    authorize: function* () {
+      yield* get("test", "noop");
+      return { write: true, billing: false };
+    },
+  });
+  return { host, principal: { organization: "org-cat", actor: "owner", sessionId: null } };
+}
+
+describe("Edge Forms 2.0.0 catalog and URLs", () => {
+  test("exports all 11 Form URLs (trailing slash) and 7 Interface URLs (no trailing slash)", () => {
+    const forms = edgeV2Forms();
+    expect(forms).toHaveLength(11);
+    expect(EDGE_V2_FORM_URLS).toHaveLength(11);
+    for (const url of EDGE_V2_FORM_URLS) {
+      expect(url.startsWith("https://edge.forms.takoform.com/forms/")).toBe(true);
+      expect(url.endsWith("/2.0.0/")).toBe(true);
+    }
+    expect(EDGE_V2_INTERFACE_URLS).toHaveLength(7);
+    for (const url of EDGE_V2_INTERFACE_URLS) {
+      expect(url.startsWith("https://edge.forms.takoform.com/interfaces/")).toBe(true);
+      expect(url.endsWith("/2.0.0")).toBe(true);
+    }
+  });
+
+  test("normalizes Worker RC2 fields, defaults, bindings.services, and rejects invalid inputs", () => {
+    const res = normalizeWorkerSpec({
+      compatibilityDate: "2026-12-22",
+      compatibilityFlags: ["nodejs_compat"],
+      code: { manifest: MANIFEST },
+      assets: {
+        manifest: MANIFEST,
+        binding: "ASSETS",
+        runWorkerFirst: true,
+        htmlHandling: "drop-trailing-slash",
+        notFoundHandling: "single-page-application",
+      },
+      vars: { MODE: "staging" },
+      requiredSecrets: ["Z_KEY", "A_KEY"],
+      bindings: {
+        services: { API: { resourceUid: "res_api" } },
+        actors: { ROOM: { resourceUid: "res_room" } },
+      },
+    });
+    expect(res.spec.compatibilityFlags).toEqual(["nodejs_compat"]);
+    expect(res.spec.requiredSecrets).toEqual(["A_KEY", "Z_KEY"]);
+    expect((res.spec.assets as Record<string, unknown>).htmlHandling).toBe("drop-trailing-slash");
+    expect((res.spec.assets as Record<string, unknown>).notFoundHandling).toBe(
+      "single-page-application",
+    );
+    expect(res.references).toEqual([
+      { uid: "res_room", forms: [EDGE_V2_ACTOR_NAMESPACE_FORM] },
+      { uid: "res_api", forms: [EDGE_V2_WORKER_FORM, EDGE_V2_CONTAINER_FORM] },
+    ]);
+
+    // Defaults materialize cleanly
+    const defaults = normalizeWorkerSpec({
+      compatibilityDate: "2026-12-22",
+      assets: { manifest: MANIFEST },
+    });
+    expect(defaults.spec.compatibilityFlags).toEqual([]);
+    expect(defaults.spec.vars).toEqual({});
+    expect(defaults.spec.requiredSecrets).toEqual([]);
+    expect((defaults.spec.assets as Record<string, unknown>).htmlHandling).toBe(
+      "auto-trailing-slash",
+    );
+    expect((defaults.spec.assets as Record<string, unknown>).notFoundHandling).toBe("none");
+
+    // Rejects unknown fields, null values, reserved secret prefixes, binding collisions, underscore notFoundHandling
+    const badSpecs: Record<string, unknown>[] = [
+      { compatibilityDate: "2026-12-22", code: { manifest: MANIFEST }, extra: true },
+      { compatibilityDate: "2026-12-22", code: null, assets: { manifest: MANIFEST } },
+      { compatibilityDate: "2026-12-22" }, // neither code nor assets
+      {
+        compatibilityDate: "2026-12-22",
+        assets: { manifest: MANIFEST, notFoundHandling: "single_page_application" },
+      },
+      {
+        compatibilityDate: "2026-12-22",
+        assets: { manifest: MANIFEST, runWorkerFirst: true },
+      },
+      {
+        compatibilityDate: "2026-12-22",
+        code: { manifest: MANIFEST },
+        requiredSecrets: ["CLOUDFLARE_TOKEN"],
+      },
+      {
+        compatibilityDate: "2026-12-22",
+        code: { manifest: MANIFEST },
+        requiredSecrets: ["TAKOFORM_INTERNAL"],
+      },
+      {
+        compatibilityDate: "2026-12-22",
+        code: { manifest: MANIFEST },
+        vars: { DUP: "1" },
+        requiredSecrets: ["DUP"],
+      },
+      {
+        compatibilityDate: "2026-12-22",
+        code: { manifest: { url: "https://127.0.0.1/m.json", sha256: SHA } },
+      },
+    ];
+    for (const bad of badSpecs) {
+      expect(() => normalizeWorkerSpec(bad)).toThrow(Problem);
+    }
+  });
+
+  test("normalizes Container RC2 fields, enforces secret collision and egress allowlist safety", () => {
+    const res = normalizeContainerSpec({
+      image: IMAGE,
+      exposure: "private",
+      port: 8080,
+      cpu: 0.5,
+      memoryMb: 512,
+      healthCheck: { path: "/healthz" },
+      egress: "allowlist",
+      egressAllowlist: ["1.1.1.1", "API.GitHub.com", "8.8.8.0/24"],
+      env: { LOG_LEVEL: "info" },
+      requiredSecrets: ["API_KEY"],
+      registryAuthSecret: "REG_AUTH",
+    });
+    expect(res.spec.diskMb).toBe(1024);
+    expect(res.spec.shutdownGraceSeconds).toBe(30);
+    expect(res.spec.ephemeralInstance).toBe(false);
+    expect(res.spec.egressAllowlist).toEqual(["1.1.1.1", "8.8.8.0/24", "api.github.com"]);
+    expect(res.requiredKeys).toEqual(["API_KEY", "REG_AUTH"]);
+
+    // Rejects registryAuthSecret collision, private IP egress, bad shutdownGraceSeconds, non-digest image
+    const badContainers: Record<string, unknown>[] = [
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "none",
+        requiredSecrets: ["REG_AUTH"],
+        registryAuthSecret: "REG_AUTH",
+      },
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "none",
+        env: { REG_AUTH: "1" },
+        registryAuthSecret: "REG_AUTH",
+      },
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "allowlist",
+        egressAllowlist: ["169.254.169.254"],
+      },
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "allowlist",
+        egressAllowlist: ["10.0.0.0/8"],
+      },
+      {
+        image: "ghcr.io/takos/example:latest", // not digest-pinned
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "none",
+      },
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "none",
+        shutdownGraceSeconds: 4,
+      },
+    ];
+    for (const bad of badContainers) {
+      expect(() => normalizeContainerSpec(bad)).toThrow(Problem);
+    }
+  });
+
+  test("enforces http.md Section 8 full-replacement privateInputs and immutable Container exposure", async () => {
+    const { host, principal } = await createHostFixture();
+
+    // Missing required privateInput fails 422 invalid-spec
+    await expect(
+      host.mutate(principal, "edge-v2-cat-key-0001", {
+        action: "create",
+        body: {
+          form: EDGE_V2_CONTAINER_FORM,
+          name: "c1",
+          spec: {
+            image: IMAGE,
+            exposure: "private",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 256,
+            healthCheck: { path: "/health" },
+            egress: "none",
+            requiredSecrets: ["SECRET_A", "SECRET_B"],
+          },
+          privateInputs: { SECRET_A: "val-a" },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "invalid-spec" });
+
+    // Valid create succeeds admission
+    const created = await host.mutate(principal, "edge-v2-cat-key-0002", {
+      action: "create",
+      body: {
+        form: EDGE_V2_CONTAINER_FORM,
+        name: "c1",
+        spec: {
+          image: IMAGE,
+          exposure: "private",
+          port: 8080,
+          cpu: 0.5,
+          memoryMb: 256,
+          healthCheck: { path: "/health" },
+          egress: "none",
+          requiredSecrets: ["SECRET_A", "SECRET_B"],
+        },
+        privateInputs: { SECRET_A: "val-a", SECRET_B: "val-b" },
+      },
+    });
+    expect(created.status).toBe(202);
+    if (created.status === 204) throw new Error("unreachable");
+    const uid = created.body.resourceUid;
+    await host.dispatch(principal.organization, created.body.id, {
+      async execute() {
+        return {
+          status: "succeeded",
+          observation: {
+            observed: { exists: true, ready: true },
+            output: {},
+            observedAt: new Date().toISOString(),
+          },
+        };
+      },
+      async reconcile() {
+        return { status: "unknown" };
+      },
+      async observe() {
+        return {
+          observed: { exists: true, ready: true },
+          output: {},
+          observedAt: new Date().toISOString(),
+        };
+      },
+    });
+
+    // Changing immutable exposure fails 422 invalid-spec
+    await expect(
+      host.mutate(principal, "edge-v2-cat-key-0003", {
+        action: "update",
+        uid,
+        generation: 1,
+        body: {
+          spec: {
+            image: IMAGE,
+            exposure: "public",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 256,
+            healthCheck: { path: "/health" },
+            egress: "none",
+            requiredSecrets: ["SECRET_A", "SECRET_B"],
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "invalid-spec" });
+
+    // Partial privateInputs on PUT fails 422 (full replacement semantics per http.md §8)
+    await expect(
+      host.mutate(principal, "edge-v2-cat-key-0004", {
+        action: "update",
+        uid,
+        generation: 1,
+        body: {
+          spec: {
+            image: IMAGE,
+            exposure: "private",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 512,
+            healthCheck: { path: "/health" },
+            egress: "none",
+            requiredSecrets: ["SECRET_A", "SECRET_B"],
+          },
+          privateInputs: { SECRET_A: "rotated-a" },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "invalid-spec" });
+
+    // Omitting privateInputs on PUT retains existing secrets and can prune dropped secrets!
+    const pruned = await host.mutate(principal, "edge-v2-cat-key-0005", {
+      action: "update",
+      uid,
+      generation: 1,
+      body: {
+        spec: {
+          image: IMAGE,
+          exposure: "private",
+          port: 8080,
+          cpu: 0.5,
+          memoryMb: 512,
+          healthCheck: { path: "/health" },
+          egress: "none",
+          requiredSecrets: ["SECRET_A"],
+        },
+      },
+    });
+    expect(pruned.status).toBe(202);
+  });
+
+  test("rejects unknown reference UIDs with 422 reference-not-found and validates cron grammar", async () => {
+    const { host, principal } = await createHostFixture();
+    await expect(
+      host.mutate(principal, "edge-v2-cat-key-0006", {
+        action: "create",
+        body: {
+          form: EDGE_V2_CRON_TRIGGER_FORM,
+          name: "bad-cron",
+          spec: { worker: { resourceUid: "res_missing_worker" }, cron: "*/5 * * * *" },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "reference-not-found" });
+
+    expect(isValidEdgeCron("*/15 0-12 1,15 JAN-DEC MON-FRI")).toBe(true);
+    expect(isValidEdgeCron("@hourly")).toBe(false);
+    expect(isValidEdgeCron("0 0 * * 7")).toBe(false);
+    expect(isValidEdgeCron("0 0 L * *")).toBe(false);
+    expect(isValidEdgeCron("0 0 ? * MON")).toBe(false);
+    // Vixie union semantics: DOM=15 OR DOW=MON
+    expect(matchesEdgeCron("0 0 15 * MON", Date.UTC(2026, 11, 15, 0, 0))).toBe(true); // Tuesday 15th
+    expect(matchesEdgeCron("0 0 15 * MON", Date.UTC(2026, 11, 14, 0, 0))).toBe(true); // Monday 14th
+    expect(matchesEdgeCron("0 0 15 * MON", Date.UTC(2026, 11, 16, 0, 0))).toBe(false); // Wednesday 16th
+
+    // Verify all remaining Form URLs are listed and reject privateInputs
+    const statelessForms = [
+      EDGE_V2_KV_NAMESPACE_FORM,
+      EDGE_V2_SQLITE_DATABASE_FORM,
+      EDGE_V2_SQLITE_MIGRATION_FORM,
+      EDGE_V2_OBJECT_BUCKET_FORM,
+      EDGE_V2_QUEUE_FORM,
+      EDGE_V2_QUEUE_CONSUMER_FORM,
+      EDGE_V2_CUSTOM_DOMAIN_FORM,
+      EDGE_V2_ACTOR_NAMESPACE_FORM,
+    ];
+    const byUrl = new Map(edgeV2Forms().map((f) => [f.form, f]));
+    for (const url of statelessForms) {
+      expect(byUrl.get(url)?.privateInputs).toBe(false);
+    }
+  });
+});

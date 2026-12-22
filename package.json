@@ -4,17 +4,14 @@
   "type": "module",
   "scripts": {
     "fmt": "biome format --write .",
-    "check": "biome format . && biome lint . && tsc --noEmit && bun test && bun run test:durable && bun run test:restore-durable && bun run test:r2-persistence && bun run test:sqlite && bun run build",
+    "check": "biome format . && biome lint . && tsc --noEmit && bun test && bun run test:durable && bun run test:restore-durable && bun run build",
     "build": "bun scripts/build.ts",
     "test:durable": "node --experimental-strip-types tests/durable.ts && node --experimental-strip-types tests/durable-crash.ts",
     "test:postgres": "bun tests/postgres.ts && bun tests/selfhost.ts && bun tests/crashes.ts && bun tests/payment-crash.ts",
     "test:restore-durable": "node --experimental-strip-types tests/restore-durable.ts",
     "test:restore-postgres": "bun tests/restore-postgres.ts",
     "test:probe": "bun scripts/core-probe.ts",
-    "test:edge-probe": "node --experimental-strip-types scripts/durable-probe.ts",
-    "test:r2-persistence": "node --experimental-strip-types tests/r2-persistence.ts",
-    "test:sqlite-execution": "bun scripts/test-sqlite-execution.ts",
-    "test:sqlite": "node --experimental-strip-types --test tests/sqlite.ts tests/sqlite-admission.ts tests/sqlite-migrations.ts tests/sqlite-relocation.ts tests/actor-sql.ts && bun scripts/test-sqlite-target.ts"
+    "test:edge-probe": "node --experimental-strip-types scripts/durable-probe.ts"
   },
   "dependencies": {
     "@noble/hashes": "2.5.0",
@@ -33,10 +30,7 @@
     "./selfhost": "./src/selfhost.ts",
     "./postgres": "./src/storage/postgres.ts",
     "./durable": "./src/storage/durable.ts",
-    "./edge": "./src/edge/index.ts",
-    "./sqlite": "./src/sqlite/native.ts",
-    "./actor": "./src/edge/actor-runtime.ts",
-    "./actor/service": "./src/edge/actor-service.ts",
-    "./sqlite/target": "./src/sqlite/target.ts"
+    "./edge-v2": "./src/edge-v2/index.ts",
+    "./edge-v2/selfhost": "./src/edge-v2/selfhost/index.ts"
   }
 }

@@ -18,9 +18,12 @@ export type Route = {
   query?: string[];
   idempotent?: boolean;
   generation?: boolean;
-  handle: (
-    ctx: Context,
-  ) => Promise<{ status: number; body?: unknown; headers?: Record<string, string> }>;
+  handle: (ctx: Context) => Promise<{
+    status: number;
+    body?: unknown;
+    rawBody?: BodyInit | Uint8Array | ReadableStream<Uint8Array> | null;
+    headers?: Record<string, string>;
+  }>;
 };
 
 const CORE_PROBLEMS = new Set([
@@ -502,6 +505,11 @@ export function transport(options: {
         resultHeaders["Retry-After"] = "1";
       }
       const responseHeadersForRoute = responseHeaders(route, origin, origins, resultHeaders);
+      if (result.rawBody !== undefined)
+        return new Response(head ? null : (result.rawBody as BodyInit | null), {
+          status: result.status,
+          headers: responseHeadersForRoute,
+        });
       if (result.status === 204 || result.body === undefined)
         return new Response(null, { status: result.status, headers: responseHeadersForRoute });
       return jsonResponse(result.status, result.body, responseHeadersForRoute, head);

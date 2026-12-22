@@ -1,0 +1,158 @@
+import type { Host } from "../core/host.ts";
+import { identifier } from "../core/json.ts";
+import { dependencyConflict, invalid, notFound, Problem } from "../core/problem.ts";
+import type { Route } from "../http/transport.ts";
+import {
+  EDGE_V2_ACTOR_NAMESPACE_FORM,
+  EDGE_V2_KV_NAMESPACE_FORM,
+  EDGE_V2_OBJECT_BUCKET_FORM,
+  EDGE_V2_SQLITE_DATABASE_FORM,
+} from "./catalog.ts";
+import type { ActorPort, BucketPort, KvPort, SqlitePort } from "./ports.ts";
+
+export const EDGE_V2_EXPORT_EXTENSION = "https://edge.forms.takoform.com/extensions/export/2.0.0";
+
+const ACTOR_HEX_ID_RE = /^[0-9a-f]{64}$/;
+
+export interface EdgeV2ExportPorts {
+  readonly sqlite?: Pick<SqlitePort, "exportSnapshot">;
+  readonly kv?: Pick<KvPort, "exportPage">;
+  readonly bucket?: Pick<BucketPort, "exportIndex" | "exportObject">;
+  readonly actor?: Pick<ActorPort, "exportIndex" | "exportActor">;
+}
+
+function parseExportLimit(raw: string | undefined): number {
+  if (raw === undefined) return 1000;
+  if (!/^[1-9][0-9]{0,3}$/.test(raw)) invalid();
+  const limit = Number(raw);
+  if (limit < 1 || limit > 1000) invalid();
+  return limit;
+}
+
+const HTTP_METADATA_HEADER_MAP: Readonly<Record<string, string>> = {
+  contentType: "Content-Type",
+  contentLanguage: "Content-Language",
+  contentDisposition: "Content-Disposition",
+  contentEncoding: "Content-Encoding",
+  cacheControl: "Cache-Control",
+  cacheExpiry: "Expires",
+};
+
+/**
+ * Self-contained read-only Exit Grace export route `GET {root}/ext/edge-v2/export/:uid`.
+ * Uses `host.read(principal, uid)` so it inherits Principal auth/authorization/isolation
+ * and never requires `PUT {root}/resources/{uid}` during write-restricted exit grace.
+ */
+export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): Route[] {
+  return [
+    {
+      method: "GET",
+      path: "/ext/edge-v2/export/:uid",
+      query: ["cursor", "limit", "key", "actorId"],
+      handle: async (ctx) => {
+        if (!ctx.principal) throw new Problem(401, "unauthenticated");
+        const uid = ctx.params.uid;
+        if (!identifier(uid)) invalid();
+
+        const resource = await host.read(ctx.principal, uid);
+        if (!resource.confirmed) dependencyConflict();
+        const org = ctx.principal.organization;
+
+        switch (resource.form) {
+          case EDGE_V2_SQLITE_DATABASE_FORM: {
+            if (
+              ctx.query.cursor !== undefined ||
+              ctx.query.limit !== undefined ||
+              ctx.query.key !== undefined ||
+              ctx.query.actorId !== undefined
+            ) {
+              invalid();
+            }
+            if (!ports.sqlite) throw new Problem(503, "temporarily-unavailable");
+            const snapshot = await ports.sqlite.exportSnapshot(org, uid);
+            if (!snapshot) notFound();
+            return {
+              status: 200,
+              rawBody: snapshot,
+              headers: { "Content-Type": "application/vnd.sqlite3" },
+            };
+          }
+
+          case EDGE_V2_KV_NAMESPACE_FORM: {
+            if (ctx.query.key !== undefined || ctx.query.actorId !== undefined) invalid();
+            if (!ports.kv) throw new Problem(503, "temporarily-unavailable");
+            const limit = parseExportLimit(ctx.query.limit);
+            const page = await ports.kv.exportPage(org, uid, ctx.query.cursor ?? null, limit);
+            if (!page) notFound();
+            const ndjson =
+              page.entries.map((entry) => JSON.stringify(entry)).join("\n") +
+              (page.entries.length > 0 ? "\n" : "");
+            const headers: Record<string, string> = {
+              "Content-Type": "application/x-ndjson; charset=utf-8",
+            };
+            if (page.nextCursor !== null) headers["X-Next-Cursor"] = page.nextCursor;
+            return { status: 200, rawBody: ndjson, headers };
+          }
+
+          case EDGE_V2_OBJECT_BUCKET_FORM: {
+            if (ctx.query.actorId !== undefined) invalid();
+            if (!ports.bucket) throw new Problem(503, "temporarily-unavailable");
+            if (ctx.query.key !== undefined) {
+              if (ctx.query.cursor !== undefined || ctx.query.limit !== undefined) invalid();
+              if (ctx.query.key.length === 0 || !ctx.query.key.isWellFormed()) invalid();
+              const obj = await ports.bucket.exportObject(org, uid, ctx.query.key);
+              if (!obj) notFound();
+              const headers: Record<string, string> = {
+                ETag: obj.etag,
+                "Content-Length": String(obj.size),
+                "Content-Type": "application/octet-stream",
+              };
+              if (obj.httpMetadata) {
+                for (const [metaKey, metaValue] of Object.entries(obj.httpMetadata)) {
+                  const headerName = HTTP_METADATA_HEADER_MAP[metaKey];
+                  if (headerName && typeof metaValue === "string" && !/[\r\n]/.test(metaValue)) {
+                    headers[headerName] = metaValue;
+                  }
+                }
+              }
+              return { status: 200, rawBody: obj.body, headers };
+            }
+            const limit = parseExportLimit(ctx.query.limit);
+            const page = await ports.bucket.exportIndex(org, uid, ctx.query.cursor ?? null, limit);
+            if (!page) notFound();
+            return {
+              status: 200,
+              body: { objects: page.objects, nextCursor: page.nextCursor },
+            };
+          }
+
+          case EDGE_V2_ACTOR_NAMESPACE_FORM: {
+            if (ctx.query.key !== undefined) invalid();
+            if (!ports.actor) throw new Problem(503, "temporarily-unavailable");
+            if (ctx.query.actorId !== undefined) {
+              if (ctx.query.cursor !== undefined || ctx.query.limit !== undefined) invalid();
+              if (!ACTOR_HEX_ID_RE.test(ctx.query.actorId)) invalid();
+              const actorState = await ports.actor.exportActor(org, uid, ctx.query.actorId);
+              if (!actorState) notFound();
+              return {
+                status: 200,
+                rawBody: actorState.body,
+                headers: { "Content-Type": actorState.contentType },
+              };
+            }
+            const limit = parseExportLimit(ctx.query.limit);
+            const page = await ports.actor.exportIndex(org, uid, ctx.query.cursor ?? null, limit);
+            if (!page) notFound();
+            return {
+              status: 200,
+              body: { actors: page.actors, nextCursor: page.nextCursor },
+            };
+          }
+
+          default:
+            invalid();
+        }
+      },
+    },
+  ];
+}

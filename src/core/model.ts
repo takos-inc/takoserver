@@ -75,7 +75,35 @@ export type TargetFailureCode =
   | "image_too_large"
   | "image_unavailable"
   | "secret_unavailable"
-  | "startup_failed";
+  | "startup_failed"
+  // Edge Forms 2.0.0 error codes
+  | "artifact_fetch_failed"
+  | "artifact_integrity_failed"
+  | "binding_conflict"
+  | "name_conflict"
+  | "quota_exceeded"
+  | "target_unavailable"
+  | "health_check_failed"
+  | "invalid_bundle"
+  | "actor_class_not_exported"
+  | "secret_missing"
+  | "domain_not_allowed"
+  | "target_not_public"
+  | "tls_issuance_failed"
+  | "storage_limit_exceeded"
+  | "migration_history_mismatch"
+  | "migration_sql_failed"
+  | "migration_order_invalid"
+  | "unsupported_non_transactional_migration"
+  | "queue_backlog_limit_exceeded"
+  | "worker_missing_queue_handler"
+  | "consumer_already_attached"
+  | "invalid_cron_expression"
+  | "worker_missing_scheduled_handler"
+  | "image_pull_failed"
+  | "container_startup_failed"
+  | "unsupported_egress_mode"
+  | "unsupported_instance_shape";
 export interface Form {
   form: string;
   update: boolean;

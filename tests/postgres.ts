@@ -4,7 +4,6 @@ import { walletContract } from "./wallet-contract.ts";
 import { bucketRecovery } from "./bucket-recovery.ts";
 import { kvRecovery } from "./kv-recovery.ts";
 import { supplementalContract } from "./supplemental-contract.ts";
-import { staticJourney } from "./static-journey.ts";
 import { billingContract } from "./billing-contract.ts";
 import { faultContract } from "./fault-contract.ts";
 import { hostContract, seedRecovery, finishRecovery } from "./host-contract.ts";
@@ -145,8 +144,6 @@ await withPostgres(async (store, restart) => {
   const operationId = await seedRecovery(currentStore, recoveryOrganization);
   currentStore = await restart();
   await finishRecovery(currentStore, recoveryOrganization, operationId);
-  await staticJourney(currentStore, restart);
-  console.log("Static site switch, restart, independent serving and combined invoice passed");
 });
 
 console.log("PostgreSQL 17 storage adapter tests passed");

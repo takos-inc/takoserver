@@ -7,6 +7,11 @@ import { count, type Receipt, type RecordState, verifyReferences } from "./recor
 
 export const WORKER_CUSTOM_DOMAIN_FORM =
   "https://edge.forms.takoform.com/forms/WorkerCustomDomain/1.0.0/";
+export const CUSTOM_DOMAIN_FORM = "https://edge.forms.takoform.com/forms/CustomDomain/2.0.0/";
+
+export function isCustomDomainForm(formUrl: string | undefined): formUrl is string {
+  return formUrl === WORKER_CUSTOM_DOMAIN_FORM || formUrl === CUSTOM_DOMAIN_FORM;
+}
 
 export interface DomainAdmissionIntent {
   phase: "preparing" | "accepted" | "rejected";
@@ -64,14 +69,13 @@ export function* planDomainAdmission(
   }
   const formUrl = mutation.action === "create" ? mutation.body.form : prior?.resource.form;
   if (priorIntent?.phase === "rejected") return { kind: "cleanup", intent: priorIntent };
-  if (priorIntent?.phase === "preparing" && formUrl !== WORKER_CUSTOM_DOMAIN_FORM)
+  if (priorIntent?.phase === "preparing" && !isCustomDomainForm(formUrl))
     throw new Problem(409, "idempotency-conflict");
-  if (priorIntent?.phase === "accepted" && formUrl !== WORKER_CUSTOM_DOMAIN_FORM)
-    yield* remove(BUCKET, key);
-  if (formUrl !== WORKER_CUSTOM_DOMAIN_FORM) return null;
+  if (priorIntent?.phase === "accepted" && !isCustomDomainForm(formUrl)) yield* remove(BUCKET, key);
+  if (!isCustomDomainForm(formUrl)) return null;
   if (!grants.write) throw new Problem(403, "forbidden");
   if (mutation.action === "delete") return null;
-  const form = forms.get(WORKER_CUSTOM_DOMAIN_FORM);
+  const form = forms.get(formUrl);
   if (!form?.listed) invalidSpec();
   if (mutation.body.privateInputs !== undefined) invalidSpec();
   const existing = prior?.resource;

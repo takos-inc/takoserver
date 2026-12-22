@@ -29,6 +29,8 @@ export type ApiOptions = Omit<HostOptions, "profile"> & {
   authenticate: (request: Request) => Promise<Principal>;
   identity?: Identity;
   verification?: Omit<LoginVerificationOptions, "baseUrl">;
+  extraRoutes?: readonly Route[] | ((host: Host) => readonly Route[]);
+  extensions?: Readonly<Record<string, Record<string, unknown>>>;
   // A best-effort notification after durable acceptance. Polling the outbox is the recovery path.
   notify?: (organization: string, operationId: string) => Promise<void>;
 };
@@ -104,7 +106,7 @@ export function createApi(options: ApiOptions) {
     login: !!identity,
     publicForms,
     privateInputs: forms.some((f) => f.privateInputs),
-    extensions: {},
+    extensions: options.extensions ? { ...options.extensions } : {},
     limits: {
       maxRequestBytes,
       maxPageSize,
@@ -376,6 +378,11 @@ export function createApi(options: ApiOptions) {
         }),
       },
     );
+  if (options.extraRoutes) {
+    const resolved =
+      typeof options.extraRoutes === "function" ? options.extraRoutes(host) : options.extraRoutes;
+    routes.push(...resolved);
+  }
   const api = transport({
     baseUrl,
     maxRequestBytes,

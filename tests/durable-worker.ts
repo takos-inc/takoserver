@@ -55,7 +55,7 @@ export class DurableStoreHarness extends DurableObject<Env> {
   async storageRecovery(step: "seed" | "resume") {
     await kvRecovery(this.store, step);
     await bucketRecovery(this.store, step, this.env.OBJECTS);
-    const records = await this.env.OBJECTS.list({ prefix: "object-bucket-v1/" });
+    const records = await this.env.OBJECTS.list({ prefix: "edge-v2-bucket/" });
     if ((step === "seed") !== records.objects.length > 0)
       throw new Error("Unexpected bucket contents");
   }

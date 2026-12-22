@@ -17,10 +17,12 @@ import {
 import {
   clearRejectedDomainAdmission,
   completeDomainRelease,
+  CUSTOM_DOMAIN_FORM,
   type DomainAdmissionIntent,
   type DomainRelease,
   dueDomainReleases,
   enqueueDomainRelease,
+  isCustomDomainForm,
   markDomainUncertain,
   nextDomainAdmissionDeadline,
   nextDomainReleaseDeadline,
@@ -88,8 +90,12 @@ export class Host {
     )
       throw new RangeError("Invalid dispatch lease");
     this.forms = new Map(options.forms.map((f) => [f.form, f]));
-    if (this.forms.get(WORKER_CUSTOM_DOMAIN_FORM)?.listed && !options.domainReservations)
-      throw new Error("WorkerCustomDomain requires global domain reservations");
+    if (
+      (this.forms.get(WORKER_CUSTOM_DOMAIN_FORM)?.listed ||
+        this.forms.get(CUSTOM_DOMAIN_FORM)?.listed) &&
+      !options.domainReservations
+    )
+      throw new Error("CustomDomain requires global domain reservations");
     if (
       this.forms.size !== options.forms.length ||
       !Number.isSafeInteger(options.capacity) ||
@@ -478,10 +484,9 @@ export class Host {
       const result = await store.transact(organization, function* () {
         const before = yield* operation(job.operationId);
         if (before.status !== "pending") return { settled: before, release: false };
-        const previous =
-          job.form === WORKER_CUSTOM_DOMAIN_FORM
-            ? (yield* resource(job.resourceUid)).resource
-            : null;
+        const previous = isCustomDomainForm(job.form)
+          ? (yield* resource(job.resourceUid)).resource
+          : null;
         const op = yield* settle(job, evidence, settlementTime, profile, form);
         if (!previous || op.status === "pending") return { settled: op, release: false };
         if (op.status === "failed" && op.effect !== "none")

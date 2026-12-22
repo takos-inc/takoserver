@@ -1,0 +1,977 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { Job, Resource } from "../src/core/model.ts";
+import {
+  createArtifactFetcher,
+  EDGE_REQUESTS_METER,
+  EDGE_V2_ACTOR_NAMESPACE_FORM,
+  EDGE_V2_CONTAINER_FORM,
+  EDGE_V2_CRON_TRIGGER_FORM,
+  EDGE_V2_CUSTOM_DOMAIN_FORM,
+  EDGE_V2_KV_NAMESPACE_FORM,
+  EDGE_V2_OBJECT_BUCKET_FORM,
+  EDGE_V2_QUEUE_CONSUMER_FORM,
+  EDGE_V2_QUEUE_FORM,
+  EDGE_V2_SQLITE_DATABASE_FORM,
+  EDGE_V2_SQLITE_MIGRATION_FORM,
+  EDGE_V2_WORKER_FORM,
+  EdgeV2MeterCollector,
+  EdgeV2PortError,
+  STORAGE_OPERATIONS_METER,
+  sha256Hex,
+} from "../src/edge-v2/index.ts";
+import {
+  createSelfHostActorPort,
+  createSelfHostBucketPort,
+  createSelfHostContainerPort,
+  createSelfHostCronPort,
+  createSelfHostDomainPort,
+  createSelfHostKvPort,
+  createSelfHostQueuePort,
+  createSelfHostSqlitePort,
+  createSelfHostWorkerPort,
+  type DockerCommandRunner,
+} from "../src/edge-v2/selfhost/index.ts";
+
+const tempDirs: string[] = [];
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "takoserver-edge-v2-selfhost-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function makeMockManifest(
+  files: Array<{
+    path: string;
+    body: string | Uint8Array;
+    contentType?: string;
+    transactional?: boolean;
+  }>,
+  entrypoint?: string,
+) {
+  const bytesByUrl = new Map<string, Uint8Array>();
+  const entries = [];
+  for (const file of files) {
+    const raw = typeof file.body === "string" ? new TextEncoder().encode(file.body) : file.body;
+    const digest = await sha256Hex(raw);
+    const url = `https://artifacts.cloudflare.net/files/${digest}/${file.path}`;
+    bytesByUrl.set(url, raw);
+    entries.push({
+      path: file.path,
+      url,
+      sha256: digest,
+      ...(file.contentType ? { contentType: file.contentType } : {}),
+      ...(file.transactional !== undefined ? { transactional: file.transactional } : {}),
+    });
+  }
+  const manifestObj = { ...(entrypoint ? { entrypoint } : {}), files: entries };
+  const manifestBytes = new TextEncoder().encode(JSON.stringify(manifestObj));
+  const manifestSha = await sha256Hex(manifestBytes);
+  const manifestUrl = `https://artifacts.cloudflare.net/manifests/${manifestSha}.json`;
+  bytesByUrl.set(manifestUrl, manifestBytes);
+
+  const fetcher = createArtifactFetcher({
+    fetch: (async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const payload = bytesByUrl.get(url);
+      if (!payload) return new Response("Not Found", { status: 404 });
+      return new Response(new Uint8Array(payload), {
+        status: 200,
+        headers: { "Content-Length": String(payload.byteLength) },
+      });
+    }) as typeof fetch,
+  });
+
+  return { ref: { url: manifestUrl, sha256: manifestSha }, fetcher };
+}
+
+function makeJob(overrides: Partial<Job>): Job {
+  return {
+    organization: "org-selfhost",
+    operationId: "op_1",
+    resourceUid: "res_1",
+    generation: 1,
+    form: EDGE_V2_SQLITE_DATABASE_FORM,
+    action: "create",
+    spec: {},
+    ...overrides,
+  };
+}
+
+describe("Edge v2 artifact fetcher SSRF and integrity", () => {
+  test("rejects 3xx redirect, non-identity Content-Encoding, SHA-256 mismatch, and SSRF host", async () => {
+    const raw = new TextEncoder().encode('{"files":[]}');
+    const digest = await sha256Hex(raw);
+
+    const redirectFetcher = createArtifactFetcher({
+      fetch: (async () =>
+        new Response(null, {
+          status: 302,
+          headers: { Location: "https://other.cloudflare.net/x" },
+        })) as unknown as typeof fetch,
+    });
+    await expect(
+      redirectFetcher.fetchManifest({
+        url: "https://artifacts.cloudflare.net/m.json",
+        sha256: digest,
+      }),
+    ).rejects.toMatchObject({ code: "artifact_fetch_failed" });
+
+    const gzipFetcher = createArtifactFetcher({
+      fetch: (async () =>
+        new Response(raw, {
+          status: 200,
+          headers: { "Content-Encoding": "gzip" },
+        })) as unknown as typeof fetch,
+    });
+    await expect(
+      gzipFetcher.fetchManifest({ url: "https://artifacts.cloudflare.net/m.json", sha256: digest }),
+    ).rejects.toMatchObject({ code: "artifact_integrity_failed" });
+
+    const mismatchFetcher = createArtifactFetcher({
+      fetch: (async () => new Response("tampered", { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(
+      mismatchFetcher.fetchManifest({
+        url: "https://artifacts.cloudflare.net/m.json",
+        sha256: digest,
+      }),
+    ).rejects.toMatchObject({ code: "artifact_integrity_failed" });
+
+    const ssrfFetcher = createArtifactFetcher({
+      checkHost: async () => {
+        throw new Error("private IP");
+      },
+      fetch: (async () => new Response(raw, { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(
+      ssrfFetcher.fetchManifest({ url: "https://artifacts.cloudflare.net/m.json", sha256: digest }),
+    ).rejects.toMatchObject({ code: "artifact_fetch_failed" });
+  });
+});
+
+describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
+  test("supports FTS5, JSON1, FK, trigger-inclusive changes, >=100 params/batch rollback, 1050+ stmt / >1MiB migration, fail-closed transactional:false, and snapshot export", async () => {
+    const dir = makeTempDir();
+    const meters = new EdgeV2MeterCollector();
+    const sqlite = createSelfHostSqlitePort({ rootDir: dir, meters });
+    try {
+      const created = await sqlite.create({
+        job: makeJob({ resourceUid: "res_db1" }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      expect(created.observed.exists).toBe(true);
+      expect(typeof created.observed.sqliteVersion).toBe("string");
+
+      // Migration 1: schema + trigger + FTS5 + JSON1 + 1050 inserts (> 1000 stmts) + > 1 MiB padding comment
+      const inserts = Array.from(
+        { length: 1050 },
+        (_, i) => `INSERT INTO items(name, meta) VALUES ('item_${i}', json_object('idx', ${i}));`,
+      ).join("\n");
+      const commentPad = `-- ${"x".repeat(1_050_000)}\n`;
+      const sql1 = `
+        CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, meta TEXT NOT NULL);
+        CREATE TABLE audit (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id));
+        CREATE TRIGGER items_audit AFTER INSERT ON items BEGIN
+          INSERT INTO audit(item_id) VALUES (NEW.id);
+        END;
+        CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+        ${commentPad}
+        ${inserts}
+      `;
+      expect(Buffer.byteLength(sql1)).toBeGreaterThan(1_048_576);
+
+      const mig1 = await makeMockManifest([{ path: "0001_init.sql", body: sql1 }]);
+      const applied1 = await sqlite.migrate({
+        job: makeJob({
+          form: EDGE_V2_SQLITE_MIGRATION_FORM,
+          resourceUid: "res_mig1",
+          spec: {
+            database: { resourceUid: "res_db1" },
+            manifest: mig1.ref,
+            ledgerTable: "_takoform_migrations",
+          },
+        }),
+        inputs: {},
+        artifacts: mig1.fetcher,
+        now: Date.now,
+      });
+      expect(applied1.observed.appliedCount).toBe(1);
+
+      const db = sqlite.binding("org-selfhost", "res_db1");
+      const countRow = await db.prepare("SELECT COUNT(*) AS c FROM items").first<{ c: number }>();
+      expect(countRow?.c).toBe(1050);
+
+      // Trigger-inclusive changes: 1 insert into items + 1 trigger insert into audit = 2 changes
+      const ins = await db
+        .prepare("INSERT INTO items(name, meta) VALUES (?, ?)")
+        .bind("extra", '{"k":1}')
+        .run();
+      expect(ins.meta.changes).toBe(2);
+      expect(ins.meta.changed_db).toBe(true);
+
+      // FTS5 + JSON1 + raw({ columnNames: true })
+      await db
+        .prepare("INSERT INTO docs_fts(body) VALUES (?)")
+        .bind("portable serverless sqlite")
+        .run();
+      const raw = await db
+        .prepare("SELECT json_extract(meta, '$.idx') AS idx FROM items WHERE name = ?")
+        .bind("item_42")
+        .raw({ columnNames: true });
+      expect(raw).toEqual([["idx"], [42]]);
+      const fts = await db
+        .prepare("SELECT body FROM docs_fts WHERE docs_fts MATCH ?")
+        .bind("serverless")
+        .first<string>("body");
+      expect(fts).toBe("portable serverless sqlite");
+
+      // >= 100 bind params
+      const rowsSql = Array.from({ length: 105 }, () => "(?)").join(",");
+      const vals = Array.from({ length: 105 }, (_, i) => i + 1);
+      const sumRes = await db
+        .prepare(`WITH t(value) AS (VALUES ${rowsSql}) SELECT SUM(value) AS total FROM t`)
+        .bind(...vals)
+        .first<number>("total");
+      expect(sumRes).toBe(5565);
+
+      // Rejects undefined, bigint, NaN, Infinity, ATTACH
+      expect(() => db.prepare("SELECT ?").bind(undefined)).toThrow(TypeError);
+      expect(() => db.prepare("SELECT ?").bind(1n)).toThrow(TypeError);
+      expect(() => db.prepare("SELECT ?").bind(Number.NaN)).toThrow(TypeError);
+      expect(() => db.prepare("ATTACH DATABASE ':memory:' AS evil")).toThrow();
+
+      // Atomic batch (>= 100 statements) + rollback on FK violation
+      const batchStmts = Array.from({ length: 105 }, (_, i) =>
+        db.prepare("INSERT INTO items(name, meta) VALUES (?, ?)").bind(`b_${i}`, "{}"),
+      );
+      const batchRes = await db.batch(batchStmts);
+      expect(batchRes).toHaveLength(105);
+
+      await expect(
+        db.batch([
+          db.prepare("INSERT INTO items(name, meta) VALUES (?, ?)").bind("will_rollback", "{}"),
+          db.prepare("INSERT INTO audit(item_id) VALUES (?)").bind(999_999), // FK violation!
+        ]),
+      ).rejects.toThrow();
+      expect(
+        await db.prepare("SELECT id FROM items WHERE name = ?").bind("will_rollback").first(),
+      ).toBeNull();
+
+      // Fail-closed on transactional: false (never silently substitute PRAGMA defer_foreign_keys = ON!)
+      const migNonTx = await makeMockManifest([
+        { path: "0001_init.sql", body: sql1 },
+        { path: "0002_nontx.sql", body: "CREATE TABLE t2(id INT);", transactional: false },
+      ]);
+      await expect(
+        sqlite.migrate({
+          job: makeJob({
+            form: EDGE_V2_SQLITE_MIGRATION_FORM,
+            resourceUid: "res_mig1",
+            generation: 2,
+            action: "update",
+            spec: {
+              database: { resourceUid: "res_db1" },
+              manifest: migNonTx.ref,
+              ledgerTable: "_takoform_migrations",
+            },
+          }),
+          inputs: {},
+          artifacts: migNonTx.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "unsupported_non_transactional_migration" });
+
+      // Prefix history mismatch fails closed
+      const migTampered = await makeMockManifest([
+        { path: "0001_init.sql", body: "CREATE TABLE altered(id INT);" },
+      ]);
+      await expect(
+        sqlite.migrate({
+          job: makeJob({
+            form: EDGE_V2_SQLITE_MIGRATION_FORM,
+            resourceUid: "res_mig1",
+            generation: 2,
+            action: "update",
+            spec: {
+              database: { resourceUid: "res_db1" },
+              manifest: migTampered.ref,
+              ledgerTable: "_takoform_migrations",
+            },
+          }),
+          inputs: {},
+          artifacts: migTampered.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "migration_history_mismatch" });
+
+      // Consistent VACUUM INTO snapshot export
+      const snap = (await sqlite.exportSnapshot("org-selfhost", "res_db1")) as Uint8Array;
+      expect(new TextDecoder().decode(snap.subarray(0, 15))).toBe("SQLite format 3");
+      const verifyPath = join(dir, "verified-export.sqlite");
+      writeFileSync(verifyPath, snap);
+      const exportedDb = new DatabaseSync(verifyPath, { readOnly: true });
+      const exportedCount = (
+        exportedDb.prepare("SELECT COUNT(*) AS c FROM items").get() as { c: number }
+      ).c;
+      exportedDb.close();
+      expect(exportedCount).toBe(1156);
+      expect(meters.snapshot().some((m) => m.meter === STORAGE_OPERATIONS_METER)).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+});
+
+describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger", () => {
+  test("KVNamespace supports get/put/delete/list cursor, TTL, key validation, and NDJSON export", async () => {
+    const dir = makeTempDir();
+    let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const kv = createSelfHostKvPort({ rootDir: dir, now: () => clockMs });
+    try {
+      await kv.create({
+        job: makeJob({ form: EDGE_V2_KV_NAMESPACE_FORM, resourceUid: "res_kv1" }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: () => clockMs,
+      });
+      const ns = kv.binding("org-selfhost", "res_kv1");
+      await expect(ns.put("", "x")).rejects.toThrow(TypeError);
+      await expect(ns.put(".", "x")).rejects.toThrow(TypeError);
+      await expect(ns.put("..", "x")).rejects.toThrow(TypeError);
+      await expect(ns.put("a", "x", { expirationTtl: 30 })).rejects.toThrow(RangeError);
+
+      await ns.put("app:a", JSON.stringify({ n: 1 }), { metadata: { v: 1 } });
+      await ns.put("app:b", "temp", { expirationTtl: 60 });
+      await ns.put("app:c", "stay");
+
+      const got = await ns.getWithMetadata<{ n: number }, { v: number }>("app:a", "json");
+      expect(got).toEqual({ value: { n: 1 }, metadata: { v: 1 }, cacheStatus: null });
+
+      const p1 = await ns.list({ prefix: "app:", limit: 2 });
+      expect(p1.keys.map((k) => k.name)).toEqual(["app:a", "app:b"]);
+      expect(p1.list_complete).toBe(false);
+      const p2 = await ns.list({ prefix: "app:", cursor: p1.cursor });
+      expect(p2.keys.map((k) => k.name)).toEqual(["app:c"]);
+      expect(p2.list_complete).toBe(true);
+
+      // Advance clock past TTL -> app:b expires
+      clockMs += 61_000;
+      expect(await ns.get("app:b")).toBeNull();
+      const exp = await kv.exportPage("org-selfhost", "res_kv1", null, 10);
+      expect(exp?.entries.map((e) => e.key)).toEqual(["app:a", "app:c"]);
+    } finally {
+      kv.close();
+    }
+  });
+
+  test("ObjectBucket supports R2Bucket onlyIf ETag CAS, Headers, writeHttpMetadata, bytes(), range, startAfter, put(null)", async () => {
+    const dir = makeTempDir();
+    const bucket = createSelfHostBucketPort({ rootDir: dir });
+    try {
+      await bucket.create({
+        job: makeJob({ form: EDGE_V2_OBJECT_BUCKET_FORM, resourceUid: "res_bkt1" }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      const r2 = bucket.binding("org-selfhost", "res_bkt1");
+
+      // put(null) -> 0-byte object
+      const empty = await r2.put("dir/empty.txt", null, {
+        httpMetadata: new Headers({ "content-type": "text/plain", "cache-control": "max-age=60" }),
+        customMetadata: { owner: "edge" },
+        onlyIf: { etagDoesNotMatch: "*" },
+      });
+      expect(empty?.size).toBe(0);
+      // Create-only CAS fails on second write
+      const dup = await r2.put("dir/empty.txt", "overwrite", { onlyIf: { etagDoesNotMatch: "*" } });
+      expect(dup).toBeNull();
+
+      // Sliced Uint8Array view + optimistic ETag CAS
+      const backing = new TextEncoder().encode("XXhello-worldYY");
+      const sliced = backing.subarray(2, 13); // "hello-world"
+      const updated = await r2.put("dir/empty.txt", sliced, {
+        httpMetadata: { contentType: "text/plain; charset=utf-8" },
+        onlyIf: { etagMatches: empty!.etag },
+      });
+      expect(updated?.size).toBe(11);
+
+      // Conditional GET mismatch returns metadata without body
+      const notModified = await r2.get("dir/empty.txt", {
+        onlyIf: { etagDoesNotMatch: updated!.etag },
+      });
+      expect(notModified).not.toBeNull();
+      expect("body" in notModified!).toBe(false);
+
+      // Range GET + bytes() + writeHttpMetadata
+      const ranged = await r2.get("dir/empty.txt", { range: { offset: 6, length: 5 } });
+      expect(ranged && "bytes" in ranged).toBe(true);
+      if (!ranged || !("bytes" in ranged)) throw new Error("expected body");
+      expect(new TextDecoder().decode(await ranged.bytes())).toBe("world");
+      const outHeaders = new Headers();
+      ranged.writeHttpMetadata(outHeaders);
+      expect(outHeaders.get("content-type")).toBe("text/plain; charset=utf-8");
+
+      // list with delimiter, startAfter, include
+      await r2.put("dir/z.txt", "z");
+      await r2.put("sub/a.txt", "a");
+      const listed = await r2.list({
+        delimiter: "/",
+        startAfter: "dir/empty.txt",
+        include: ["httpMetadata"],
+      });
+      expect(listed.delimitedPrefixes).toEqual(["dir/", "sub/"]);
+
+      await r2.delete(["dir/empty.txt", "dir/z.txt"]);
+      expect(await r2.head("dir/empty.txt")).toBeNull();
+    } finally {
+      bucket.close();
+    }
+  });
+
+  test("Queue & QueueConsumer support immutable queueName, MessageBatch ack/retry/DLQ, and single consumer guard", async () => {
+    const dir = makeTempDir();
+    let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const queue = createSelfHostQueuePort({ rootDir: dir, now: () => clockMs });
+    try {
+      const q1 = await queue.create({
+        job: makeJob({
+          form: EDGE_V2_QUEUE_FORM,
+          resourceUid: "res_q1",
+          spec: { messageRetentionSeconds: 3600 },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: () => clockMs,
+      });
+      const dlq = await queue.create({
+        job: makeJob({
+          form: EDGE_V2_QUEUE_FORM,
+          resourceUid: "res_dlq",
+          spec: { messageRetentionSeconds: 3600 },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: () => clockMs,
+      });
+      expect(typeof q1.output.queueName).toBe("string");
+      expect(q1.output.queueName).not.toBe(dlq.output.queueName);
+
+      await queue.attachConsumer({
+        job: makeJob({
+          form: EDGE_V2_QUEUE_CONSUMER_FORM,
+          resourceUid: "res_qc1",
+          spec: {
+            queue: { resourceUid: "res_q1" },
+            worker: { resourceUid: "res_w1" },
+            deadLetterQueue: { resourceUid: "res_dlq" },
+            maxBatchSize: 10,
+            maxBatchTimeoutSeconds: 5,
+            maxRetries: 1,
+            retryDelaySeconds: 0,
+          },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: () => clockMs,
+      });
+
+      // Second consumer on same queue fails closed with consumer_already_attached
+      await expect(
+        queue.attachConsumer({
+          job: makeJob({
+            form: EDGE_V2_QUEUE_CONSUMER_FORM,
+            resourceUid: "res_qc2",
+            spec: {
+              queue: { resourceUid: "res_q1" },
+              worker: { resourceUid: "res_w2" },
+              maxBatchSize: 10,
+              maxBatchTimeoutSeconds: 5,
+              maxRetries: 1,
+              retryDelaySeconds: 0,
+            },
+          }),
+          inputs: {},
+          artifacts: createArtifactFetcher(),
+          now: () => clockMs,
+        }),
+      ).rejects.toMatchObject({ code: "consumer_already_attached" });
+
+      const producer = queue.binding("org-selfhost", "res_q1");
+      await producer.sendBatch([
+        { body: { id: "ok" }, contentType: "json" },
+        { body: "fail-me", contentType: "text" },
+      ]);
+
+      // Attempt 1: ack first, retry second
+      const r1 = await queue.deliverBatch("org-selfhost", "res_qc1", (batch) => {
+        expect(batch.queue).toBe(q1.output.queueName as string);
+        expect(batch.messages).toHaveLength(2);
+        batch.messages[0]!.ack();
+        batch.messages[1]!.retry({ delaySeconds: 0 });
+      });
+      expect(r1).toEqual({ delivered: 2, acked: 1, retried: 1, deadLettered: 0 });
+
+      // Attempt 2 (= 1 + maxRetries): handler throws -> moves remaining message to DLQ!
+      const r2 = await queue.deliverBatch("org-selfhost", "res_qc1", () => {
+        throw new Error("boom");
+      });
+      expect(r2).toEqual({ delivered: 1, acked: 0, retried: 0, deadLettered: 1 });
+      expect(queue.backlogSize("org-selfhost", "res_q1")).toBe(0);
+      expect(queue.backlogSize("org-selfhost", "res_dlq")).toBe(1);
+    } finally {
+      queue.close();
+    }
+  });
+
+  test("CronTrigger enforces Vixie UTC union, non-optional noRetry(), waitUntil, and never replays paused ticks", async () => {
+    let clockMs = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const meters = new EdgeV2MeterCollector();
+    const cron = createSelfHostCronPort({ meters, now: () => clockMs });
+    await cron.upsert({
+      job: makeJob({
+        form: EDGE_V2_CRON_TRIGGER_FORM,
+        resourceUid: "res_cron1",
+        spec: { worker: { resourceUid: "res_w1" }, cron: "*/5 * * * *" },
+      }),
+      inputs: {},
+      artifacts: createArtifactFetcher(),
+      now: () => clockMs,
+    });
+
+    let waitUntilDone = false;
+    const fired1 = await cron.tick(clockMs, (_org, _w, controller, ctx) => {
+      expect(controller.cron).toBe("*/5 * * * *");
+      expect(controller.scheduledTime).toBe(clockMs);
+      controller.noRetry();
+      ctx.waitUntil(
+        Promise.resolve().then(() => {
+          waitUntilDone = true;
+        }),
+      );
+    });
+    expect(fired1).toHaveLength(1);
+    expect(fired1[0]?.noRetry).toBe(true);
+    expect(waitUntilDone).toBe(true);
+
+    // Pause during 10:05 and 10:10, then resume at 10:12 -> must NOT replay 10:05 or 10:10!
+    cron.pause("org-selfhost");
+    clockMs = Date.UTC(2026, 11, 22, 10, 5, 0);
+    expect(await cron.tick(clockMs, () => {})).toHaveLength(0);
+    clockMs = Date.UTC(2026, 11, 22, 10, 12, 0);
+    cron.resume("org-selfhost");
+    expect(await cron.tick(Date.UTC(2026, 11, 22, 10, 10, 0), () => {})).toHaveLength(0);
+    expect(await cron.tick(Date.UTC(2026, 11, 22, 10, 15, 0), () => {})).toHaveLength(1);
+    expect(meters.snapshot().find((m) => m.meter === EDGE_REQUESTS_METER)?.quantity).toBe(2);
+  });
+});
+
+describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
+  test("Worker handles blue/green swap, htmlHandling, hyphenated notFoundHandling, 405 on assets-only POST, and actor class export checks", async () => {
+    const dir = makeTempDir();
+    const worker = createSelfHostWorkerPort({
+      rootDir: dir,
+      resolveActorClass: (_org, uid) => (uid === "res_actor1" ? "ChatRoom" : null),
+    });
+
+    // Assets-only Worker with 404-page and auto-trailing-slash
+    const assets1 = await makeMockManifest([
+      { path: "index.html", body: "<h1>Home</h1>" },
+      { path: "about.html", body: "<h1>About</h1>" },
+      { path: "docs/index.html", body: "<h1>Docs</h1>" },
+      { path: "404.html", body: "<h1>Missing</h1>" },
+    ]);
+    const obs1 = await worker.deploy({
+      job: makeJob({
+        form: EDGE_V2_WORKER_FORM,
+        resourceUid: "res_static",
+        spec: {
+          compatibilityDate: "2026-12-22",
+          compatibilityFlags: [],
+          assets: {
+            manifest: assets1.ref,
+            runWorkerFirst: false,
+            htmlHandling: "auto-trailing-slash",
+            notFoundHandling: "404-page",
+          },
+          vars: {},
+          requiredSecrets: [],
+        },
+      }),
+      inputs: {},
+      artifacts: assets1.fetcher,
+      now: Date.now,
+    });
+    expect(typeof obs1.output.url).toBe("string");
+
+    // Non-GET/HEAD on assets-only Worker -> 405 Method Not Allowed
+    const postResp = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/about", { method: "POST" }),
+    );
+    expect(postResp.status).toBe(405);
+
+    // auto-trailing-slash: /about -> 200 about.html; /docs -> 307 /docs/; /missing -> 404 404.html
+    const aboutResp = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/about"),
+    );
+    expect(aboutResp.status).toBe(200);
+    expect(await aboutResp.text()).toBe("<h1>About</h1>");
+
+    const notMod = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/about", {
+        headers: { "If-None-Match": aboutResp.headers.get("ETag")! },
+      }),
+    );
+    expect(notMod.status).toBe(304);
+
+    const docsRedirect = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/docs"),
+    );
+    expect(docsRedirect.status).toBe(307);
+    expect(docsRedirect.headers.get("Location")).toBe("/docs/");
+
+    const notFoundResp = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/nowhere"),
+    );
+    expect(notFoundResp.status).toBe(404);
+    expect(await notFoundResp.text()).toBe("<h1>Missing</h1>");
+
+    // Actor class export enforcement
+    const badCode = await makeMockManifest(
+      [{ path: "index.js", body: "export default { fetch() { return new Response('hi'); } };" }],
+      "index.js",
+    );
+    await expect(
+      worker.deploy({
+        job: makeJob({
+          form: EDGE_V2_WORKER_FORM,
+          resourceUid: "res_dyn",
+          spec: {
+            compatibilityDate: "2026-12-22",
+            compatibilityFlags: ["nodejs_compat"],
+            code: { manifest: badCode.ref },
+            vars: {},
+            requiredSecrets: [],
+            bindings: { actors: { ROOM: { resourceUid: "res_actor1" } } },
+          },
+        }),
+        inputs: {},
+        artifacts: badCode.fetcher,
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "actor_class_not_exported" });
+
+    // Valid bundle with exported ChatRoom + secret isolation in capnp
+    const goodCode = await makeMockManifest(
+      [
+        {
+          path: "index.js",
+          body: "export class ChatRoom {} export default { fetch() { return new Response('ok'); } };",
+        },
+      ],
+      "index.js",
+    );
+    await worker.deploy({
+      job: makeJob({
+        form: EDGE_V2_WORKER_FORM,
+        resourceUid: "res_dyn",
+        spec: {
+          compatibilityDate: "2026-12-22",
+          compatibilityFlags: ["nodejs_compat"],
+          code: { manifest: goodCode.ref },
+          vars: { PUBLIC_FLAG: "yes" },
+          requiredSecrets: ["TOP_SECRET"],
+          bindings: { actors: { ROOM: { resourceUid: "res_actor1" } } },
+        },
+      }),
+      inputs: { TOP_SECRET: "never-leak-this-value" },
+      artifacts: goodCode.fetcher,
+      now: Date.now,
+    });
+    const capnp = worker.capnpConfig("org-selfhost", "res_dyn") ?? "";
+    expect(capnp).toContain("nodejs_compat");
+    expect(capnp).not.toContain("never-leak-this-value");
+  });
+
+  test("CustomDomain prompts idle with DNS instructions, verifies live TLS on observe, and preserves TLS on target swap", async () => {
+    let dnsOk = false;
+    let tlsOk = false;
+    const domain = createSelfHostDomainPort({
+      cnameTarget: "edge.selfhost.net",
+      resolveTarget: (_org, uid) =>
+        uid === "res_priv"
+          ? { upstreamUrl: "http://127.0.0.1:8080", public: false }
+          : { upstreamUrl: `https://${uid}.workers.selfhost.net`, public: true },
+      verifyDns: () => dnsOk,
+      verifyTls: () => tlsOk,
+    });
+
+    // Rejects private container target
+    await expect(
+      domain.provision({
+        job: makeJob({
+          form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+          resourceUid: "res_dom_bad",
+          spec: {
+            hostname: "priv.app.net",
+            target: { resourceUid: "res_priv" },
+            tlsMinVersion: "1.2",
+          },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "target_not_public" });
+
+    // Prompts idle immediately with dnsRecords even before DNS propagates
+    const init = await domain.provision({
+      job: makeJob({
+        form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+        resourceUid: "res_dom1",
+        spec: {
+          hostname: "app.example.net",
+          target: { resourceUid: "res_w1" },
+          tlsMinVersion: "1.3",
+        },
+      }),
+      inputs: {},
+      artifacts: createArtifactFetcher(),
+      now: Date.now,
+    });
+    expect(init.observed.ready).toBe(false);
+    expect(init.observed.dnsRecords).toEqual([
+      { type: "CNAME", name: "app.example.net", value: "edge.selfhost.net" },
+    ]);
+
+    dnsOk = true;
+    tlsOk = true;
+    const live = await domain.observe("org-selfhost", { uid: "res_dom1" } as Resource);
+    expect(live.observed.ready).toBe(true);
+
+    // Target swap keeps TLS ready and updates Caddy route
+    const swapped = await domain.provision({
+      job: makeJob({
+        form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+        resourceUid: "res_dom1",
+        generation: 2,
+        action: "update",
+        spec: {
+          hostname: "app.example.net",
+          target: { resourceUid: "res_w2" },
+          tlsMinVersion: "1.3",
+        },
+      }),
+      inputs: {},
+      artifacts: createArtifactFetcher(),
+      now: Date.now,
+    });
+    expect(swapped.observed.tlsReady).toBe(true);
+    const caddy = domain.generateCaddyConfig();
+    expect(caddy.apps.http.servers.edge.routes[0]?.handle[0]?.upstreams[0]?.dial).toBe(
+      "res_w2.workers.selfhost.net:443",
+    );
+    expect(caddy.apps.tls.connection_policies[0]?.protocol_min).toBe("tls1.3");
+  });
+
+  test("ActorNamespace supports getByName, storage.transaction rollback, storage.sql, WebSocket serializeAttachment, alarm, and .sqlite export", async () => {
+    const dir = makeTempDir();
+    let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const actorPort = createSelfHostActorPort({ rootDir: dir, now: () => clockMs });
+    try {
+      await actorPort.create({
+        job: makeJob({
+          form: EDGE_V2_ACTOR_NAMESPACE_FORM,
+          resourceUid: "res_act1",
+          spec: { className: "ChatRoom" },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: () => clockMs,
+      });
+
+      let alarmRan = false;
+      const ns = actorPort.namespace("org-selfhost", "res_act1", {
+        async fetch(_req, state) {
+          state.storage.sql.exec(
+            "CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY, body TEXT)",
+          );
+          state.storage.sql.exec("INSERT INTO msgs(body) VALUES (?)", "hello-actor");
+          await state.storage.put("count", 1);
+          return new Response("ok");
+        },
+        async alarm(state) {
+          alarmRan = true;
+          await state.storage.put("alarmed", true);
+        },
+      });
+
+      const stub = ns.getByName("lobby");
+      const resp = await stub.fetch("https://actor.internal/ping");
+      expect(resp.status).toBe(200);
+      expect(ns.idFromString(stub.id.toString()).equals(stub.id)).toBe(true);
+
+      // Transaction rollback on throw
+      await expect(
+        stub.state().storage.transaction(async (txn) => {
+          await txn.put("rolled_back", "yes");
+          throw new Error("abort");
+        }),
+      ).rejects.toThrow("abort");
+      expect(await stub.state().storage.get("rolled_back")).toBeUndefined();
+
+      // WebSocket hibernation attachment persistence
+      const ws = actorPort.createHibernatableSocket();
+      stub.state().acceptWebSocket(ws, ["room:lobby"]);
+      ws.serializeAttachment({ userId: "u-42" });
+      expect(stub.state().getWebSockets("room:lobby")).toHaveLength(1);
+      expect(ws.deserializeAttachment()).toEqual({ userId: "u-42" });
+
+      // Alarm firing
+      await stub.state().storage.setAlarm(clockMs + 1000);
+      clockMs += 2000;
+      await stub.triggerAlarm();
+      expect(alarmRan).toBe(true);
+      expect(await stub.state().storage.get<boolean>("alarmed")).toBe(true);
+
+      // Exit Grace export index & .sqlite snapshot
+      const idx = await actorPort.exportIndex("org-selfhost", "res_act1", null, 10);
+      expect(idx?.actors).toEqual([{ actorId: stub.id.toString() }]);
+      const snap = await actorPort.exportActor("org-selfhost", "res_act1", stub.id.toString());
+      expect(snap?.contentType).toBe("application/vnd.sqlite3");
+      expect(new TextDecoder().decode((snap!.body as Uint8Array).subarray(0, 15))).toBe(
+        "SQLite format 3",
+      );
+    } finally {
+      actorPort.close();
+    }
+  });
+
+  test("Container isolates registryAuthSecret from container env, gates rollout on health, and drains via SIGTERM <= 30s", async () => {
+    const calls: Array<{ args: readonly string[]; stdin?: string }> = [];
+    const mockDocker: DockerCommandRunner = {
+      async run(args, opts) {
+        calls.push({ args: [...args], stdin: opts?.stdin });
+        return { stdout: "ok\n", stderr: "", exitCode: 0 };
+      },
+    };
+    let nextProbeOk = true;
+    const container = createSelfHostContainerPort({
+      docker: mockDocker,
+      healthProbe: async () => nextProbeOk,
+    });
+
+    const image = `ghcr.io/takos/svc:v1@sha256:${"b".repeat(64)}`;
+    const obs1 = await container.deploy({
+      job: makeJob({
+        form: EDGE_V2_CONTAINER_FORM,
+        resourceUid: "res_cnt1",
+        generation: 1,
+        spec: {
+          image,
+          exposure: "public",
+          port: 8080,
+          cpu: 0.5,
+          memoryMb: 512,
+          diskMb: 1024,
+          healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 60 },
+          scaling: { minInstances: 1, maxInstances: 2 },
+          shutdownGraceSeconds: 45,
+          ephemeralInstance: false,
+          egress: "none",
+          env: { APP_MODE: "prod" },
+          requiredSecrets: ["APP_KEY"],
+          registryAuthSecret: "REG_CRED",
+        },
+      }),
+      inputs: { APP_KEY: "app-secret-123", REG_CRED: "robot:super-secret-registry-pw" },
+      artifacts: createArtifactFetcher(),
+      now: Date.now,
+    });
+    expect(obs1.observed.ready).toBe(true);
+    expect(typeof obs1.output.url).toBe("string");
+
+    // Verify registryAuthSecret used ONLY for docker login --password-stdin and NEVER passed to docker run -e!
+    const loginCall = calls.find((c) => c.args[0] === "login");
+    expect(loginCall?.stdin).toBe("super-secret-registry-pw");
+    const runCall = calls.find((c) => c.args[0] === "run");
+    expect(runCall?.args.join(" ")).not.toContain("REG_CRED");
+    expect(runCall?.args.join(" ")).not.toContain("super-secret-registry-pw");
+    expect(runCall?.args).toContain("--network=none");
+    expect(runCall?.args).toContain("--stop-timeout=30"); // capped at 30s drain
+
+    // Health probe failure retains previous healthy container and throws health_check_failed!
+    nextProbeOk = false;
+    await expect(
+      container.deploy({
+        job: makeJob({
+          form: EDGE_V2_CONTAINER_FORM,
+          resourceUid: "res_cnt1",
+          generation: 2,
+          action: "update",
+          spec: {
+            image,
+            exposure: "public",
+            port: 8080,
+            cpu: 1,
+            memoryMb: 1024,
+            diskMb: 1024,
+            healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 60 },
+            scaling: { minInstances: 1, maxInstances: 2 },
+            shutdownGraceSeconds: 45,
+            ephemeralInstance: false,
+            egress: "none",
+            env: { APP_MODE: "prod" },
+            requiredSecrets: ["APP_KEY"],
+            registryAuthSecret: "REG_CRED",
+          },
+        }),
+        inputs: { APP_KEY: "app-secret-123", REG_CRED: "robot:super-secret-registry-pw" },
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "health_check_failed", effect: "none" });
+    expect(container.inspect("org-selfhost", "res_cnt1")?.cpu).toBe(0.5);
+
+    // Clean remove calls docker stop -t 30 + docker rm -f
+    await container.remove({
+      job: makeJob({
+        form: EDGE_V2_CONTAINER_FORM,
+        resourceUid: "res_cnt1",
+        generation: 3,
+        action: "delete",
+        spec: {},
+      }),
+      inputs: {},
+      artifacts: createArtifactFetcher(),
+      now: Date.now,
+    });
+    expect(container.inspect("org-selfhost", "res_cnt1")).toBeNull();
+    expect(
+      calls.some((c) => c.args[0] === "stop" && c.args[1] === "-t" && c.args[2] === "30"),
+    ).toBe(true);
+  });
+});

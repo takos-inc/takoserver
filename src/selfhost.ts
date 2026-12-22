@@ -5,6 +5,11 @@ import { createAccountApi, type AccountAuthentication } from "./billing/http.ts"
 import { BillingLedger } from "./billing/ledger.ts";
 import type { RuntimeAccounting } from "./billing/runtime.ts";
 import { Problem } from "./core/problem.ts";
+import {
+  createEdgeV2ExportRoutes,
+  EDGE_V2_EXPORT_EXTENSION,
+  type EdgeV2ExportPorts,
+} from "./edge-v2/export.ts";
 import { createApi, type ApiOptions } from "./http/api.ts";
 import type { LoginVerificationOptions } from "./identity/browser.ts";
 import { createIdentity, type IdentityOptions } from "./identity/index.ts";
@@ -44,6 +49,8 @@ export type SelfHostOptions = Omit<
   };
   notify?: (organization: string, id: string) => Promise<void>;
   account?: SelfHostAccountOptions;
+  /** Optional Edge v2 stateful export ports wired automatically at GET {root}/ext/edge-v2/export/:uid. */
+  exportPorts?: EdgeV2ExportPorts;
 };
 
 // The operator supplies its IdP, DB connection, keys, and qualified implementations.
@@ -77,6 +84,15 @@ export async function createSelfHost(connection: postgres.Sql, options: SelfHost
     : undefined;
   const { fetch: hostFetch, host } = createApi({
     ...options,
+    extensions: options.exportPorts
+      ? { [EDGE_V2_EXPORT_EXTENSION]: {}, ...options.extensions }
+      : options.extensions,
+    extraRoutes: (createdHost) => [
+      ...(options.exportPorts ? createEdgeV2ExportRoutes(createdHost, options.exportPorts) : []),
+      ...(typeof options.extraRoutes === "function"
+        ? options.extraRoutes(createdHost)
+        : (options.extraRoutes ?? [])),
+    ],
     accounting,
     store,
     identity,
