@@ -514,6 +514,65 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
       sqlite.close();
     }
   });
+
+  test("splitSqlStatements and sqlite.migrate ignore dot-qualified keywords (NEW.begin / NEW.end) inside CREATE TRIGGER", async () => {
+    const script = `
+      CREATE TABLE spans (id INTEGER PRIMARY KEY, "begin" TEXT, "end" TEXT);
+      CREATE TABLE span_log (id INTEGER PRIMARY KEY AUTOINCREMENT, val TEXT NOT NULL);
+      CREATE TRIGGER spans_audit
+      AFTER INSERT ON spans
+      WHEN NEW.begin IS NOT NULL
+      BEGIN
+        INSERT INTO span_log(val) SELECT NEW.end;
+        INSERT INTO span_log(val) VALUES (NEW.begin);
+      END;
+    `;
+    const statements = splitSqlStatements(script);
+    expect(statements).toHaveLength(3);
+    expect(statements[2]).toContain("CREATE TRIGGER spans_audit");
+    expect(statements[2]).toContain("VALUES (NEW.begin);");
+    expect(statements[2]?.trimEnd().endsWith("END")).toBe(true);
+
+    const dir = makeTempDir();
+    const sqlite = createSelfHostSqlitePort({ rootDir: dir });
+    try {
+      await sqlite.create({
+        job: makeJob({ form: EDGE_V2_SQLITE_DATABASE_FORM, resourceUid: "res_db_dot" }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      const mig = await makeMockManifest([{ path: "0001_dot_trigger.sql", body: script }]);
+      const applied = await sqlite.migrate({
+        job: makeJob({
+          form: EDGE_V2_SQLITE_MIGRATION_FORM,
+          resourceUid: "res_mig_dot",
+          spec: {
+            database: { resourceUid: "res_db_dot" },
+            manifest: mig.ref,
+            ledgerTable: "_takoform_migrations",
+          },
+        }),
+        inputs: {},
+        artifacts: mig.fetcher,
+        now: Date.now,
+      });
+      expect(applied.observed.appliedCount).toBe(1);
+
+      const db = sqlite.binding("org-selfhost", "res_db_dot");
+      await db
+        .prepare('INSERT INTO spans("begin", "end") VALUES (?, ?)')
+        .bind("2026-01-01", "2026-12-31")
+        .run();
+      await db.prepare('INSERT INTO spans("begin", "end") VALUES (?, ?)').bind(null, "skip").run();
+      const rows = await db
+        .prepare("SELECT val FROM span_log ORDER BY id ASC")
+        .all<{ val: string }>();
+      expect(rows.results.map((r) => r.val)).toEqual(["2026-12-31", "2026-01-01"]);
+    } finally {
+      sqlite.close();
+    }
+  });
 });
 
 describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger", () => {

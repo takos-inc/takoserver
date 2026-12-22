@@ -80,6 +80,7 @@ export function splitSqlStatements(sql: string): string[] {
   let caseDepth = 0;
   let lastWord = "";
   let inCreateTrigger = false;
+  let afterDot = false;
 
   const flush = (end: number) => {
     const chunk = sql.slice(start, end).trim();
@@ -90,6 +91,7 @@ export function splitSqlStatements(sql: string): string[] {
     caseDepth = 0;
     inCreateTrigger = false;
     lastWord = "";
+    afterDot = false;
   };
 
   while (i < sql.length) {
@@ -134,6 +136,7 @@ export function splitSqlStatements(sql: string): string[] {
       }
       if (!closed) throw new Error("Unterminated SQL string or identifier");
       lastWord = "";
+      afterDot = false;
       continue;
     }
     // Word token (for trigger BEGIN ... END tracking)
@@ -142,34 +145,41 @@ export function splitSqlStatements(sql: string): string[] {
       const wordStart = i;
       while (i < sql.length && /[A-Za-z0-9_]/.test(sql[i]!)) i += 1;
       const word = sql.slice(wordStart, i).toUpperCase();
-      if (
-        word === "TRIGGER" &&
-        (lastWord === "CREATE" || lastWord === "TEMP" || lastWord === "TEMPORARY")
-      ) {
-        inCreateTrigger = true;
-      } else if (inCreateTrigger && word === "BEGIN" && triggerBeginDepth === 0) {
-        triggerBeginDepth = 1;
-      } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "CASE") {
-        caseDepth += 1;
-      } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "END") {
-        if (caseDepth > 0) {
-          caseDepth -= 1;
-        } else {
-          triggerBeginDepth -= 1;
+      if (!afterDot) {
+        if (
+          word === "TRIGGER" &&
+          (lastWord === "CREATE" || lastWord === "TEMP" || lastWord === "TEMPORARY")
+        ) {
+          inCreateTrigger = true;
+        } else if (inCreateTrigger && word === "BEGIN" && triggerBeginDepth === 0) {
+          triggerBeginDepth = 1;
+        } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "CASE") {
+          caseDepth += 1;
+        } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "END") {
+          if (caseDepth > 0) {
+            caseDepth -= 1;
+          } else {
+            triggerBeginDepth -= 1;
+          }
         }
+        lastWord = word;
+      } else {
+        lastWord = "";
       }
-      lastWord = word;
+      afterDot = false;
       continue;
     }
     if (ch === ";") {
       if (triggerBeginDepth === 0) {
         flush(i);
       }
+      afterDot = false;
       i += 1;
       continue;
     }
     hasCode = true;
     lastWord = "";
+    afterDot = ch === ".";
     i += 1;
   }
   flush(sql.length);
