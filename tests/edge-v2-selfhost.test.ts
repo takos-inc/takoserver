@@ -29,11 +29,13 @@ import {
   createSelfHostContainerPort,
   createSelfHostCronPort,
   createSelfHostDomainPort,
+  createSelfHostEdgeV2,
   createSelfHostKvPort,
   createSelfHostQueuePort,
   createSelfHostSqlitePort,
   createSelfHostWorkerPort,
   createSystemDockerRunner,
+  isHostSensitiveCliEnvKey,
   type DockerCommandRunner,
 } from "../src/edge-v2/selfhost/index.ts";
 
@@ -1376,6 +1378,9 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     ).toBe(true);
 
     // createSystemDockerRunner sanitizes child spawn env: only minimal PATH + explicit options.env (never leaks host secrets!)
+    for (const goKey of ["GODEBUG", "GOTRACEBACK", "GOMEMLIMIT", "GOMAXPROCS", "GOGC", "godebug"]) {
+      expect(isHostSensitiveCliEnvKey(goKey)).toBe(true);
+    }
     const prevSecret = process.env.TAKOSERVER_TEST_HOST_SECRET;
     process.env.TAKOSERVER_TEST_HOST_SECRET = "should-never-leak-to-docker-cli";
     try {
@@ -1388,6 +1393,84 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     } finally {
       if (prevSecret === undefined) delete process.env.TAKOSERVER_TEST_HOST_SECRET;
       else process.env.TAKOSERVER_TEST_HOST_SECRET = prevSecret;
+    }
+  });
+
+  test("createSelfHostEdgeV2 resolves registered actor handlers and forwards containerProbeFetch", async () => {
+    const dir = makeTempDir();
+    const probeUrls: string[] = [];
+    const edge = createSelfHostEdgeV2({
+      rootDir: dir,
+      docker: {
+        async run(args) {
+          if (args[0] === "port") return { stdout: "127.0.0.1:43210\n", stderr: "", exitCode: 0 };
+          return { stdout: "ctr_probe_1\n", stderr: "", exitCode: 0 };
+        },
+      },
+      containerProbeFetch: (async (input: RequestInfo | URL) => {
+        const u =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        probeUrls.push(u);
+        return new Response("ok", { status: 200 });
+      }) as typeof fetch,
+    });
+    try {
+      await edge.ports.actor.create({
+        job: makeJob({
+          form: EDGE_V2_ACTOR_NAMESPACE_FORM,
+          resourceUid: "res_act_reg",
+          spec: { className: "CounterActor" },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+
+      // Registered handler resolves dynamically when namespace() omits explicit handler
+      edge.ports.actor.registerHandler("org-selfhost", "res_act_reg", {
+        async fetch(_req, state) {
+          const prev = (await state.storage.get<number>("n")) ?? 0;
+          await state.storage.put("n", prev + 1);
+          return Response.json({ count: prev + 1 });
+        },
+      });
+      const stub = edge.ports.actor.namespace("org-selfhost", "res_act_reg").getByName("room-a");
+      const r1 = await stub.fetch("https://actor.internal/inc");
+      expect(r1.status).toBe(200);
+      expect((await r1.json()) as { count: number }).toEqual({ count: 1 });
+
+      // containerProbeFetch is wired into SelfHostContainerPort for both health check & fetcher()
+      const image = `ghcr.io/takos/app@sha256:${"b".repeat(64)}`;
+      await edge.ports.container.deploy({
+        job: makeJob({
+          form: EDGE_V2_CONTAINER_FORM,
+          resourceUid: "res_cnt_probe",
+          spec: {
+            image,
+            exposure: "private",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 256,
+            diskMb: 512,
+            healthCheck: { path: "/readyz", timeoutSeconds: 1, startupTimeoutSeconds: 5 },
+            scaling: { minInstances: 0, maxInstances: 1 },
+            shutdownGraceSeconds: 15,
+            ephemeralInstance: false,
+            egress: "none",
+          },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      expect(probeUrls.some((u) => u.endsWith("/readyz"))).toBe(true);
+      const svcResp = await edge.ports.container
+        .fetcher("org-selfhost", "res_cnt_probe")
+        .fetch("http://service.internal/ping");
+      expect(svcResp.status).toBe(200);
+      expect(probeUrls.some((u) => u.endsWith("/ping"))).toBe(true);
+    } finally {
+      edge.close();
     }
   });
 });

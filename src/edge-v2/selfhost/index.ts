@@ -152,6 +152,7 @@ export interface SelfHostEdgeV2Options {
   readonly receipts?: EdgeV2ReceiptStore;
   readonly docker?: DockerCommandRunner;
   readonly containerHealthProbe?: ContainerHealthProbe;
+  readonly containerProbeFetch?: typeof fetch;
   readonly verifyDns?: (hostname: string, cnameTarget: string) => Promise<boolean> | boolean;
   readonly verifyTls?: (hostname: string) => Promise<boolean> | boolean;
   readonly hasQueueHandler?: (
@@ -220,6 +221,7 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
   const container = createSelfHostContainerPort({
     docker: options.docker,
     healthProbe: options.containerHealthProbe,
+    probeFetch: options.containerProbeFetch,
     baseDomain: options.baseDomain,
     now,
   });

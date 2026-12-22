@@ -283,7 +283,8 @@ export interface MeterSplitQuantityPart {
  * Exact Hamilton largest-remainder integer allocation over active sub-intervals
  * (`totalMs = sum(activePartMs)`). Supports full 18-digit `UsageRecord.quantity`
  * (`0..999999999999999999`), guarantees every part is >= 0 even when `0 < Q < k`,
- * and guarantees exact sum === `totalQuantity`. Ties in remainder break by earliest index.
+ * and guarantees exact sum === `totalQuantity`. Ties in remainder break by longest
+ * interval duration first, then earliest index.
  */
 export function splitProportionalUsageQuantity(
   totalQuantity: bigint,
@@ -335,6 +336,9 @@ export function splitProportionalUsageQuantity(
     const leftover = Number(totalQuantity - allocated);
     remainders.sort((a, b) => {
       if (b.rem !== a.rem) return b.rem > a.rem ? 1 : -1;
+      const durA = durations[a.idx]!;
+      const durB = durations[b.idx]!;
+      if (durB !== durA) return durB > durA ? 1 : -1;
       return a.idx - b.idx;
     });
     for (let i = 0; i < leftover; i += 1) {

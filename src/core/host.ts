@@ -235,7 +235,25 @@ export class Host {
     const intent = plan.intent;
     uid = intent.resourceUid;
     id = intent.operationId;
-    const claim = await reserveDomain(reservations, intent.hostname, id, owner(intent));
+    let claim: Awaited<ReturnType<typeof reserveDomain>>;
+    try {
+      claim = await reserveDomain(reservations, intent.hostname, id, owner(intent));
+    } catch (error) {
+      if (
+        error instanceof Problem &&
+        error.status === 409 &&
+        error.code === "dependency-conflict"
+      ) {
+        const formUrl =
+          mutation.action === "create"
+            ? mutation.body.form
+            : (await this.run(principal, () => resource(mutation.uid)))?.resource.form;
+        if (formUrl === CUSTOM_DOMAIN_FORM) {
+          throw new Problem(409, "name-conflict", error.operationId);
+        }
+      }
+      throw error;
+    }
     if (claim.state === "released") throw new Problem(503, "temporarily-unavailable");
     try {
       const result = await accepted(intent);

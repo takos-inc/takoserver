@@ -162,6 +162,7 @@ export interface SelfHostActorOptions {
 
 export interface SelfHostActorPort extends ActorPort {
   classNameFor(organization: string, resourceUid: string): string | null;
+  registerHandler(organization: string, resourceUid: string, handler: EdgeV2ActorHandler): void;
   namespace(
     organization: string,
     resourceUid: string,
@@ -179,6 +180,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
   mkdirSync(root, { recursive: true });
   const now = options.now ?? Date.now;
   const namespaces = new Map<string, { className: string; dir: string }>();
+  const registeredHandlers = new Map<string, EdgeV2ActorHandler>();
   const actorDbs = new Map<string, { db: DatabaseSync; path: string }>();
   const actorLocks = new Map<string, Promise<void>>();
   const actorGates = new Map<string, Promise<void>>();
@@ -552,6 +554,10 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       return loadNamespace(organization, resourceUid)?.className ?? null;
     },
 
+    registerHandler(organization, resourceUid, handler) {
+      registeredHandlers.set(nsKey(organization, resourceUid), handler);
+    },
+
     createHibernatableSocket(onSend) {
       let attachment: unknown = null;
       return {
@@ -589,6 +595,9 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       };
       const newUniqueId = (): EdgeV2ActorId => makeActorId(randomBytes(32).toString("hex"));
 
+      const resolveHandler = () =>
+        handler ?? registeredHandlers.get(nsKey(organization, resourceUid));
+
       const get = (id: EdgeV2ActorId): EdgeV2ActorStub => {
         const lockKey = `${organization}\0${resourceUid}\0${id.toString()}`;
         const state = buildActorState(organization, resourceUid, id);
@@ -609,9 +618,10 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
             const req = input instanceof Request ? input : new Request(input, init);
             return enqueueActorTurn(lockKey, async () => {
               options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
-              if (!handler?.fetch)
+              const activeHandler = resolveHandler();
+              if (!activeHandler?.fetch)
                 return new Response("Actor fetch not implemented", { status: 501 });
-              return handler.fetch(req, state);
+              return activeHandler.fetch(req, state);
             });
           },
           async triggerAlarm() {
@@ -620,13 +630,17 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
               if (alarmMs === null || alarmMs > now()) return;
               await state.storage.deleteAlarm();
               options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
-              if (handler?.alarm) await handler.alarm(state);
+              const activeHandler = resolveHandler();
+              if (activeHandler?.alarm) await activeHandler.alarm(state);
             });
           },
           async deliverWebSocketMessage(ws, message) {
             return enqueueActorTurn(lockKey, async () => {
               options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
-              if (handler?.webSocketMessage) await handler.webSocketMessage(ws, message, state);
+              const activeHandler = resolveHandler();
+              if (activeHandler?.webSocketMessage) {
+                await activeHandler.webSocketMessage(ws, message, state);
+              }
             });
           },
         };
@@ -686,6 +700,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         if (k.startsWith(prefix)) actorSockets.delete(k);
       }
       namespaces.delete(nsKey(ctx.job.organization, ctx.job.resourceUid));
+      registeredHandlers.delete(nsKey(ctx.job.organization, ctx.job.resourceUid));
       rmSync(join(root, nsHash(ctx.job.organization, ctx.job.resourceUid)), {
         recursive: true,
         force: true,

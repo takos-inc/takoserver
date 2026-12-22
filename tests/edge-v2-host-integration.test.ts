@@ -288,8 +288,8 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
         cron: "0 2 * * *",
       });
 
-      // Cross-org CustomDomain collision fails 409 dependency-conflict!
-      const conflictDom = await call("POST", "/resources", {
+      // Cross-org reference to org-a's worker fails 422 reference-not-found!
+      const crossRefDom = await call("POST", "/resources", {
         token: "org-b-token",
         body: {
           form: EDGE_V2_CUSTOM_DOMAIN_FORM,
@@ -297,7 +297,53 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
           spec: { hostname: "APP.EXAMPLE.NET", target: { resourceUid: workerUid } },
         },
       });
-      expect(conflictDom.status).toBe(422); // org-b cannot reference org-a's worker (422 reference-not-found)
+      expect(crossRefDom.status).toBe(422);
+
+      // Same-org and cross-org CustomDomain/2.0.0 hostname collision fails 409 name-conflict (T-DOM-03)!
+      const sameOrgConflict = await call("POST", "/resources", {
+        token: "org-a-token",
+        body: {
+          form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+          name: "duplicate-domain",
+          spec: { hostname: "APP.EXAMPLE.NET", target: { resourceUid: workerUid } },
+        },
+      });
+      expect(sameOrgConflict.status).toBe(409);
+      expect(((await sameOrgConflict.json()) as { type?: string }).type).toBe(
+        "https://takoform.com/v1/problems/name-conflict",
+      );
+
+      const orgBWorkerResp = await call("POST", "/resources", {
+        token: "org-b-token",
+        body: {
+          form: EDGE_V2_WORKER_FORM,
+          name: "org-b-worker",
+          spec: {
+            compatibilityDate: "2026-12-22",
+            code: { manifest: workerManifest },
+          },
+        },
+      });
+      expect(orgBWorkerResp.status).toBe(202);
+      const orgBWorkerOp = (await orgBWorkerResp.json()) as { id: string; resourceUid: string };
+      expect((await api.host.dispatch("org-b", orgBWorkerOp.id, edge.target))?.status).toBe(
+        "succeeded",
+      );
+      const crossOrgConflict = await call("POST", "/resources", {
+        token: "org-b-token",
+        body: {
+          form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+          name: "hijack-domain-2",
+          spec: {
+            hostname: "APP.EXAMPLE.NET",
+            target: { resourceUid: orgBWorkerOp.resourceUid },
+          },
+        },
+      });
+      expect(crossOrgConflict.status).toBe(409);
+      expect(((await crossOrgConflict.json()) as { type?: string }).type).toBe(
+        "https://takoform.com/v1/problems/name-conflict",
+      );
 
       // 5. Dependency protection: deleting ActorNamespace while referenced by Worker fails 409!
       const delActorEarly = await call("DELETE", `/resources/${actorUid}`, {

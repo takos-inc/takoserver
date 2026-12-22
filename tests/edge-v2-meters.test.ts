@@ -136,6 +136,14 @@ describe("Edge Forms 2.0.0 Meters", () => {
     ]);
     expect(tiny.map((p) => p.quantity)).toEqual([0, 1]);
 
+    // Edge Meters 2.0.0 §1.2 tie-break: equal remainders break by longest duration first, then earliest index
+    // Q=2, durations [100, 300] => numerators [200, 600] / 400 => floors [0, 1], remainders [200, 200] -> ["0", "2"]
+    const longestTie = splitProportionalUsageQuantity(2n, [
+      { startMs: t0, endMs: t0 + 100 },
+      { startMs: t0 + 100, endMs: t0 + 400 },
+    ]);
+    expect(longestTie.map((p) => p.quantity)).toEqual(["0", "2"]);
+
     // Full 18-digit UsageRecord.quantity (0..999999999999999999) exact Hamilton split
     expect(isValidUsageQuantity("0")).toBe(true);
     expect(isValidUsageQuantity("999999999999999999")).toBe(true);
