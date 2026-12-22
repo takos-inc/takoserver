@@ -5,6 +5,11 @@ import type { Resource } from "../core/model.ts";
 import type { RecordState } from "../core/records.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
 import type { MeterReading, Settlement, StoredMeteredHold } from "../settlement/domain.ts";
+import {
+  MAX_METER_WINDOW_MS,
+  type MeterWindowMs,
+  validMeterWindowMs,
+} from "../settlement/interval.ts";
 import { amount, ceilCharge, decimal } from "../settlement/money.ts";
 import type { OfferingRef, UsageRecord } from "../settlement/model.ts";
 import { get, put, scan, type Store, type Transaction } from "../storage/transaction.ts";
@@ -103,13 +108,15 @@ function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<boolean> 
 
 // A prior allocation is a readback. Never recreate a missing half of the
 // reservation pair or evaluate a later price catalog to replay its receipt.
-function* replayAllocation(grant: RuntimeGrant): Transaction<Reservation> {
+function* replayAllocation(grant: RuntimeGrant, windowMs: MeterWindowMs): Transaction<Reservation> {
   const { request, appId, reservedMicros, reservedSubmicros, priceVersion } = grant;
   const id = billingId(request.id);
   const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", request.id);
   const reservation = yield* get<Reservation>("billing-reservation", id);
   const attribution = yield* get<Attribution>(ATTRIBUTION, id);
   if (hold?.status === "released" || reservation?.status === "released")
+    throw new Problem(409, "idempotency-conflict");
+  if (hold && (hold.windowMs ?? 60_000) !== windowMs)
     throw new Problem(409, "idempotency-conflict");
   if (
     !hold ||
@@ -151,6 +158,15 @@ function rangePrefix(request: RuntimeGrantRequest): string {
   const minute = new Date(Math.floor(startMs / 60000) * 60000).toISOString();
   return `${request.resourceUid}:${request.componentId}:${minute}:`;
 }
+function rangeHourPrefix(request: RuntimeGrantRequest): string {
+  const startMs = Date.parse(request.periodStart);
+  if (!Number.isFinite(startMs)) invalid();
+  const hourIso = new Date(
+    Math.floor(startMs / MAX_METER_WINDOW_MS) * MAX_METER_WINDOW_MS,
+  ).toISOString();
+  const hour = hourIso.slice(0, hourIso.indexOf(":") + 1);
+  return `${request.resourceUid}:${request.componentId}:${hour}`;
+}
 function rangeKey(request: RuntimeGrantRequest): string {
   return `${rangePrefix(request)}${request.periodStart}:${request.id}`;
 }
@@ -169,10 +185,11 @@ export class RuntimeMeterAllocator {
     principal: Principal,
     organization: string,
     request: RuntimeGrantRequest,
+    windowMs: MeterWindowMs = 60_000,
   ): Promise<Reservation> {
     const captured = structuredClone(request);
     return this.store.transact(organization, () =>
-      this.reserveTransaction(principal, organization, captured),
+      this.reserveTransaction(principal, organization, captured, windowMs),
     );
   }
 
@@ -180,6 +197,7 @@ export class RuntimeMeterAllocator {
     principal: Principal,
     organization: string,
     request: RuntimeGrantRequest,
+    windowMs: MeterWindowMs = 60_000,
   ): Transaction<Reservation> {
     yield* this.ledger.authorizeTransaction(principal, organization);
     if (
@@ -190,6 +208,7 @@ export class RuntimeMeterAllocator {
       !identifier(this.priceVersion)
     )
       invalid();
+    if (!validMeterWindowMs(windowMs)) invalidSpec();
     const previous = yield* get<RuntimeGrant>(ALLOCATION, request.id);
     if (previous && canonical(previous.request) !== canonical(request))
       throw new Problem(409, "idempotency-conflict");
@@ -199,7 +218,7 @@ export class RuntimeMeterAllocator {
     if (!identifier(appId)) invalid();
     if (previous) {
       if (previous.appId !== appId) throw new Problem(409, "idempotency-conflict");
-      return yield* replayAllocation(previous);
+      return yield* replayAllocation(previous, windowMs);
     }
     // These records are created together. A partial restore must not turn
     // a replay into a new allocation at a potentially different price.
@@ -275,8 +294,11 @@ export class RuntimeMeterAllocator {
       request.periodStart,
       request.periodEnd,
       request.reservedAt,
+      windowMs,
     );
-    const prefix = rangePrefix(request);
+    // Every valid windowMs (1m/15m/60m) divides 1h and stays inside one UTC hour,
+    // so scanning the full hour prefix detects overlaps across mixed window sizes.
+    const prefix = rangeHourPrefix(request);
     let after: string | null = null;
     while (true) {
       const rows: { key: string; value: RuntimeGrantRequest }[] = yield* scan(

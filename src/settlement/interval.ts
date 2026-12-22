@@ -50,6 +50,14 @@ export function* retiredMeterForm(uid: string): Transaction<string | null> {
   return proof.form;
 }
 
+export const METER_WINDOW_MS = Object.freeze([60_000, 900_000, 3_600_000] as const);
+export type MeterWindowMs = (typeof METER_WINDOW_MS)[number];
+export const MAX_METER_WINDOW_MS: MeterWindowMs = 3_600_000;
+
+export function validMeterWindowMs(value: unknown): value is MeterWindowMs {
+  return value === 60_000 || value === 900_000 || value === 3_600_000;
+}
+
 type GrantInterval = {
   resourceUid: string;
   allowanceId: string;
@@ -65,15 +73,18 @@ function instant(s: string) {
 }
 
 /**
- * Reconstruct the chargeable part of one UTC minute from the issuer's own
- * history. A delayed selector notice cannot extend an interval. An end at or
- * before the funded start means the grant never had a billable instant.
- * This is a local read inside issuance or reconciliation, not a request-path
- * authorizer. Funding and final usage are independently validated by Settlement.
+ * Reconstruct the chargeable part of one aligned UTC meter window (1m, 15m, or
+ * 60m; default 1m) from the issuer's own history. A delayed selector notice
+ * cannot extend an interval. An end at or before the funded start means the
+ * grant never had a billable instant. This is a local read inside issuance or
+ * reconciliation, not a request-path authorizer. Funding and final usage are
+ * independently validated by Settlement.
  */
 export function* meterInterval(
   request: GrantInterval,
+  windowMs: MeterWindowMs = 60_000,
 ): Transaction<{ start: string; end: string }> {
+  if (!validMeterWindowMs(windowMs)) invalidSpec();
   const binding = yield* get<Binding>("settlement_binding", request.resourceUid);
   const allowance = yield* get<Allowance>("allowance", request.allowanceId);
   if (!binding || !allowance || allowance.id !== request.allowanceId) invalidSpec();
@@ -90,9 +101,9 @@ export function* meterInterval(
       (!s.end || instant(s.end) >= reserved),
   );
   if (!segment) invalidSpec();
-  const minute = Math.floor(at / 60000) * 60000;
-  let start = Math.max(minute, instant(segment.at));
-  let end = minute + 60000;
+  const bucket = Math.floor(at / windowMs) * windowMs;
+  let start = Math.max(bucket, instant(segment.at), reserved);
+  let end = bucket + windowMs;
   for (const boundary of [segment.end, allowance.windowExpiresAt, allowance.stoppedAt]) {
     if (boundary) end = Math.min(end, instant(boundary));
   }

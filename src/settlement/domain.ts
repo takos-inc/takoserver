@@ -5,7 +5,7 @@ import type { RecordState } from "../core/records.ts";
 import { parseTimestamp } from "../core/time.ts";
 import { validAssetCode } from "../http/urls.ts";
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
-import { type Binding, meterInterval } from "./interval.ts";
+import { type Binding, type MeterWindowMs, meterInterval, validMeterWindowMs } from "./interval.ts";
 import type {
   Allowance,
   Offering,
@@ -81,6 +81,7 @@ export type MeteredHold = {
   periodStart: string;
   periodEnd: string;
   reservedAt: string;
+  windowMs?: MeterWindowMs;
   status: "held" | "settled" | "released";
   releasedAt?: string;
   reading: MeterReading | null;
@@ -373,6 +374,7 @@ export class Settlement {
     periodStart: string,
     periodEnd: string,
     now: string,
+    windowMs: MeterWindowMs = 60_000,
   ): Transaction<MeteredHold> {
     if (
       !identifier(id) ||
@@ -382,6 +384,7 @@ export class Settlement {
     )
       invalid();
     validRef(offering);
+    if (!validMeterWindowMs(windowMs)) invalidSpec();
     const start = timestamp(periodStart),
       end = timestamp(periodEnd),
       at = timestamp(now);
@@ -391,8 +394,8 @@ export class Settlement {
     if (
       at > start ||
       end <= start ||
-      end - start > 60000 ||
-      Math.floor(start / 60000) !== Math.floor((end - 1) / 60000)
+      end - start > windowMs ||
+      Math.floor(start / windowMs) !== Math.floor((end - 1) / windowMs)
     )
       invalidSpec();
     const requested = {
@@ -405,6 +408,7 @@ export class Settlement {
       periodStart,
       periodEnd,
       reservedAt: now,
+      ...(windowMs !== 60_000 ? { windowMs } : {}),
     };
     const prior = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (prior) {
@@ -522,7 +526,7 @@ export class Settlement {
       hold.reading !== null ||
       hold.record !== null ||
       stoppedAt > hold.periodStart ||
-      (yield* meterInterval(hold)).end !== stoppedAt
+      (yield* meterInterval(hold, hold.windowMs ?? 60_000)).end !== stoppedAt
     )
       problem(409, "allowance-state-conflict");
     if (amount(a.heldAmount) < amount(hold.amount)) throw new Error("Metered hold invariant");
