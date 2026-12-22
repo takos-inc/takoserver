@@ -194,6 +194,33 @@ function sortedSecretNames(raw: unknown, max: number): string[] {
   return out;
 }
 
+export type RegistryAuthCredential =
+  | { readonly kind: "basic"; readonly username: string; readonly password: string }
+  | { readonly kind: "bearer"; readonly bearer: string };
+
+export function parseRegistryAuthSecret(raw: string): RegistryAuthCredential | null {
+  if (typeof raw !== "string" || !raw.isWellFormed() || raw.includes("\0")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!object(parsed)) return null;
+  const keys = Object.keys(parsed).sort();
+  const validToken = (v: unknown): v is string =>
+    typeof v === "string" && v.length > 0 && v.isWellFormed() && !/[\0\r\n]/.test(v);
+  if (keys.length === 2 && keys[0] === "password" && keys[1] === "username") {
+    if (!validToken(parsed.username) || !validToken(parsed.password)) return null;
+    return { kind: "basic", username: parsed.username, password: parsed.password };
+  }
+  if (keys.length === 1 && keys[0] === "bearer") {
+    if (!validToken(parsed.bearer)) return null;
+    return { kind: "bearer", bearer: parsed.bearer };
+  }
+  return null;
+}
+
 function verifySecretValues(
   requiredKeys: readonly string[],
   values: Readonly<Record<string, string>>,
@@ -287,6 +314,7 @@ export function normalizeWorkerSpec(spec: Document): {
       seenFlags.add(item);
       compatibilityFlags.push(item);
     }
+    compatibilityFlags.sort();
   }
 
   const result: Document = { compatibilityDate, compatibilityFlags };
@@ -498,7 +526,7 @@ export function normalizeContainerSpec(spec: Document): {
     const entries = Object.entries(spec.env);
     if (entries.length > 128) invalidSpec();
     for (const [name, rawVal] of entries) {
-      if (!JS_IDENT_RE.test(name) || reservedSecretPrefix(name)) invalidSpec();
+      if (!JS_IDENT_RE.test(name)) invalidSpec();
       if (
         typeof rawVal !== "string" ||
         !rawVal.isWellFormed() ||
@@ -855,11 +883,15 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
       const keys = Array.isArray(spec.requiredSecrets)
         ? [...(spec.requiredSecrets as string[])]
         : [];
-      if (typeof spec.registryAuthSecret === "string") {
-        keys.push(spec.registryAuthSecret);
+      const regName = typeof spec.registryAuthSecret === "string" ? spec.registryAuthSecret : null;
+      if (regName !== null) {
+        keys.push(regName);
         keys.sort();
       }
       verifySecretValues(keys, values);
+      if (regName !== null && !parseRegistryAuthSecret(values[regName] ?? "")) {
+        invalidSpec();
+      }
     },
   };
 

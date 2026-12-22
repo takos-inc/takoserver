@@ -66,7 +66,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
   test("normalizes Worker RC2 fields, defaults, bindings.services, and rejects invalid inputs", () => {
     const res = normalizeWorkerSpec({
       compatibilityDate: "2026-12-22",
-      compatibilityFlags: ["nodejs_compat"],
+      compatibilityFlags: ["nodejs_compat", "enable_request_signal"],
       code: { manifest: MANIFEST },
       assets: {
         manifest: MANIFEST,
@@ -82,7 +82,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
         actors: { ROOM: { resourceUid: "res_room" } },
       },
     });
-    expect(res.spec.compatibilityFlags).toEqual(["nodejs_compat"]);
+    expect(res.spec.compatibilityFlags).toEqual(["enable_request_signal", "nodejs_compat"]);
     expect(res.spec.requiredSecrets).toEqual(["A_KEY", "Z_KEY"]);
     expect((res.spec.assets as Record<string, unknown>).htmlHandling).toBe("drop-trailing-slash");
     expect((res.spec.assets as Record<string, unknown>).notFoundHandling).toBe(
@@ -155,7 +155,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
       healthCheck: { path: "/healthz" },
       egress: "allowlist",
       egressAllowlist: ["1.1.1.1", "API.GitHub.com", "8.8.8.0/24"],
-      env: { LOG_LEVEL: "info" },
+      env: { LOG_LEVEL: "info", CLOUDFLARE_ACCOUNT_HINT: "allowed", TAKOFORM_ENV: "ok" },
       requiredSecrets: ["API_KEY"],
       registryAuthSecret: "REG_AUTH",
     });
@@ -163,6 +163,11 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
     expect(res.spec.shutdownGraceSeconds).toBe(30);
     expect(res.spec.ephemeralInstance).toBe(false);
     expect(res.spec.egressAllowlist).toEqual(["1.1.1.1", "8.8.8.0/24", "api.github.com"]);
+    expect(res.spec.env).toEqual({
+      LOG_LEVEL: "info",
+      CLOUDFLARE_ACCOUNT_HINT: "allowed",
+      TAKOFORM_ENV: "ok",
+    });
     expect(res.requiredKeys).toEqual(["API_KEY", "REG_AUTH"]);
 
     // Rejects registryAuthSecret collision, private IP egress, bad shutdownGraceSeconds, non-digest image
@@ -390,6 +395,88 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
     expect(matchesEdgeCron("0 0 15 * MON", Date.UTC(2026, 11, 15, 0, 0))).toBe(true); // Tuesday 15th
     expect(matchesEdgeCron("0 0 15 * MON", Date.UTC(2026, 11, 14, 0, 0))).toBe(true); // Monday 14th
     expect(matchesEdgeCron("0 0 15 * MON", Date.UTC(2026, 11, 16, 0, 0))).toBe(false); // Wednesday 16th
+
+    // Rejects explicit null on optional spec fields and invalid registryAuthSecret JSON shapes
+    await expect(
+      host.mutate(principal, "edge-v2-cat-key-0007", {
+        action: "create",
+        body: {
+          form: EDGE_V2_SQLITE_DATABASE_FORM,
+          name: "null-hint-db",
+          spec: { locationHint: null },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "invalid-spec" });
+
+    for (const [idx, badAuth] of [
+      "robot:pw",
+      '{"username":"robot","password":"pw","extra":true}',
+      '{"username":"robot"}',
+      '{"bearer":""}',
+      '{"bearer":"tok","username":"u"}',
+    ].entries()) {
+      await expect(
+        host.mutate(principal, `edge-v2-cat-reg-bad-${idx}00000`, {
+          action: "create",
+          body: {
+            form: EDGE_V2_CONTAINER_FORM,
+            name: `bad-reg-${idx}`,
+            spec: {
+              image: IMAGE,
+              exposure: "private",
+              port: 8080,
+              cpu: 0.5,
+              memoryMb: 256,
+              healthCheck: { path: "/health" },
+              egress: "none",
+              registryAuthSecret: "REG_AUTH",
+            },
+            privateInputs: { REG_AUTH: badAuth },
+          },
+        }),
+      ).rejects.toMatchObject({ status: 422, code: "invalid-spec" });
+    }
+
+    // Valid basic & bearer JSON registryAuthSecret values pass admission
+    const validBasic = await host.mutate(principal, "edge-v2-cat-reg-ok-basic1", {
+      action: "create",
+      body: {
+        form: EDGE_V2_CONTAINER_FORM,
+        name: "good-reg-basic",
+        spec: {
+          image: IMAGE,
+          exposure: "private",
+          port: 8080,
+          cpu: 0.5,
+          memoryMb: 256,
+          healthCheck: { path: "/health" },
+          egress: "none",
+          registryAuthSecret: "REG_AUTH",
+        },
+        privateInputs: { REG_AUTH: '{"username":"robot","password":"pw"}' },
+      },
+    });
+    expect(validBasic.status).toBe(202);
+
+    const validBearer = await host.mutate(principal, "edge-v2-cat-reg-ok-bearer", {
+      action: "create",
+      body: {
+        form: EDGE_V2_CONTAINER_FORM,
+        name: "good-reg-bearer",
+        spec: {
+          image: IMAGE,
+          exposure: "private",
+          port: 8080,
+          cpu: 0.5,
+          memoryMb: 256,
+          healthCheck: { path: "/health" },
+          egress: "none",
+          registryAuthSecret: "REG_AUTH",
+        },
+        privateInputs: { REG_AUTH: '{"bearer":"tok_123"}' },
+      },
+    });
+    expect(validBearer.status).toBe(202);
 
     // Verify all remaining Form URLs are listed and reject privateInputs
     const statelessForms = [

@@ -23,6 +23,8 @@ export {
   edgeV2Forms,
   normalizeContainerSpec,
   normalizeWorkerSpec,
+  parseRegistryAuthSecret,
+  type RegistryAuthCredential,
 } from "./catalog.ts";
 export {
   isValidEdgeCron,

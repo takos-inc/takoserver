@@ -907,7 +907,10 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
           registryAuthSecret: "REG_CRED",
         },
       }),
-      inputs: { APP_KEY: "app-secret-123", REG_CRED: "robot:super-secret-registry-pw" },
+      inputs: {
+        APP_KEY: "app-secret-123",
+        REG_CRED: '{"username":"robot","password":"super-secret-registry-pw"}',
+      },
       artifacts: createArtifactFetcher(),
       now: Date.now,
     });
@@ -949,7 +952,10 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
             registryAuthSecret: "REG_CRED",
           },
         }),
-        inputs: { APP_KEY: "app-secret-123", REG_CRED: "robot:super-secret-registry-pw" },
+        inputs: {
+          APP_KEY: "app-secret-123",
+          REG_CRED: '{"bearer":"super-secret-registry-token"}',
+        },
         artifacts: createArtifactFetcher(),
         now: Date.now,
       }),

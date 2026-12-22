@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Observation, Resource } from "../../core/model.ts";
+import { parseRegistryAuthSecret } from "../catalog.ts";
 import { type ContainerPort, EdgeV2PortError, type PortContext } from "../ports.ts";
 
 export interface DockerCommandResult {
@@ -193,16 +194,15 @@ export function createSelfHostContainerPort(
 
       // Authenticate to registry using registryAuthSecret ONLY — never inject into container env!
       if (registryAuthSecret) {
-        const authPayload = ctx.inputs[registryAuthSecret]!;
-        const sep = authPayload.indexOf(":");
-        if (sep <= 0) {
-          throw new EdgeV2PortError("image_pull_failed", "Invalid registry auth credential format");
+        const parsedAuth = parseRegistryAuthSecret(ctx.inputs[registryAuthSecret] ?? "");
+        if (!parsedAuth) {
+          throw new EdgeV2PortError("image_pull_failed", "Invalid registry auth JSON credential");
         }
-        const username = authPayload.slice(0, sep);
-        const password = authPayload.slice(sep + 1);
+        const username = parsedAuth.kind === "basic" ? parsedAuth.username : "oauth2";
+        const secret = parsedAuth.kind === "basic" ? parsedAuth.password : parsedAuth.bearer;
         const login = await docker.run(
           ["login", registryOfImage(image), "--username", username, "--password-stdin"],
-          { stdin: password },
+          { stdin: secret },
         );
         if (login.exitCode !== 0) {
           throw new EdgeV2PortError("image_pull_failed", "Registry authentication failed");
