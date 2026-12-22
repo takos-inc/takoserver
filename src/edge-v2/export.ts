@@ -89,7 +89,10 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
             return {
               status: 200,
               rawBody: snapshot,
-              headers: { "Content-Type": "application/vnd.sqlite3" },
+              headers: {
+                "Content-Type": "application/vnd.sqlite3",
+                "Cache-Control": "no-store",
+              },
             };
           }
 
@@ -108,6 +111,7 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
               (page.entries.length > 0 ? "\n" : "");
             const headers: Record<string, string> = {
               "Content-Type": "application/x-ndjson; charset=utf-8",
+              "Cache-Control": "no-store",
             };
             if (page.nextCursor !== null) headers["X-Next-Cursor"] = page.nextCursor;
             return { status: 200, rawBody: ndjson, headers };
@@ -134,6 +138,7 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
                   }
                 }
               }
+              headers["Cache-Control"] = "no-store";
               return { status: 200, rawBody: obj.body, headers };
             }
             const cursor = parseExportCursor(ctx.query.cursor);
@@ -146,6 +151,7 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
             return {
               status: 200,
               body: { objects: page.objects, nextCursor: page.nextCursor },
+              headers: { "Cache-Control": "no-store" },
             };
           }
 
@@ -160,7 +166,10 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
               return {
                 status: 200,
                 rawBody: actorState.body,
-                headers: { "Content-Type": actorState.contentType },
+                headers: {
+                  "Content-Type": actorState.contentType,
+                  "Cache-Control": "no-store",
+                },
               };
             }
             const cursor = parseExportCursor(ctx.query.cursor);
@@ -173,6 +182,7 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
             return {
               status: 200,
               body: { actors: page.actors, nextCursor: page.nextCursor },
+              headers: { "Cache-Control": "no-store" },
             };
           }
 

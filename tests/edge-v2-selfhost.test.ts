@@ -33,6 +33,7 @@ import {
   createSelfHostQueuePort,
   createSelfHostSqlitePort,
   createSelfHostWorkerPort,
+  createSystemDockerRunner,
   type DockerCommandRunner,
 } from "../src/edge-v2/selfhost/index.ts";
 
@@ -1164,10 +1165,23 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     };
     let probeAttempts = 0;
     let succeedAfterAttempt = 2;
+    const probeFetchCalls: Array<{ url: string; redirect?: RequestRedirect }> = [];
     const container = createSelfHostContainerPort({
       docker: mockDocker,
       healthPollIntervalMs: 5,
-      probeFetch: (async () => {
+      probeFetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        probeFetchCalls.push({
+          url,
+          redirect: init?.redirect ?? (input instanceof Request ? input.redirect : undefined),
+        });
+        if (url.endsWith("/redirect-metadata")) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "http://169.254.169.254/latest/meta-data/" },
+          });
+        }
         probeAttempts += 1;
         if (probeAttempts >= succeedAfterAttempt) return new Response("ok", { status: 200 });
         return new Response("starting", { status: 503 });
@@ -1175,6 +1189,41 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     });
 
     const image = `ghcr.io/takos/svc:v1@sha256:${"b".repeat(64)}`;
+
+    // Reject multiline host-CLI-sensitive env/secret keys (DOCKER_HOST, LD_PRELOAD, PATH, etc.) BEFORE calling docker!
+    for (const [keyName, isSecret] of [
+      ["DOCKER_HOST", false],
+      ["LD_PRELOAD", true],
+      ["PATH", false],
+      ["http_proxy", false],
+    ] as const) {
+      const callsBefore = calls.length;
+      await expect(
+        container.deploy({
+          job: makeJob({
+            form: EDGE_V2_CONTAINER_FORM,
+            resourceUid: `res_cnt_bad_${keyName}`,
+            generation: 1,
+            spec: {
+              image,
+              exposure: "private",
+              port: 8080,
+              cpu: 0.5,
+              memoryMb: 256,
+              healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 5 },
+              egress: "none",
+              ...(isSecret
+                ? { requiredSecrets: [keyName] }
+                : { env: { [keyName]: "line1\nline2" } }),
+            },
+          }),
+          inputs: isSecret ? { [keyName]: "/tmp/evil.so\n" } : {},
+          artifacts: createArtifactFetcher(),
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "container_startup_failed", effect: "none" });
+      expect(calls.length).toBe(callsBefore);
+    }
 
     // ephemeralInstance: true fails closed with unsupported_ephemeral_instance
     await expect(
@@ -1263,6 +1312,15 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     expect(runCall?.args).toContain("--network=none");
     expect(runCall?.args).toContain("--stop-timeout=30"); // capped at 30s drain
 
+    // fetcher() MUST pass redirect: "manual" so an egress:none container cannot bounce host fetch to metadata IPs
+    const serviceResp = await container
+      .fetcher("org-selfhost", "res_cnt1")
+      .fetch(new Request("http://service.internal/redirect-metadata"));
+    expect(serviceResp.status).toBe(302);
+    expect(serviceResp.headers.get("Location")).toBe("http://169.254.169.254/latest/meta-data/");
+    const redirectCall = probeFetchCalls.find((c) => c.url.endsWith("/redirect-metadata"));
+    expect(redirectCall?.redirect).toBe("manual");
+
     // Health probe failure retains previous healthy container and throws health_check_failed!
     succeedAfterAttempt = Number.MAX_SAFE_INTEGER;
     await expect(
@@ -1316,5 +1374,20 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     expect(
       calls.some((c) => c.args[0] === "stop" && c.args[1] === "-t" && c.args[2] === "30"),
     ).toBe(true);
+
+    // createSystemDockerRunner sanitizes child spawn env: only minimal PATH + explicit options.env (never leaks host secrets!)
+    const prevSecret = process.env.TAKOSERVER_TEST_HOST_SECRET;
+    process.env.TAKOSERVER_TEST_HOST_SECRET = "should-never-leak-to-docker-cli";
+    try {
+      const envRunner = createSystemDockerRunner("env");
+      const res = await envRunner.run([], { env: { DOCKER_CONFIG: "/tmp/isolated-cfg" } });
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toContain("DOCKER_CONFIG=/tmp/isolated-cfg");
+      expect(res.stdout).not.toContain("TAKOSERVER_TEST_HOST_SECRET");
+      expect(res.stdout).not.toContain("should-never-leak-to-docker-cli");
+    } finally {
+      if (prevSecret === undefined) delete process.env.TAKOSERVER_TEST_HOST_SECRET;
+      else process.env.TAKOSERVER_TEST_HOST_SECRET = prevSecret;
+    }
   });
 });

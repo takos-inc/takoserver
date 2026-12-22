@@ -309,9 +309,9 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       // 6. Seed runtime data into KV, ObjectBucket, and ActorNamespace (SQLite already populated by SQLiteMigration!)
       await edge.ports.kv.binding("org-a", kvUid).put("k1", "v1", { metadata: { m: 1 } });
       await edge.ports.kv.binding("org-a", kvUid).put("k2", "v2");
-      await edge.ports.bucket
-        .binding("org-a", bktUid)
-        .put("docs/readme.txt", "hello-export", { httpMetadata: { contentType: "text/plain" } });
+      await edge.ports.bucket.binding("org-a", bktUid).put("docs/readme.txt", "hello-export", {
+        httpMetadata: { contentType: "text/plain", cacheControl: "public, max-age=3600" },
+      });
       const actorStub = edge.ports.actor.namespace("org-a", actorUid).getByName("room-1");
       await actorStub.state().storage.put("members", ["alice"]);
       actorStub
@@ -342,6 +342,20 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
           .status,
       ).toBe(400);
 
+      // Reject ?key= or ?actorId= combined with ?cursor= or ?limit= (400 invalid-request)
+      for (const badExportPath of [
+        `/ext/edge-v2/export/${bktUid}?key=docs/readme.txt&cursor=abc`,
+        `/ext/edge-v2/export/${bktUid}?key=docs/readme.txt&limit=10`,
+        `/ext/edge-v2/export/${actorUid}?actorId=${actorStub.id.toString()}&cursor=abc`,
+        `/ext/edge-v2/export/${actorUid}?actorId=${actorStub.id.toString()}&limit=10`,
+      ]) {
+        const badRes = await call("GET", badExportPath, { token: "org-a-token" });
+        expect(badRes.status).toBe(400);
+        expect(badRes.headers.get("Cache-Control")).toBe("no-store");
+        const badBody = (await badRes.json()) as { type?: string };
+        expect(badBody.type).toBe("https://takoform.com/v1/problems/invalid-request");
+      }
+
       // SQLiteDatabase export -> valid SQLite 3 database containing migrated 'alice' row!
       const dbExport = await call("GET", `/ext/edge-v2/export/${dbUid}`, { token: "org-a-token" });
       expect(dbExport.status).toBe(200);
@@ -360,6 +374,7 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       });
       expect(kvExp1.status).toBe(200);
       expect(kvExp1.headers.get("Content-Type")).toContain("application/x-ndjson");
+      expect(kvExp1.headers.get("Cache-Control")).toBe("no-store");
       const kvCursor = kvExp1.headers.get("X-Next-Cursor");
       expect(kvCursor).toBeTruthy();
       const kvLine1 = JSON.parse((await kvExp1.text()).trim()) as {
@@ -380,6 +395,7 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       // ObjectBucket export -> JSON index + raw object byte stream
       const bktIdx = await call("GET", `/ext/edge-v2/export/${bktUid}`, { token: "org-a-token" });
       expect(bktIdx.status).toBe(200);
+      expect(bktIdx.headers.get("Cache-Control")).toBe("no-store");
       const bktJson = (await bktIdx.json()) as {
         objects: Array<{ key: string }>;
         nextCursor: string | null;
@@ -392,12 +408,14 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       );
       expect(bktObj.status).toBe(200);
       expect(bktObj.headers.get("Content-Type")).toBe("text/plain");
+      expect(bktObj.headers.get("Cache-Control")).toBe("no-store");
       expect(bktObj.headers.get("ETag")).toBeTruthy();
       expect(await bktObj.text()).toBe("hello-export");
 
       // ActorNamespace export -> hex actorId index + .sqlite stream
       const actIdx = await call("GET", `/ext/edge-v2/export/${actorUid}`, { token: "org-a-token" });
       expect(actIdx.status).toBe(200);
+      expect(actIdx.headers.get("Cache-Control")).toBe("no-store");
       const actJson = (await actIdx.json()) as { actors: Array<{ actorId: string }> };
       expect(actJson.actors).toEqual([{ actorId: actorStub.id.toString() }]);
       const actSnap = await call(
@@ -407,6 +425,7 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       );
       expect(actSnap.status).toBe(200);
       expect(actSnap.headers.get("Content-Type")).toBe("application/vnd.sqlite3");
+      expect(actSnap.headers.get("Cache-Control")).toBe("no-store");
       const actBytes = new Uint8Array(await actSnap.arrayBuffer());
       expect(new TextDecoder().decode(actBytes.subarray(0, 15))).toBe("SQLite format 3");
 

@@ -76,6 +76,7 @@ export {
   type SelfHostContainerPort,
   createSelfHostContainerPort,
   createSystemDockerRunner,
+  isHostSensitiveCliEnvKey,
 } from "./container-docker.ts";
 export {
   type EdgeV2ExecutionContext,

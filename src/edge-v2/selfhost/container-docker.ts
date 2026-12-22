@@ -21,12 +21,55 @@ export interface DockerCommandRunner {
   ): Promise<DockerCommandResult>;
 }
 
+const SENSITIVE_DOCKER_CLI_ENV_EXACT = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SHELL",
+  "IFS",
+  "ENV",
+  "BASH_ENV",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "GCONV_PATH",
+  "LOCPATH",
+  "HOSTALIASES",
+  "RESOLV_HOST_CONF",
+]);
+
+const SENSITIVE_DOCKER_CLI_ENV_PREFIXES = [
+  "DOCKER_",
+  "LD_",
+  "DYLD_",
+  "XDG_",
+  "SSL_",
+  "NODE_",
+  "BUN_",
+] as const;
+
+export function isHostSensitiveCliEnvKey(name: string): boolean {
+  const upper = name.toUpperCase();
+  if (SENSITIVE_DOCKER_CLI_ENV_EXACT.has(upper)) return true;
+  return SENSITIVE_DOCKER_CLI_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
 export function createSystemDockerRunner(dockerBin = "docker"): DockerCommandRunner {
   return {
     run(args, options) {
       return new Promise((resolve) => {
+        const baseEnv: Record<string, string> = {};
+        if (typeof process.env.PATH === "string") {
+          baseEnv.PATH = process.env.PATH;
+        }
+        const spawnEnv = options?.env ? { ...baseEnv, ...options.env } : baseEnv;
         const child = spawn(dockerBin, [...args], {
-          env: options?.env ? { ...process.env, ...options.env } : process.env,
+          env: spawnEnv,
           stdio: ["pipe", "pipe", "pipe"],
         });
         let stdout = "";
@@ -198,7 +241,7 @@ export function createSelfHostContainerPort(
           }
           const parsed = new URL(req.url);
           const targetUrl = `http://${ip}:${existing.port}${parsed.pathname}${parsed.search}`;
-          return probeFetch(new Request(targetUrl, req));
+          return probeFetch(new Request(targetUrl, req), { redirect: "manual" });
         },
       };
     },
@@ -253,6 +296,30 @@ export function createSelfHostContainerPort(
         );
       }
 
+      // Build runtime container env: strictly env + requiredSecrets (NEVER registryAuthSecret!)
+      const containerEnv: Record<string, string> = { ...envMap };
+      for (const secretName of requiredSecrets) {
+        containerEnv[secretName] = ctx.inputs[secretName]!;
+      }
+
+      // Fail closed BEFORE spawning docker if any multiline key could pollute host docker CLI env.
+      const envFileLines: string[] = [];
+      const multilineEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(containerEnv)) {
+        if (v.includes("\n") || v.includes("\r")) {
+          if (isHostSensitiveCliEnvKey(k)) {
+            throw new EdgeV2PortError(
+              "container_startup_failed",
+              `Multiline value is not permitted for host-reserved environment key ${k}`,
+              "none",
+            );
+          }
+          multilineEnv[k] = v;
+        } else {
+          envFileLines.push(`${k}=${v}`);
+        }
+      }
+
       const shortId = hashId(ctx.job.organization, ctx.job.resourceUid);
       const containerId = `ctr_${shortId}`;
       const candidateName = `takoserver-c-${shortId}-g${ctx.job.generation}`;
@@ -262,12 +329,6 @@ export function createSelfHostContainerPort(
       // Ephemeral 0700 working directory isolates per-operation DOCKER_CONFIG and 0600 --env-file.
       const opDir = mkdtempSync(join(tmpdir(), "takoserver-ctr-"));
       chmodSync(opDir, 0o700);
-
-      // Build runtime container env: strictly env + requiredSecrets (NEVER registryAuthSecret!)
-      const containerEnv: Record<string, string> = { ...envMap };
-      for (const secretName of requiredSecrets) {
-        containerEnv[secretName] = ctx.inputs[secretName]!;
-      }
 
       try {
         let dockerConfigEnv: Readonly<Record<string, string>> | undefined;
@@ -327,16 +388,9 @@ export function createSelfHostContainerPort(
         }
 
         // Pass env & secrets without placing ANY plaintext values on argv:
-        // single-line values go in an ephemeral 0600 --env-file; multi-line values pass via -e KEY + spawn env.
-        const envFileLines: string[] = [];
-        const multilineEnv: Record<string, string> = {};
-        for (const [k, v] of Object.entries(containerEnv)) {
-          if (v.includes("\n") || v.includes("\r")) {
-            runArgs.push("-e", k);
-            multilineEnv[k] = v;
-          } else {
-            envFileLines.push(`${k}=${v}`);
-          }
+        // single-line values go in an ephemeral 0600 --env-file; multi-line non-sensitive values pass via -e KEY + spawn env.
+        for (const k of Object.keys(multilineEnv)) {
+          runArgs.push("-e", k);
         }
         if (envFileLines.length > 0) {
           const envFilePath = join(opDir, "container.env");

@@ -145,6 +145,24 @@ export function assertAlignedMeterWindow(periodStart: string, periodEnd: string)
   return diff;
 }
 
+export const MAX_USAGE_QUANTITY = 999_999_999_999_999_999n;
+const USAGE_QUANTITY_RE = /^(?:0|[1-9][0-9]{0,17})$/;
+
+export function isValidUsageQuantity(value: string): boolean {
+  return USAGE_QUANTITY_RE.test(value);
+}
+
+export function formatUsageQuantity(quantity: number | bigint): string {
+  const big =
+    typeof quantity === "bigint"
+      ? quantity
+      : BigInt(assertNonNegativeSafeInt(quantity, "quantity"));
+  if (big < 0n || big > MAX_USAGE_QUANTITY) {
+    throw new RangeError("UsageRecord.quantity must be an integer in 0..999999999999999999");
+  }
+  return big.toString(10);
+}
+
 function assertNonNegativeSafeInt(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new RangeError(`${label} must be a non-negative safe integer`);
@@ -253,19 +271,31 @@ export function splitEventMeter(
   }));
 }
 
+export interface MeterSplitQuantityPart {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly periodStart: string;
+  readonly periodEnd: string;
+  readonly quantity: string;
+}
+
 /**
- * Splits duration/storage-integral meters (`compute-cpu-ms`, `container-milli-vcpu-seconds`,
- * `storage-byte-seconds`) using exact non-zero-preserving time-proportional integer allocation
- * whose parts sum strictly to `totalQuantity`.
+ * Exact Hamilton largest-remainder integer allocation over active sub-intervals
+ * (`totalMs = sum(activePartMs)`). Supports full 18-digit `UsageRecord.quantity`
+ * (`0..999999999999999999`), guarantees every part is >= 0 even when `0 < Q < k`,
+ * and guarantees exact sum === `totalQuantity`. Ties in remainder break by earliest index.
  */
-export function splitProportionalMeter(
-  totalQuantity: number,
+export function splitProportionalUsageQuantity(
+  totalQuantity: bigint,
   intervals: readonly { readonly startMs: number; readonly endMs: number }[],
-): MeterSplitPart[] {
-  assertNonNegativeSafeInt(totalQuantity, "totalQuantity");
+): MeterSplitQuantityPart[] {
+  if (totalQuantity < 0n || totalQuantity > MAX_USAGE_QUANTITY) {
+    throw new RangeError("totalQuantity must be in 0..999999999999999999");
+  }
   if (intervals.length === 0) {
-    if (totalQuantity !== 0)
+    if (totalQuantity !== 0n) {
       throw new RangeError("Cannot allocate non-zero quantity to 0 intervals");
+    }
     return [];
   }
   const durations = intervals.map((iv) => {
@@ -276,53 +306,40 @@ export function splitProportionalMeter(
     ) {
       throw new RangeError("Invalid split interval");
     }
-    return iv.endMs - iv.startMs;
+    return BigInt(iv.endMs - iv.startMs);
   });
   const activeIndices: number[] = [];
-  let totalActiveMs = 0;
+  let totalActiveMs = 0n;
   for (let i = 0; i < durations.length; i += 1) {
     const dur = durations[i]!;
-    if (dur > 0) {
+    if (dur > 0n) {
       activeIndices.push(i);
       totalActiveMs += dur;
     }
   }
-  const quantities = new Array<number>(intervals.length).fill(0);
-  if (totalQuantity > 0) {
-    if (activeIndices.length === 0 || totalActiveMs <= 0) {
+  const quantities = new Array<bigint>(intervals.length).fill(0n);
+  if (totalQuantity > 0n) {
+    if (activeIndices.length === 0 || totalActiveMs <= 0n) {
       throw new RangeError("Cannot allocate non-zero quantity with zero active duration");
     }
-    if (totalQuantity < activeIndices.length) {
-      // Assign 1 to the `totalQuantity` longest active sub-intervals (ties broken by last index)
-      // so parts are non-negative integers summing exactly to totalQuantity.
-      const ranked = [...activeIndices].sort((a, b) => durations[b]! - durations[a]! || b - a);
-      for (let i = 0; i < totalQuantity; i += 1) {
-        quantities[ranked[i]!] = 1;
-      }
-    } else {
-      let sum = 0;
-      for (const idx of activeIndices) {
-        const floorShare = Math.floor((totalQuantity * durations[idx]!) / totalActiveMs);
-        const share = floorShare === 0 ? 1 : floorShare;
-        quantities[idx] = share;
-        sum += share;
-      }
-      // If non-zero floor bumps caused sum > totalQuantity, trim surplus from parts > 1.
-      if (sum > totalQuantity) {
-        const reducible = [...activeIndices].sort(
-          (a, b) => quantities[b]! - quantities[a]! || a - b,
-        );
-        for (const idx of reducible) {
-          while (sum > totalQuantity && quantities[idx]! > 1) {
-            quantities[idx] = quantities[idx]! - 1;
-            sum -= 1;
-          }
-          if (sum === totalQuantity) break;
-        }
-      }
-      // Place any remaining units on the final active sub-interval.
-      const lastActive = activeIndices[activeIndices.length - 1]!;
-      quantities[lastActive] = quantities[lastActive]! + (totalQuantity - sum);
+    const remainders: Array<{ readonly idx: number; readonly rem: bigint }> = [];
+    let allocated = 0n;
+    for (const idx of activeIndices) {
+      const numerator = totalQuantity * durations[idx]!;
+      const floorShare = numerator / totalActiveMs;
+      const rem = numerator % totalActiveMs;
+      quantities[idx] = floorShare;
+      allocated += floorShare;
+      remainders.push({ idx, rem });
+    }
+    const leftover = Number(totalQuantity - allocated);
+    remainders.sort((a, b) => {
+      if (b.rem !== a.rem) return b.rem > a.rem ? 1 : -1;
+      return a.idx - b.idx;
+    });
+    for (let i = 0; i < leftover; i += 1) {
+      const targetIdx = remainders[i]!.idx;
+      quantities[targetIdx] = quantities[targetIdx]! + 1n;
     }
   }
   return intervals.map((iv, i) => ({
@@ -330,7 +347,26 @@ export function splitProportionalMeter(
     endMs: iv.endMs,
     periodStart: new Date(iv.startMs).toISOString(),
     periodEnd: new Date(iv.endMs).toISOString(),
-    quantity: quantities[i]!,
+    quantity: formatUsageQuantity(quantities[i]!),
+  }));
+}
+
+/**
+ * Splits duration/storage-integral meters (`compute-cpu-ms`, `container-milli-vcpu-seconds`,
+ * `storage-byte-seconds`) using exact Hamilton largest-remainder integer allocation over
+ * active sub-intervals whose parts are always non-negative and sum strictly to `totalQuantity`.
+ */
+export function splitProportionalMeter(
+  totalQuantity: number,
+  intervals: readonly { readonly startMs: number; readonly endMs: number }[],
+): MeterSplitPart[] {
+  assertNonNegativeSafeInt(totalQuantity, "totalQuantity");
+  return splitProportionalUsageQuantity(BigInt(totalQuantity), intervals).map((part) => ({
+    startMs: part.startMs,
+    endMs: part.endMs,
+    periodStart: part.periodStart,
+    periodEnd: part.periodEnd,
+    quantity: Number(part.quantity),
   }));
 }
 

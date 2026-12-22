@@ -75,6 +75,11 @@ export interface ArtifactFetcherOptions {
   readonly fetch?: typeof fetch;
   /** Optional SSRF DNS/IP verifier called with the URL hostname before every HTTP request. */
   readonly checkHost?: (hostname: string) => Promise<void>;
+  /** Optional DNS lookup override used by the default SSRF host verifier. */
+  readonly lookup?: (
+    hostname: string,
+    opts: { all: true; verbatim: true },
+  ) => Promise<Array<{ address: string }>>;
 }
 
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -128,25 +133,28 @@ async function readBoundedBytes(response: Response, maxBytes: number): Promise<U
   return merged;
 }
 
-async function defaultCheckPublicHost(hostname: string): Promise<void> {
+async function defaultCheckPublicHost(
+  hostname: string,
+  lookupOverride?: ArtifactFetcherOptions["lookup"],
+): Promise<void> {
   const normalized = hostname.toLowerCase();
   if (!validPublicDnsName(normalized)) {
     throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
   }
-  const dnsModuleName = "node:dns/promises";
-  let lookupFn:
-    | ((host: string, opts: { all: true; verbatim: true }) => Promise<Array<{ address: string }>>)
-    | null = null;
-  try {
-    const dnsMod = (await import(/* @vite-ignore */ dnsModuleName)) as {
-      lookup?: (
-        host: string,
-        opts: { all: true; verbatim: true },
-      ) => Promise<Array<{ address: string }>>;
-    };
-    if (typeof dnsMod.lookup === "function") lookupFn = dnsMod.lookup;
-  } catch {
-    lookupFn = null;
+  let lookupFn = lookupOverride ?? null;
+  if (!lookupFn) {
+    const dnsModuleName = "node:dns/promises";
+    try {
+      const dnsMod = (await import(/* @vite-ignore */ dnsModuleName)) as {
+        lookup?: (
+          host: string,
+          opts: { all: true; verbatim: true },
+        ) => Promise<Array<{ address: string }>>;
+      };
+      if (typeof dnsMod.lookup === "function") lookupFn = dnsMod.lookup;
+    } catch {
+      lookupFn = null;
+    }
   }
   if (!lookupFn) {
     throw new EdgeV2PortError(
@@ -183,7 +191,8 @@ async function fetchExactArtifactBytes(
     throw new EdgeV2PortError("artifact_fetch_failed", "Disallowed artifact URL");
   }
   const parsed = new URL(url);
-  const checkHost = options.checkHost ?? defaultCheckPublicHost;
+  const checkHost =
+    options.checkHost ?? ((host: string) => defaultCheckPublicHost(host, options.lookup));
   try {
     await checkHost(parsed.hostname);
   } catch (err) {

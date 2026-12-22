@@ -3,6 +3,8 @@ import { Host } from "../src/core/host.ts";
 import { HostKeys } from "../src/core/keys.ts";
 import { Problem } from "../src/core/problem.ts";
 import {
+  canonicalEgressAllowlistEntry,
+  createArtifactFetcher,
   EDGE_V2_ACTOR_NAMESPACE_FORM,
   EDGE_V2_CONTAINER_FORM,
   EDGE_V2_CRON_TRIGGER_FORM,
@@ -17,6 +19,7 @@ import {
   EDGE_V2_SQLITE_MIGRATION_FORM,
   EDGE_V2_WORKER_FORM,
   edgeV2Forms,
+  isPublicUnicastIp,
   isValidEdgeCron,
   matchesEdgeCron,
   normalizeContainerSpec,
@@ -254,9 +257,49 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
         egress: "none",
         shutdownGraceSeconds: 4,
       },
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 1,
+        memoryMb: 512,
+        healthCheck: { path: "/healthz" },
+        egress: "none",
+        ephemeralInstance: true,
+        scaling: { minInstances: 1, maxInstances: 2 },
+      },
     ];
     for (const bad of badContainers) {
       expect(() => normalizeContainerSpec(bad)).toThrow(Problem);
+    }
+    // ephemeralInstance: true with minInstances: 0 is valid at schema level
+    const validEphemeral = normalizeContainerSpec({
+      image: IMAGE,
+      exposure: "private",
+      port: 8080,
+      cpu: 1,
+      memoryMb: 512,
+      healthCheck: { path: "/healthz" },
+      egress: "none",
+      ephemeralInstance: true,
+      scaling: { minInstances: 0, maxInstances: 2 },
+    });
+    expect(validEphemeral.spec.ephemeralInstance).toBe(true);
+    expect((validEphemeral.spec.scaling as { minInstances: number }).minInstances).toBe(0);
+
+    // SQLiteDatabase & ObjectBucket locationHint rejects dots and enforces ^[A-Za-z0-9_-]{1,32}$
+    const formsByUrl = new Map(edgeV2Forms().map((f) => [f.form, f]));
+    const dbForm = formsByUrl.get(EDGE_V2_SQLITE_DATABASE_FORM)!;
+    const bktForm = formsByUrl.get(EDGE_V2_OBJECT_BUCKET_FORM)!;
+    expect(dbForm.validate({ locationHint: "us_east-1" }, [], null).spec).toEqual({
+      locationHint: "us_east-1",
+    });
+    expect(bktForm.validate({ locationHint: "eu-west_2" }, [], null).spec).toEqual({
+      locationHint: "eu-west_2",
+    });
+    for (const badHint of ["us.east", "a.b", "", "a".repeat(33), "us/east"]) {
+      expect(() => dbForm.validate({ locationHint: badHint }, [], null)).toThrow(Problem);
+      expect(() => bktForm.validate({ locationHint: badHint }, [], null)).toThrow(Problem);
     }
   });
 
@@ -628,5 +671,37 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
       },
     );
     expect(clientUid).toBeTruthy();
+  });
+
+  test("SSRF default IP blocklist rejects 0.0.0.0/8, ::/128, and ::ffff:0:0/96 across network & artifact fetcher", async () => {
+    for (const blocked of [
+      "0.0.0.0",
+      "0.12.34.56",
+      "::",
+      "::ffff:127.0.0.1",
+      "::ffff:93.184.216.34",
+      "::ffff:0:0",
+    ]) {
+      expect(isPublicUnicastIp(blocked)).toBe(false);
+      expect(canonicalEgressAllowlistEntry(blocked)).toBeNull();
+    }
+    expect(canonicalEgressAllowlistEntry("0.0.0.0/8")).toBeNull();
+    expect(canonicalEgressAllowlistEntry("::/128")).toBeNull();
+    expect(canonicalEgressAllowlistEntry("::ffff:0:0/96")).toBeNull();
+
+    for (const address of ["0.0.0.0", "0.1.2.3", "::", "::ffff:93.184.216.34"]) {
+      let fetched = false;
+      const fetcher = createArtifactFetcher({
+        lookup: async () => [{ address }],
+        fetch: (async () => {
+          fetched = true;
+          return new Response("{}", { status: 200 });
+        }) as unknown as typeof fetch,
+      });
+      await expect(fetcher.fetchManifest(MANIFEST)).rejects.toMatchObject({
+        code: "artifact_fetch_failed",
+      });
+      expect(fetched).toBe(false);
+    }
   });
 });

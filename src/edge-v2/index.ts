@@ -56,12 +56,17 @@ export {
   type EdgeV2MeterUrl,
   EGRESS_BYTES_METER,
   edgeV2MeterDefinition,
+  formatUsageQuantity,
   isEdgeV2MeterUrl,
+  isValidUsageQuantity,
+  MAX_USAGE_QUANTITY,
   type MeterSplitPart,
+  type MeterSplitQuantityPart,
   STORAGE_BYTE_SECONDS_METER,
   STORAGE_OPERATIONS_METER,
   splitEventMeter,
   splitProportionalMeter,
+  splitProportionalUsageQuantity,
   storageByteSeconds,
 } from "./meters.ts";
 export {

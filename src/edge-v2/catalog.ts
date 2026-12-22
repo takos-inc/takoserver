@@ -65,7 +65,7 @@ export const EDGE_V2_INTERFACE_URLS = Object.freeze([
 ] as const);
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
-const LOCATION_HINT_RE = /^[A-Za-z0-9._-]{1,32}$/;
+const LOCATION_HINT_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const LEDGER_TABLE_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const COMPAT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const COMPAT_FLAG_RE = /^[a-z0-9][a-z0-9_+-]{0,63}$/;
@@ -519,6 +519,7 @@ export function normalizeContainerSpec(spec: Document): {
   const ephemeralInstance = rejectIfNullPresent(spec, "ephemeralInstance")
     ? expectBoolean(spec.ephemeralInstance)
     : false;
+  if (ephemeralInstance && minInstances !== 0) invalidSpec();
 
   const egress = spec.egress;
   if (egress !== "none" && egress !== "internet" && egress !== "allowlist") invalidSpec();

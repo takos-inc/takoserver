@@ -11,11 +11,15 @@ import {
   EDGE_V2_METERS,
   EdgeV2MeterCollector,
   EGRESS_BYTES_METER,
+  formatUsageQuantity,
   isEdgeV2MeterUrl,
+  isValidUsageQuantity,
+  MAX_USAGE_QUANTITY,
   STORAGE_BYTE_SECONDS_METER,
   STORAGE_OPERATIONS_METER,
   splitEventMeter,
   splitProportionalMeter,
+  splitProportionalUsageQuantity,
   storageByteSeconds,
 } from "../src/edge-v2/index.ts";
 
@@ -96,33 +100,62 @@ describe("Edge Forms 2.0.0 Meters", () => {
     expect(parts.map((p) => p.quantity)).toEqual([5, 12]);
   });
 
-  test("splits duration meters with non-zero-preserving exact sum allocation", () => {
+  test("splits duration meters with exact Hamilton largest-remainder allocation and 18-digit UsageRecord.quantity", () => {
     const t0 = Date.UTC(2026, 11, 22, 14, 0, 0);
-    // Tiny active tail (1 ms) with Q=10 must preserve >= 1 on tiny active part and sum to 10!
+    // Tiny active tail (1 ms) with Q=10 allocates [10, 0] via exact largest remainder
     const parts = splitProportionalMeter(10, [
       { startMs: t0, endMs: t0 + 3_599_999 },
       { startMs: t0 + 3_599_999, endMs: t0 + 3_600_000 },
     ]);
-    expect(parts[0]!.quantity).toBe(9);
-    expect(parts[1]!.quantity).toBe(1);
+    expect(parts.map((p) => p.quantity)).toEqual([10, 0]);
     expect(parts.reduce((acc, p) => acc + p.quantity, 0)).toBe(10);
 
-    // Zero-duration interval gets 0; remainder lands on final active part
+    // Zero-duration interval gets 0; equal remainders break ties by earliest active index
     const three = splitProportionalMeter(10, [
       { startMs: t0, endMs: t0 + 1000 },
       { startMs: t0 + 1000, endMs: t0 + 1000 },
       { startMs: t0 + 1000, endMs: t0 + 2000 },
       { startMs: t0 + 2000, endMs: t0 + 3000 },
     ]);
-    expect(three.map((p) => p.quantity)).toEqual([3, 0, 3, 4]);
+    expect(three.map((p) => p.quantity)).toEqual([4, 0, 3, 3]);
     expect(three.reduce((acc, p) => acc + p.quantity, 0)).toBe(10);
 
-    // Edge case: Q < active interval count still sums strictly to Q
+    // Edge case: Q = 1 across k = 3 equal active intervals -> [1, 0, 0] (never negative!)
+    const oneOfThree = splitProportionalMeter(1, [
+      { startMs: t0, endMs: t0 + 1000 },
+      { startMs: t0 + 1000, endMs: t0 + 2000 },
+      { startMs: t0 + 2000, endMs: t0 + 3000 },
+    ]);
+    expect(oneOfThree.map((p) => p.quantity)).toEqual([1, 0, 0]);
+    expect(oneOfThree.every((p) => p.quantity >= 0)).toBe(true);
+
+    // Edge case: Q = 1 across unequal intervals -> largest remainder wins ([0, 1])
     const tiny = splitProportionalMeter(1, [
       { startMs: t0, endMs: t0 + 1000 },
       { startMs: t0 + 1000, endMs: t0 + 3000 },
     ]);
     expect(tiny.map((p) => p.quantity)).toEqual([0, 1]);
+
+    // Full 18-digit UsageRecord.quantity (0..999999999999999999) exact Hamilton split
+    expect(isValidUsageQuantity("0")).toBe(true);
+    expect(isValidUsageQuantity("999999999999999999")).toBe(true);
+    expect(isValidUsageQuantity("1000000000000000000")).toBe(false);
+    expect(isValidUsageQuantity("01")).toBe(false);
+    expect(formatUsageQuantity(MAX_USAGE_QUANTITY)).toBe("999999999999999999");
+    expect(() => formatUsageQuantity(MAX_USAGE_QUANTITY + 1n)).toThrow(RangeError);
+    expect(() => formatUsageQuantity(-1n)).toThrow(RangeError);
+
+    const maxSplit = splitProportionalUsageQuantity(MAX_USAGE_QUANTITY, [
+      { startMs: t0, endMs: t0 + 1_200_000 },
+      { startMs: t0 + 1_200_000, endMs: t0 + 2_400_000 },
+      { startMs: t0 + 2_400_000, endMs: t0 + 3_600_000 },
+    ]);
+    expect(maxSplit.map((p) => p.quantity)).toEqual([
+      "333333333333333333",
+      "333333333333333333",
+      "333333333333333333",
+    ]);
+    expect(maxSplit.reduce((acc, p) => acc + BigInt(p.quantity), 0n)).toBe(MAX_USAGE_QUANTITY);
   });
 
   test("collects and drains closed UTC buckets across all 6 Meters", () => {
