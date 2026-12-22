@@ -68,7 +68,8 @@ function quoteIdent(name: string): string {
 
 /**
  * Splits a SQL script into individual statements, preserving strings, comments,
- * and `BEGIN ... END` compound trigger bodies.
+ * and `BEGIN ... END` compound trigger bodies (including nested `CASE ... END`
+ * expressions inside triggers).
  */
 export function splitSqlStatements(sql: string): string[] {
   const statements: string[] = [];
@@ -76,6 +77,7 @@ export function splitSqlStatements(sql: string): string[] {
   let i = 0;
   let hasCode = false;
   let triggerBeginDepth = 0;
+  let caseDepth = 0;
   let lastWord = "";
   let inCreateTrigger = false;
 
@@ -85,6 +87,7 @@ export function splitSqlStatements(sql: string): string[] {
     start = end + 1;
     hasCode = false;
     triggerBeginDepth = 0;
+    caseDepth = 0;
     inCreateTrigger = false;
     lastWord = "";
   };
@@ -144,10 +147,16 @@ export function splitSqlStatements(sql: string): string[] {
         (lastWord === "CREATE" || lastWord === "TEMP" || lastWord === "TEMPORARY")
       ) {
         inCreateTrigger = true;
-      } else if (inCreateTrigger && word === "BEGIN") {
-        triggerBeginDepth += 1;
-      } else if (inCreateTrigger && word === "END" && triggerBeginDepth > 0) {
-        triggerBeginDepth -= 1;
+      } else if (inCreateTrigger && word === "BEGIN" && triggerBeginDepth === 0) {
+        triggerBeginDepth = 1;
+      } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "CASE") {
+        caseDepth += 1;
+      } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "END") {
+        if (caseDepth > 0) {
+          caseDepth -= 1;
+        } else {
+          triggerBeginDepth -= 1;
+        }
       }
       lastWord = word;
       continue;

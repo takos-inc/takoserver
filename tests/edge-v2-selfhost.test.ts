@@ -36,6 +36,7 @@ import {
   createSelfHostWorkerPort,
   createSystemDockerRunner,
   isHostSensitiveCliEnvKey,
+  splitSqlStatements,
   type DockerCommandRunner,
 } from "../src/edge-v2/selfhost/index.ts";
 
@@ -440,6 +441,75 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
       exportedDb.close();
       expect(exportedCount).toBe(1158);
       expect(meters.snapshot().some((m) => m.meter === STORAGE_OPERATIONS_METER)).toBe(true);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test("splitSqlStatements and sqlite.migrate preserve multi-statement triggers containing nested CASE..END and string/comment keywords", async () => {
+    const script = `
+      CREATE TABLE src (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, note TEXT NOT NULL);
+      CREATE TABLE dst (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+      CREATE TABLE cleanup_log (src_id INTEGER NOT NULL);
+      CREATE TRIGGER src_process
+      AFTER INSERT ON src
+      WHEN (CASE WHEN NEW.score >= 0 THEN 1 ELSE 0 END = 1)
+      BEGIN
+        INSERT INTO dst(label)
+        SELECT CASE
+          WHEN NEW.score > 10 THEN
+            CASE WHEN NEW.note = 'END' THEN 'high-end' ELSE 'high' END
+          ELSE 'low'
+        END;
+        -- END and CASE inside line comment must not alter depth
+        /* CASE BEGIN END inside block comment must not alter depth */
+        INSERT INTO cleanup_log(src_id) VALUES (NEW.id);
+      END;
+      SELECT CASE WHEN 1 = 1 THEN 'END' ELSE 'other' END AS outside_case;
+    `;
+    const statements = splitSqlStatements(script);
+    expect(statements).toHaveLength(5);
+    expect(statements[3]).toContain("CREATE TRIGGER src_process");
+    expect(statements[3]).toContain("INSERT INTO cleanup_log(src_id) VALUES (NEW.id);");
+    expect(statements[3]?.trimEnd().endsWith("END")).toBe(true);
+    expect(statements[4]).toContain("outside_case");
+
+    // Verify full migration execution and trigger firing against native SQLite
+    const dir = makeTempDir();
+    const sqlite = createSelfHostSqlitePort({ rootDir: dir });
+    try {
+      await sqlite.create({
+        job: makeJob({ form: EDGE_V2_SQLITE_DATABASE_FORM, resourceUid: "res_db_case" }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      const mig = await makeMockManifest([{ path: "0001_case_trigger.sql", body: script }]);
+      const applied = await sqlite.migrate({
+        job: makeJob({
+          form: EDGE_V2_SQLITE_MIGRATION_FORM,
+          resourceUid: "res_mig_case",
+          spec: {
+            database: { resourceUid: "res_db_case" },
+            manifest: mig.ref,
+            ledgerTable: "_takoform_migrations",
+          },
+        }),
+        inputs: {},
+        artifacts: mig.fetcher,
+        now: Date.now,
+      });
+      expect(applied.observed.appliedCount).toBe(1);
+
+      const db = sqlite.binding("org-selfhost", "res_db_case");
+      await db.prepare("INSERT INTO src(score, note) VALUES (?, ?)").bind(20, "END").run();
+      await db.prepare("INSERT INTO src(score, note) VALUES (?, ?)").bind(5, "ok").run();
+      const labels = await db
+        .prepare("SELECT label FROM dst ORDER BY id ASC")
+        .all<{ label: string }>();
+      expect(labels.results.map((r) => r.label)).toEqual(["high-end", "low"]);
+      const logs = await db.prepare("SELECT COUNT(*) AS n FROM cleanup_log").first<{ n: number }>();
+      expect(logs?.n).toBe(2);
     } finally {
       sqlite.close();
     }
