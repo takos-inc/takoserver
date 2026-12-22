@@ -2,9 +2,10 @@ import type { Observation, Resource } from "../../core/model.ts";
 import { type DomainPort, EdgeV2PortError, type PortContext } from "../ports.ts";
 
 export interface DnsInstruction {
-  readonly type: "CNAME" | "TXT";
+  readonly type: "CNAME" | "A" | "AAAA" | "TXT";
   readonly name: string;
   readonly value: string;
+  readonly purpose: "routing" | "ownership" | "tls_validation";
 }
 
 export interface CaddyDomainTargetInfo {
@@ -75,8 +76,11 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
   const key = (org: string, uid: string) => `${org}\0${uid}`;
 
   const dnsRecordsFor = (hostname: string): DnsInstruction[] => [
-    { type: "CNAME", name: hostname, value: cnameTarget },
+    { type: "CNAME", name: hostname, value: cnameTarget, purpose: "routing" },
   ];
+
+  const tlsStatusFor = (dnsVerified: boolean, tlsReady: boolean) =>
+    !dnsVerified ? "pending_dns" : tlsReady ? "active" : "issuing";
 
   return {
     inspect(organization, resourceUid) {
@@ -165,17 +169,22 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
       };
       records.set(k, record);
 
+      const tlsStatus = tlsStatusFor(dnsVerified, tlsReady);
       return {
         observed: {
           exists: true,
-          ready: dnsVerified && tlsReady,
+          ready: dnsVerified && tlsReady && tlsStatus === "active",
+          hostname,
+          targetResourceUid: targetUid,
+          tlsMinVersion,
           dnsVerified,
           tlsReady,
-          dnsRecords: dnsRecordsFor(hostname),
+          tlsStatus,
         },
         output: {
           hostname,
           url: `https://${hostname}`,
+          dnsRecords: dnsRecordsFor(hostname),
         },
         observedAt: new Date(ctx.now()).toISOString(),
       };
@@ -203,17 +212,22 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
           : record.tlsReady;
       record.dnsVerified = dnsVerified;
       record.tlsReady = tlsReady;
+      const tlsStatus = tlsStatusFor(dnsVerified, tlsReady);
       return {
         observed: {
           exists: true,
-          ready: dnsVerified && tlsReady,
+          ready: dnsVerified && tlsReady && tlsStatus === "active",
+          hostname: record.hostname,
+          targetResourceUid: record.targetUid,
+          tlsMinVersion: record.tlsMinVersion,
           dnsVerified,
           tlsReady,
-          dnsRecords: dnsRecordsFor(record.hostname),
+          tlsStatus,
         },
         output: {
           hostname: record.hostname,
           url: `https://${record.hostname}`,
+          dnsRecords: dnsRecordsFor(record.hostname),
         },
         observedAt: new Date(now()).toISOString(),
       };

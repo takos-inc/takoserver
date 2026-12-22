@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -53,6 +53,7 @@ async function makeMockManifest(
   files: Array<{
     path: string;
     body: string | Uint8Array;
+    mediaType?: string;
     contentType?: string;
     transactional?: boolean;
   }>,
@@ -69,6 +70,7 @@ async function makeMockManifest(
       path: file.path,
       url,
       sha256: digest,
+      ...(file.mediaType ? { mediaType: file.mediaType } : {}),
       ...(file.contentType ? { contentType: file.contentType } : {}),
       ...(file.transactional !== undefined ? { transactional: file.transactional } : {}),
     });
@@ -80,6 +82,7 @@ async function makeMockManifest(
   bytesByUrl.set(manifestUrl, manifestBytes);
 
   const fetcher = createArtifactFetcher({
+    checkHost: async () => {},
     fetch: (async (input: RequestInfo | URL) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -114,6 +117,7 @@ describe("Edge v2 artifact fetcher SSRF and integrity", () => {
     const digest = await sha256Hex(raw);
 
     const redirectFetcher = createArtifactFetcher({
+      checkHost: async () => {},
       fetch: (async () =>
         new Response(null, {
           status: 302,
@@ -128,6 +132,7 @@ describe("Edge v2 artifact fetcher SSRF and integrity", () => {
     ).rejects.toMatchObject({ code: "artifact_fetch_failed" });
 
     const gzipFetcher = createArtifactFetcher({
+      checkHost: async () => {},
       fetch: (async () =>
         new Response(raw, {
           status: 200,
@@ -139,6 +144,7 @@ describe("Edge v2 artifact fetcher SSRF and integrity", () => {
     ).rejects.toMatchObject({ code: "artifact_integrity_failed" });
 
     const mismatchFetcher = createArtifactFetcher({
+      checkHost: async () => {},
       fetch: (async () => new Response("tampered", { status: 200 })) as unknown as typeof fetch,
     });
     await expect(
@@ -157,6 +163,17 @@ describe("Edge v2 artifact fetcher SSRF and integrity", () => {
     await expect(
       ssrfFetcher.fetchManifest({ url: "https://artifacts.cloudflare.net/m.json", sha256: digest }),
     ).rejects.toMatchObject({ code: "artifact_fetch_failed" });
+
+    // Default createArtifactFetcher() runs DNS/IP SSRF verification even when fetch is mocked
+    const defaultFetcher = createArtifactFetcher({
+      fetch: (async () => new Response(raw, { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(
+      defaultFetcher.fetchManifest({
+        url: "https://nonexistent.invalid-ssrf-check.net/m.json",
+        sha256: digest,
+      }),
+    ).rejects.toMatchObject({ code: "artifact_fetch_failed" });
   });
 });
 
@@ -174,6 +191,7 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
       });
       expect(created.observed.exists).toBe(true);
       expect(typeof created.observed.sqliteVersion).toBe("string");
+      expect(typeof created.output.databaseId).toBe("string");
 
       // Migration 1: schema + trigger + FTS5 + JSON1 + 1050 inserts (> 1000 stmts) + > 1 MiB padding comment
       const inserts = Array.from(
@@ -209,8 +227,22 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
         now: Date.now,
       });
       expect(applied1.observed.appliedCount).toBe(1);
+      expect(applied1.observed.lastAppliedPath).toBe("0001_init.sql");
+      expect(applied1.observed.manifestSha256).toBe(mig1.ref.sha256);
+      expect(applied1.output).toEqual({
+        databaseResourceUid: "res_db1",
+        ledgerTable: "_takoform_migrations",
+        appliedCount: 1,
+      });
 
       const db = sqlite.binding("org-selfhost", "res_db1");
+      // Verify exact spec ledger schema: (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)
+      const ledgerCols = await db.prepare("PRAGMA table_info(_takoform_migrations)").all<{
+        name: string;
+        pk: number;
+      }>();
+      expect(ledgerCols.results.map((c) => c.name)).toEqual(["path", "sha256", "applied_at"]);
+      expect(ledgerCols.results.find((c) => c.name === "path")?.pk).toBe(1);
       const countRow = await db.prepare("SELECT COUNT(*) AS c FROM items").first<{ c: number }>();
       expect(countRow?.c).toBe(1050);
 
@@ -247,18 +279,26 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
         .first<number>("total");
       expect(sumRes).toBe(5565);
 
-      // Rejects undefined, bigint, NaN, Infinity, ATTACH
+      // Rejects undefined, bigint, NaN, Infinity, ATTACH, PRAGMA foreign_keys = OFF
       expect(() => db.prepare("SELECT ?").bind(undefined)).toThrow(TypeError);
       expect(() => db.prepare("SELECT ?").bind(1n)).toThrow(TypeError);
       expect(() => db.prepare("SELECT ?").bind(Number.NaN)).toThrow(TypeError);
       expect(() => db.prepare("ATTACH DATABASE ':memory:' AS evil")).toThrow();
+      expect(() => db.prepare("PRAGMA foreign_keys = OFF")).toThrow();
 
-      // Atomic batch (>= 100 statements) + rollback on FK violation
+      // Atomic batch (>= 100 statements) + concurrent batch serialization + rollback on FK violation
       const batchStmts = Array.from({ length: 105 }, (_, i) =>
         db.prepare("INSERT INTO items(name, meta) VALUES (?, ?)").bind(`b_${i}`, "{}"),
       );
       const batchRes = await db.batch(batchStmts);
       expect(batchRes).toHaveLength(105);
+
+      const [cb1, cb2] = await Promise.all([
+        db.batch([db.prepare("INSERT INTO items(name, meta) VALUES (?, ?)").bind("conc_1", "{}")]),
+        db.batch([db.prepare("INSERT INTO items(name, meta) VALUES (?, ?)").bind("conc_2", "{}")]),
+      ]);
+      expect(cb1).toHaveLength(1);
+      expect(cb2).toHaveLength(1);
 
       await expect(
         db.batch([
@@ -294,6 +334,74 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
         }),
       ).rejects.toMatchObject({ code: "unsupported_non_transactional_migration" });
 
+      // Unsorted or non-.sql migration paths fail with migration_order_invalid
+      const migUnsorted = await makeMockManifest([
+        { path: "0002_b.sql", body: "CREATE TABLE tb(id INT);" },
+        { path: "0001_a.sql", body: "CREATE TABLE ta(id INT);" },
+      ]);
+      await expect(
+        sqlite.migrate({
+          job: makeJob({
+            form: EDGE_V2_SQLITE_MIGRATION_FORM,
+            resourceUid: "res_mig1",
+            generation: 2,
+            action: "update",
+            spec: {
+              database: { resourceUid: "res_db1" },
+              manifest: migUnsorted.ref,
+              ledgerTable: "_takoform_migrations",
+            },
+          }),
+          inputs: {},
+          artifacts: migUnsorted.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "migration_order_invalid" });
+
+      const migNonSql = await makeMockManifest([{ path: "0001_init.txt", body: "SELECT 1;" }]);
+      await expect(
+        sqlite.migrate({
+          job: makeJob({
+            form: EDGE_V2_SQLITE_MIGRATION_FORM,
+            resourceUid: "res_mig1",
+            generation: 2,
+            action: "update",
+            spec: {
+              database: { resourceUid: "res_db1" },
+              manifest: migNonSql.ref,
+              ledgerTable: "_takoform_migrations",
+            },
+          }),
+          inputs: {},
+          artifacts: migNonSql.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "migration_order_invalid" });
+
+      // Explicit BEGIN/COMMIT inside transactional migration fails with migration_sql_failed
+      const migExplicitTx = await makeMockManifest([
+        { path: "0001_init.sql", body: sql1 },
+        { path: "0002_tx.sql", body: "BEGIN; CREATE TABLE tx_bad(id INT); COMMIT;" },
+      ]);
+      await expect(
+        sqlite.migrate({
+          job: makeJob({
+            form: EDGE_V2_SQLITE_MIGRATION_FORM,
+            resourceUid: "res_mig1",
+            generation: 2,
+            action: "update",
+            spec: {
+              database: { resourceUid: "res_db1" },
+              manifest: migExplicitTx.ref,
+              ledgerTable: "_takoform_migrations",
+            },
+          }),
+          inputs: {},
+          artifacts: migExplicitTx.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "migration_sql_failed" });
+
       // Prefix history mismatch fails closed
       const migTampered = await makeMockManifest([
         { path: "0001_init.sql", body: "CREATE TABLE altered(id INT);" },
@@ -327,7 +435,7 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
         exportedDb.prepare("SELECT COUNT(*) AS c FROM items").get() as { c: number }
       ).c;
       exportedDb.close();
-      expect(exportedCount).toBe(1156);
+      expect(exportedCount).toBe(1158);
       expect(meters.snapshot().some((m) => m.meter === STORAGE_OPERATIONS_METER)).toBe(true);
     } finally {
       sqlite.close();
@@ -341,17 +449,21 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
     let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
     const kv = createSelfHostKvPort({ rootDir: dir, now: () => clockMs });
     try {
-      await kv.create({
+      const kvCreated = await kv.create({
         job: makeJob({ form: EDGE_V2_KV_NAMESPACE_FORM, resourceUid: "res_kv1" }),
         inputs: {},
         artifacts: createArtifactFetcher(),
         now: () => clockMs,
       });
+      expect(typeof kvCreated.output.namespaceId).toBe("string");
       const ns = kv.binding("org-selfhost", "res_kv1");
       await expect(ns.put("", "x")).rejects.toThrow(TypeError);
       await expect(ns.put(".", "x")).rejects.toThrow(TypeError);
       await expect(ns.put("..", "x")).rejects.toThrow(TypeError);
       await expect(ns.put("a", "x", { expirationTtl: 30 })).rejects.toThrow(RangeError);
+      await expect(
+        ns.put("a", "x", { expiration: Math.floor(clockMs / 1000) + 30 }),
+      ).rejects.toThrow(RangeError);
 
       await ns.put("app:a", JSON.stringify({ n: 1 }), { metadata: { v: 1 } });
       await ns.put("app:b", "temp", { expirationTtl: 60 });
@@ -381,13 +493,19 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
     const dir = makeTempDir();
     const bucket = createSelfHostBucketPort({ rootDir: dir });
     try {
-      await bucket.create({
+      const bktCreated = await bucket.create({
         job: makeJob({ form: EDGE_V2_OBJECT_BUCKET_FORM, resourceUid: "res_bkt1" }),
         inputs: {},
         artifacts: createArtifactFetcher(),
         now: Date.now,
       });
+      expect(typeof bktCreated.output.bucketId).toBe("string");
       const r2 = bucket.binding("org-selfhost", "res_bkt1");
+
+      // Custom metadata > 2 KiB rejected
+      await expect(
+        r2.put("oversized-meta.txt", "x", { customMetadata: { big: "a".repeat(2100) } }),
+      ).rejects.toThrow(RangeError);
 
       // put(null) -> 0-byte object
       const empty = await r2.put("dir/empty.txt", null, {
@@ -416,7 +534,7 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       expect(notModified).not.toBeNull();
       expect("body" in notModified!).toBe(false);
 
-      // Range GET + bytes() + writeHttpMetadata
+      // Range GET via object AND via Headers + bytes() + writeHttpMetadata
       const ranged = await r2.get("dir/empty.txt", { range: { offset: 6, length: 5 } });
       expect(ranged && "bytes" in ranged).toBe(true);
       if (!ranged || !("bytes" in ranged)) throw new Error("expected body");
@@ -425,7 +543,21 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       ranged.writeHttpMetadata(outHeaders);
       expect(outHeaders.get("content-type")).toBe("text/plain; charset=utf-8");
 
-      // list with delimiter, startAfter, include
+      const headerRanged = await r2.get("dir/empty.txt", {
+        range: new Headers({ Range: "bytes=0-4" }),
+      });
+      expect(headerRanged && "text" in headerRanged).toBe(true);
+      if (!headerRanged || !("text" in headerRanged)) throw new Error("expected body");
+      expect(await headerRanged.text()).toBe("hello");
+
+      const suffixRanged = await r2.get("dir/empty.txt", {
+        range: new Headers({ Range: "bytes=-5" }),
+      });
+      expect(suffixRanged && "text" in suffixRanged).toBe(true);
+      if (!suffixRanged || !("text" in suffixRanged)) throw new Error("expected body");
+      expect(await suffixRanged.text()).toBe("world");
+
+      // list with delimiter, startAfter, include, and cursor pagination without duplicate prefixes
       await r2.put("dir/z.txt", "z");
       await r2.put("sub/a.txt", "a");
       const listed = await r2.list({
@@ -434,6 +566,14 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
         include: ["httpMetadata"],
       });
       expect(listed.delimitedPrefixes).toEqual(["dir/", "sub/"]);
+
+      // Multi-key prefix pagination with limit: 1 must not re-emit "dir/" on page 2
+      const dp1 = await r2.list({ delimiter: "/", limit: 1 });
+      expect(dp1.delimitedPrefixes).toEqual(["dir/"]);
+      expect(dp1.truncated).toBe(true);
+      const dp2 = await r2.list({ delimiter: "/", limit: 1, cursor: dp1.cursor });
+      expect(dp2.delimitedPrefixes).toEqual(["sub/"]);
+      expect(dp2.truncated).toBe(false);
 
       await r2.delete(["dir/empty.txt", "dir/z.txt"]);
       expect(await r2.head("dir/empty.txt")).toBeNull();
@@ -467,10 +607,11 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
         artifacts: createArtifactFetcher(),
         now: () => clockMs,
       });
+      expect(typeof q1.output.queueId).toBe("string");
       expect(typeof q1.output.queueName).toBe("string");
       expect(q1.output.queueName).not.toBe(dlq.output.queueName);
 
-      await queue.attachConsumer({
+      const qcObs = await queue.attachConsumer({
         job: makeJob({
           form: EDGE_V2_QUEUE_CONSUMER_FORM,
           resourceUid: "res_qc1",
@@ -488,6 +629,7 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
         artifacts: createArtifactFetcher(),
         now: () => clockMs,
       });
+      expect(typeof qcObs.output.consumerId).toBe("string");
 
       // Second consumer on same queue fails closed with consumer_already_attached
       await expect(
@@ -511,17 +653,17 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       ).rejects.toMatchObject({ code: "consumer_already_attached" });
 
       const producer = queue.binding("org-selfhost", "res_q1");
-      await producer.sendBatch([
-        { body: { id: "ok" }, contentType: "json" },
-        { body: "fail-me", contentType: "text" },
-      ]);
+      await producer.sendBatch([{ body: { id: "ok" }, contentType: "json" }, { body: "fail-me" }], {
+        contentType: "text",
+      });
 
-      // Attempt 1: ack first, retry second
+      // Attempt 1: ack first, then retryAll() must NOT overwrite first's explicit ack()
       const r1 = await queue.deliverBatch("org-selfhost", "res_qc1", (batch) => {
         expect(batch.queue).toBe(q1.output.queueName as string);
         expect(batch.messages).toHaveLength(2);
+        expect(batch.messages[1]?.body).toBe("fail-me");
         batch.messages[0]!.ack();
-        batch.messages[1]!.retry({ delaySeconds: 0 });
+        batch.retryAll({ delaySeconds: 0 });
       });
       expect(r1).toEqual({ delivered: 2, acked: 1, retried: 1, deadLettered: 0 });
 
@@ -541,7 +683,7 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
     let clockMs = Date.UTC(2026, 11, 22, 10, 0, 0);
     const meters = new EdgeV2MeterCollector();
     const cron = createSelfHostCronPort({ meters, now: () => clockMs });
-    await cron.upsert({
+    const cronObs = await cron.upsert({
       job: makeJob({
         form: EDGE_V2_CRON_TRIGGER_FORM,
         resourceUid: "res_cron1",
@@ -551,6 +693,8 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       artifacts: createArtifactFetcher(),
       now: () => clockMs,
     });
+    expect(typeof cronObs.output.triggerId).toBe("string");
+    expect(cronObs.output.cron).toBe("*/5 * * * *");
 
     let waitUntilDone = false;
     const fired1 = await cron.tick(clockMs, (_org, _w, controller, ctx) => {
@@ -587,12 +731,13 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       resolveActorClass: (_org, uid) => (uid === "res_actor1" ? "ChatRoom" : null),
     });
 
-    // Assets-only Worker with 404-page and auto-trailing-slash
+    // Assets-only Worker with 404-page, auto-trailing-slash, and custom mediaType
     const assets1 = await makeMockManifest([
-      { path: "index.html", body: "<h1>Home</h1>" },
-      { path: "about.html", body: "<h1>About</h1>" },
-      { path: "docs/index.html", body: "<h1>Docs</h1>" },
-      { path: "404.html", body: "<h1>Missing</h1>" },
+      { path: "index.html", body: "<h1>Home</h1>", mediaType: "text/html; charset=utf-8" },
+      { path: "about.html", body: "<h1>About</h1>", mediaType: "text/html; charset=utf-8" },
+      { path: "docs/index.html", body: "<h1>Docs</h1>", mediaType: "text/html; charset=utf-8" },
+      { path: "404.html", body: "<h1>Missing</h1>", mediaType: "text/html; charset=utf-8" },
+      { path: "app.data", body: '{"v":2}', mediaType: "application/vnd.custom+json" },
     ]);
     const obs1 = await worker.deploy({
       job: makeJob({
@@ -616,6 +761,60 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       now: Date.now,
     });
     expect(typeof obs1.output.url).toBe("string");
+    expect(typeof obs1.output.hostname).toBe("string");
+    expect(obs1.output.url).toBe(`https://${obs1.output.hostname as string}`);
+
+    // Declared mediaType served verbatim & malformed % path returns 400 (not 500)
+    const customMediaResp = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/app.data"),
+    );
+    expect(customMediaResp.status).toBe(200);
+    expect(customMediaResp.headers.get("Content-Type")).toBe("application/vnd.custom+json");
+
+    const badPctResp = await worker.handleRequest(
+      "org-selfhost",
+      "res_static",
+      new Request("https://site.test/%E0%A4%A"),
+    );
+    expect(badPctResp.status).toBe(400);
+
+    // htmlHandling: "none" serves exact manifest paths only (does NOT auto-map "/" -> "index.html")
+    await worker.deploy({
+      job: makeJob({
+        form: EDGE_V2_WORKER_FORM,
+        resourceUid: "res_exact",
+        spec: {
+          compatibilityDate: "2026-12-22",
+          compatibilityFlags: [],
+          assets: {
+            manifest: assets1.ref,
+            runWorkerFirst: false,
+            htmlHandling: "none",
+            notFoundHandling: "none",
+          },
+          vars: {},
+          requiredSecrets: [],
+        },
+      }),
+      inputs: {},
+      artifacts: assets1.fetcher,
+      now: Date.now,
+    });
+    expect(
+      (await worker.handleRequest("org-selfhost", "res_exact", new Request("https://site.test/")))
+        .status,
+    ).toBe(404);
+    expect(
+      (
+        await worker.handleRequest(
+          "org-selfhost",
+          "res_exact",
+          new Request("https://site.test/index.html"),
+        )
+      ).status,
+    ).toBe(200);
 
     // Non-GET/HEAD on assets-only Worker -> 405 Method Not Allowed
     const postResp = await worker.handleRequest(
@@ -763,14 +962,16 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       now: Date.now,
     });
     expect(init.observed.ready).toBe(false);
-    expect(init.observed.dnsRecords).toEqual([
-      { type: "CNAME", name: "app.example.net", value: "edge.selfhost.net" },
+    expect(init.observed.tlsStatus).toBe("pending_dns");
+    expect(init.output.dnsRecords).toEqual([
+      { type: "CNAME", name: "app.example.net", value: "edge.selfhost.net", purpose: "routing" },
     ]);
 
     dnsOk = true;
     tlsOk = true;
     const live = await domain.observe("org-selfhost", { uid: "res_dom1" } as Resource);
     expect(live.observed.ready).toBe(true);
+    expect(live.observed.tlsStatus).toBe("active");
 
     // Target swap keeps TLS ready and updates Caddy route
     const swapped = await domain.provision({
@@ -802,7 +1003,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
     const actorPort = createSelfHostActorPort({ rootDir: dir, now: () => clockMs });
     try {
-      await actorPort.create({
+      const actCreated = await actorPort.create({
         job: makeJob({
           form: EDGE_V2_ACTOR_NAMESPACE_FORM,
           resourceUid: "res_act1",
@@ -812,6 +1013,8 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
         artifacts: createArtifactFetcher(),
         now: () => clockMs,
       });
+      expect(typeof actCreated.output.namespaceId).toBe("string");
+      expect(actCreated.output.className).toBe("ChatRoom");
 
       let alarmRan = false;
       const ns = actorPort.namespace("org-selfhost", "res_act1", {
@@ -834,7 +1037,13 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       expect(resp.status).toBe(200);
       expect(ns.idFromString(stub.id.toString()).equals(stub.id)).toBe(true);
 
-      // Transaction rollback on throw
+      // ActorSqlCursor next() and raw()
+      const cursor = stub.state().storage.sql.exec<{ body: string }>("SELECT body FROM msgs");
+      expect(cursor.next()).toEqual({ done: false, value: { body: "hello-actor" } });
+      expect(cursor.next()).toEqual({ done: true });
+      expect([...cursor.raw()]).toEqual([["hello-actor"]]);
+
+      // Transaction rollback on throw AND explicit txn.rollback() without throwing
       await expect(
         stub.state().storage.transaction(async (txn) => {
           await txn.put("rolled_back", "yes");
@@ -842,6 +1051,32 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
         }),
       ).rejects.toThrow("abort");
       expect(await stub.state().storage.get("rolled_back")).toBeUndefined();
+
+      await stub.state().storage.transaction(async (txn) => {
+        await txn.put("explicit_rb", "yes");
+        txn.rollback();
+      });
+      expect(await stub.state().storage.get("explicit_rb")).toBeUndefined();
+
+      // blockConcurrencyWhile gates concurrent fetch until callback resolves
+      const order: string[] = [];
+      let unblock!: () => void;
+      const gatePromise = stub.state().blockConcurrencyWhile(async () => {
+        order.push("gate-start");
+        await new Promise<void>((r) => {
+          unblock = r;
+        });
+        order.push("gate-end");
+      });
+      const gatedFetch = stub.fetch("https://actor.internal/after-gate").then((r) => {
+        order.push("fetch-done");
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(order).toEqual(["gate-start"]);
+      unblock();
+      await Promise.all([gatePromise, gatedFetch]);
+      expect(order).toEqual(["gate-start", "gate-end", "fetch-done"]);
 
       // WebSocket hibernation attachment persistence
       const ws = actorPort.createHibernatableSocket();
@@ -857,34 +1092,114 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       expect(alarmRan).toBe(true);
       expect(await stub.state().storage.get<boolean>("alarmed")).toBe(true);
 
-      // Exit Grace export index & .sqlite snapshot
-      const idx = await actorPort.exportIndex("org-selfhost", "res_act1", null, 10);
-      expect(idx?.actors).toEqual([{ actorId: stub.id.toString() }]);
-      const snap = await actorPort.exportActor("org-selfhost", "res_act1", stub.id.toString());
-      expect(snap?.contentType).toBe("application/vnd.sqlite3");
-      expect(new TextDecoder().decode((snap!.body as Uint8Array).subarray(0, 15))).toBe(
-        "SQLite format 3",
-      );
+      // Exit Grace export index & .sqlite snapshot survive port restart!
+      actorPort.close();
+      const restartedPort = createSelfHostActorPort({
+        rootDir: dir,
+        now: () => clockMs,
+        hasOwnerWorker: () => false,
+      });
+      try {
+        const idx = await restartedPort.exportIndex("org-selfhost", "res_act1", null, 10);
+        expect(idx?.actors).toEqual([{ actorId: stub.id.toString() }]);
+        const snap = await restartedPort.exportActor(
+          "org-selfhost",
+          "res_act1",
+          stub.id.toString(),
+        );
+        expect(snap?.contentType).toBe("application/vnd.sqlite3");
+        expect(new TextDecoder().decode((snap!.body as Uint8Array).subarray(0, 15))).toBe(
+          "SQLite format 3",
+        );
+        // Client stub without owner Worker fails with 503 actor_owner_missing
+        const clientNs = restartedPort.namespace("org-selfhost", "res_act1", undefined, "client");
+        const missingOwner = await clientNs.getByName("lobby").fetch("https://actor.internal/ping");
+        expect(missingOwner.status).toBe(503);
+        expect((await missingOwner.json()) as Record<string, unknown>).toEqual({
+          error: "actor_owner_missing",
+        });
+      } finally {
+        restartedPort.close();
+      }
     } finally {
       actorPort.close();
     }
   });
 
-  test("Container isolates registryAuthSecret from container env, gates rollout on health, and drains via SIGTERM <= 30s", async () => {
-    const calls: Array<{ args: readonly string[]; stdin?: string }> = [];
+  test("Container isolates registryAuthSecret & secrets off argv, uses isolated DOCKER_CONFIG, polls health, rejects ephemeralInstance, and drains <= 30s", async () => {
+    const calls: Array<{
+      args: readonly string[];
+      stdin?: string;
+      env?: Readonly<Record<string, string>>;
+      envFileContent?: string;
+      envFileMode?: number;
+      envFilePath?: string;
+      dockerConfigDir?: string;
+      dockerConfigMode?: number;
+    }> = [];
     const mockDocker: DockerCommandRunner = {
       async run(args, opts) {
-        calls.push({ args: [...args], stdin: opts?.stdin });
+        const record: (typeof calls)[number] = {
+          args: [...args],
+          stdin: opts?.stdin,
+          env: opts?.env,
+        };
+        const envFileIdx = args.indexOf("--env-file");
+        if (envFileIdx !== -1 && args[envFileIdx + 1]) {
+          const p = args[envFileIdx + 1]!;
+          record.envFilePath = p;
+          record.envFileContent = readFileSync(p, "utf8");
+          record.envFileMode = statSync(p).mode & 0o777;
+        }
+        if (opts?.env?.DOCKER_CONFIG) {
+          record.dockerConfigDir = opts.env.DOCKER_CONFIG;
+          record.dockerConfigMode = statSync(opts.env.DOCKER_CONFIG).mode & 0o777;
+        }
+        calls.push(record);
+        if (args[0] === "inspect") {
+          return { stdout: "172.18.0.2\n", stderr: "", exitCode: 0 };
+        }
         return { stdout: "ok\n", stderr: "", exitCode: 0 };
       },
     };
-    let nextProbeOk = true;
+    let probeAttempts = 0;
+    let succeedAfterAttempt = 2;
     const container = createSelfHostContainerPort({
       docker: mockDocker,
-      healthProbe: async () => nextProbeOk,
+      healthPollIntervalMs: 5,
+      probeFetch: (async () => {
+        probeAttempts += 1;
+        if (probeAttempts >= succeedAfterAttempt) return new Response("ok", { status: 200 });
+        return new Response("starting", { status: 503 });
+      }) as unknown as typeof fetch,
     });
 
     const image = `ghcr.io/takos/svc:v1@sha256:${"b".repeat(64)}`;
+
+    // ephemeralInstance: true fails closed with unsupported_ephemeral_instance
+    await expect(
+      container.deploy({
+        job: makeJob({
+          form: EDGE_V2_CONTAINER_FORM,
+          resourceUid: "res_cnt_eph",
+          generation: 1,
+          spec: {
+            image,
+            exposure: "private",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 256,
+            healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 5 },
+            ephemeralInstance: true,
+            egress: "none",
+          },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "unsupported_ephemeral_instance", effect: "none" });
+
     const obs1 = await container.deploy({
       job: makeJob({
         form: EDGE_V2_CONTAINER_FORM,
@@ -897,37 +1212,59 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
           cpu: 0.5,
           memoryMb: 512,
           diskMb: 1024,
-          healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 60 },
+          healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 5 },
           scaling: { minInstances: 1, maxInstances: 2 },
           shutdownGraceSeconds: 45,
           ephemeralInstance: false,
           egress: "none",
           env: { APP_MODE: "prod" },
-          requiredSecrets: ["APP_KEY"],
+          requiredSecrets: ["APP_KEY", "PEM_KEY"],
           registryAuthSecret: "REG_CRED",
         },
       }),
       inputs: {
         APP_KEY: "app-secret-123",
+        PEM_KEY: "LINE1\nLINE2",
         REG_CRED: '{"username":"robot","password":"super-secret-registry-pw"}',
       },
       artifacts: createArtifactFetcher(),
       now: Date.now,
     });
     expect(obs1.observed.ready).toBe(true);
+    expect(obs1.observed.exposure).toBe("public");
+    expect(obs1.observed.port).toBe(8080);
+    expect(obs1.observed.diskMb).toBe(1024);
+    expect(obs1.observed.egress).toBe("none");
+    expect((obs1.observed.capabilities as { maxDrainSeconds: number }).maxDrainSeconds).toBe(30);
+    expect(typeof obs1.output.containerId).toBe("string");
     expect(typeof obs1.output.url).toBe("string");
+    expect(probeAttempts).toBe(2); // retried past initial 503 until 200!
 
-    // Verify registryAuthSecret used ONLY for docker login --password-stdin and NEVER passed to docker run -e!
+    // Verify isolated per-operation DOCKER_CONFIG (0700) used for login + pull and cleaned up after deploy
     const loginCall = calls.find((c) => c.args[0] === "login");
+    const pullCall = calls.find((c) => c.args[0] === "pull");
     expect(loginCall?.stdin).toBe("super-secret-registry-pw");
+    expect(loginCall?.dockerConfigDir).toBeTruthy();
+    expect(loginCall?.dockerConfigMode).toBe(0o700);
+    expect(pullCall?.dockerConfigDir).toBe(loginCall?.dockerConfigDir);
+    expect(existsSync(loginCall!.dockerConfigDir!)).toBe(false);
+
+    // Verify ZERO plaintext secrets in docker run argv; single-line via 0600 --env-file; multi-line via -e KEY + env
     const runCall = calls.find((c) => c.args[0] === "run");
     expect(runCall?.args.join(" ")).not.toContain("REG_CRED");
     expect(runCall?.args.join(" ")).not.toContain("super-secret-registry-pw");
+    expect(runCall?.args.join(" ")).not.toContain("app-secret-123");
+    expect(runCall?.args.join(" ")).not.toContain("LINE1");
+    expect(runCall?.envFileMode).toBe(0o600);
+    expect(runCall?.envFileContent).toContain("APP_KEY=app-secret-123");
+    expect(runCall?.envFileContent).not.toContain("REG_CRED");
+    expect(existsSync(runCall!.envFilePath!)).toBe(false);
+    expect(runCall?.env?.PEM_KEY).toBe("LINE1\nLINE2");
     expect(runCall?.args).toContain("--network=none");
     expect(runCall?.args).toContain("--stop-timeout=30"); // capped at 30s drain
 
     // Health probe failure retains previous healthy container and throws health_check_failed!
-    nextProbeOk = false;
+    succeedAfterAttempt = Number.MAX_SAFE_INTEGER;
     await expect(
       container.deploy({
         job: makeJob({
@@ -942,7 +1279,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
             cpu: 1,
             memoryMb: 1024,
             diskMb: 1024,
-            healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 60 },
+            healthCheck: { path: "/health", timeoutSeconds: 1, startupTimeoutSeconds: 0.02 },
             scaling: { minInstances: 1, maxInstances: 2 },
             shutdownGraceSeconds: 45,
             ephemeralInstance: false,

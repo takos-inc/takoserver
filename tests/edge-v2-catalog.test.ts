@@ -63,7 +63,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
     }
   });
 
-  test("normalizes Worker RC2 fields, defaults, bindings.services, and rejects invalid inputs", () => {
+  test("normalizes Worker fields, defaults, allowlisted compatibilityFlags, empty bindings, and rejects invalid inputs", () => {
     const res = normalizeWorkerSpec({
       compatibilityDate: "2026-12-22",
       compatibilityFlags: ["nodejs_compat", "enable_request_signal"],
@@ -93,18 +93,39 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
       { uid: "res_api", forms: [EDGE_V2_WORKER_FORM, EDGE_V2_CONTAINER_FORM] },
     ]);
 
-    // Defaults materialize cleanly
+    // Defaults materialize cleanly; empty bindings categories are omitted
     const defaults = normalizeWorkerSpec({
       compatibilityDate: "2026-12-22",
       assets: { manifest: MANIFEST },
+      bindings: { kv: {} },
     });
     expect(defaults.spec.compatibilityFlags).toEqual([]);
     expect(defaults.spec.vars).toEqual({});
     expect(defaults.spec.requiredSecrets).toEqual([]);
+    expect(defaults.spec.bindings).toBeUndefined();
     expect((defaults.spec.assets as Record<string, unknown>).htmlHandling).toBe(
       "auto-trailing-slash",
     );
     expect((defaults.spec.assets as Record<string, unknown>).notFoundHandling).toBe("none");
+
+    // Unsupported compatibilityFlags fail synchronously with 422 invalid-spec
+    expect(() =>
+      normalizeWorkerSpec({
+        compatibilityDate: "2026-12-22",
+        compatibilityFlags: ["unsupported_bogus_flag"],
+        code: { manifest: MANIFEST },
+      }),
+    ).toThrow(Problem);
+    // Extra allowlisted flags succeed when opted in
+    const withExtra = normalizeWorkerSpec(
+      {
+        compatibilityDate: "2026-12-22",
+        compatibilityFlags: ["nodejs_compat", "custom_flag"],
+        code: { manifest: MANIFEST },
+      },
+      new Set(["nodejs_compat", "custom_flag"]),
+    );
+    expect(withExtra.spec.compatibilityFlags).toEqual(["custom_flag", "nodejs_compat"]);
 
     // Rejects unknown fields, null values, reserved secret prefixes, binding collisions, underscore notFoundHandling
     const badSpecs: Record<string, unknown>[] = [
@@ -145,7 +166,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
     }
   });
 
-  test("normalizes Container RC2 fields, enforces secret collision and egress allowlist safety", () => {
+  test("normalizes Container fields, enforces secret collision and egress allowlist safety", () => {
     const res = normalizeContainerSpec({
       image: IMAGE,
       exposure: "private",
@@ -493,5 +514,119 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
     for (const url of statelessForms) {
       expect(byUrl.get(url)?.privateInputs).toBe(false);
     }
+    expect(byUrl.get(EDGE_V2_CRON_TRIGGER_FORM)?.failureCodes).toContain(
+      "unsupported_cron_schedule",
+    );
+    expect(byUrl.get(EDGE_V2_CONTAINER_FORM)?.failureCodes).toContain(
+      "unsupported_ephemeral_instance",
+    );
+  });
+
+  test("rejects CustomDomain targeting private Container with 422 target_not_public and enforces single-owner Worker bindings.actors exclusivity", async () => {
+    const { host, principal } = await createHostFixture();
+    const succeedTarget = {
+      async execute() {
+        return {
+          status: "succeeded" as const,
+          observation: {
+            observed: { exists: true, ready: true },
+            output: {},
+            observedAt: new Date().toISOString(),
+          },
+        };
+      },
+      async reconcile() {
+        return { status: "unknown" as const };
+      },
+      async observe() {
+        return {
+          observed: { exists: true, ready: true },
+          output: {},
+          observedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    const createConfirmed = async (
+      key: string,
+      form: string,
+      name: string,
+      spec: Record<string, unknown>,
+    ): Promise<string> => {
+      const res = await host.mutate(principal, key, {
+        action: "create",
+        body: { form, name, spec },
+      });
+      expect(res.status).toBe(202);
+      if (res.status === 204) throw new Error("unreachable");
+      await host.dispatch(principal.organization, res.body.id, succeedTarget);
+      return res.body.resourceUid;
+    };
+
+    const privCtrUid = await createConfirmed(
+      "edge-v2-cat-priv-ctr-01",
+      EDGE_V2_CONTAINER_FORM,
+      "priv-ctr",
+      {
+        image: IMAGE,
+        exposure: "private",
+        port: 8080,
+        cpu: 0.5,
+        memoryMb: 256,
+        healthCheck: { path: "/health" },
+        egress: "none",
+      },
+    );
+
+    // CustomDomain targeting private Container must fail synchronously with 422 target_not_public
+    await expect(
+      host.mutate(principal, "edge-v2-cat-dom-priv-01", {
+        action: "create",
+        body: {
+          form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+          name: "bad-priv-dom",
+          spec: { hostname: "priv.example.net", target: { resourceUid: privCtrUid } },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "target_not_public" });
+
+    // Single-owner Worker bindings.actors exclusivity (422 binding_conflict), while actorClients is allowed
+    const actorUid = await createConfirmed(
+      "edge-v2-cat-actor-0001",
+      EDGE_V2_ACTOR_NAMESPACE_FORM,
+      "room-actor",
+      { className: "Room" },
+    );
+    await createConfirmed("edge-v2-cat-wrk-owner-1", EDGE_V2_WORKER_FORM, "owner-worker", {
+      compatibilityDate: "2026-12-22",
+      code: { manifest: MANIFEST },
+      bindings: { actors: { ROOM: { resourceUid: actorUid } } },
+    });
+    await expect(
+      host.mutate(principal, "edge-v2-cat-wrk-owner-2", {
+        action: "create",
+        body: {
+          form: EDGE_V2_WORKER_FORM,
+          name: "second-owner",
+          spec: {
+            compatibilityDate: "2026-12-22",
+            code: { manifest: MANIFEST },
+            bindings: { actors: { ROOM: { resourceUid: actorUid } } },
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: "binding_conflict" });
+
+    const clientUid = await createConfirmed(
+      "edge-v2-cat-wrk-client-1",
+      EDGE_V2_WORKER_FORM,
+      "client-worker",
+      {
+        compatibilityDate: "2026-12-22",
+        code: { manifest: MANIFEST },
+        bindings: { actorClients: { ROOM: { resourceUid: actorUid } } },
+      },
+    );
+    expect(clientUid).toBeTruthy();
   });
 });

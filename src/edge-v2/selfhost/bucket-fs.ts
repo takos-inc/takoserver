@@ -7,6 +7,7 @@ import { type EdgeV2MeterCollector, STORAGE_OPERATIONS_METER } from "../meters.t
 import type { BucketExportItem, BucketExportObject, BucketPort, PortContext } from "../ports.ts";
 
 const MAX_KEY_BYTES = 1024;
+const MAX_CUSTOM_METADATA_BYTES = 2048;
 const MAX_DELETE_BATCH = 1000;
 const utf8 = new TextEncoder();
 const decodeUtf8 = new TextDecoder("utf-8", { fatal: true });
@@ -37,7 +38,7 @@ export interface R2PutOptions {
 
 export interface R2GetOptions {
   readonly onlyIf?: R2Conditional | Headers;
-  readonly range?: R2Range;
+  readonly range?: R2Range | Headers;
 }
 
 export interface R2ListOptions {
@@ -284,10 +285,33 @@ function buildObject(
   };
 }
 
+function parseRange(input?: R2Range | Headers): R2Range | undefined {
+  if (!input) return undefined;
+  if (!(input instanceof Headers)) return input;
+  const raw = input.get("range");
+  if (raw === null) return undefined;
+  const match = /^bytes=(?:(\d+)-(\d*)|-(\d+))$/i.exec(raw.trim());
+  if (!match) throw new RangeError("Invalid Range header");
+  if (match[3] !== undefined) {
+    const suffix = Number(match[3]);
+    if (!Number.isSafeInteger(suffix) || suffix < 0) throw new RangeError("Invalid Range suffix");
+    return { suffix };
+  }
+  const offset = Number(match[1]);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("Invalid Range offset");
+  if (match[2] !== undefined && match[2] !== "") {
+    const end = Number(match[2]);
+    if (!Number.isSafeInteger(end) || end < offset) throw new RangeError("Invalid Range end");
+    return { offset, length: end - offset + 1 };
+  }
+  return { offset };
+}
+
 function sliceRange(
   bytes: Uint8Array,
-  range?: R2Range,
+  input?: R2Range | Headers,
 ): { slice: Uint8Array; resolved?: { offset: number; length: number } } {
+  const range = parseRange(input);
   if (!range) return { slice: bytes };
   const total = bytes.byteLength;
   if ("suffix" in range) {
@@ -461,6 +485,12 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
         const finalPath = join(handle.blobsDir, blobFile);
         const httpMeta = normalizeHttpMetadata(opts?.httpMetadata);
         const customMeta = opts?.customMetadata ? { ...opts.customMetadata } : {};
+        const customMetaJson = JSON.stringify(customMeta);
+        if (utf8.encode(customMetaJson).byteLength > MAX_CUSTOM_METADATA_BYTES) {
+          throw new RangeError(
+            `ObjectBucket customMetadata exceeds ${MAX_CUSTOM_METADATA_BYTES} UTF-8 bytes`,
+          );
+        }
         const uploadedMs = now();
         const cond = parseConditional(opts?.onlyIf);
 
@@ -607,8 +637,8 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
                   break;
                 }
                 delimitedSet.add(commonPrefix);
-                lastReturnedKey = row.k;
               }
+              lastReturnedKey = row.k;
               continue;
             }
           }
@@ -650,7 +680,9 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
       openHandle(ctx.job.organization, ctx.job.resourceUid, true);
       return {
         observed: { exists: true },
-        output: {},
+        output: {
+          bucketId: `bkt_${hashId(ctx.job.organization, ctx.job.resourceUid).slice(0, 16)}`,
+        },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -672,7 +704,9 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
       const handle = openHandle(organization, resource.uid, false);
       return {
         observed: { exists: handle !== null },
-        output: {},
+        output: handle
+          ? { bucketId: `bkt_${hashId(organization, resource.uid).slice(0, 16)}` }
+          : {},
         observedAt: new Date(now()).toISOString(),
       };
     },

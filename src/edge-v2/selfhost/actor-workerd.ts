@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
@@ -22,13 +22,19 @@ export interface EdgeV2SqlCursor<T = Record<string, unknown>> extends Iterable<T
   readonly columnNames: string[];
   readonly rowsRead: number;
   readonly rowsWritten: number;
+  next(): { done?: false; value: T } | { done: true; value?: never };
   toArray(): T[];
   one(): T;
+  raw<R = unknown[]>(): Iterable<R>;
 }
 
 export interface EdgeV2ActorSql {
   exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): EdgeV2SqlCursor<T>;
   readonly databaseSize: number;
+}
+
+export interface EdgeV2ActorStorageTransaction extends EdgeV2ActorStorage {
+  rollback(): void;
 }
 
 export interface EdgeV2ActorStorage {
@@ -47,7 +53,7 @@ export interface EdgeV2ActorStorage {
     limit?: number;
     reverse?: boolean;
   }): Promise<Map<string, T>>;
-  transaction<T>(closure: (txn: EdgeV2ActorStorage) => Promise<T>): Promise<T>;
+  transaction<T>(closure: (txn: EdgeV2ActorStorageTransaction) => Promise<T>): Promise<T>;
   transactionSync<T>(closure: () => T): T;
   getAlarm(): Promise<number | null>;
   setAlarm(scheduledTime: number | Date): Promise<void>;
@@ -150,6 +156,8 @@ export interface SelfHostActorOptions {
   readonly rootDir: string;
   readonly meters?: EdgeV2MeterCollector;
   readonly now?: () => number;
+  /** Optional check that a live owner Worker is currently attached to the ActorNamespace. */
+  readonly hasOwnerWorker?: (organization: string, actorUid: string) => boolean;
 }
 
 export interface SelfHostActorPort extends ActorPort {
@@ -158,6 +166,7 @@ export interface SelfHostActorPort extends ActorPort {
     organization: string,
     resourceUid: string,
     handler?: EdgeV2ActorHandler,
+    mode?: "owner" | "client",
   ): EdgeV2ActorNamespace;
   createHibernatableSocket(
     onSend?: (msg: string | Uint8Array) => void,
@@ -172,12 +181,31 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
   const namespaces = new Map<string, { className: string; dir: string }>();
   const actorDbs = new Map<string, { db: DatabaseSync; path: string }>();
   const actorLocks = new Map<string, Promise<void>>();
+  const actorGates = new Map<string, Promise<void>>();
   const actorSockets = new Map<
     string,
     Map<string, { ws: EdgeV2HibernatableWebSocket; tags: string[] }>
   >();
+  let txnSeq = 0;
 
   const nsKey = (org: string, uid: string) => `${org}\0${uid}`;
+  const namespaceIdFor = (org: string, uid: string) => `act_${nsHash(org, uid).slice(0, 16)}`;
+
+  const loadNamespace = (org: string, uid: string): { className: string; dir: string } | null => {
+    const cached = namespaces.get(nsKey(org, uid));
+    if (cached) return cached;
+    const nsDir = join(root, nsHash(org, uid));
+    const metaPath = join(nsDir, ".namespace.json");
+    try {
+      const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as { className?: unknown };
+      if (typeof parsed.className !== "string") return null;
+      const entry = { className: parsed.className, dir: nsDir };
+      namespaces.set(nsKey(org, uid), entry);
+      return entry;
+    } catch {
+      return null;
+    }
+  };
 
   const openActorDb = (org: string, uid: string, actorId: string, createIfMissing: boolean) => {
     const cacheKey = `${org}\0${uid}\0${actorId}`;
@@ -230,6 +258,11 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
     );
     await prev;
     try {
+      for (;;) {
+        const gate = actorGates.get(lockKey);
+        if (!gate) break;
+        await gate;
+      }
       return await fn();
     } finally {
       release();
@@ -264,10 +297,19 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
           (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
         );
         const rowsWritten = Math.max(0, after - before);
+        let cursorIdx = 0;
         return {
           columnNames: cols,
           rowsRead: rows.length,
           rowsWritten,
+          next() {
+            if (cursorIdx < rows.length) {
+              const value = rows[cursorIdx]!;
+              cursorIdx += 1;
+              return { done: false, value };
+            }
+            return { done: true };
+          },
           toArray() {
             return [...rows];
           },
@@ -276,6 +318,12 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
               throw new Error(`Expected exactly 1 row, got ${rows.length}`);
             }
             return rows[0]!;
+          },
+          raw<R = unknown[]>(): Iterable<R> {
+            const rawRows = rows.map(
+              (row) => cols.map((col) => (row as Record<string, unknown>)[col]) as unknown as R,
+            );
+            return rawRows;
           },
           [Symbol.iterator]() {
             return rows[Symbol.iterator]();
@@ -363,16 +411,32 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         }
         return map;
       },
-      async transaction<T>(closure: (txn: EdgeV2ActorStorage) => Promise<T>): Promise<T> {
-        db.exec("SAVEPOINT actor_txn");
+      async transaction<T>(
+        closure: (txn: EdgeV2ActorStorageTransaction) => Promise<T>,
+      ): Promise<T> {
+        txnSeq += 1;
+        const sp = `actor_txn_${txnSeq}`;
+        let rolledBack = false;
+        const txn: EdgeV2ActorStorageTransaction = {
+          ...storage,
+          rollback() {
+            rolledBack = true;
+          },
+        };
+        db.exec(`SAVEPOINT ${sp}`);
         try {
-          const result = await closure(storage);
-          db.exec("RELEASE SAVEPOINT actor_txn");
+          const result = await closure(txn);
+          if (rolledBack) {
+            db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+            db.exec(`RELEASE SAVEPOINT ${sp}`);
+          } else {
+            db.exec(`RELEASE SAVEPOINT ${sp}`);
+          }
           return result;
         } catch (err) {
           try {
-            db.exec("ROLLBACK TO SAVEPOINT actor_txn");
-            db.exec("RELEASE SAVEPOINT actor_txn");
+            db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+            db.exec(`RELEASE SAVEPOINT ${sp}`);
           } catch {
             // Ignore rollback error
           }
@@ -380,15 +444,17 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         }
       },
       transactionSync<T>(closure: () => T): T {
-        db.exec("SAVEPOINT actor_txn_sync");
+        txnSeq += 1;
+        const sp = `actor_txn_sync_${txnSeq}`;
+        db.exec(`SAVEPOINT ${sp}`);
         try {
           const result = closure();
-          db.exec("RELEASE SAVEPOINT actor_txn_sync");
+          db.exec(`RELEASE SAVEPOINT ${sp}`);
           return result;
         } catch (err) {
           try {
-            db.exec("ROLLBACK TO SAVEPOINT actor_txn_sync");
-            db.exec("RELEASE SAVEPOINT actor_txn_sync");
+            db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+            db.exec(`RELEASE SAVEPOINT ${sp}`);
           } catch {
             // Ignore
           }
@@ -446,7 +512,20 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       id,
       storage,
       async blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T> {
-        return fn();
+        const prevGate = actorGates.get(socketKey) ?? Promise.resolve();
+        let releaseGate!: () => void;
+        const myGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        const chained = prevGate.then(() => myGate);
+        actorGates.set(socketKey, chained);
+        await prevGate;
+        try {
+          return await fn();
+        } finally {
+          releaseGate();
+          if (actorGates.get(socketKey) === chained) actorGates.delete(socketKey);
+        }
       },
       waitUntil(_promise: Promise<unknown>) {},
       acceptWebSocket(ws: EdgeV2HibernatableWebSocket, tags: string[] = []) {
@@ -470,7 +549,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
 
   return {
     classNameFor(organization, resourceUid) {
-      return namespaces.get(nsKey(organization, resourceUid))?.className ?? null;
+      return loadNamespace(organization, resourceUid)?.className ?? null;
     },
 
     createHibernatableSocket(onSend) {
@@ -490,7 +569,12 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       };
     },
 
-    namespace(organization, resourceUid, handler): EdgeV2ActorNamespace {
+    namespace(
+      organization,
+      resourceUid,
+      handler,
+      mode: "owner" | "client" = "owner",
+    ): EdgeV2ActorNamespace {
       const idFromName = (name: string): EdgeV2ActorId => {
         const hex = createHash("sha256")
           .update(`${organization}\0${resourceUid}\0${name}`)
@@ -512,6 +596,16 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
           id,
           state: () => state,
           async fetch(input, init) {
+            if (
+              mode === "client" &&
+              options.hasOwnerWorker &&
+              !options.hasOwnerWorker(organization, resourceUid)
+            ) {
+              return new Response(JSON.stringify({ error: "actor_owner_missing" }), {
+                status: 503,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
             const req = input instanceof Request ? input : new Request(input, init);
             return enqueueActorTurn(lockKey, async () => {
               options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
@@ -564,10 +658,14 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       const className = String(ctx.job.spec.className);
       const nsDir = join(root, nsHash(ctx.job.organization, ctx.job.resourceUid));
       mkdirSync(nsDir, { recursive: true });
+      writeFileSync(join(nsDir, ".namespace.json"), JSON.stringify({ className }));
       namespaces.set(nsKey(ctx.job.organization, ctx.job.resourceUid), { className, dir: nsDir });
       return {
         observed: { exists: true, className },
-        output: {},
+        output: {
+          namespaceId: namespaceIdFor(ctx.job.organization, ctx.job.resourceUid),
+          className,
+        },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -595,7 +693,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
     },
 
     async observe(organization: string, resource: Resource): Promise<Observation> {
-      const ns = namespaces.get(nsKey(organization, resource.uid));
+      const ns = loadNamespace(organization, resource.uid);
       if (!ns) {
         return {
           observed: { exists: false },
@@ -605,13 +703,16 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       }
       return {
         observed: { exists: true, className: ns.className },
-        output: {},
+        output: {
+          namespaceId: namespaceIdFor(organization, resource.uid),
+          className: ns.className,
+        },
         observedAt: new Date(now()).toISOString(),
       };
     },
 
     async exportIndex(organization, resourceUid, cursor, limit) {
-      const ns = namespaces.get(nsKey(organization, resourceUid));
+      const ns = loadNamespace(organization, resourceUid);
       if (!ns) return null;
       const after = cursor !== null ? decodeCursor(cursor) : null;
       let ids: string[];

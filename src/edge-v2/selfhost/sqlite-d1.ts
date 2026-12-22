@@ -168,20 +168,9 @@ export function splitSqlStatements(sql: string): string[] {
 }
 
 const DISALLOWED_FIRST_TOKENS = new Set(["ATTACH", "DETACH"]);
+const DISALLOWED_TX_TOKENS = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK"]);
 
-function assertAllowedRuntimeSql(sql: string): string {
-  if (typeof sql !== "string" || !sql.isWellFormed()) {
-    throw new TypeError("SQL query must be a valid UTF-8 string");
-  }
-  if (utf8.encode(sql).byteLength > MAX_SQL_BYTES) {
-    throw new RangeError(`SQL query exceeds ${MAX_SQL_BYTES} bytes`);
-  }
-  const statements = splitSqlStatements(sql);
-  if (statements.length !== 1) {
-    throw new Error("prepare() accepts exactly one SQL statement");
-  }
-  const stmt = statements[0]!;
-  // Strip leading comments/whitespace to inspect the leading keyword.
+function stripLeadingSqlComments(stmt: string): string {
   let idx = 0;
   while (idx < stmt.length) {
     if (/\s/.test(stmt[idx]!)) {
@@ -196,10 +185,37 @@ function assertAllowedRuntimeSql(sql: string): string {
       break;
     }
   }
-  const match = /^[A-Za-z_]+/.exec(stmt.slice(idx));
-  const leading = match?.[0]?.toUpperCase() ?? "";
+  return stmt.slice(idx);
+}
+
+function leadingSqlKeyword(stmt: string): string {
+  const rest = stripLeadingSqlComments(stmt);
+  const match = /^[A-Za-z_]+/.exec(rest);
+  return match?.[0]?.toUpperCase() ?? "";
+}
+
+function assertAllowedRuntimeSql(sql: string): string {
+  if (typeof sql !== "string" || !sql.isWellFormed()) {
+    throw new TypeError("SQL query must be a valid UTF-8 string");
+  }
+  if (utf8.encode(sql).byteLength > MAX_SQL_BYTES) {
+    throw new RangeError(`SQL query exceeds ${MAX_SQL_BYTES} bytes`);
+  }
+  const statements = splitSqlStatements(sql);
+  if (statements.length !== 1) {
+    throw new Error("prepare() accepts exactly one SQL statement");
+  }
+  const stmt = statements[0]!;
+  const rest = stripLeadingSqlComments(stmt);
+  const leading = leadingSqlKeyword(stmt);
   if (DISALLOWED_FIRST_TOKENS.has(leading)) {
     throw new Error(`Disallowed SQL statement: ${leading}`);
+  }
+  if (
+    leading === "PRAGMA" &&
+    /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?foreign_keys\s*(?:=|\()/i.test(rest)
+  ) {
+    throw new Error("Disallowed PRAGMA foreign_keys mutation");
   }
   if (/\bload_extension\s*\(/i.test(stmt)) {
     throw new Error("Disallowed SQL function: load_extension");
@@ -234,6 +250,7 @@ interface InternalStatement {
   readonly sql: string;
   readonly params: readonly SQLInputValue[];
   readonly owner: DatabaseSync;
+  readonly runAllSync: <T>() => D1Result<T>;
 }
 
 function createPreparedStatement(
@@ -243,9 +260,7 @@ function createPreparedStatement(
   params: readonly SQLInputValue[],
   recordOp: () => void,
 ): EdgeV2D1PreparedStatement {
-  const internal: InternalStatement = { sql, params, owner: db };
-
-  const executeInternal = <T>(mode: "all" | "raw" | "run", columnNames = false) => {
+  const executeInternal = <T>(mode: "all" | "raw" | "run", columnNames = false): D1Result<T> => {
     const start = performance.now();
     const beforeTotal = Number(
       (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
@@ -296,6 +311,13 @@ function createPreparedStatement(
       success: true as const,
       meta,
     };
+  };
+
+  const internal: InternalStatement = {
+    sql,
+    params,
+    owner: db,
+    runAllSync: <T>() => executeInternal<T>("all"),
   };
 
   const stmt: EdgeV2D1PreparedStatement & { [STATEMENT_INTERNAL]: InternalStatement } = {
@@ -351,6 +373,32 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
   mkdirSync(dir, { recursive: true });
   const now = options.now ?? Date.now;
   const openDbs = new Map<string, { db: DatabaseSync; path: string; version: string }>();
+  const dbLocks = new Map<string, Promise<void>>();
+
+  const withDbLock = async <T>(
+    organization: string,
+    resourceUid: string,
+    fn: () => Promise<T> | T,
+  ): Promise<T> => {
+    const lockKey = storageHashKey(organization, resourceUid);
+    const prev = dbLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    dbLocks.set(lockKey, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (dbLocks.get(lockKey) === chained) dbLocks.delete(lockKey);
+    }
+  };
+
+  const databaseIdFor = (organization: string, resourceUid: string) =>
+    `db_${storageHashKey(organization, resourceUid).slice(0, 16)}`;
 
   const dbFilePath = (organization: string, resourceUid: string) =>
     join(dir, `${storageHashKey(organization, resourceUid)}.sqlite`);
@@ -411,31 +459,32 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         return createPreparedStatement(handle.db, handle.path, checked, [], recordOp);
       },
       async batch<T = Record<string, unknown>>(statements: readonly EdgeV2D1PreparedStatement[]) {
-        const handle = ensureOpen();
         if (statements.length === 0) return [];
-        const results: D1Result<T>[] = [];
-        handle.db.exec("BEGIN IMMEDIATE");
-        try {
-          for (const stmt of statements) {
-            const internal = (stmt as unknown as Record<symbol, InternalStatement | undefined>)[
-              STATEMENT_INTERNAL
-            ];
-            if (!internal || internal.owner !== handle.db) {
-              throw new TypeError("batch() statements must belong to this database");
-            }
-            const res = await stmt.all<T>();
-            results.push(res);
-          }
-          handle.db.exec("COMMIT");
-          return results;
-        } catch (err) {
+        return withDbLock(organization, resourceUid, () => {
+          const handle = ensureOpen();
+          const results: D1Result<T>[] = [];
+          handle.db.exec("BEGIN IMMEDIATE");
           try {
-            handle.db.exec("ROLLBACK");
-          } catch {
-            // Already rolled back by SQLite
+            for (const stmt of statements) {
+              const internal = (stmt as unknown as Record<symbol, InternalStatement | undefined>)[
+                STATEMENT_INTERNAL
+              ];
+              if (!internal || internal.owner !== handle.db) {
+                throw new TypeError("batch() statements must belong to this database");
+              }
+              results.push(internal.runAllSync<T>());
+            }
+            handle.db.exec("COMMIT");
+            return results;
+          } catch (err) {
+            try {
+              handle.db.exec("ROLLBACK");
+            } catch {
+              // Already rolled back by SQLite
+            }
+            throw err;
           }
-          throw err;
-        }
+        });
       },
     };
   };
@@ -443,14 +492,20 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
   const readLedger = (
     db: DatabaseSync,
     ledgerTable: string,
-  ): Array<{ ordinal: number; name: string; sha256: string }> => {
+  ): Array<{ path: string; sha256: string; applied_at: string }> => {
     const exists = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(ledgerTable);
     if (!exists) return [];
     return db
-      .prepare(`SELECT ordinal, name, sha256 FROM ${quoteIdent(ledgerTable)} ORDER BY ordinal ASC`)
-      .all() as Array<{ ordinal: number; name: string; sha256: string }>;
+      .prepare(`SELECT path, sha256, applied_at FROM ${quoteIdent(ledgerTable)} ORDER BY path ASC`)
+      .all() as Array<{ path: string; sha256: string; applied_at: string }>;
+  };
+
+  const dbCapabilities = {
+    d1Sessions: false,
+    exec: false,
+    blobReturnType: "uint8array",
   };
 
   return {
@@ -475,9 +530,9 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           exists: true,
           sqliteVersion: handle.version,
           sizeBytes: bytes,
-          capabilities: { fts5: true, json1: true, nonTransactionalMigrations: false },
+          capabilities: dbCapabilities,
         },
-        output: {},
+        output: { databaseId: databaseIdFor(ctx.job.organization, ctx.job.resourceUid) },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -504,9 +559,9 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           exists: true,
           sqliteVersion: handle.version,
           sizeBytes: statSync(handle.path).size,
-          capabilities: { fts5: true, json1: true, nonTransactionalMigrations: false },
+          capabilities: dbCapabilities,
         },
-        output: {},
+        output: { databaseId: databaseIdFor(organization, resource.uid) },
         observedAt: new Date(now()).toISOString(),
       };
     },
@@ -516,116 +571,157 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
       const manifestRef = ctx.job.spec.manifest as { url: string; sha256: string };
       const ledgerTable = String(ctx.job.spec.ledgerTable ?? "_takoform_migrations");
 
-      const handle = openHandle(ctx.job.organization, dbRef.resourceUid, false);
-      if (!handle) {
-        throw new EdgeV2PortError("target_unavailable", "Target SQLiteDatabase does not exist");
-      }
-
       const manifest = await ctx.artifacts.fetchManifest(manifestRef);
-      const { db } = handle;
-      const tableSql = quoteIdent(ledgerTable);
-      db.exec(
-        `CREATE TABLE IF NOT EXISTS ${tableSql} (ordinal INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)`,
-      );
 
-      const applied = readLedger(db, ledgerTable);
-      if (manifest.files.length < applied.length) {
-        throw new EdgeV2PortError(
-          "migration_order_invalid",
-          "Migration manifest omits previously applied migrations",
-          "none",
-        );
+      // Validate .sql extension and strictly ascending unsigned UTF-8 code-point order.
+      for (let i = 0; i < manifest.files.length; i += 1) {
+        const currentPath = manifest.files[i]!.path;
+        if (!currentPath.endsWith(".sql")) {
+          throw new EdgeV2PortError(
+            "migration_order_invalid",
+            `Migration path ${currentPath} must end with .sql`,
+            "none",
+          );
+        }
+        if (i > 0) {
+          const prevPath = manifest.files[i - 1]!.path;
+          if (
+            Buffer.compare(Buffer.from(prevPath, "utf8"), Buffer.from(currentPath, "utf8")) >= 0
+          ) {
+            throw new EdgeV2PortError(
+              "migration_order_invalid",
+              `Migration paths must be strictly ascending (${prevPath} >= ${currentPath})`,
+              "none",
+            );
+          }
+        }
       }
-      for (let i = 0; i < applied.length; i += 1) {
-        const prev = applied[i]!;
-        const entry = manifest.files[i]!;
-        if (prev.name !== entry.path || prev.sha256 !== entry.sha256) {
+
+      return withDbLock(ctx.job.organization, dbRef.resourceUid, () => {
+        const handle = openHandle(ctx.job.organization, dbRef.resourceUid, false);
+        if (!handle) {
+          throw new EdgeV2PortError("target_unavailable", "Target SQLiteDatabase does not exist");
+        }
+
+        const { db } = handle;
+        const tableSql = quoteIdent(ledgerTable);
+        db.exec(
+          `CREATE TABLE IF NOT EXISTS ${tableSql} (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+        );
+
+        const applied = readLedger(db, ledgerTable);
+        if (manifest.files.length < applied.length) {
           throw new EdgeV2PortError(
             "migration_history_mismatch",
-            `Applied migration #${i + 1} (${prev.name}) does not match manifest`,
+            "Migration manifest omits previously applied migrations",
             "none",
           );
         }
-      }
-
-      const pending = manifest.files.slice(applied.length);
-      for (const file of pending) {
-        // Fail closed on transactional: false — never silently substitute PRAGMA defer_foreign_keys = ON.
-        if (file.transactional === false) {
-          throw new EdgeV2PortError(
-            "unsupported_non_transactional_migration",
-            `Non-transactional migration ${file.path} is unsupported on this target`,
-            "none",
-          );
-        }
-      }
-
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      for (let offset = 0; offset < pending.length; offset += 1) {
-        const file = pending[offset]!;
-        const ordinal = applied.length + offset + 1;
-        let sqlText: string;
-        try {
-          sqlText = decoder.decode(file.bytes);
-        } catch {
-          throw new EdgeV2PortError(
-            "migration_sql_failed",
-            `Migration ${file.path} is not valid UTF-8`,
-            offset === 0 ? "none" : "partial",
-          );
-        }
-        let statements: string[];
-        try {
-          statements = splitSqlStatements(sqlText);
-        } catch {
-          throw new EdgeV2PortError(
-            "migration_sql_failed",
-            `Failed to parse SQL in migration ${file.path}`,
-            offset === 0 ? "none" : "partial",
-          );
-        }
-
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          for (const stmt of statements) {
-            if (/^\s*(?:ATTACH|DETACH)\b/i.test(stmt) || /\bload_extension\s*\(/i.test(stmt)) {
-              throw new Error("Disallowed SQL in migration");
-            }
-            db.exec(stmt);
+        for (let i = 0; i < applied.length; i += 1) {
+          const prev = applied[i]!;
+          const entry = manifest.files[i]!;
+          if (prev.path !== entry.path || prev.sha256 !== entry.sha256) {
+            throw new EdgeV2PortError(
+              "migration_history_mismatch",
+              `Applied migration #${i + 1} (${prev.path}) does not match manifest`,
+              "none",
+            );
           }
-          db.prepare(
-            `INSERT INTO ${tableSql} (ordinal, name, sha256, applied_at) VALUES (?, ?, ?, ?)`,
-          ).run(ordinal, file.path, file.sha256, new Date(ctx.now()).toISOString());
-          db.exec("COMMIT");
-        } catch {
+        }
+
+        const pending = manifest.files.slice(applied.length);
+        for (const file of pending) {
+          // Fail closed on transactional: false — never silently substitute PRAGMA defer_foreign_keys = ON.
+          if (file.transactional === false) {
+            throw new EdgeV2PortError(
+              "unsupported_non_transactional_migration",
+              `Non-transactional migration ${file.path} is unsupported on this target`,
+              "none",
+            );
+          }
+        }
+
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        for (let offset = 0; offset < pending.length; offset += 1) {
+          const file = pending[offset]!;
+          let sqlText: string;
           try {
-            db.exec("ROLLBACK");
+            sqlText = decoder.decode(file.bytes);
           } catch {
-            // Ignore rollback error
+            throw new EdgeV2PortError(
+              "migration_sql_failed",
+              `Migration ${file.path} is not valid UTF-8`,
+              offset === 0 ? "none" : "partial",
+            );
           }
-          throw new EdgeV2PortError(
-            "migration_sql_failed",
-            `SQL migration ${file.path} failed`,
-            offset === 0 ? "none" : "partial",
-          );
-        }
-      }
+          let statements: string[];
+          try {
+            statements = splitSqlStatements(sqlText);
+          } catch {
+            throw new EdgeV2PortError(
+              "migration_sql_failed",
+              `Failed to parse SQL in migration ${file.path}`,
+              offset === 0 ? "none" : "partial",
+            );
+          }
 
-      const finalLedger = readLedger(db, ledgerTable);
-      return {
-        observed: {
-          exists: true,
-          appliedCount: finalLedger.length,
-          lastMigration: finalLedger.at(-1)?.name ?? null,
-          ledgerTable,
-        },
-        output: {},
-        observedAt: new Date(ctx.now()).toISOString(),
-      };
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            for (const stmt of statements) {
+              const kw = leadingSqlKeyword(stmt);
+              if (
+                DISALLOWED_FIRST_TOKENS.has(kw) ||
+                DISALLOWED_TX_TOKENS.has(kw) ||
+                /\bload_extension\s*\(/i.test(stmt)
+              ) {
+                throw new Error(`Disallowed SQL statement in transactional migration: ${kw}`);
+              }
+              db.exec(stmt);
+            }
+            db.prepare(`INSERT INTO ${tableSql} (path, sha256, applied_at) VALUES (?, ?, ?)`).run(
+              file.path,
+              file.sha256,
+              new Date(ctx.now()).toISOString(),
+            );
+            db.exec("COMMIT");
+          } catch {
+            try {
+              db.exec("ROLLBACK");
+            } catch {
+              // Ignore rollback error
+            }
+            throw new EdgeV2PortError(
+              "migration_sql_failed",
+              `SQL migration ${file.path} failed`,
+              offset === 0 ? "none" : "partial",
+            );
+          }
+        }
+
+        const finalLedger = readLedger(db, ledgerTable);
+        const last = finalLedger.at(-1) ?? null;
+        return {
+          observed: {
+            exists: true,
+            manifestSha256: manifest.sha256,
+            appliedCount: finalLedger.length,
+            lastAppliedPath: last?.path ?? null,
+            lastAppliedSha256: last?.sha256 ?? null,
+            capabilities: { nonTransactionalDdl: false },
+          },
+          output: {
+            databaseResourceUid: dbRef.resourceUid,
+            ledgerTable,
+            appliedCount: finalLedger.length,
+          },
+          observedAt: new Date(ctx.now()).toISOString(),
+        };
+      });
     },
 
     async observeMigration(organization: string, resource: Resource): Promise<Observation> {
       const dbRef = resource.spec.database as { resourceUid: string };
+      const manifestRef = resource.spec.manifest as { url: string; sha256: string } | undefined;
       const ledgerTable = String(resource.spec.ledgerTable ?? "_takoform_migrations");
       const handle = openHandle(organization, dbRef.resourceUid, false);
       if (!handle) {
@@ -636,14 +732,21 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         };
       }
       const rows = readLedger(handle.db, ledgerTable);
+      const last = rows.at(-1) ?? null;
       return {
         observed: {
           exists: true,
+          ...(manifestRef?.sha256 ? { manifestSha256: manifestRef.sha256 } : {}),
           appliedCount: rows.length,
-          lastMigration: rows.at(-1)?.name ?? null,
-          ledgerTable,
+          lastAppliedPath: last?.path ?? null,
+          lastAppliedSha256: last?.sha256 ?? null,
+          capabilities: { nonTransactionalDdl: false },
         },
-        output: {},
+        output: {
+          databaseResourceUid: dbRef.resourceUid,
+          ledgerTable,
+          appliedCount: rows.length,
+        },
         observedAt: new Date(now()).toISOString(),
       };
     },

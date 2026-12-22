@@ -65,6 +65,7 @@ export function* verifyReferences(
       (ref.interface && !forms.get(target.form)?.interfaces.includes(ref.interface))
     )
       invalidSpec();
+    ref.check?.(target);
   }
   const seen = new Set<string>();
   const stack = [...targets.keys()];

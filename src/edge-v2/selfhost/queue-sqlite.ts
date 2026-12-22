@@ -34,7 +34,7 @@ export interface EdgeV2QueueProducer<Body = unknown> {
   send(body: Body, options?: QueueSendOptions): Promise<void>;
   sendBatch(
     messages: Iterable<QueueMessageSendRequest<Body>>,
-    options?: { readonly delaySeconds?: number },
+    options?: { readonly contentType?: QueueContentType; readonly delaySeconds?: number },
   ): Promise<void>;
 }
 
@@ -279,13 +279,21 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
     },
     async sendBatch(messages, opts) {
       const batchDelay = validateDelay(opts?.delaySeconds);
+      const defaultContentType = opts?.contentType ?? "json";
+      if (
+        defaultContentType !== "json" &&
+        defaultContentType !== "text" &&
+        defaultContentType !== "bytes"
+      ) {
+        throw new TypeError(`Unsupported queue contentType: ${String(defaultContentType)}`);
+      }
       const list = Array.from(messages);
       if (list.length === 0) return;
       if (list.length > MAX_BATCH_MESSAGES) {
         throw new RangeError(`sendBatch supports at most ${MAX_BATCH_MESSAGES} messages`);
       }
       const items = list.map((msg) => {
-        const contentType = msg.contentType ?? "json";
+        const contentType = msg.contentType ?? defaultContentType;
         if (contentType !== "json" && contentType !== "text" && contentType !== "bytes") {
           throw new TypeError(`Unsupported queue contentType: ${String(contentType)}`);
         }
@@ -362,13 +370,17 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
         queue: queue.queue_name,
         messages,
         ackAll() {
-          for (const msg of messages) decisions.set(msg.id, { action: "ack" });
+          for (const msg of messages) {
+            if (!decisions.has(msg.id)) decisions.set(msg.id, { action: "ack" });
+          }
         },
         retryAll(opts) {
           const delay =
             opts?.delaySeconds !== undefined ? validateDelay(opts.delaySeconds) : undefined;
-          for (const msg of messages)
-            decisions.set(msg.id, { action: "retry", delaySeconds: delay });
+          for (const msg of messages) {
+            if (!decisions.has(msg.id))
+              decisions.set(msg.id, { action: "retry", delaySeconds: delay });
+          }
         },
       };
 
@@ -455,13 +467,17 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
       const existing = readQueue(ctx.job.organization, ctx.job.resourceUid);
       const queueName =
         existing?.queue_name ?? deriveQueueName(ctx.job.organization, ctx.job.resourceUid);
+      const queueId = `qid_${createHash("sha256")
+        .update(`${ctx.job.organization}\0${ctx.job.resourceUid}`)
+        .digest("hex")
+        .slice(0, 16)}`;
       db.prepare(
         `INSERT INTO queues (org, uid, queue_name, retention_seconds) VALUES (?, ?, ?, ?)
          ON CONFLICT(org, uid) DO UPDATE SET retention_seconds = excluded.retention_seconds`,
       ).run(ctx.job.organization, ctx.job.resourceUid, queueName, retention);
       return {
         observed: { exists: true, messageRetentionSeconds: retention },
-        output: { queueName },
+        output: { queueId, queueName },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -501,9 +517,13 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
           observedAt: new Date(now()).toISOString(),
         };
       }
+      const queueId = `qid_${createHash("sha256")
+        .update(`${organization}\0${resource.uid}`)
+        .digest("hex")
+        .slice(0, 16)}`;
       return {
         observed: { exists: true, messageRetentionSeconds: row.retention_seconds },
-        output: { queueName: row.queue_name },
+        output: { queueId, queueName: row.queue_name },
         observedAt: new Date(now()).toISOString(),
       };
     },
@@ -559,9 +579,13 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
         ctx.job.spec.maxConcurrency !== undefined ? Number(ctx.job.spec.maxConcurrency) : null,
       );
 
+      const consumerId = `qcn_${createHash("sha256")
+        .update(`${ctx.job.organization}\0${ctx.job.resourceUid}`)
+        .digest("hex")
+        .slice(0, 16)}`;
       return {
         observed: { exists: true, active: true },
-        output: {},
+        output: { consumerId },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -579,9 +603,13 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
 
     async observeConsumer(organization: string, resource: Resource): Promise<Observation> {
       const row = readConsumer(organization, resource.uid);
+      const consumerId = `qcn_${createHash("sha256")
+        .update(`${organization}\0${resource.uid}`)
+        .digest("hex")
+        .slice(0, 16)}`;
       return {
         observed: row ? { exists: true, active: true } : { exists: false },
-        output: {},
+        output: row ? { consumerId } : {},
         observedAt: new Date(now()).toISOString(),
       };
     },

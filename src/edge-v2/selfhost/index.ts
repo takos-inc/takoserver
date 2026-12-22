@@ -37,6 +37,7 @@ export {
   type EdgeV2ActorSql,
   type EdgeV2ActorState,
   type EdgeV2ActorStorage,
+  type EdgeV2ActorStorageTransaction,
   type EdgeV2ActorStub,
   type EdgeV2HibernatableWebSocket,
   type EdgeV2SqlCursor,
@@ -208,7 +209,13 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
     now,
     hasScheduledHandler: options.hasScheduledHandler,
   });
-  const actor = createSelfHostActorPort({ rootDir: options.rootDir, meters, now });
+  let workerRef: SelfHostWorkerPort | null = null;
+  const actor = createSelfHostActorPort({
+    rootDir: options.rootDir,
+    meters,
+    now,
+    hasOwnerWorker: (org, actorUid) => workerRef?.actorOwnerFor(org, actorUid) !== null,
+  });
   const container = createSelfHostContainerPort({
     docker: options.docker,
     healthProbe: options.containerHealthProbe,
@@ -236,11 +243,15 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
       bindGroup("kv", (uid) => kv.binding(org, uid));
       bindGroup("buckets", (uid) => bucket.binding(org, uid));
       bindGroup("queues", (uid) => queue.binding(org, uid));
-      bindGroup("actors", (uid) => actor.namespace(org, uid));
-      bindGroup("actorClients", (uid) => actor.namespace(org, uid));
+      bindGroup("actors", (uid) => actor.namespace(org, uid, undefined, "owner"));
+      bindGroup("actorClients", (uid) => actor.namespace(org, uid, undefined, "client"));
+      bindGroup("services", (uid) =>
+        container.inspect(org, uid) ? container.fetcher(org, uid) : worker.fetcher(org, uid),
+      );
       return resolved;
     },
   });
+  workerRef = worker;
   const domain = createSelfHostDomainPort({
     cnameTarget: options.cnameTarget,
     now,

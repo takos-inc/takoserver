@@ -269,8 +269,13 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
           }
           expiration = nowSeconds() + Math.floor(opts.expirationTtl);
         } else if (opts?.expiration !== undefined) {
-          if (!Number.isSafeInteger(opts.expiration) || opts.expiration <= nowSeconds()) {
-            throw new RangeError("expiration must be a future Unix timestamp in seconds");
+          if (
+            !Number.isSafeInteger(opts.expiration) ||
+            opts.expiration < nowSeconds() + MIN_TTL_SECONDS
+          ) {
+            throw new RangeError(
+              `expiration must be at least ${MIN_TTL_SECONDS} seconds in the future`,
+            );
           }
           expiration = opts.expiration;
         }
@@ -353,7 +358,9 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
       openDb(ctx.job.organization, ctx.job.resourceUid, true);
       return {
         observed: { exists: true },
-        output: {},
+        output: {
+          namespaceId: `kv_${hashKey(ctx.job.organization, ctx.job.resourceUid).slice(0, 16)}`,
+        },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -375,7 +382,7 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
       const db = openDb(organization, resource.uid, false);
       return {
         observed: { exists: db !== null },
-        output: {},
+        output: db ? { namespaceId: `kv_${hashKey(organization, resource.uid).slice(0, 16)}` } : {},
         observedAt: new Date(now()).toISOString(),
       };
     },

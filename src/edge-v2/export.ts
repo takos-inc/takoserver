@@ -21,6 +21,21 @@ export interface EdgeV2ExportPorts {
   readonly actor?: Pick<ActorPort, "exportIndex" | "exportActor">;
 }
 
+function parseExportCursor(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  if (raw.length === 0 || raw.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(raw)) invalid();
+  return raw;
+}
+
+async function runWithCursorValidation<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof TypeError && /cursor/i.test(err.message)) invalid();
+    throw err;
+  }
+}
+
 function parseExportLimit(raw: string | undefined): number {
   if (raw === undefined) return 1000;
   if (!/^[1-9][0-9]{0,3}$/.test(raw)) invalid();
@@ -81,8 +96,12 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
           case EDGE_V2_KV_NAMESPACE_FORM: {
             if (ctx.query.key !== undefined || ctx.query.actorId !== undefined) invalid();
             if (!ports.kv) throw new Problem(503, "temporarily-unavailable");
+            const cursor = parseExportCursor(ctx.query.cursor);
             const limit = parseExportLimit(ctx.query.limit);
-            const page = await ports.kv.exportPage(org, uid, ctx.query.cursor ?? null, limit);
+            const kvPort = ports.kv;
+            const page = await runWithCursorValidation(() =>
+              kvPort.exportPage(org, uid, cursor, limit),
+            );
             if (!page) notFound();
             const ndjson =
               page.entries.map((entry) => JSON.stringify(entry)).join("\n") +
@@ -117,8 +136,12 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
               }
               return { status: 200, rawBody: obj.body, headers };
             }
+            const cursor = parseExportCursor(ctx.query.cursor);
             const limit = parseExportLimit(ctx.query.limit);
-            const page = await ports.bucket.exportIndex(org, uid, ctx.query.cursor ?? null, limit);
+            const bucketPort = ports.bucket;
+            const page = await runWithCursorValidation(() =>
+              bucketPort.exportIndex(org, uid, cursor, limit),
+            );
             if (!page) notFound();
             return {
               status: 200,
@@ -140,8 +163,12 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
                 headers: { "Content-Type": actorState.contentType },
               };
             }
+            const cursor = parseExportCursor(ctx.query.cursor);
             const limit = parseExportLimit(ctx.query.limit);
-            const page = await ports.actor.exportIndex(org, uid, ctx.query.cursor ?? null, limit);
+            const actorPort = ports.actor;
+            const page = await runWithCursorValidation(() =>
+              actorPort.exportIndex(org, uid, cursor, limit),
+            );
             if (!page) notFound();
             return {
               status: 200,

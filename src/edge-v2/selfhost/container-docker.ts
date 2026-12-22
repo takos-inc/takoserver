@@ -1,8 +1,12 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Observation, Resource } from "../../core/model.ts";
 import { parseRegistryAuthSecret } from "../catalog.ts";
 import { type ContainerPort, EdgeV2PortError, type PortContext } from "../ports.ts";
+import type { EdgeV2Fetcher } from "./workerd-worker.ts";
 
 export interface DockerCommandResult {
   readonly stdout: string;
@@ -57,6 +61,7 @@ export interface ContainerHealthProbe {
 }
 
 interface ActiveContainer {
+  readonly containerId: string;
   readonly containerName: string;
   readonly image: string;
   readonly exposure: "private" | "public";
@@ -77,6 +82,8 @@ interface ActiveContainer {
 export interface SelfHostContainerOptions {
   readonly docker?: DockerCommandRunner;
   readonly healthProbe?: ContainerHealthProbe;
+  readonly probeFetch?: typeof fetch;
+  readonly healthPollIntervalMs?: number;
   readonly baseDomain?: string;
   /** Isolated Docker network name used for egress: "internet" (with host metadata/peer blocks). */
   readonly internetNetwork?: string;
@@ -87,6 +94,7 @@ export interface SelfHostContainerOptions {
 
 export interface SelfHostContainerPort extends ContainerPort {
   inspect(organization: string, resourceUid: string): ActiveContainer | null;
+  fetcher(organization: string, resourceUid: string): EdgeV2Fetcher;
 }
 
 function hashId(org: string, uid: string): string {
@@ -102,6 +110,8 @@ export function createSelfHostContainerPort(
   options: SelfHostContainerOptions = {},
 ): SelfHostContainerPort {
   const docker = options.docker ?? createSystemDockerRunner();
+  const probeFetch = options.probeFetch ?? fetch;
+  const pollIntervalMs = options.healthPollIntervalMs ?? 250;
   const baseDomain = options.baseDomain ?? "containers.selfhost.invalid";
   const internetNetwork = options.internetNetwork ?? "takoserver-egress-internet";
   const allowlistNetwork = options.allowlistNetwork ?? "takoserver-egress-allowlist";
@@ -114,41 +124,83 @@ export function createSelfHostContainerPort(
     port,
     path,
     timeoutSeconds,
+    startupTimeoutSeconds,
   }) => {
-    const inspect = await docker.run([
-      "inspect",
-      "--format",
-      "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-      containerName,
-    ]);
-    if (inspect.exitCode !== 0) return false;
-    const ip = inspect.stdout.trim();
-    if (!ip) return false;
-    try {
-      const resp = await fetch(`http://${ip}:${port}${path}`, {
-        method: "GET",
-        redirect: "manual",
-        signal: AbortSignal.timeout(timeoutSeconds * 1000),
-      });
-      await resp.body?.cancel().catch(() => undefined);
-      return resp.status >= 200 && resp.status < 300;
-    } catch {
-      return false;
+    const deadline = now() + startupTimeoutSeconds * 1000;
+    for (;;) {
+      const inspect = await docker.run([
+        "inspect",
+        "--format",
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+        containerName,
+      ]);
+      const ip = inspect.exitCode === 0 ? inspect.stdout.trim() : "";
+      if (ip) {
+        const remainingMs = Math.max(1, deadline - now());
+        const attemptTimeoutMs = Math.min(timeoutSeconds * 1000, remainingMs);
+        try {
+          const resp = await probeFetch(`http://${ip}:${port}${path}`, {
+            method: "GET",
+            redirect: "manual",
+            signal: AbortSignal.timeout(attemptTimeoutMs),
+          });
+          await resp.body?.cancel().catch(() => undefined);
+          if (resp.status >= 200 && resp.status < 300) return true;
+        } catch {
+          // Retry until startupTimeoutSeconds expires
+        }
+      }
+      const remaining = deadline - now();
+      if (remaining <= 0) return false;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
     }
   };
 
   const probe = options.healthProbe ?? defaultProbe;
+  const maxDrainSeconds = 30;
 
   const stopAndRemove = async (containerName: string, shutdownGraceSeconds: number) => {
-    // Enforce SIGTERM drain bounded to shutdownGraceSeconds (and <= 30s stop window on host).
-    const drainSeconds = Math.max(1, Math.min(30, shutdownGraceSeconds));
+    // Enforce SIGTERM drain bounded to min(shutdownGraceSeconds, maxDrainSeconds).
+    const drainSeconds = Math.max(1, Math.min(maxDrainSeconds, shutdownGraceSeconds));
     await docker.run(["stop", "-t", String(drainSeconds), containerName]);
     await docker.run(["rm", "-f", containerName]);
+  };
+
+  const capabilities = {
+    scaleToZero: false,
+    egressAllowlist: true,
+    ephemeralInstance: false,
+    maxDrainSeconds,
   };
 
   return {
     inspect(organization, resourceUid) {
       return active.get(key(organization, resourceUid)) ?? null;
+    },
+
+    fetcher(organization, resourceUid): EdgeV2Fetcher {
+      return {
+        async fetch(input, init) {
+          const existing = active.get(key(organization, resourceUid));
+          if (!existing) {
+            return new Response("Container not found", { status: 404 });
+          }
+          const req = input instanceof Request ? input : new Request(input, init);
+          const inspect = await docker.run([
+            "inspect",
+            "--format",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            existing.containerName,
+          ]);
+          const ip = inspect.exitCode === 0 ? inspect.stdout.trim() : "";
+          if (!ip) {
+            return new Response("Container unavailable", { status: 503 });
+          }
+          const parsed = new URL(req.url);
+          const targetUrl = `http://${ip}:${existing.port}${parsed.pathname}${parsed.search}`;
+          return probeFetch(new Request(targetUrl, req));
+        },
+      };
     },
 
     async deploy(ctx: PortContext): Promise<Observation> {
@@ -179,6 +231,15 @@ export function createSelfHostContainerPort(
       const registryAuthSecret =
         typeof spec.registryAuthSecret === "string" ? spec.registryAuthSecret : undefined;
 
+      // Fail closed on ephemeralInstance: true — long-lived Docker containers reuse process state.
+      if (ephemeralInstance) {
+        throw new EdgeV2PortError(
+          "unsupported_ephemeral_instance",
+          "Ephemeral non-reusable instances are unsupported on this self-host Docker target",
+          "none",
+        );
+      }
+
       // Verify every declared secret is present in privateInputs
       for (const secretName of requiredSecrets) {
         if (!Object.hasOwn(ctx.inputs, secretName)) {
@@ -192,27 +253,15 @@ export function createSelfHostContainerPort(
         );
       }
 
-      // Authenticate to registry using registryAuthSecret ONLY — never inject into container env!
-      if (registryAuthSecret) {
-        const parsedAuth = parseRegistryAuthSecret(ctx.inputs[registryAuthSecret] ?? "");
-        if (!parsedAuth) {
-          throw new EdgeV2PortError("image_pull_failed", "Invalid registry auth JSON credential");
-        }
-        const username = parsedAuth.kind === "basic" ? parsedAuth.username : "oauth2";
-        const secret = parsedAuth.kind === "basic" ? parsedAuth.password : parsedAuth.bearer;
-        const login = await docker.run(
-          ["login", registryOfImage(image), "--username", username, "--password-stdin"],
-          { stdin: secret },
-        );
-        if (login.exitCode !== 0) {
-          throw new EdgeV2PortError("image_pull_failed", "Registry authentication failed");
-        }
-      }
+      const shortId = hashId(ctx.job.organization, ctx.job.resourceUid);
+      const containerId = `ctr_${shortId}`;
+      const candidateName = `takoserver-c-${shortId}-g${ctx.job.generation}`;
+      const networkArg =
+        egress === "none" ? "none" : egress === "internet" ? internetNetwork : allowlistNetwork;
 
-      const pull = await docker.run(["pull", image]);
-      if (pull.exitCode !== 0) {
-        throw new EdgeV2PortError("image_pull_failed", "Failed to pull digest-pinned OCI image");
-      }
+      // Ephemeral 0700 working directory isolates per-operation DOCKER_CONFIG and 0600 --env-file.
+      const opDir = mkdtempSync(join(tmpdir(), "takoserver-ctr-"));
+      chmodSync(opDir, 0o700);
 
       // Build runtime container env: strictly env + requiredSecrets (NEVER registryAuthSecret!)
       const containerEnv: Record<string, string> = { ...envMap };
@@ -220,48 +269,93 @@ export function createSelfHostContainerPort(
         containerEnv[secretName] = ctx.inputs[secretName]!;
       }
 
-      const shortId = hashId(ctx.job.organization, ctx.job.resourceUid);
-      const candidateName = `takoserver-c-${shortId}-g${ctx.job.generation}`;
-      const networkArg =
-        egress === "none" ? "none" : egress === "internet" ? internetNetwork : allowlistNetwork;
+      try {
+        let dockerConfigEnv: Readonly<Record<string, string>> | undefined;
+        // Authenticate to registry using an isolated per-operation DOCKER_CONFIG — never touch ~/.docker!
+        if (registryAuthSecret) {
+          const parsedAuth = parseRegistryAuthSecret(ctx.inputs[registryAuthSecret] ?? "");
+          if (!parsedAuth) {
+            throw new EdgeV2PortError("image_pull_failed", "Invalid registry auth JSON credential");
+          }
+          const dockerCfgDir = join(opDir, "docker-config");
+          mkdirSync(dockerCfgDir, { mode: 0o700 });
+          chmodSync(dockerCfgDir, 0o700);
+          dockerConfigEnv = { DOCKER_CONFIG: dockerCfgDir };
+          const username = parsedAuth.kind === "basic" ? parsedAuth.username : "oauth2";
+          const secret = parsedAuth.kind === "basic" ? parsedAuth.password : parsedAuth.bearer;
+          const login = await docker.run(
+            ["login", registryOfImage(image), "--username", username, "--password-stdin"],
+            { stdin: secret, env: dockerConfigEnv },
+          );
+          if (login.exitCode !== 0) {
+            throw new EdgeV2PortError("image_pull_failed", "Registry authentication failed");
+          }
+        }
 
-      const runArgs = [
-        "run",
-        "-d",
-        "--name",
-        candidateName,
-        "--init",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        `--cpus=${cpu}`,
-        `--memory=${memoryMb}m`,
-        `--memory-swap=${memoryMb}m`,
-        `--stop-timeout=${Math.max(1, Math.min(30, shutdownGraceSeconds))}`,
-        `--network=${networkArg}`,
-        "--label",
-        `takoserver.org=${ctx.job.organization}`,
-        "--label",
-        `takoserver.uid=${ctx.job.resourceUid}`,
-        "--label",
-        `takoserver.generation=${ctx.job.generation}`,
-        "--label",
-        `takoserver.egress=${egress}`,
-      ];
-      if (egress === "allowlist" && egressAllowlist) {
-        runArgs.push("--label", `takoserver.egress_allowlist=${egressAllowlist.join(",")}`);
-      }
-      if (ephemeralInstance) {
-        runArgs.push("--read-only");
-      }
-      for (const [k, v] of Object.entries(containerEnv)) {
-        runArgs.push("-e", `${k}=${v}`);
-      }
-      runArgs.push(image);
+        const pull = await docker.run(
+          ["pull", image],
+          dockerConfigEnv ? { env: dockerConfigEnv } : undefined,
+        );
+        if (pull.exitCode !== 0) {
+          throw new EdgeV2PortError("image_pull_failed", "Failed to pull digest-pinned OCI image");
+        }
 
-      const started = await docker.run(runArgs);
-      if (started.exitCode !== 0) {
-        await docker.run(["rm", "-f", candidateName]);
-        throw new EdgeV2PortError("container_startup_failed", "Container failed to start");
+        const runArgs = [
+          "run",
+          "-d",
+          "--name",
+          candidateName,
+          "--init",
+          "--cap-drop=ALL",
+          "--security-opt=no-new-privileges:true",
+          `--cpus=${cpu}`,
+          `--memory=${memoryMb}m`,
+          `--memory-swap=${memoryMb}m`,
+          `--stop-timeout=${Math.max(1, Math.min(maxDrainSeconds, shutdownGraceSeconds))}`,
+          `--network=${networkArg}`,
+          "--label",
+          `takoserver.org=${ctx.job.organization}`,
+          "--label",
+          `takoserver.uid=${ctx.job.resourceUid}`,
+          "--label",
+          `takoserver.generation=${ctx.job.generation}`,
+          "--label",
+          `takoserver.egress=${egress}`,
+        ];
+        if (egress === "allowlist" && egressAllowlist) {
+          runArgs.push("--label", `takoserver.egress_allowlist=${egressAllowlist.join(",")}`);
+        }
+
+        // Pass env & secrets without placing ANY plaintext values on argv:
+        // single-line values go in an ephemeral 0600 --env-file; multi-line values pass via -e KEY + spawn env.
+        const envFileLines: string[] = [];
+        const multilineEnv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(containerEnv)) {
+          if (v.includes("\n") || v.includes("\r")) {
+            runArgs.push("-e", k);
+            multilineEnv[k] = v;
+          } else {
+            envFileLines.push(`${k}=${v}`);
+          }
+        }
+        if (envFileLines.length > 0) {
+          const envFilePath = join(opDir, "container.env");
+          writeFileSync(envFilePath, `${envFileLines.join("\n")}\n`, { mode: 0o600 });
+          chmodSync(envFilePath, 0o600);
+          runArgs.push("--env-file", envFilePath);
+        }
+        runArgs.push(image);
+
+        const started = await docker.run(
+          runArgs,
+          Object.keys(multilineEnv).length > 0 ? { env: multilineEnv } : undefined,
+        );
+        if (started.exitCode !== 0) {
+          await docker.run(["rm", "-f", candidateName]);
+          throw new EdgeV2PortError("container_startup_failed", "Container failed to start");
+        }
+      } finally {
+        rmSync(opDir, { recursive: true, force: true });
       }
 
       // Health-gated rollout: keep prior healthy container intact if candidate fails health probe!
@@ -284,6 +378,7 @@ export function createSelfHostContainerPort(
       const prev = active.get(key(ctx.job.organization, ctx.job.resourceUid));
       const url = exposure === "public" ? `https://c-${shortId}.${baseDomain}` : undefined;
       const nextContainer: ActiveContainer = {
+        containerId,
         containerName: candidateName,
         image,
         exposure,
@@ -310,12 +405,16 @@ export function createSelfHostContainerPort(
         observed: {
           exists: true,
           ready: true,
+          exposure,
+          port,
           cpu,
           memoryMb,
+          diskMb,
+          egress,
           runningInstances: nextContainer.runningInstances,
-          ephemeralInstance,
+          capabilities,
         },
-        output: url ? { url } : {},
+        output: url ? { containerId, url } : { containerId },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -342,12 +441,18 @@ export function createSelfHostContainerPort(
         observed: {
           exists: true,
           ready: true,
+          exposure: existing.exposure,
+          port: existing.port,
           cpu: existing.cpu,
           memoryMb: existing.memoryMb,
+          diskMb: existing.diskMb,
+          egress: existing.egress,
           runningInstances: existing.runningInstances,
-          ephemeralInstance: existing.ephemeralInstance,
+          capabilities,
         },
-        output: existing.url ? { url: existing.url } : {},
+        output: existing.url
+          ? { containerId: existing.containerId, url: existing.url }
+          : { containerId: existing.containerId },
         observedAt: new Date(now()).toISOString(),
       };
     },

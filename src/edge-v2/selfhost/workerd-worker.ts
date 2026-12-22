@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Observation, Resource } from "../../core/model.ts";
+import { EDGE_V2_BASELINE_COMPATIBILITY_FLAGS } from "../catalog.ts";
 import { EDGE_REQUESTS_METER, EGRESS_BYTES_METER, type EdgeV2MeterCollector } from "../meters.ts";
 import {
   EdgeV2PortError,
@@ -35,11 +36,15 @@ interface StoredAsset {
 }
 
 interface WorkerRevision {
+  readonly organization: string;
+  readonly resourceUid: string;
   readonly revision: string;
   readonly compatibilityDate: string;
   readonly compatibilityFlags: readonly string[];
   readonly hasCode: boolean;
   readonly hasAssets: boolean;
+  readonly codeSha256?: string;
+  readonly assetsSha256?: string;
   readonly entrypoint?: string;
   readonly codeFiles: ReadonlyMap<string, Uint8Array>;
   readonly assets: ReadonlyMap<string, StoredAsset>;
@@ -50,7 +55,9 @@ interface WorkerRevision {
   readonly vars: Readonly<Record<string, string>>;
   readonly secrets: Readonly<Record<string, string>>;
   readonly bindings: Readonly<Record<string, unknown>>;
+  readonly ownedActorUids: readonly string[];
   readonly capnpConfig: string;
+  readonly hostname: string;
   readonly url: string;
 }
 
@@ -86,9 +93,14 @@ function hashKey(org: string, uid: string): string {
   return createHash("sha256").update(`${org}\0${uid}`).digest("hex");
 }
 
-function deriveWorkerUrl(baseDomain: string, org: string, uid: string): string {
+function deriveWorkerAddress(
+  baseDomain: string,
+  org: string,
+  uid: string,
+): { hostname: string; url: string } {
   const slug = hashKey(org, uid).slice(0, 16);
-  return `https://w-${slug}.${baseDomain}`;
+  const hostname = `w-${slug}.${baseDomain}`;
+  return { hostname, url: `https://${hostname}` };
 }
 
 function renderWorkerdCapnp(params: {
@@ -200,17 +212,18 @@ export function resolveStaticAsset(
   notFoundHandling: NotFoundHandling,
 ): { response: Response; billedRequest: boolean } | null {
   const url = new URL(request.url);
-  const rawPath = decodeURIComponent(url.pathname);
+  let rawPath: string;
+  try {
+    rawPath = decodeURIComponent(url.pathname);
+  } catch {
+    return { response: new Response("Bad Request", { status: 400 }), billedRequest: false };
+  }
   const search = url.search;
   const trimmed = rawPath.startsWith("/") ? rawPath.slice(1) : rawPath;
 
   const exact = trimmed ? assets.get(trimmed) : undefined;
   if (htmlHandling === "none") {
     if (exact) return { response: serveStoredAsset(request, exact), billedRequest: true };
-    if (rawPath === "/") {
-      const rootIdx = assets.get("index.html");
-      if (rootIdx) return { response: serveStoredAsset(request, rootIdx), billedRequest: true };
-    }
   } else {
     // Redirect explicit /index.html and *.html canonical URLs when htmlHandling is enabled
     if (trimmed === "index.html" && assets.has("index.html")) {
@@ -295,13 +308,23 @@ export interface SelfHostWorkerPort extends WorkerPort {
   registerHandler(organization: string, resourceUid: string, handler: WorkerFetchHandler): void;
   /** Dispatches an HTTP request to the active blue/green revision. */
   handleRequest(organization: string, resourceUid: string, request: Request): Promise<Response>;
+  /** Returns a Fetcher binding targeting this Worker (used by bindings.services). */
+  fetcher(organization: string, resourceUid: string): EdgeV2Fetcher;
+  /** Returns the owning Worker resourceUid for an ActorNamespace, or null if none attached. */
+  actorOwnerFor(organization: string, actorUid: string): string | null;
   /** Returns generated workerd capnp configuration for the active revision (never contains secret values). */
   capnpConfig(organization: string, resourceUid: string): string | null;
   /** Returns active revision metadata for inspection (secrets redacted). */
   inspect(
     organization: string,
     resourceUid: string,
-  ): { revision: string; url: string; hasCode: boolean; hasAssets: boolean } | null;
+  ): {
+    revision: string;
+    hostname: string;
+    url: string;
+    hasCode: boolean;
+    hasAssets: boolean;
+  } | null;
 }
 
 export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHostWorkerPort {
@@ -311,10 +334,25 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
   const now = options.now ?? Date.now;
   const active = new Map<string, WorkerRevision>();
   const handlers = new Map<string, WorkerFetchHandler>();
+  const actorOwners = new Map<string, string>();
+  const actorOwnerKey = (org: string, actorUid: string) => `${org}\0${actorUid}`;
 
-  return {
+  const port: SelfHostWorkerPort = {
     registerHandler(organization, resourceUid, handler) {
       handlers.set(hashKey(organization, resourceUid), handler);
+    },
+
+    fetcher(organization, resourceUid): EdgeV2Fetcher {
+      return {
+        async fetch(input, init) {
+          const req = input instanceof Request ? input : new Request(input, init);
+          return port.handleRequest(organization, resourceUid, req);
+        },
+      };
+    },
+
+    actorOwnerFor(organization, actorUid) {
+      return actorOwners.get(actorOwnerKey(organization, actorUid)) ?? null;
     },
 
     capnpConfig(organization, resourceUid) {
@@ -326,6 +364,7 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
       if (!rev) return null;
       return {
         revision: rev.revision,
+        hostname: rev.hostname,
         url: rev.url,
         hasCode: rev.hasCode,
         hasAssets: rev.hasAssets,
@@ -443,17 +482,31 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
         }
       }
 
+      const bindings =
+        (spec.bindings as Record<string, Record<string, { resourceUid: string }>> | undefined) ??
+        {};
+      const ownedActorUids = Object.values(bindings.actors ?? {}).map((r) => r.resourceUid);
+      for (const actorUid of ownedActorUids) {
+        const owner = actorOwners.get(actorOwnerKey(ctx.job.organization, actorUid));
+        if (owner && owner !== ctx.job.resourceUid) {
+          throw new EdgeV2PortError(
+            "binding_conflict",
+            `ActorNamespace ${actorUid} is already owned by Worker ${owner}`,
+            "none",
+          );
+        }
+      }
+
       const codeFiles = new Map<string, Uint8Array>();
       let entrypoint: string | undefined;
+      let codeSha256: string | undefined;
       if (codeSpec) {
         const manifest = await ctx.artifacts.fetchManifest(codeSpec.manifest);
+        codeSha256 = manifest.sha256;
         entrypoint = manifest.entrypoint ?? manifest.files[0]?.path;
         if (!entrypoint) {
           throw new EdgeV2PortError("invalid_bundle", "Code manifest has no entrypoint");
         }
-        const bindings =
-          (spec.bindings as Record<string, Record<string, { resourceUid: string }>> | undefined) ??
-          {};
         const actorRefs = bindings.actors ?? {};
         if (options.resolveActorClass && Object.keys(actorRefs).length > 0) {
           const classes: string[] = [];
@@ -469,13 +522,15 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
       }
 
       const assets = new Map<string, StoredAsset>();
+      let assetsSha256: string | undefined;
       if (assetsSpec) {
         const manifest = await ctx.artifacts.fetchManifest(assetsSpec.manifest);
+        assetsSha256 = manifest.sha256;
         for (const file of manifest.files) {
           assets.set(file.path, {
             path: file.path,
             bytes: file.bytes,
-            contentType: guessContentType(file.path, file.contentType),
+            contentType: guessContentType(file.path, file.mediaType ?? file.contentType),
             etag: `"${file.sha256.slice(0, 32)}"`,
           });
         }
@@ -510,13 +565,22 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
       });
       writeFileSync(join(stageDir, "config.capnp"), capnpConfig);
 
-      const url = deriveWorkerUrl(baseDomain, ctx.job.organization, ctx.job.resourceUid);
+      const { hostname, url } = deriveWorkerAddress(
+        baseDomain,
+        ctx.job.organization,
+        ctx.job.resourceUid,
+      );
+      const prev = active.get(k);
       const nextRev: WorkerRevision = {
+        organization: ctx.job.organization,
+        resourceUid: ctx.job.resourceUid,
         revision,
         compatibilityDate,
         compatibilityFlags,
         hasCode: Boolean(codeSpec),
         hasAssets: Boolean(assetsSpec),
+        ...(codeSha256 ? { codeSha256 } : {}),
+        ...(assetsSha256 ? { assetsSha256 } : {}),
         entrypoint,
         codeFiles,
         assets,
@@ -527,9 +591,23 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
         vars: { ...vars },
         secrets: Object.fromEntries(requiredSecrets.map((name) => [name, ctx.inputs[name]!])),
         bindings: (spec.bindings as Record<string, unknown> | undefined) ?? {},
+        ownedActorUids,
         capnpConfig,
+        hostname,
         url,
       };
+      // Update actor ownership atomically on cutover
+      if (prev) {
+        for (const oldActorUid of prev.ownedActorUids) {
+          if (!ownedActorUids.includes(oldActorUid)) {
+            const ak = actorOwnerKey(ctx.job.organization, oldActorUid);
+            if (actorOwners.get(ak) === ctx.job.resourceUid) actorOwners.delete(ak);
+          }
+        }
+      }
+      for (const actorUid of ownedActorUids) {
+        actorOwners.set(actorOwnerKey(ctx.job.organization, actorUid), ctx.job.resourceUid);
+      }
       // Atomic cutover to new blue/green revision
       active.set(k, nextRev);
 
@@ -537,18 +615,25 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
         observed: {
           exists: true,
           ready: true,
-          revision,
-          hasCode: nextRev.hasCode,
-          hasAssets: nextRev.hasAssets,
-          assetCount: assets.size,
+          activeRevision: revision,
+          ...(codeSha256 ? { codeSha256 } : {}),
+          ...(assetsSha256 ? { assetsSha256 } : {}),
+          capabilities: { compatibilityFlags: [...EDGE_V2_BASELINE_COMPATIBILITY_FLAGS] },
         },
-        output: { url },
+        output: { url, hostname },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
 
     async remove(ctx: PortContext): Promise<void> {
       const k = hashKey(ctx.job.organization, ctx.job.resourceUid);
+      const prev = active.get(k);
+      if (prev) {
+        for (const actorUid of prev.ownedActorUids) {
+          const ak = actorOwnerKey(ctx.job.organization, actorUid);
+          if (actorOwners.get(ak) === ctx.job.resourceUid) actorOwners.delete(ak);
+        }
+      }
       active.delete(k);
       handlers.delete(k);
       rmSync(join(dir, k), { recursive: true, force: true });
@@ -567,14 +652,15 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
         observed: {
           exists: true,
           ready: true,
-          revision: rev.revision,
-          hasCode: rev.hasCode,
-          hasAssets: rev.hasAssets,
-          assetCount: rev.assets.size,
+          activeRevision: rev.revision,
+          ...(rev.codeSha256 ? { codeSha256: rev.codeSha256 } : {}),
+          ...(rev.assetsSha256 ? { assetsSha256: rev.assetsSha256 } : {}),
+          capabilities: { compatibilityFlags: [...EDGE_V2_BASELINE_COMPATIBILITY_FLAGS] },
         },
-        output: { url: rev.url },
+        output: { url: rev.url, hostname: rev.hostname },
         observedAt: new Date(now()).toISOString(),
       };
     },
   };
+  return port;
 }

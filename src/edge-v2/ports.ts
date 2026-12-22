@@ -22,7 +22,12 @@ import {
   EDGE_V2_SQLITE_MIGRATION_FORM,
   EDGE_V2_WORKER_FORM,
 } from "./catalog.ts";
-import { validArtifactUrl, validManifestRelativePath } from "./network.ts";
+import {
+  isPublicUnicastIp,
+  validArtifactUrl,
+  validManifestRelativePath,
+  validPublicDnsName,
+} from "./network.ts";
 
 export const MAX_MANIFEST_BYTES = 1_048_576; // 1 MiB
 export const MAX_MANIFEST_FILES = 2_048;
@@ -51,6 +56,7 @@ export interface ResolvedArtifactFile {
   readonly path: string;
   readonly sha256: string;
   readonly bytes: Uint8Array;
+  readonly mediaType?: string;
   readonly contentType?: string;
   readonly transactional?: boolean;
 }
@@ -122,6 +128,51 @@ async function readBoundedBytes(response: Response, maxBytes: number): Promise<U
   return merged;
 }
 
+async function defaultCheckPublicHost(hostname: string): Promise<void> {
+  const normalized = hostname.toLowerCase();
+  if (!validPublicDnsName(normalized)) {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
+  }
+  const dnsModuleName = "node:dns/promises";
+  let lookupFn:
+    | ((host: string, opts: { all: true; verbatim: true }) => Promise<Array<{ address: string }>>)
+    | null = null;
+  try {
+    const dnsMod = (await import(/* @vite-ignore */ dnsModuleName)) as {
+      lookup?: (
+        host: string,
+        opts: { all: true; verbatim: true },
+      ) => Promise<Array<{ address: string }>>;
+    };
+    if (typeof dnsMod.lookup === "function") lookupFn = dnsMod.lookup;
+  } catch {
+    lookupFn = null;
+  }
+  if (!lookupFn) {
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      "DNS SSRF verifier unavailable; provide checkHost explicitly",
+    );
+  }
+  let records: Array<{ address: string }>;
+  try {
+    records = await lookupFn(normalized, { all: true, verbatim: true });
+  } catch {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host DNS lookup failed");
+  }
+  if (records.length === 0) {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host resolved no addresses");
+  }
+  for (const record of records) {
+    if (!isPublicUnicastIp(record.address)) {
+      throw new EdgeV2PortError(
+        "artifact_fetch_failed",
+        "Artifact host resolved to non-public address",
+      );
+    }
+  }
+}
+
 async function fetchExactArtifactBytes(
   url: string,
   expectedSha256: string,
@@ -132,13 +183,12 @@ async function fetchExactArtifactBytes(
     throw new EdgeV2PortError("artifact_fetch_failed", "Disallowed artifact URL");
   }
   const parsed = new URL(url);
-  if (options.checkHost) {
-    try {
-      await options.checkHost(parsed.hostname);
-    } catch (err) {
-      if (err instanceof EdgeV2PortError) throw err;
-      throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
-    }
+  const checkHost = options.checkHost ?? defaultCheckPublicHost;
+  try {
+    await checkHost(parsed.hostname);
+  } catch (err) {
+    if (err instanceof EdgeV2PortError) throw err;
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
   }
   const fetcher = options.fetch ?? fetch;
   let response: Response;
@@ -233,6 +283,9 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         ) {
           throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest file entry");
         }
+        if (record.mediaType !== undefined && typeof record.mediaType !== "string") {
+          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file mediaType");
+        }
         if (record.contentType !== undefined && typeof record.contentType !== "string") {
           throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file contentType");
         }
@@ -248,6 +301,7 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
           path,
           sha256,
           bytes,
+          ...(record.mediaType !== undefined ? { mediaType: record.mediaType } : {}),
           ...(record.contentType !== undefined ? { contentType: record.contentType } : {}),
           ...(record.transactional !== undefined ? { transactional: record.transactional } : {}),
         });

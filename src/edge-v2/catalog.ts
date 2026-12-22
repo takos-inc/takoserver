@@ -1,7 +1,9 @@
 import { CUSTOM_DOMAIN_FORM } from "../core/domain-admission.ts";
 import { canonical, type Document, identifier, object } from "../core/json.ts";
 import type { Form, Reference, TargetFailureCode } from "../core/model.ts";
-import { invalidSpec } from "../core/problem.ts";
+import { invalidSpec, Problem } from "../core/problem.ts";
+import type { RecordState } from "../core/records.ts";
+import { get, scan } from "../storage/transaction.ts";
 import { isValidEdgeCron } from "./cron.ts";
 import {
   canonicalCustomDomainHostname,
@@ -74,6 +76,17 @@ const RESERVED_CLASSES = new Set(
   "__proto__ arguments eval await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield".split(
     " ",
   ),
+);
+
+export const EDGE_V2_BASELINE_COMPATIBILITY_FLAGS = Object.freeze([
+  "enable_request_signal",
+  "global_fetch_strictly_public",
+  "no_handle_cross_request_promise_resolution",
+  "nodejs_compat",
+] as const);
+
+const DEFAULT_ALLOWED_COMPAT_FLAGS: ReadonlySet<string> = new Set(
+  EDGE_V2_BASELINE_COMPATIBILITY_FLAGS,
 );
 
 const ALLOWED_CONTAINER_CPUS = new Set([0.25, 0.5, 1, 2, 4]);
@@ -283,7 +296,10 @@ function assertImmutable(prior: Document | null, next: Document, fields: readonl
   }
 }
 
-export function normalizeWorkerSpec(spec: Document): {
+export function normalizeWorkerSpec(
+  spec: Document,
+  allowedCompatibilityFlags: ReadonlySet<string> = DEFAULT_ALLOWED_COMPAT_FLAGS,
+): {
   spec: Document;
   references: Reference[];
   requiredSecrets: string[];
@@ -308,7 +324,12 @@ export function normalizeWorkerSpec(spec: Document): {
     if (!Array.isArray(rawFlags) || rawFlags.length > 32) invalidSpec();
     const seenFlags = new Set<string>();
     for (const item of rawFlags) {
-      if (typeof item !== "string" || !COMPAT_FLAG_RE.test(item) || seenFlags.has(item)) {
+      if (
+        typeof item !== "string" ||
+        !COMPAT_FLAG_RE.test(item) ||
+        !allowedCompatibilityFlags.has(item) ||
+        seenFlags.has(item)
+      ) {
         invalidSpec();
       }
       seenFlags.add(item);
@@ -412,7 +433,8 @@ export function normalizeWorkerSpec(spec: Document): {
       if (!object(catVal)) invalidSpec();
       const entries = Object.entries(catVal);
       if (entries.length > 64) invalidSpec();
-      if (!hasCode && entries.length > 0) invalidSpec();
+      if (entries.length === 0) continue;
+      if (!hasCode) invalidSpec();
       const normCat: Document = {};
       for (const [bindName, rawRef] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
         claimName(bindName);
@@ -422,7 +444,9 @@ export function normalizeWorkerSpec(spec: Document): {
       }
       normBindings[cat.field] = normCat;
     }
-    result.bindings = normBindings;
+    if (Object.keys(normBindings).length > 0) {
+      result.bindings = normBindings;
+    }
   }
 
   return { spec: result, references, requiredSecrets };
@@ -583,8 +607,20 @@ export function normalizeContainerSpec(spec: Document): {
   return { spec: result, requiredKeys };
 }
 
+function ownedActorUids(spec: Document): string[] {
+  const bindings = spec.bindings;
+  if (!object(bindings) || !object(bindings.actors)) return [];
+  const uids: string[] = [];
+  for (const ref of Object.values(bindings.actors)) {
+    if (object(ref) && typeof ref.resourceUid === "string") uids.push(ref.resourceUid);
+  }
+  return uids;
+}
+
 export interface EdgeV2CatalogOptions {
   readonly listed?: boolean;
+  /** Additional Host-supported workerd compatibility flags beyond the baseline 4. */
+  readonly extraCompatibilityFlags?: readonly string[];
   /** Optional custom domain allowlist/validator hook. */
   readonly customDomainForm?: Partial<Pick<Form, "admit" | "finish">>;
 }
@@ -592,6 +628,9 @@ export interface EdgeV2CatalogOptions {
 /** Returns all 11 Edge Forms 2.0.0 ready to pass to `new Host({ forms: edgeV2Forms() })`. */
 export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
   const listed = options.listed ?? true;
+  const allowedCompatFlags = options.extraCompatibilityFlags?.length
+    ? new Set([...EDGE_V2_BASELINE_COMPATIBILITY_FLAGS, ...options.extraCompatibilityFlags])
+    : DEFAULT_ALLOWED_COMPAT_FLAGS;
 
   const workerForm: Form = {
     form: EDGE_V2_WORKER_FORM,
@@ -605,8 +644,40 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
       "actor_class_not_exported",
       "secret_missing",
     ],
+    *admit(resource, action) {
+      if (action === "delete") return;
+      for (const actorUid of ownedActorUids(resource.spec)) {
+        const prefix = `${actorUid}:`;
+        let cursor: string | null = null;
+        for (;;) {
+          const page: Array<{ key: string; value: boolean }> = yield* scan<boolean>(
+            "reference",
+            prefix,
+            cursor,
+            100,
+          );
+          for (const entry of page) {
+            const refUid = entry.key.slice(prefix.length);
+            if (refUid === resource.uid) continue;
+            const other = yield* get<RecordState>("resource", refUid);
+            if (
+              other &&
+              other.resource.form === EDGE_V2_WORKER_FORM &&
+              other.resource.phase !== "deleting" &&
+              (ownedActorUids(other.resource.spec).includes(actorUid) ||
+                (other.resource.confirmed !== null &&
+                  ownedActorUids(other.resource.confirmed.spec).includes(actorUid)))
+            ) {
+              throw new Problem(422, "binding_conflict");
+            }
+          }
+          if (page.length < 100) break;
+          cursor = page.at(-1)?.key ?? null;
+        }
+      }
+    },
     validate(spec, privateNames, _prior, privateInputsPresent = false) {
-      const normalized = normalizeWorkerSpec(spec);
+      const normalized = normalizeWorkerSpec(spec, allowedCompatFlags);
       const { retainedPrivateNames } = reconcilePrivateNames(
         normalized.requiredSecrets,
         privateNames,
@@ -653,8 +724,11 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
           {
             uid: target.resourceUid,
             forms: [EDGE_V2_WORKER_FORM, EDGE_V2_CONTAINER_FORM],
-            ready: (resource) =>
-              resource.form !== EDGE_V2_CONTAINER_FORM || resource.spec.exposure === "public",
+            check: (resource) => {
+              if (resource.form === EDGE_V2_CONTAINER_FORM && resource.spec.exposure !== "public") {
+                throw new Problem(422, "target_not_public");
+              }
+            },
           },
         ],
       };
@@ -814,6 +888,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
     failureCodes: [
       ...SHARED_FAILURE_CODES,
       "invalid_cron_expression",
+      "unsupported_cron_schedule",
       "worker_missing_scheduled_handler",
     ],
     validate(spec, _privateNames, prior) {
@@ -863,6 +938,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
       "container_startup_failed",
       "unsupported_egress_mode",
       "unsupported_instance_shape",
+      "unsupported_ephemeral_instance",
       "secret_missing",
     ],
     validate(spec, privateNames, prior, privateInputsPresent = false) {

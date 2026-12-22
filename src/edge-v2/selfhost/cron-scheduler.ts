@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Observation, Resource } from "../../core/model.ts";
 import { matchesEdgeCron, type ParsedEdgeCron, parseEdgeCron } from "../cron.ts";
 import { EDGE_REQUESTS_METER, type EdgeV2MeterCollector } from "../meters.ts";
@@ -58,6 +59,8 @@ export function createSelfHostCronPort(options: SelfHostCronOptions = {}): SelfH
   const now = options.now ?? Date.now;
   const triggers = new Map<string, CronRecord>();
   const key = (org: string, uid: string) => `${org}\0${uid}`;
+  const triggerIdFor = (org: string, uid: string) =>
+    `crn_${createHash("sha256").update(`${org}\0${uid}`).digest("hex").slice(0, 16)}`;
 
   return {
     pause(organization: string, resourceUid?: string) {
@@ -156,7 +159,10 @@ export function createSelfHostCronPort(options: SelfHostCronOptions = {}): SelfH
       });
       return {
         observed: { exists: true, active: !(existing?.paused ?? false), cron: cronExpr },
-        output: {},
+        output: {
+          triggerId: triggerIdFor(ctx.job.organization, ctx.job.resourceUid),
+          cron: cronExpr,
+        },
         observedAt: new Date(ctx.now()).toISOString(),
       };
     },
@@ -176,7 +182,10 @@ export function createSelfHostCronPort(options: SelfHostCronOptions = {}): SelfH
       }
       return {
         observed: { exists: true, active: !record.paused, cron: record.parsed.expression },
-        output: {},
+        output: {
+          triggerId: triggerIdFor(organization, resource.uid),
+          cron: record.parsed.expression,
+        },
         observedAt: new Date(now()).toISOString(),
       };
     },

@@ -82,6 +82,7 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
     const migManifest = await makeManifest([migSql]);
 
     const artifacts = createArtifactFetcher({
+      checkHost: async () => {},
       fetch: (async (input: RequestInfo | URL) => {
         const url =
           typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -244,6 +245,29 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
         { APP_SECRET: "worker-secret" },
       );
 
+      // Verify Worker output carries hostname + url, and bindings.services is wired!
+      const workerGet = await call("GET", `/resources/${workerUid}`, { token: "org-a-token" });
+      expect(workerGet.status).toBe(200);
+      const workerDoc = (await workerGet.json()) as {
+        output: { url?: string; hostname?: string };
+      };
+      expect(typeof workerDoc.output.hostname).toBe("string");
+      expect(workerDoc.output.url).toBe(`https://${workerDoc.output.hostname}`);
+
+      let sawServiceFetcher = false;
+      edge.ports.worker.registerHandler("org-a", workerUid, async (_req, env) => {
+        const helper = env.HELPER as { fetch?: unknown } | undefined;
+        sawServiceFetcher = typeof helper?.fetch === "function";
+        return new Response("wired");
+      });
+      const svcResp = await edge.ports.worker.handleRequest(
+        "org-a",
+        workerUid,
+        new Request("https://app.example.net/api/ping"),
+      );
+      expect(svcResp.status).toBe(200);
+      expect(sawServiceFetcher).toBe(true);
+
       // 4. Layer 2: SQLiteMigration, CustomDomain, QueueConsumer, CronTrigger
       const migUid = await createAndDrain("db-mig", EDGE_V2_SQLITE_MIGRATION_FORM, {
         database: { resourceUid: dbUid },
@@ -304,11 +328,19 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       });
       expect(blockedPut.status).toBe(403);
 
-      // Unauthenticated -> 401; Cross-org -> 404
+      // Unauthenticated -> 401; Cross-org -> 404; Malformed cursor -> 400 (never 500!)
       expect((await call("GET", `/ext/edge-v2/export/${dbUid}`)).status).toBe(401);
       expect(
         (await call("GET", `/ext/edge-v2/export/${dbUid}`, { token: "org-b-token" })).status,
       ).toBe(404);
+      expect(
+        (await call("GET", `/ext/edge-v2/export/${kvUid}?cursor=!!!`, { token: "org-a-token" }))
+          .status,
+      ).toBe(400);
+      expect(
+        (await call("GET", `/ext/edge-v2/export/${bktUid}?cursor=a`, { token: "org-a-token" }))
+          .status,
+      ).toBe(400);
 
       // SQLiteDatabase export -> valid SQLite 3 database containing migrated 'alice' row!
       const dbExport = await call("GET", `/ext/edge-v2/export/${dbUid}`, { token: "org-a-token" });

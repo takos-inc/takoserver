@@ -49,6 +49,7 @@ export interface Reference {
   uid: string;
   forms?: readonly string[];
   interface?: string;
+  check?: (resource: Resource) => void;
   ready?: (resource: Resource) => boolean;
   busyWhenPending?: boolean;
 }
@@ -99,11 +100,13 @@ export type TargetFailureCode =
   | "worker_missing_queue_handler"
   | "consumer_already_attached"
   | "invalid_cron_expression"
+  | "unsupported_cron_schedule"
   | "worker_missing_scheduled_handler"
   | "image_pull_failed"
   | "container_startup_failed"
   | "unsupported_egress_mode"
-  | "unsupported_instance_shape";
+  | "unsupported_instance_shape"
+  | "unsupported_ephemeral_instance";
 export interface Form {
   form: string;
   update: boolean;
