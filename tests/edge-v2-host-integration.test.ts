@@ -19,6 +19,7 @@ import {
   EDGE_V2_SQLITE_DATABASE_FORM,
   EDGE_V2_SQLITE_MIGRATION_FORM,
   EDGE_V2_WORKER_FORM,
+  EdgeV2PortError,
   sha256Hex,
 } from "../src/edge-v2/index.ts";
 import { createSelfHostEdgeV2 } from "../src/edge-v2/selfhost/index.ts";
@@ -503,6 +504,233 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
 
       const remaining = await call("GET", "/resources", { token: "org-a-token" });
       expect(((await remaining.json()) as { items: unknown[] }).items).toHaveLength(0);
+    } finally {
+      edge.close();
+    }
+  });
+
+  test("maps transient EdgeV2PortError export failures to RFC 9457 503 with Cache-Control: no-store without leaking details", async () => {
+    const dir = makeTempDir();
+    const store = memoryStore();
+    const domainReservations = memoryStore();
+    const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(9), new Uint8Array(32).fill(10));
+    const edge = createSelfHostEdgeV2({ rootDir: dir });
+
+    let sqliteError: Error = new EdgeV2PortError(
+      "target_unavailable",
+      "Cloudflare DO Export API client is required for binary .sqlite export",
+    );
+    let kvError: Error = new EdgeV2PortError("target_unavailable", "CF KV list export failed");
+    let bucketIndexError: Error = new EdgeV2PortError("backend_unavailable", "R2 list unavailable");
+    let bucketObjectError: Error = new EdgeV2PortError("target_unavailable", "R2 get unavailable");
+    let actorIndexError: Error = new EdgeV2PortError("target_unavailable", "DO list unavailable");
+    let actorStateError: Error = new EdgeV2PortError("target_unavailable", "DO export unavailable");
+
+    const baseUrl = "https://host.selfhost.net/takoform";
+    const api = createApi({
+      baseUrl,
+      store,
+      domainReservations,
+      keys,
+      forms: edge.forms,
+      capacity: 100,
+      target: edge.target,
+      extensions: edge.extensions,
+      extraRoutes: (host) =>
+        edge.createExportRoutes(host, {
+          sqlite: {
+            async exportSnapshot() {
+              throw sqliteError;
+            },
+          },
+          kv: {
+            async exportPage() {
+              throw kvError;
+            },
+          },
+          bucket: {
+            async exportIndex() {
+              throw bucketIndexError;
+            },
+            async exportObject() {
+              throw bucketObjectError;
+            },
+          },
+          actor: {
+            async exportIndex() {
+              throw actorIndexError;
+            },
+            async exportActor() {
+              throw actorStateError;
+            },
+          },
+        }),
+      authorize: function* () {
+        yield* get("test", "noop");
+        return { write: true, billing: false };
+      },
+      authenticate: async (request) => {
+        if (request.headers.get("Authorization") === "Bearer org-a-token") {
+          return { organization: "org-a", actor: "owner-a", sessionId: null };
+        }
+        throw new Problem(401, "unauthenticated");
+      },
+    });
+
+    let seq = 0;
+    const createConfirmed = async (name: string, form: string, spec: Record<string, unknown>) => {
+      seq += 1;
+      const resp = await api.fetch(
+        new Request(`${baseUrl}/resources`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer org-a-token",
+            "Content-Type": "application/json",
+            "Idempotency-Key": `export-503-test-key-${String(seq).padStart(6, "0")}`,
+          },
+          body: JSON.stringify({ form, name, spec }),
+        }),
+      );
+      expect(resp.status).toBe(202);
+      const op = (await resp.json()) as { id: string; resourceUid: string };
+      expect((await api.host.dispatch("org-a", op.id, edge.target))?.status).toBe("succeeded");
+      return op.resourceUid;
+    };
+
+    const expectProblem = async (
+      path: string,
+      expectedStatus: number,
+      expectedType: string,
+      expectedTitle: string,
+    ) => {
+      const res = await api.fetch(
+        new Request(`${baseUrl}${path}`, {
+          method: "GET",
+          headers: { Authorization: "Bearer org-a-token" },
+        }),
+      );
+      expect(res.status).toBe(expectedStatus);
+      expect(res.headers.get("Content-Type")).toBe("application/problem+json");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body).toEqual({
+        type: expectedType,
+        title: expectedTitle,
+        status: expectedStatus,
+      });
+    };
+
+    try {
+      const dbUid = await createConfirmed("err-db", EDGE_V2_SQLITE_DATABASE_FORM, {});
+      const kvUid = await createConfirmed("err-kv", EDGE_V2_KV_NAMESPACE_FORM, {});
+      const bktUid = await createConfirmed("err-bkt", EDGE_V2_OBJECT_BUCKET_FORM, {});
+      const actUid = await createConfirmed("err-act", EDGE_V2_ACTOR_NAMESPACE_FORM, {
+        className: "Room",
+      });
+      const hexActorId = "a".repeat(64);
+
+      const unavailableType = "https://takoform.com/v1/problems/temporarily-unavailable";
+      await expectProblem(
+        `/ext/edge-v2/export/${dbUid}`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+      await expectProblem(
+        `/ext/edge-v2/export/${kvUid}`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+      await expectProblem(
+        `/ext/edge-v2/export/${bktUid}`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+      await expectProblem(
+        `/ext/edge-v2/export/${bktUid}?key=hello.txt`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+      await expectProblem(
+        `/ext/edge-v2/export/${actUid}`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+      await expectProblem(
+        `/ext/edge-v2/export/${actUid}?actorId=${hexActorId}`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+
+      // database_busy -> 503 temporarily-unavailable
+      sqliteError = new EdgeV2PortError("database_busy", "SQLITE_BUSY during snapshot");
+      await expectProblem(
+        `/ext/edge-v2/export/${dbUid}`,
+        503,
+        unavailableType,
+        "Temporarily unavailable",
+      );
+
+      // dependency_conflict -> 409 dependency-conflict
+      sqliteError = new EdgeV2PortError("dependency_conflict", "Target database is being replaced");
+      await expectProblem(
+        `/ext/edge-v2/export/${dbUid}`,
+        409,
+        "https://takoform.com/v1/problems/dependency-conflict",
+        "Dependency prevents action",
+      );
+
+      // Unexpected EdgeV2PortError remains 500 Internal server error with no internal detail leak
+      sqliteError = new EdgeV2PortError("execution_failed", "sensitive internal stack detail");
+      await expectProblem(
+        `/ext/edge-v2/export/${dbUid}`,
+        500,
+        "about:blank",
+        "Internal server error",
+      );
+
+      // Suppress unused-var lint if needed by re-verifying cursor TypeError still maps to 400
+      kvError = new TypeError("Invalid export cursor");
+      await expectProblem(
+        `/ext/edge-v2/export/${kvUid}?cursor=abc`,
+        400,
+        "https://takoform.com/v1/problems/invalid-request",
+        "Invalid request",
+      );
+      bucketIndexError = new TypeError("Invalid cursor encoding");
+      await expectProblem(
+        `/ext/edge-v2/export/${bktUid}?cursor=abc`,
+        400,
+        "https://takoform.com/v1/problems/invalid-request",
+        "Invalid request",
+      );
+      actorIndexError = new TypeError("Malformed cursor");
+      await expectProblem(
+        `/ext/edge-v2/export/${actUid}?cursor=abc`,
+        400,
+        "https://takoform.com/v1/problems/invalid-request",
+        "Invalid request",
+      );
+      // Ensure object/actor state non-cursor TypeErrors are NOT misclassified as 400
+      bucketObjectError = new TypeError("Unexpected cursor property read");
+      await expectProblem(
+        `/ext/edge-v2/export/${bktUid}?key=hello.txt`,
+        500,
+        "about:blank",
+        "Internal server error",
+      );
+      actorStateError = new TypeError("Unexpected cursor property read");
+      await expectProblem(
+        `/ext/edge-v2/export/${actUid}?actorId=${hexActorId}`,
+        500,
+        "about:blank",
+        "Internal server error",
+      );
     } finally {
       edge.close();
     }
