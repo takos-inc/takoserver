@@ -18,16 +18,22 @@ const METER_V2 = "/2.0.0";
 export const EDGE_REQUESTS_METER = `${METER_BASE}edge-requests${METER_V2}`;
 export const COMPUTE_CPU_MS_METER = `${METER_BASE}compute-cpu-ms${METER_V2}`;
 export const CONTAINER_MILLI_VCPU_SECONDS_METER = `${METER_BASE}container-milli-vcpu-seconds${METER_V2}`;
+export const CONTAINER_MEMORY_MIB_SECONDS_METER = `${METER_BASE}container-memory-mib-seconds${METER_V2}`;
+export const ACTOR_ACTIVE_MIB_SECONDS_METER = `${METER_BASE}actor-active-mib-seconds${METER_V2}`;
 export const STORAGE_BYTE_SECONDS_METER = `${METER_BASE}storage-byte-seconds${METER_V2}`;
-export const STORAGE_OPERATIONS_METER = `${METER_BASE}storage-operations${METER_V2}`;
+export const STORAGE_READS_METER = `${METER_BASE}storage-reads${METER_V2}`;
+export const STORAGE_WRITES_METER = `${METER_BASE}storage-writes${METER_V2}`;
 export const EGRESS_BYTES_METER = `${METER_BASE}egress-bytes${METER_V2}`;
 
 export type EdgeV2MeterUrl =
   | typeof EDGE_REQUESTS_METER
   | typeof COMPUTE_CPU_MS_METER
   | typeof CONTAINER_MILLI_VCPU_SECONDS_METER
+  | typeof CONTAINER_MEMORY_MIB_SECONDS_METER
+  | typeof ACTOR_ACTIVE_MIB_SECONDS_METER
   | typeof STORAGE_BYTE_SECONDS_METER
-  | typeof STORAGE_OPERATIONS_METER
+  | typeof STORAGE_READS_METER
+  | typeof STORAGE_WRITES_METER
   | typeof EGRESS_BYTES_METER;
 
 export interface EdgeV2MeterDefinition {
@@ -62,6 +68,18 @@ export const EDGE_V2_METERS: readonly EdgeV2MeterDefinition[] = Object.freeze([
     forms: [EDGE_V2_CONTAINER_FORM],
   },
   {
+    url: CONTAINER_MEMORY_MIB_SECONDS_METER,
+    slug: "container-memory-mib-seconds",
+    kind: "duration",
+    forms: [EDGE_V2_CONTAINER_FORM],
+  },
+  {
+    url: ACTOR_ACTIVE_MIB_SECONDS_METER,
+    slug: "actor-active-mib-seconds",
+    kind: "duration",
+    forms: [EDGE_V2_ACTOR_NAMESPACE_FORM],
+  },
+  {
     url: STORAGE_BYTE_SECONDS_METER,
     slug: "storage-byte-seconds",
     kind: "duration",
@@ -74,14 +92,26 @@ export const EDGE_V2_METERS: readonly EdgeV2MeterDefinition[] = Object.freeze([
     ],
   },
   {
-    url: STORAGE_OPERATIONS_METER,
-    slug: "storage-operations",
+    url: STORAGE_READS_METER,
+    slug: "storage-reads",
+    kind: "event",
+    forms: [
+      EDGE_V2_SQLITE_DATABASE_FORM,
+      EDGE_V2_KV_NAMESPACE_FORM,
+      EDGE_V2_OBJECT_BUCKET_FORM,
+      EDGE_V2_ACTOR_NAMESPACE_FORM,
+    ],
+  },
+  {
+    url: STORAGE_WRITES_METER,
+    slug: "storage-writes",
     kind: "event",
     forms: [
       EDGE_V2_SQLITE_DATABASE_FORM,
       EDGE_V2_KV_NAMESPACE_FORM,
       EDGE_V2_OBJECT_BUCKET_FORM,
       EDGE_V2_QUEUE_FORM,
+      EDGE_V2_QUEUE_CONSUMER_FORM,
       EDGE_V2_ACTOR_NAMESPACE_FORM,
     ],
   },
@@ -197,6 +227,60 @@ export function containerMilliVcpuSeconds(
   return assertNonNegativeSafeInt(Math.ceil(totalMilliVcpuMs / 1000), "containerMilliVcpuSeconds");
 }
 
+/** `ceil(sum(activeMillis * realizedMemoryMb) / 1000)` for allocated Container memory duration. */
+export function containerMemoryMiBSeconds(
+  instances: readonly { readonly activeMillis: number; readonly realizedMemoryMb: number }[],
+): number {
+  let totalMiBMs = 0;
+  for (const instance of instances) {
+    if (
+      !Number.isFinite(instance.activeMillis) ||
+      instance.activeMillis < 0 ||
+      !Number.isFinite(instance.realizedMemoryMb) ||
+      instance.realizedMemoryMb < 0
+    ) {
+      throw new RangeError("Invalid container memory telemetry");
+    }
+    totalMiBMs += instance.activeMillis * instance.realizedMemoryMb;
+  }
+  return assertNonNegativeSafeInt(Math.ceil(totalMiBMs / 1000), "containerMemoryMiBSeconds");
+}
+
+/** `ceil(sum(activeMillis * realizedMemoryMb) / 1000)` for active non-hibernated Actor duration. */
+export function actorActiveMiBSeconds(
+  spans: readonly { readonly activeMillis: number; readonly realizedMemoryMb: number }[],
+): number {
+  let totalMiBMs = 0;
+  for (const span of spans) {
+    if (
+      !Number.isFinite(span.activeMillis) ||
+      span.activeMillis < 0 ||
+      !Number.isFinite(span.realizedMemoryMb) ||
+      span.realizedMemoryMb < 0
+    ) {
+      throw new RangeError("Invalid actor active duration telemetry");
+    }
+    totalMiBMs += span.activeMillis * span.realizedMemoryMb;
+  }
+  return assertNonNegativeSafeInt(Math.ceil(totalMiBMs / 1000), "actorActiveMiBSeconds");
+}
+
+/** KV billable unit count scaled to 4 KiB blocks (`max(1, ceil(bytes / 4096))`). */
+export function kvUnits4KiB(bytes: number): number {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    throw new RangeError("KV byte size must be a non-negative finite number");
+  }
+  return bytes <= 0 ? 1 : assertNonNegativeSafeInt(Math.ceil(bytes / 4096), "kvUnits4KiB");
+}
+
+/** Queue billable unit count scaled to 64 KiB chunks (`max(1, ceil(bytes / 65536))`). */
+export function queueUnits64KiB(bytes: number): number {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    throw new RangeError("Queue byte size must be a non-negative finite number");
+  }
+  return bytes <= 0 ? 1 : assertNonNegativeSafeInt(Math.ceil(bytes / 65536), "queueUnits64KiB");
+}
+
 /** `ceil(averageStoredBytes * intervalSeconds)` over `[periodStart, periodEnd)`. */
 export function storageByteSeconds(averageStoredBytes: number, intervalMs: number): number {
   if (
@@ -222,7 +306,7 @@ export interface MeterSplitPart {
 }
 
 /**
- * Splits event-count meters (`edge-requests`, `storage-operations`, `egress-bytes`) across
+ * Splits event-count meters (`edge-requests`, `storage-reads`, `storage-writes`, `egress-bytes`) across
  * boundary timestamps `cutsMs` strictly by event timestamp (`< T` vs `>= T`).
  */
 export function splitEventMeter(
@@ -357,7 +441,7 @@ export function splitProportionalUsageQuantity(
 
 /**
  * Splits duration/storage-integral meters (`compute-cpu-ms`, `container-milli-vcpu-seconds`,
- * `storage-byte-seconds`) using exact Hamilton largest-remainder integer allocation over
+ * `container-memory-mib-seconds`, `actor-active-mib-seconds`, `storage-byte-seconds`) using exact Hamilton largest-remainder integer allocation over
  * active sub-intervals whose parts are always non-negative and sum strictly to `totalQuantity`.
  */
 export function splitProportionalMeter(

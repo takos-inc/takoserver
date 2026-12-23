@@ -1,12 +1,12 @@
 # Edge Forms 2.0.0 Native Runtime
 
-Takoserver implements all 11 Takoform Edge Forms 2.0.0 and all 6 Edge Meters 2.0.0 directly on open Cloudflare Workers (`workerd` / WinterTC) runtime interfaces.
+Takoserver implements all 11 Takoform Edge Forms 2.0.0 and all 9 Edge Meters 2.0.0 directly on open Cloudflare Workers (`workerd` / WinterTC) runtime interfaces.
 
 ## Modules
 
 - `src/edge-v2/` (exported as `./edge-v2`, browser and `workerd` compatible):
   - `catalog.ts`: all 11 Form definitions (`https://edge.forms.takoform.com/forms/<Name>/2.0.0/`), 7 Interfaces (`.../interfaces/<name>/2.0.0`), closed Edge Forms 2.0.0 normalizers, acyclic 3-layer reference graph, and full-replacement `privateInputs` validation (`http.md`, Section 8).
-  - `meters.ts`: all 6 Meter definitions (`https://edge.forms.takoform.com/meters/<slug>/2.0.0`), exact UTC 1h/15m/1m alignment, event and non-zero-preserving proportional splits, and `EdgeV2MeterCollector`.
+  - `meters.ts`: all 9 Meter definitions (`https://edge.forms.takoform.com/meters/<slug>/2.0.0`), exact UTC 1h/15m/1m alignment, event and non-zero-preserving proportional splits, and `EdgeV2MeterCollector`.
   - `ports.ts`: 9 shared backend interfaces (`WorkerPort`, `DomainPort`, `SqlitePort`, `KvPort`, `BucketPort`, `QueuePort`, `CronPort`, `ActorPort`, `ContainerPort`), SSRF-safe SHA-256 `createArtifactFetcher`, durable `Store`-backed receipt/fence persistence, and `createEdgeV2Target`.
   - `export.ts`: read-only no-`PUT` Exit Grace handler at `GET {root}/ext/edge-v2/export/{uid}` (`SQLiteDatabase`, `KVNamespace`, `ObjectBucket`, `ActorNamespace`).
 - `src/edge-v2/selfhost/` (exported as `./edge-v2/selfhost`, Linux Node/Bun self-host):

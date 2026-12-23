@@ -4,9 +4,12 @@ import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import {
+  ACTOR_ACTIVE_MIB_SECONDS_METER,
+  actorActiveMiBSeconds,
   EDGE_REQUESTS_METER,
   type EdgeV2MeterCollector,
-  STORAGE_OPERATIONS_METER,
+  STORAGE_READS_METER,
+  STORAGE_WRITES_METER,
 } from "../meters.ts";
 import type { ActorExportState, ActorPort, PortContext } from "../ports.ts";
 
@@ -276,13 +279,15 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
     const handle = openActorDb(org, uid, actorId, true)!;
     const { db, path } = handle;
     const socketKey = `${org}\0${uid}\0${actorId}`;
-    const recordOp = () => {
-      options.meters?.record(org, uid, STORAGE_OPERATIONS_METER, 1, now());
+    const recordRead = (count = 1) => {
+      options.meters?.record(org, uid, STORAGE_READS_METER, count, now());
+    };
+    const recordWrite = (count = 1) => {
+      options.meters?.record(org, uid, STORAGE_WRITES_METER, count, now());
     };
 
     const sql: EdgeV2ActorSql = {
       exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): EdgeV2SqlCursor<T> {
-        recordOp();
         const before = Number(
           (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
         );
@@ -299,6 +304,12 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
           (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
         );
         const rowsWritten = Math.max(0, after - before);
+        if (rowsWritten > 0) {
+          recordWrite(rowsWritten);
+          if (rows.length > 0) recordRead(rows.length);
+        } else {
+          recordRead(Math.max(1, rows.length));
+        }
         let cursorIdx = 0;
         return {
           columnNames: cols,
@@ -340,7 +351,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
     const storage: EdgeV2ActorStorage = {
       sql,
       async get(keyOrKeys: string | string[]): Promise<never> {
-        recordOp();
+        recordRead(1);
         if (Array.isArray(keyOrKeys)) {
           const map = new Map<string, unknown>();
           for (const k of keyOrKeys) {
@@ -357,7 +368,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         return (row ? JSON.parse(row.v) : undefined) as never;
       },
       async put(keyOrEntries: string | Record<string, unknown>, value?: unknown) {
-        recordOp();
+        recordWrite(1);
         if (typeof keyOrEntries === "string") {
           db.prepare(
             "INSERT INTO _actor_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -372,7 +383,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         }
       },
       async delete(keyOrKeys: string | string[]): Promise<never> {
-        recordOp();
+        recordWrite(1);
         if (Array.isArray(keyOrKeys)) {
           let removed = 0;
           for (const k of keyOrKeys) {
@@ -385,7 +396,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         return (Number(info.changes) > 0) as never;
       },
       async deleteAll() {
-        recordOp();
+        recordWrite(1);
         db.exec("DELETE FROM _actor_kv; DELETE FROM _actor_meta;");
       },
       async list<T = unknown>(opts?: {
@@ -396,7 +407,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         limit?: number;
         reverse?: boolean;
       }) {
-        recordOp();
+        recordRead(1);
         const order = opts?.reverse ? "DESC" : "ASC";
         const rows = db.prepare(`SELECT k, v FROM _actor_kv ORDER BY k ${order}`).all() as Array<{
           k: string;
@@ -470,6 +481,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         return row ? Number(row.v) : null;
       },
       async setAlarm(scheduledTime: number | Date) {
+        recordWrite(1);
         const ms = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
         if (!Number.isFinite(ms)) throw new RangeError("Invalid alarm timestamp");
         db.prepare(
@@ -617,11 +629,29 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
             }
             const req = input instanceof Request ? input : new Request(input, init);
             return enqueueActorTurn(lockKey, async () => {
-              options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
+              const turnStartMs = now();
+              options.meters?.record(
+                organization,
+                resourceUid,
+                EDGE_REQUESTS_METER,
+                1,
+                turnStartMs,
+              );
               const activeHandler = resolveHandler();
-              if (!activeHandler?.fetch)
-                return new Response("Actor fetch not implemented", { status: 501 });
-              return activeHandler.fetch(req, state);
+              try {
+                if (!activeHandler?.fetch)
+                  return new Response("Actor fetch not implemented", { status: 501 });
+                return await activeHandler.fetch(req, state);
+              } finally {
+                const elapsedMs = Math.max(1, now() - turnStartMs);
+                options.meters?.record(
+                  organization,
+                  resourceUid,
+                  ACTOR_ACTIVE_MIB_SECONDS_METER,
+                  actorActiveMiBSeconds([{ activeMillis: elapsedMs, realizedMemoryMb: 128 }]),
+                  now(),
+                );
+              }
             });
           },
           async triggerAlarm() {
@@ -629,17 +659,53 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
               const alarmMs = await state.storage.getAlarm();
               if (alarmMs === null || alarmMs > now()) return;
               await state.storage.deleteAlarm();
-              options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
+              const turnStartMs = now();
+              options.meters?.record(
+                organization,
+                resourceUid,
+                EDGE_REQUESTS_METER,
+                1,
+                turnStartMs,
+              );
               const activeHandler = resolveHandler();
-              if (activeHandler?.alarm) await activeHandler.alarm(state);
+              try {
+                if (activeHandler?.alarm) await activeHandler.alarm(state);
+              } finally {
+                const elapsedMs = Math.max(1, now() - turnStartMs);
+                options.meters?.record(
+                  organization,
+                  resourceUid,
+                  ACTOR_ACTIVE_MIB_SECONDS_METER,
+                  actorActiveMiBSeconds([{ activeMillis: elapsedMs, realizedMemoryMb: 128 }]),
+                  now(),
+                );
+              }
             });
           },
           async deliverWebSocketMessage(ws, message) {
             return enqueueActorTurn(lockKey, async () => {
-              options.meters?.record(organization, resourceUid, EDGE_REQUESTS_METER, 1, now());
+              const turnStartMs = now();
+              options.meters?.record(
+                organization,
+                resourceUid,
+                EDGE_REQUESTS_METER,
+                1,
+                turnStartMs,
+              );
               const activeHandler = resolveHandler();
-              if (activeHandler?.webSocketMessage) {
-                await activeHandler.webSocketMessage(ws, message, state);
+              try {
+                if (activeHandler?.webSocketMessage) {
+                  await activeHandler.webSocketMessage(ws, message, state);
+                }
+              } finally {
+                const elapsedMs = Math.max(1, now() - turnStartMs);
+                options.meters?.record(
+                  organization,
+                  resourceUid,
+                  ACTOR_ACTIVE_MIB_SECONDS_METER,
+                  actorActiveMiBSeconds([{ activeMillis: elapsedMs, realizedMemoryMb: 128 }]),
+                  now(),
+                );
               }
             });
           },

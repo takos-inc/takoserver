@@ -6,7 +6,8 @@ import type { Observation, Resource } from "../../core/model.ts";
 import {
   EDGE_REQUESTS_METER,
   type EdgeV2MeterCollector,
-  STORAGE_OPERATIONS_METER,
+  queueUnits64KiB,
+  STORAGE_WRITES_METER,
 } from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type QueuePort } from "../ports.ts";
 
@@ -261,7 +262,11 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
       }
       throw err;
     }
-    options.meters?.record(org, queueUid, STORAGE_OPERATIONS_METER, encoded.length, nowMs);
+    const enqueueUnits = encoded.reduce(
+      (sum, item) => sum + queueUnits64KiB(item.bytes.byteLength),
+      0,
+    );
+    options.meters?.record(org, queueUid, STORAGE_WRITES_METER, enqueueUnits, nowMs);
   };
 
   const binding = <Body = unknown>(
@@ -427,6 +432,13 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
                 settleMs,
                 settleMs + dlq.retention_seconds * 1000,
               );
+              options.meters?.record(
+                organization,
+                consumerUid,
+                STORAGE_WRITES_METER,
+                queueUnits64KiB(row.payload.byteLength),
+                settleMs,
+              );
               deadLettered += 1;
             } else {
               acked += 1;
@@ -437,6 +449,13 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
               nextAttempts,
               settleMs + delaySeconds * 1000,
               row.id,
+            );
+            options.meters?.record(
+              organization,
+              consumerUid,
+              STORAGE_WRITES_METER,
+              queueUnits64KiB(row.payload.byteLength),
+              settleMs,
             );
             retried += 1;
           }

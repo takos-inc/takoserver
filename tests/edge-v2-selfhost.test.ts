@@ -20,7 +20,8 @@ import {
   EDGE_V2_WORKER_FORM,
   EdgeV2MeterCollector,
   EdgeV2PortError,
-  STORAGE_OPERATIONS_METER,
+  STORAGE_READS_METER,
+  STORAGE_WRITES_METER,
   sha256Hex,
 } from "../src/edge-v2/index.ts";
 import {
@@ -440,7 +441,8 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
       ).c;
       exportedDb.close();
       expect(exportedCount).toBe(1158);
-      expect(meters.snapshot().some((m) => m.meter === STORAGE_OPERATIONS_METER)).toBe(true);
+      expect(meters.snapshot().some((m) => m.meter === STORAGE_READS_METER)).toBe(true);
+      expect(meters.snapshot().some((m) => m.meter === STORAGE_WRITES_METER)).toBe(true);
     } finally {
       sqlite.close();
     }

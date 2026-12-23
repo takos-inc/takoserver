@@ -18,6 +18,6 @@ bun run test:postgres
 - `src/http/`: Takoform v1 HTTP transport (`createApi`) with origin checks, discovery, and pluggable extension routes (`extraRoutes` / `extensions`).
 - `src/identity/`, `src/settlement/`, `src/billing/`: Direct Login, Settlement allowances/meters (1m/15m/1h UTC windows), billing ledgers, checkout, and account API/page.
 - `src/storage/`: PostgreSQL 17 (`./postgres`) and SQLite Durable Object (`./durable`) transactional stores.
-- `src/edge-v2/`: platform-neutral Edge Forms 2.0.0 catalog (11 Forms, 7 Interfaces), 6 Meters, backend ports, `createEdgeV2Target`, and read-only Exit Grace export (`GET {root}/ext/edge-v2/export/{uid}`). See [docs/edge-v2.md](docs/edge-v2.md).
+- `src/edge-v2/`: platform-neutral Edge Forms 2.0.0 catalog (11 Forms, 7 Interfaces), 9 Meters, backend ports, `createEdgeV2Target`, and read-only Exit Grace export (`GET {root}/ext/edge-v2/export/{uid}`). See [docs/edge-v2.md](docs/edge-v2.md).
 - `src/edge-v2/selfhost/`: OSS self-host implementations (`workerd`, Caddy, native SQLite `D1Database`, SQLite KV/Queue, filesystem `R2Bucket`, Vixie cron, `DurableObjectNamespace`, rootless Docker `Container`).
 - `src/selfhost.ts`: combines PostgreSQL, identity, billing, Takoform HTTP API, and optional Edge v2 Exit Grace export routes.

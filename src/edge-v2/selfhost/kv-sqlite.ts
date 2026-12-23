@@ -3,7 +3,12 @@ import { mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
-import { type EdgeV2MeterCollector, STORAGE_OPERATIONS_METER } from "../meters.ts";
+import {
+  type EdgeV2MeterCollector,
+  kvUnits4KiB,
+  STORAGE_READS_METER,
+  STORAGE_WRITES_METER,
+} from "../meters.ts";
 import type { KvExportEntry, KvPort, PortContext } from "../ports.ts";
 
 const MAX_KEY_BYTES = 512;
@@ -226,8 +231,23 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
   };
 
   const binding = (organization: string, resourceUid: string): EdgeV2KvNamespace => {
-    const recordOp = () => {
-      options.meters?.record(organization, resourceUid, STORAGE_OPERATIONS_METER, 1, now());
+    const recordRead = (bytes: number) => {
+      options.meters?.record(
+        organization,
+        resourceUid,
+        STORAGE_READS_METER,
+        kvUnits4KiB(bytes),
+        now(),
+      );
+    };
+    const recordWrite = (bytes: number) => {
+      options.meters?.record(
+        organization,
+        resourceUid,
+        STORAGE_WRITES_METER,
+        kvUnits4KiB(bytes),
+        now(),
+      );
     };
     const ensureDb = () => {
       const db = openDb(organization, resourceUid, false);
@@ -241,8 +261,8 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
     ): Promise<{ value: unknown; metadata: unknown; cacheStatus: null }> => {
       assertValidKvKey(key);
       const db = ensureDb();
-      recordOp();
       const row = readRow(db, key);
+      recordRead(row ? row.v.byteLength : 0);
       if (!row) return { value: null, metadata: null, cacheStatus: null };
       const type = resolveGetType(opts);
       const value = convertKvBytes(new Uint8Array(row.v), type);
@@ -290,17 +310,20 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
         db.prepare(
           "INSERT INTO kv_entries (k, v, metadata, expiration) VALUES (?, ?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, metadata = excluded.metadata, expiration = excluded.expiration",
         ).run(key, bytes, metadataJson, expiration);
-        recordOp();
+        recordWrite(
+          utf8.encode(key).byteLength +
+            bytes.byteLength +
+            (metadataJson ? utf8.encode(metadataJson).byteLength : 0),
+        );
       },
       async delete(key) {
         assertValidKvKey(key);
         const db = ensureDb();
         db.prepare("DELETE FROM kv_entries WHERE k = ?").run(key);
-        recordOp();
+        recordWrite(1);
       },
       async list<Metadata = unknown>(opts?: KvListOptions): Promise<KvListResult<Metadata>> {
         const db = ensureDb();
-        recordOp();
         const limit = opts?.limit ?? 1000;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
           throw new RangeError("KV list limit must be 1 to 1000");
@@ -331,6 +354,7 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
           ...(row.metadata !== null ? { metadata: JSON.parse(row.metadata) as Metadata } : {}),
         }));
         const lastKey = page.at(-1)?.k;
+        recordWrite(utf8.encode(JSON.stringify(keys)).byteLength);
         return {
           keys,
           list_complete: complete,

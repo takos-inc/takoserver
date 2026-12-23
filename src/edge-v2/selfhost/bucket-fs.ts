@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
-import { type EdgeV2MeterCollector, STORAGE_OPERATIONS_METER } from "../meters.ts";
+import { type EdgeV2MeterCollector, STORAGE_READS_METER, STORAGE_WRITES_METER } from "../meters.ts";
 import type { BucketExportItem, BucketExportObject, BucketPort, PortContext } from "../ports.ts";
 
 const MAX_KEY_BYTES = 1024;
@@ -394,8 +394,11 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
   };
 
   const binding = (organization: string, resourceUid: string): EdgeV2R2Bucket => {
-    const recordOp = () => {
-      options.meters?.record(organization, resourceUid, STORAGE_OPERATIONS_METER, 1, now());
+    const recordRead = () => {
+      options.meters?.record(organization, resourceUid, STORAGE_READS_METER, 1, now());
+    };
+    const recordWrite = () => {
+      options.meters?.record(organization, resourceUid, STORAGE_WRITES_METER, 1, now());
     };
     const ensureHandle = () => {
       const handle = openHandle(organization, resourceUid, false);
@@ -407,7 +410,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
       async head(key: string) {
         assertValidKey(key);
         const handle = ensureHandle();
-        recordOp();
+        recordRead();
         const row = handle.db.prepare("SELECT * FROM objects WHERE k = ?").get(key) as
           | StoredMetaRow
           | undefined;
@@ -417,7 +420,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
       async get(key: string, opts?: R2GetOptions) {
         assertValidKey(key);
         const handle = ensureHandle();
-        recordOp();
+        recordRead();
         const row = handle.db.prepare("SELECT * FROM objects WHERE k = ?").get(key) as
           | StoredMetaRow
           | undefined;
@@ -506,7 +509,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
           if (!matchesConditional(existing ?? null, cond)) {
             handle.db.exec("ROLLBACK");
             rmSync(tempPath, { force: true });
-            recordOp();
+            recordWrite();
             return null;
           }
           renameSync(tempPath, finalPath);
@@ -549,7 +552,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
         if (oldBlob && oldBlob !== blobFile) {
           rmSync(join(handle.blobsDir, oldBlob), { force: true });
         }
-        recordOp();
+        recordWrite();
         return buildObject({
           k: key,
           version,
@@ -593,12 +596,12 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
         for (const blob of removedBlobs) {
           rmSync(join(handle.blobsDir, blob), { force: true });
         }
-        recordOp();
+        recordWrite();
       },
 
       async list(opts?: R2ListOptions): Promise<EdgeV2R2Objects> {
         const handle = ensureHandle();
-        recordOp();
+        recordWrite();
         const limit = opts?.limit ?? 1000;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
           throw new RangeError("ObjectBucket list limit must be 1 to 1000");

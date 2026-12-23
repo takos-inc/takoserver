@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
-import { type EdgeV2MeterCollector, STORAGE_OPERATIONS_METER } from "../meters.ts";
+import { type EdgeV2MeterCollector, STORAGE_READS_METER, STORAGE_WRITES_METER } from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type SqlitePort } from "../ports.ts";
 
 const MAX_SQL_BYTES = 100 * 1024;
@@ -277,7 +277,7 @@ function createPreparedStatement(
   dbPath: string,
   sql: string,
   params: readonly SQLInputValue[],
-  recordOp: () => void,
+  recordOp: (rowsRead: number, rowsWritten: number) => void,
 ): EdgeV2D1PreparedStatement {
   const executeInternal = <T>(mode: "all" | "raw" | "run", columnNames = false): D1Result<T> => {
     const start = performance.now();
@@ -313,7 +313,9 @@ function createPreparedStatement(
     const changes = Math.max(0, afterTotal - beforeTotal);
     const sizeAfter = statSync(dbPath).size;
     const duration = performance.now() - start;
-    recordOp();
+    const rowsRead = columns.length > 0 ? results.length : 0;
+    const rowsWritten = changes;
+    recordOp(rowsRead, rowsWritten);
 
     const meta: D1Meta = {
       duration,
@@ -321,8 +323,8 @@ function createPreparedStatement(
       last_row_id: lastRowId,
       changed_db: changes > 0,
       size_after: sizeAfter,
-      rows_read: columns.length > 0 ? results.length : 0,
-      rows_written: changes,
+      rows_read: rowsRead,
+      rows_written: rowsWritten,
     };
 
     return {
@@ -463,8 +465,22 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
   };
 
   const binding = (organization: string, resourceUid: string): EdgeV2D1Database => {
-    const recordOp = () => {
-      options.meters?.record(organization, resourceUid, STORAGE_OPERATIONS_METER, 1, now());
+    const recordOp = (rowsRead: number, rowsWritten: number) => {
+      const ts = now();
+      if (rowsWritten > 0) {
+        options.meters?.record(organization, resourceUid, STORAGE_WRITES_METER, rowsWritten, ts);
+        if (rowsRead > 0) {
+          options.meters?.record(organization, resourceUid, STORAGE_READS_METER, rowsRead, ts);
+        }
+      } else {
+        options.meters?.record(
+          organization,
+          resourceUid,
+          STORAGE_READS_METER,
+          Math.max(1, rowsRead),
+          ts,
+        );
+      }
     };
     const ensureOpen = () => {
       const handle = openHandle(organization, resourceUid, false);
