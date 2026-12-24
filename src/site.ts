@@ -664,7 +664,9 @@ resource "edge_worker" "app" {
     }
     bindings = {
       kv = {
-        COUNTER = { resource_uid = edge_kv_namespace.counter.id }
+        COUNTER = {
+          resource_uid = edge_kv_namespace.counter.id
+        }
       }
     }
   }
