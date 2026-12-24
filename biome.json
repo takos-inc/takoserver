@@ -1,47 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.8/schema.json",
-  "files": {
-    "includes": [
-      "**",
-      "!!node_modules",
-      "!!dist",
-      "!!site/dist",
-      "!!.git",
-      "!!**/.desloppify",
-      "!!openapi/takoserver.openapi.json",
-      "!!worker-configuration.d.ts",
-      "!!sponsorship-authority-worker-configuration.d.ts",
-      "!!form-authority-worker-configuration.d.ts",
-      "!!integration-form-authority-worker-configuration.d.ts",
-      "!!integration-form-authority-operator-worker-configuration.d.ts",
-      "!!existing-space-operator-worker-configuration.d.ts",
-      "!!.deploy",
-      "!!.wrangler-realized.jsonc",
-      "!!src/db-schema.ts",
-      "!!vendor/takoform",
-      "!!tests/fixtures/takoform-v1"
-    ]
-  },
-  "formatter": {
-    "enabled": true,
-    "indentStyle": "space",
-    "lineWidth": 100
-  },
-  "overrides": [
-    {
-      "includes": [
-        "tests/fixtures/selfhost-container-service-candidate.json",
-        "tests/fixtures/selfhost-container-endpoint-candidate.json"
-      ],
-      "formatter": {
-        "enabled": false
-      }
-    }
-  ],
-  "linter": {
-    "enabled": true,
-    "rules": {
-      "preset": "recommended"
-    }
-  }
+  "files": { "includes": ["src/**", "scripts/**", "tests/**", "*.json", "!**/node_modules"] },
+  "formatter": { "indentStyle": "space", "lineWidth": 100 },
+  "linter": { "rules": { "recommended": true } }
 }

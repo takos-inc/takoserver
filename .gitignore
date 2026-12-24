@@ -1,19 +1,8 @@
 node_modules/
-.bun/install/cache/
-dist/
-coverage/
+.wrangler/
 .env
 .env.*
 !.env.example
-.dev.vars
-.dev.vars.*
-.wrangler/
-.deploy/
-.wrangler-realized.jsonc
-site/dist/
-
-# Local code health tooling
-.desloppify/
-/.agents/skills/desloppify
-/.agents/skills/codebase-design
-/.agents/skills/incremental-implementation
+dist/
+coverage/
+*.tsbuildinfo

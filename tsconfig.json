@@ -1,35 +1,17 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2024",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "skipLibCheck": true,
-    "allowImportingTsExtensions": true,
     "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitOverride": true,
-    "useUnknownInCatchVariables": true,
+    "skipLibCheck": true,
+    "noEmit": true,
     "verbatimModuleSyntax": true,
-    "types": ["bun"]
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "types": ["bun", "@cloudflare/workers-types"]
   },
-  "include": ["src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"],
-  "exclude": [
-    "src/entry-existing-space-operator-worker.ts",
-    "existing-space-operator-worker-configuration.d.ts",
-    "src/entry-worker.ts",
-    "src/entry-cloudflare-worker.ts",
-    "src/entry-sponsorship-authority-worker.ts",
-    "src/entry-form-authority-worker.ts",
-    "src/entry-integration-form-authority-worker.ts",
-    "src/entry-integration-form-authority-operator-worker.ts",
-    "src/entry-exact-artifact-recovery-worker.ts",
-    "worker-configuration.d.ts",
-    "sponsorship-authority-worker-configuration.d.ts",
-    "form-authority-worker-configuration.d.ts",
-    "integration-form-authority-worker-configuration.d.ts",
-    "integration-form-authority-operator-worker-configuration.d.ts",
-    "exact-artifact-recovery-worker-configuration.d.ts"
-  ]
+  "include": ["src", "tests", "scripts"]
 }

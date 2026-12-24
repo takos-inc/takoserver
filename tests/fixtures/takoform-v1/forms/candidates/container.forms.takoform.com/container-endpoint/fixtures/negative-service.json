@@ -1,7 +1,0 @@
-{
-  "service": {
-    "apiVersion": "container.forms.takoform.com",
-    "kind": "ContainerService",
-    "name": "Not A Resource Name"
-  }
-}

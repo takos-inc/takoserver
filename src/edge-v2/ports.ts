@@ -1,0 +1,791 @@
+import type { Document } from "../core/json.ts";
+import type {
+  Evidence,
+  Job,
+  Observation,
+  Resource,
+  Target,
+  TargetFailureCode,
+  Uncertain,
+} from "../core/model.ts";
+import { get, put, type Store } from "../storage/transaction.ts";
+import {
+  EDGE_V2_ACTOR_NAMESPACE_FORM,
+  EDGE_V2_CONTAINER_FORM,
+  EDGE_V2_CRON_TRIGGER_FORM,
+  EDGE_V2_CUSTOM_DOMAIN_FORM,
+  EDGE_V2_KV_NAMESPACE_FORM,
+  EDGE_V2_OBJECT_BUCKET_FORM,
+  EDGE_V2_QUEUE_CONSUMER_FORM,
+  EDGE_V2_QUEUE_FORM,
+  EDGE_V2_SQLITE_DATABASE_FORM,
+  EDGE_V2_SQLITE_MIGRATION_FORM,
+  EDGE_V2_WORKER_FORM,
+} from "./catalog.ts";
+import {
+  isPublicUnicastIp,
+  validArtifactUrl,
+  validManifestRelativePath,
+  validPublicDnsName,
+} from "./network.ts";
+
+export const MAX_MANIFEST_BYTES = 1_048_576; // 1 MiB
+export const MAX_MANIFEST_FILES = 2_048;
+export const MAX_ARTIFACT_FILE_BYTES = 16_777_216; // 16 MiB
+export const MAX_ARTIFACT_TOTAL_BYTES = 134_217_728; // 128 MiB
+
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+
+export class EdgeV2PortError extends Error {
+  constructor(
+    public readonly code: TargetFailureCode,
+    message: string,
+    public readonly effect: Uncertain = "none",
+  ) {
+    super(message);
+    this.name = "EdgeV2PortError";
+  }
+}
+
+export interface ArtifactManifestRef {
+  readonly url: string;
+  readonly sha256: string;
+}
+
+export interface ResolvedArtifactFile {
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: Uint8Array;
+  readonly mediaType?: string;
+  readonly contentType?: string;
+  readonly transactional?: boolean;
+}
+
+export interface ResolvedArtifactManifest {
+  readonly sha256: string;
+  readonly entrypoint?: string;
+  readonly files: readonly ResolvedArtifactFile[];
+}
+
+export interface ArtifactFetcher {
+  fetchManifest(ref: ArtifactManifestRef): Promise<ResolvedArtifactManifest>;
+}
+
+export interface ArtifactFetcherOptions {
+  readonly fetch?: typeof fetch;
+  /** Optional SSRF DNS/IP verifier called with the URL hostname before every HTTP request. */
+  readonly checkHost?: (hostname: string) => Promise<void>;
+  /** Optional DNS lookup override used by the default SSRF host verifier. */
+  readonly lookup?: (
+    hostname: string,
+    opts: { all: true; verbatim: true },
+  ) => Promise<Array<{ address: string }>>;
+}
+
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy);
+  const view = new Uint8Array(digest);
+  let out = "";
+  for (let i = 0; i < view.length; i += 1) {
+    out += view[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const declared = response.headers.get("content-length");
+  if (declared !== null) {
+    if (!/^(?:0|[1-9][0-9]*)$/.test(declared.trim())) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new EdgeV2PortError("artifact_integrity_failed", "Invalid Content-Length header");
+    }
+    if (Number(declared) > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new EdgeV2PortError("artifact_integrity_failed", "Artifact exceeds byte limit");
+    }
+  }
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new EdgeV2PortError("artifact_integrity_failed", "Artifact exceeds byte limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+async function defaultCheckPublicHost(
+  hostname: string,
+  lookupOverride?: ArtifactFetcherOptions["lookup"],
+): Promise<void> {
+  const normalized = hostname.toLowerCase();
+  if (!validPublicDnsName(normalized)) {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
+  }
+  let lookupFn = lookupOverride ?? null;
+  if (!lookupFn) {
+    const dnsModuleName = "node:dns/promises";
+    try {
+      const dnsMod = (await import(/* @vite-ignore */ dnsModuleName)) as {
+        lookup?: (
+          host: string,
+          opts: { all: true; verbatim: true },
+        ) => Promise<Array<{ address: string }>>;
+      };
+      if (typeof dnsMod.lookup === "function") lookupFn = dnsMod.lookup;
+    } catch {
+      lookupFn = null;
+    }
+  }
+  if (!lookupFn) {
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      "DNS SSRF verifier unavailable; provide checkHost explicitly",
+    );
+  }
+  let records: Array<{ address: string }>;
+  try {
+    records = await lookupFn(normalized, { all: true, verbatim: true });
+  } catch {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host DNS lookup failed");
+  }
+  if (records.length === 0) {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host resolved no addresses");
+  }
+  for (const record of records) {
+    if (!isPublicUnicastIp(record.address)) {
+      throw new EdgeV2PortError(
+        "artifact_fetch_failed",
+        "Artifact host resolved to non-public address",
+      );
+    }
+  }
+}
+
+async function fetchExactArtifactBytes(
+  url: string,
+  expectedSha256: string,
+  maxBytes: number,
+  options: ArtifactFetcherOptions,
+): Promise<Uint8Array> {
+  if (!validArtifactUrl(url)) {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Disallowed artifact URL");
+  }
+  const parsed = new URL(url);
+  const checkHost =
+    options.checkHost ?? ((host: string) => defaultCheckPublicHost(host, options.lookup));
+  try {
+    await checkHost(parsed.hostname);
+  } catch (err) {
+    if (err instanceof EdgeV2PortError) throw err;
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
+  }
+  const fetcher = options.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await fetcher(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: { "Accept-Encoding": "identity" },
+    });
+  } catch {
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact fetch failed");
+  }
+  if (
+    response.redirected ||
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact redirects are disallowed");
+  }
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new EdgeV2PortError("artifact_fetch_failed", `Artifact returned HTTP ${response.status}`);
+  }
+  const encoding = response.headers.get("content-encoding");
+  if (encoding !== null && encoding.trim().toLowerCase() !== "identity") {
+    await response.body?.cancel().catch(() => undefined);
+    throw new EdgeV2PortError("artifact_integrity_failed", "Disallowed Content-Encoding");
+  }
+  const bytes = await readBoundedBytes(response, maxBytes);
+  const actual = await sha256Hex(bytes);
+  if (actual !== expectedSha256) {
+    throw new EdgeV2PortError("artifact_integrity_failed", "Artifact SHA-256 digest mismatch");
+  }
+  return bytes;
+}
+
+export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): ArtifactFetcher {
+  return {
+    async fetchManifest(ref) {
+      const manifestBytes = await fetchExactArtifactBytes(
+        ref.url,
+        ref.sha256,
+        MAX_MANIFEST_BYTES,
+        options,
+      );
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+      } catch {
+        throw new EdgeV2PortError("artifact_integrity_failed", "Malformed manifest JSON");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new EdgeV2PortError("artifact_integrity_failed", "Manifest must be a JSON object");
+      }
+      const doc = parsed as Record<string, unknown>;
+      const rawFiles = doc.files;
+      if (
+        !Array.isArray(rawFiles) ||
+        rawFiles.length === 0 ||
+        rawFiles.length > MAX_MANIFEST_FILES
+      ) {
+        throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest files list");
+      }
+      const entrypoint =
+        typeof doc.entrypoint === "string" && validManifestRelativePath(doc.entrypoint)
+          ? doc.entrypoint
+          : undefined;
+      if (doc.entrypoint !== undefined && entrypoint === undefined) {
+        throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest entrypoint");
+      }
+
+      const seenPaths = new Set<string>();
+      const files: ResolvedArtifactFile[] = [];
+      let totalBytes = 0;
+
+      for (const entry of rawFiles) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest file entry");
+        }
+        const record = entry as Record<string, unknown>;
+        const path = record.path;
+        const url = record.url;
+        const sha256 = record.sha256;
+        if (
+          typeof path !== "string" ||
+          !validManifestRelativePath(path) ||
+          seenPaths.has(path) ||
+          typeof url !== "string" ||
+          typeof sha256 !== "string" ||
+          !DIGEST_RE.test(sha256)
+        ) {
+          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest file entry");
+        }
+        if (record.mediaType !== undefined && typeof record.mediaType !== "string") {
+          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file mediaType");
+        }
+        if (record.contentType !== undefined && typeof record.contentType !== "string") {
+          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file contentType");
+        }
+        if (record.transactional !== undefined && typeof record.transactional !== "boolean") {
+          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file transactional flag");
+        }
+        seenPaths.add(path);
+        const remaining = MAX_ARTIFACT_TOTAL_BYTES - totalBytes;
+        const fileLimit = Math.min(MAX_ARTIFACT_FILE_BYTES, remaining);
+        const bytes = await fetchExactArtifactBytes(url, sha256, fileLimit, options);
+        totalBytes += bytes.byteLength;
+        files.push({
+          path,
+          sha256,
+          bytes,
+          ...(record.mediaType !== undefined ? { mediaType: record.mediaType } : {}),
+          ...(record.contentType !== undefined ? { contentType: record.contentType } : {}),
+          ...(record.transactional !== undefined ? { transactional: record.transactional } : {}),
+        });
+      }
+
+      if (entrypoint !== undefined && !seenPaths.has(entrypoint)) {
+        throw new EdgeV2PortError("artifact_integrity_failed", "Manifest entrypoint not in files");
+      }
+
+      return { sha256: ref.sha256, ...(entrypoint ? { entrypoint } : {}), files };
+    },
+  };
+}
+
+// ============================================================================
+// Shared Backend Ports (used by BOTH OSS self-host AND Cloudflare Hosted)
+// ============================================================================
+
+export interface PortContext {
+  readonly job: Job;
+  readonly inputs: Readonly<Record<string, string>>;
+  readonly artifacts: ArtifactFetcher;
+  readonly now: () => number;
+}
+
+export interface KvExportEntry {
+  readonly key: string;
+  readonly valueBase64: string;
+  readonly metadata: unknown | null;
+  readonly expiration: number | null;
+}
+
+export interface BucketExportItem {
+  readonly key: string;
+  readonly size: number;
+  readonly etag: string;
+  readonly uploaded: string;
+  readonly httpMetadata: Readonly<Record<string, string>> | null;
+  readonly customMetadata: Readonly<Record<string, string>> | null;
+}
+
+export interface BucketExportObject {
+  readonly body: Uint8Array | ReadableStream<Uint8Array>;
+  readonly etag: string;
+  readonly size: number;
+  readonly httpMetadata: Readonly<Record<string, string>> | null;
+}
+
+export interface ActorExportState {
+  readonly contentType: "application/vnd.sqlite3" | "application/x-ndjson";
+  readonly body: Uint8Array | ReadableStream<Uint8Array>;
+}
+
+export interface WorkerPort {
+  deploy(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+}
+
+export interface DomainPort {
+  provision(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+}
+
+export interface SqlitePort {
+  create(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+  migrate(ctx: PortContext): Promise<Observation>;
+  removeMigration?(ctx: PortContext): Promise<void>;
+  observeMigration(organization: string, resource: Resource): Promise<Observation>;
+  exportSnapshot(
+    organization: string,
+    resourceUid: string,
+  ): Promise<Uint8Array | ReadableStream<Uint8Array> | null>;
+}
+
+export interface KvPort {
+  create(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+  exportPage(
+    organization: string,
+    resourceUid: string,
+    cursor: string | null,
+    limit: number,
+  ): Promise<{
+    readonly entries: readonly KvExportEntry[];
+    readonly nextCursor: string | null;
+  } | null>;
+}
+
+export interface BucketPort {
+  create(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+  exportIndex(
+    organization: string,
+    resourceUid: string,
+    cursor: string | null,
+    limit: number,
+  ): Promise<{
+    readonly objects: readonly BucketExportItem[];
+    readonly nextCursor: string | null;
+  } | null>;
+  exportObject(
+    organization: string,
+    resourceUid: string,
+    key: string,
+  ): Promise<BucketExportObject | null>;
+}
+
+export interface QueuePort {
+  create(ctx: PortContext): Promise<Observation>;
+  update(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+  attachConsumer(ctx: PortContext): Promise<Observation>;
+  updateConsumer(ctx: PortContext): Promise<Observation>;
+  detachConsumer(ctx: PortContext): Promise<void>;
+  observeConsumer(organization: string, resource: Resource): Promise<Observation>;
+}
+
+export interface CronPort {
+  upsert(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+}
+
+export interface ActorPort {
+  create(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+  exportIndex(
+    organization: string,
+    resourceUid: string,
+    cursor: string | null,
+    limit: number,
+  ): Promise<{
+    readonly actors: readonly { readonly actorId: string }[];
+    readonly nextCursor: string | null;
+  } | null>;
+  exportActor(
+    organization: string,
+    resourceUid: string,
+    actorId: string,
+  ): Promise<ActorExportState | null>;
+}
+
+export interface ContainerPort {
+  deploy(ctx: PortContext): Promise<Observation>;
+  remove(ctx: PortContext): Promise<void>;
+  observe(organization: string, resource: Resource): Promise<Observation>;
+}
+
+export interface EdgeV2TargetPorts {
+  readonly worker?: WorkerPort;
+  readonly domain?: DomainPort;
+  readonly sqlite?: SqlitePort;
+  readonly kv?: KvPort;
+  readonly bucket?: BucketPort;
+  readonly queue?: QueuePort;
+  readonly cron?: CronPort;
+  readonly actor?: ActorPort;
+  readonly container?: ContainerPort;
+}
+
+export interface EdgeV2ReceiptStore {
+  readReceipt(organization: string, operationId: string): Promise<Evidence | null>;
+  writeReceiptIfAbsent(
+    organization: string,
+    operationId: string,
+    evidence: Evidence,
+  ): Promise<Evidence>;
+  readFence(organization: string, resourceUid: string): Promise<number>;
+  advanceFence(organization: string, resourceUid: string, generation: number): Promise<number>;
+}
+
+export function createMemoryReceiptStore(): EdgeV2ReceiptStore {
+  const receipts = new Map<string, Evidence>();
+  const fences = new Map<string, number>();
+  return {
+    async readReceipt(organization, operationId) {
+      return receipts.get(`${organization}\0${operationId}`) ?? null;
+    },
+    async writeReceiptIfAbsent(organization, operationId, evidence) {
+      const key = `${organization}\0${operationId}`;
+      const existing = receipts.get(key);
+      if (existing) return existing;
+      receipts.set(key, evidence);
+      return evidence;
+    },
+    async readFence(organization, resourceUid) {
+      return fences.get(`${organization}\0${resourceUid}`) ?? 0;
+    },
+    async advanceFence(organization, resourceUid, generation) {
+      const key = `${organization}\0${resourceUid}`;
+      const next = Math.max(fences.get(key) ?? 0, generation);
+      fences.set(key, next);
+      return next;
+    },
+  };
+}
+
+/** Durable `Store`-backed receipt & generation fence store (survives DO / PostgreSQL restarts). */
+export function createStoreReceiptStore(
+  store: Store,
+  bucketPrefix = "edge_v2_target",
+): EdgeV2ReceiptStore {
+  const receiptBucket = `${bucketPrefix}_receipt`;
+  const fenceBucket = `${bucketPrefix}_fence`;
+  return {
+    async readReceipt(organization, operationId) {
+      return (
+        (await store.transact(organization, () => get<Evidence>(receiptBucket, operationId))) ??
+        null
+      );
+    },
+    async writeReceiptIfAbsent(organization, operationId, evidence) {
+      return store.transact(organization, function* () {
+        const existing = yield* get<Evidence>(receiptBucket, operationId);
+        if (existing) return existing;
+        yield* put(receiptBucket, operationId, evidence);
+        return evidence;
+      });
+    },
+    async readFence(organization, resourceUid) {
+      return (await store.transact(organization, () => get<number>(fenceBucket, resourceUid))) ?? 0;
+    },
+    async advanceFence(organization, resourceUid, generation) {
+      return store.transact(organization, function* () {
+        const current = (yield* get<number>(fenceBucket, resourceUid)) ?? 0;
+        const next = Math.max(current, generation);
+        if (next !== current) yield* put(fenceBucket, resourceUid, next);
+        return next;
+      });
+    },
+  };
+}
+
+export interface EdgeV2TargetOptions {
+  readonly ports: EdgeV2TargetPorts;
+  readonly artifacts?: ArtifactFetcher;
+  readonly receipts?: EdgeV2ReceiptStore;
+  readonly now?: () => number;
+}
+
+function emptyObservation(now: () => number): Observation {
+  return { observed: { exists: false }, output: {}, observedAt: new Date(now()).toISOString() };
+}
+
+function missingPort(form: string): never {
+  throw new EdgeV2PortError("target_unavailable", `No backend configured for ${form}`, "none");
+}
+
+async function runPort(ports: EdgeV2TargetPorts, ctx: PortContext): Promise<Observation> {
+  const { job, now } = ctx;
+  switch (job.form) {
+    case EDGE_V2_WORKER_FORM: {
+      if (!ports.worker) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.worker.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.worker.deploy(ctx);
+    }
+    case EDGE_V2_CUSTOM_DOMAIN_FORM: {
+      if (!ports.domain) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.domain.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.domain.provision(ctx);
+    }
+    case EDGE_V2_SQLITE_DATABASE_FORM: {
+      if (!ports.sqlite) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.sqlite.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.sqlite.create(ctx);
+    }
+    case EDGE_V2_SQLITE_MIGRATION_FORM: {
+      if (!ports.sqlite) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.sqlite.removeMigration?.(ctx);
+        return emptyObservation(now);
+      }
+      return ports.sqlite.migrate(ctx);
+    }
+    case EDGE_V2_KV_NAMESPACE_FORM: {
+      if (!ports.kv) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.kv.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.kv.create(ctx);
+    }
+    case EDGE_V2_OBJECT_BUCKET_FORM: {
+      if (!ports.bucket) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.bucket.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.bucket.create(ctx);
+    }
+    case EDGE_V2_QUEUE_FORM: {
+      if (!ports.queue) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.queue.remove(ctx);
+        return emptyObservation(now);
+      }
+      return job.action === "update" ? ports.queue.update(ctx) : ports.queue.create(ctx);
+    }
+    case EDGE_V2_QUEUE_CONSUMER_FORM: {
+      if (!ports.queue) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.queue.detachConsumer(ctx);
+        return emptyObservation(now);
+      }
+      return job.action === "update"
+        ? ports.queue.updateConsumer(ctx)
+        : ports.queue.attachConsumer(ctx);
+    }
+    case EDGE_V2_CRON_TRIGGER_FORM: {
+      if (!ports.cron) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.cron.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.cron.upsert(ctx);
+    }
+    case EDGE_V2_ACTOR_NAMESPACE_FORM: {
+      if (!ports.actor) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.actor.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.actor.create(ctx);
+    }
+    case EDGE_V2_CONTAINER_FORM: {
+      if (!ports.container) missingPort(job.form);
+      if (job.action === "delete") {
+        await ports.container.remove(ctx);
+        return emptyObservation(now);
+      }
+      return ports.container.deploy(ctx);
+    }
+    default:
+      missingPort(job.form);
+  }
+}
+
+async function observePort(
+  ports: EdgeV2TargetPorts,
+  organization: string,
+  resource: Resource,
+): Promise<Observation> {
+  switch (resource.form) {
+    case EDGE_V2_WORKER_FORM:
+      if (!ports.worker) missingPort(resource.form);
+      return ports.worker.observe(organization, resource);
+    case EDGE_V2_CUSTOM_DOMAIN_FORM:
+      if (!ports.domain) missingPort(resource.form);
+      return ports.domain.observe(organization, resource);
+    case EDGE_V2_SQLITE_DATABASE_FORM:
+      if (!ports.sqlite) missingPort(resource.form);
+      return ports.sqlite.observe(organization, resource);
+    case EDGE_V2_SQLITE_MIGRATION_FORM:
+      if (!ports.sqlite) missingPort(resource.form);
+      return ports.sqlite.observeMigration(organization, resource);
+    case EDGE_V2_KV_NAMESPACE_FORM:
+      if (!ports.kv) missingPort(resource.form);
+      return ports.kv.observe(organization, resource);
+    case EDGE_V2_OBJECT_BUCKET_FORM:
+      if (!ports.bucket) missingPort(resource.form);
+      return ports.bucket.observe(organization, resource);
+    case EDGE_V2_QUEUE_FORM:
+      if (!ports.queue) missingPort(resource.form);
+      return ports.queue.observe(organization, resource);
+    case EDGE_V2_QUEUE_CONSUMER_FORM:
+      if (!ports.queue) missingPort(resource.form);
+      return ports.queue.observeConsumer(organization, resource);
+    case EDGE_V2_CRON_TRIGGER_FORM:
+      if (!ports.cron) missingPort(resource.form);
+      return ports.cron.observe(organization, resource);
+    case EDGE_V2_ACTOR_NAMESPACE_FORM:
+      if (!ports.actor) missingPort(resource.form);
+      return ports.actor.observe(organization, resource);
+    case EDGE_V2_CONTAINER_FORM:
+      if (!ports.container) missingPort(resource.form);
+      return ports.container.observe(organization, resource);
+    default:
+      missingPort(resource.form);
+  }
+}
+
+/**
+ * Unified Edge Forms 2.0.0 Target adapter with operation-ID deduplication,
+ * generation fencing, and pluggable self-host or Cloudflare Hosted backend ports.
+ */
+export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
+  const artifacts = options.artifacts ?? createArtifactFetcher();
+  const receipts = options.receipts ?? createMemoryReceiptStore();
+  const now = options.now ?? Date.now;
+
+  return {
+    async execute(job, inputs) {
+      const existing = await receipts.readReceipt(job.organization, job.operationId);
+      if (existing) return existing;
+
+      const fencedGeneration = await receipts.readFence(job.organization, job.resourceUid);
+      if (fencedGeneration >= job.generation) {
+        return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
+          status: "failed",
+          effect: "none",
+          fenced: true,
+          code: "target_unavailable",
+        });
+      }
+
+      try {
+        const observation = await runPort(options.ports, { job, inputs, artifacts, now });
+        await receipts.advanceFence(job.organization, job.resourceUid, job.generation);
+        return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
+          status: "succeeded",
+          observation,
+        });
+      } catch (error) {
+        if (error instanceof EdgeV2PortError) {
+          return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
+            status: "failed",
+            effect: error.effect,
+            fenced: true,
+            code: error.code,
+          });
+        }
+        return { status: "unknown" };
+      }
+    },
+
+    async reconcile(job) {
+      const existing = await receipts.readReceipt(job.organization, job.operationId);
+      if (existing) return existing;
+      const fencedGeneration = await receipts.readFence(job.organization, job.resourceUid);
+      if (fencedGeneration >= job.generation) {
+        return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
+          status: "failed",
+          effect: "none",
+          fenced: true,
+          code: "target_unavailable",
+        });
+      }
+      return { status: "unknown" };
+    },
+
+    async fence(job) {
+      const existing = await receipts.readReceipt(job.organization, job.operationId);
+      if (existing) return existing;
+      await receipts.advanceFence(job.organization, job.resourceUid, job.generation);
+      return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
+        status: "failed",
+        effect: "none",
+        fenced: true,
+        code: "target_unavailable",
+      });
+    },
+
+    async observe(organization, resource) {
+      const observation = await observePort(options.ports, organization, resource);
+      if (typeof observation.observed.exists !== "boolean") {
+        throw new Error("Edge v2 observe must return observed.exists boolean");
+      }
+      return observation;
+    },
+  };
+}
