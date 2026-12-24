@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Job, Resource } from "../src/core/model.ts";
 import {
+  CONTAINER_MEMORY_MIB_SECONDS_METER,
+  CONTAINER_MILLI_VCPU_SECONDS_METER,
   createArtifactFetcher,
   EDGE_REQUESTS_METER,
   EDGE_V2_ACTOR_NAMESPACE_FORM,
@@ -20,6 +22,8 @@ import {
   EDGE_V2_WORKER_FORM,
   EdgeV2MeterCollector,
   EdgeV2PortError,
+  EGRESS_BYTES_METER,
+  STORAGE_BYTE_SECONDS_METER,
   STORAGE_READS_METER,
   STORAGE_WRITES_METER,
   sha256Hex,
@@ -1320,8 +1324,10 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     let probeAttempts = 0;
     let succeedAfterAttempt = 2;
     const probeFetchCalls: Array<{ url: string; redirect?: RequestRedirect }> = [];
+    const containerMeters = new EdgeV2MeterCollector();
     const container = createSelfHostContainerPort({
       docker: mockDocker,
+      meters: containerMeters,
       healthPollIntervalMs: 5,
       probeFetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const url =
@@ -1442,6 +1448,32 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     expect(typeof obs1.output.containerId).toBe("string");
     expect(typeof obs1.output.url).toBe("string");
     expect(probeAttempts).toBe(2); // retried past initial 503 until 200!
+
+    // Verify self-host container metering helpers (plus NaN / <=0 no-op guards)
+    expect(container.recordRuntimeInterval("org-selfhost", "res_cnt1", 0)).toEqual({
+      milliVcpuSeconds: 0,
+      memoryMiBSeconds: 0,
+    });
+    expect(container.recordRuntimeInterval("org-selfhost", "res_cnt1", Number.NaN)).toEqual({
+      milliVcpuSeconds: 0,
+      memoryMiBSeconds: 0,
+    });
+    expect(container.recordStoppedStorageInterval("org-selfhost", "res_cnt1", -5)).toBe(0);
+    expect(container.recordEgressBytes("org-selfhost", "res_cnt1", Number.POSITIVE_INFINITY)).toBe(
+      0,
+    );
+    expect(container.recordRuntimeInterval("org-selfhost", "res_cnt1", 2_000)).toEqual({
+      milliVcpuSeconds: 1_000,
+      memoryMiBSeconds: 1_024,
+    });
+    const storageUnits = container.recordStoppedStorageInterval("org-selfhost", "res_cnt1", 10_000);
+    expect(storageUnits).toBe(1024 * 1024 * 1024 * 10);
+    expect(container.recordEgressBytes("org-selfhost", "res_cnt1", 1024.2)).toBe(1025);
+    const snap = containerMeters.snapshot();
+    expect(snap.find((r) => r.meter === CONTAINER_MILLI_VCPU_SECONDS_METER)?.quantity).toBe(1_000);
+    expect(snap.find((r) => r.meter === CONTAINER_MEMORY_MIB_SECONDS_METER)?.quantity).toBe(1_024);
+    expect(snap.find((r) => r.meter === STORAGE_BYTE_SECONDS_METER)?.quantity).toBe(storageUnits);
+    expect(snap.find((r) => r.meter === EGRESS_BYTES_METER)?.quantity).toBe(1025);
 
     // Verify isolated per-operation DOCKER_CONFIG (0700) used for login + pull and cleaned up after deploy
     const loginCall = calls.find((c) => c.args[0] === "login");

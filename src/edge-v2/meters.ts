@@ -243,6 +243,22 @@ function stripSqlCommentsAndStrings(sql: string): string {
       out += " ";
       continue;
     }
+    if (ch === '"') {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " ";
+      continue;
+    }
     out += ch;
     i += 1;
   }

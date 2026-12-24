@@ -5,6 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Observation, Resource } from "../../core/model.ts";
 import { parseRegistryAuthSecret } from "../catalog.ts";
+import {
+  CONTAINER_MEMORY_MIB_SECONDS_METER,
+  CONTAINER_MILLI_VCPU_SECONDS_METER,
+  containerMemoryMiBSeconds,
+  containerMilliVcpuSeconds,
+  EGRESS_BYTES_METER,
+  type EdgeV2MeterCollector,
+  STORAGE_BYTE_SECONDS_METER,
+  storageByteSeconds,
+} from "../meters.ts";
 import { type ContainerPort, EdgeV2PortError, type PortContext } from "../ports.ts";
 import type { EdgeV2Fetcher } from "./workerd-worker.ts";
 
@@ -137,12 +147,29 @@ export interface SelfHostContainerOptions {
   readonly internetNetwork?: string;
   /** Isolated Docker network name used for egress: "allowlist". */
   readonly allowlistNetwork?: string;
+  readonly meters?: EdgeV2MeterCollector;
   readonly now?: () => number;
+}
+
+export interface SelfHostContainerRuntimeIntervalResult {
+  readonly milliVcpuSeconds: number;
+  readonly memoryMiBSeconds: number;
 }
 
 export interface SelfHostContainerPort extends ContainerPort {
   inspect(organization: string, resourceUid: string): ActiveContainer | null;
   fetcher(organization: string, resourceUid: string): EdgeV2Fetcher;
+  recordRuntimeInterval(
+    organization: string,
+    resourceUid: string,
+    activeMillis: number,
+  ): SelfHostContainerRuntimeIntervalResult;
+  recordStoppedStorageInterval(
+    organization: string,
+    resourceUid: string,
+    intervalMs: number,
+  ): number;
+  recordEgressBytes(organization: string, resourceUid: string, bytes: number): number;
 }
 
 function hashId(org: string, uid: string): string {
@@ -224,6 +251,55 @@ export function createSelfHostContainerPort(
   return {
     inspect(organization, resourceUid) {
       return active.get(key(organization, resourceUid)) ?? null;
+    },
+
+    recordRuntimeInterval(organization, resourceUid, activeMillis) {
+      const rec = active.get(key(organization, resourceUid));
+      if (!rec || !Number.isFinite(activeMillis) || activeMillis <= 0) {
+        return { milliVcpuSeconds: 0, memoryMiBSeconds: 0 };
+      }
+      const milliVcpuSeconds = containerMilliVcpuSeconds([{ activeMillis, realizedCpu: rec.cpu }]);
+      const memoryMiBSeconds = containerMemoryMiBSeconds([
+        { activeMillis, realizedMemoryMb: rec.memoryMb },
+      ]);
+      const ts = now();
+      if (milliVcpuSeconds > 0) {
+        options.meters?.record(
+          organization,
+          resourceUid,
+          CONTAINER_MILLI_VCPU_SECONDS_METER,
+          milliVcpuSeconds,
+          ts,
+        );
+      }
+      if (memoryMiBSeconds > 0) {
+        options.meters?.record(
+          organization,
+          resourceUid,
+          CONTAINER_MEMORY_MIB_SECONDS_METER,
+          memoryMiBSeconds,
+          ts,
+        );
+      }
+      return { milliVcpuSeconds, memoryMiBSeconds };
+    },
+
+    recordStoppedStorageInterval(organization, resourceUid, intervalMs) {
+      const rec = active.get(key(organization, resourceUid));
+      if (!rec || !Number.isFinite(intervalMs) || intervalMs <= 0) return 0;
+      const units = storageByteSeconds(rec.diskMb * 1024 * 1024, Math.floor(intervalMs));
+      if (units > 0) {
+        options.meters?.record(organization, resourceUid, STORAGE_BYTE_SECONDS_METER, units, now());
+      }
+      return units;
+    },
+
+    recordEgressBytes(organization, resourceUid, bytes) {
+      const rec = active.get(key(organization, resourceUid));
+      if (!rec || !Number.isFinite(bytes) || bytes <= 0) return 0;
+      const rounded = Math.ceil(bytes);
+      options.meters?.record(organization, resourceUid, EGRESS_BYTES_METER, rounded, now());
+      return rounded;
     },
 
     fetcher(organization, resourceUid): EdgeV2Fetcher {

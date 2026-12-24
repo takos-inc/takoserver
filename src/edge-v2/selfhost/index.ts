@@ -223,6 +223,7 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
     healthProbe: options.containerHealthProbe,
     probeFetch: options.containerProbeFetch,
     baseDomain: options.baseDomain,
+    meters,
     now,
   });
   const worker = createSelfHostWorkerPort({
