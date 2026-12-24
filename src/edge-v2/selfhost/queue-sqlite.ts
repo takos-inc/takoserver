@@ -7,6 +7,7 @@ import {
   EDGE_REQUESTS_METER,
   type EdgeV2MeterCollector,
   queueUnits64KiB,
+  STORAGE_READS_METER,
   STORAGE_WRITES_METER,
 } from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type QueuePort } from "../ports.ts";
@@ -397,6 +398,17 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
       }
 
       options.meters?.record(organization, consumerUid, EDGE_REQUESTS_METER, rows.length, nowMs);
+      const deliveryReadUnits = rows.reduce(
+        (sum, row) => sum + queueUnits64KiB(row.payload.byteLength),
+        0,
+      );
+      options.meters?.record(
+        organization,
+        consumerUid,
+        STORAGE_READS_METER,
+        deliveryReadUnits,
+        nowMs,
+      );
 
       let acked = 0;
       let retried = 0;

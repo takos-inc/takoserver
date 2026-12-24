@@ -207,7 +207,49 @@ function assertNonNegativeSafeInt(value: number, label: string): number {
 const MUTATING_OR_DDL_RE =
   /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|REINDEX|ANALYZE|ATTACH|DETACH)\b/i;
 
-/** Returns true when the leading SQL statement keyword mutates rows or schema (DDL/DML). */
+function stripSqlCommentsAndStrings(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (ch === "-" && next === "-") {
+      const nl = sql.indexOf("\n", i + 2);
+      if (nl === -1) break;
+      out += " ";
+      i = nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      if (end === -1) break;
+      out += " ";
+      i = end + 2;
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Returns true when the leading SQL statement keyword mutates rows or schema (DDL/DML, including CTE writes). */
 export function isMutatingOrDdlSql(sql: string): boolean {
   let s = sql;
   for (;;) {
@@ -226,7 +268,11 @@ export function isMutatingOrDdlSql(sql: string): boolean {
     }
     break;
   }
-  return MUTATING_OR_DDL_RE.test(s);
+  if (MUTATING_OR_DDL_RE.test(s)) return true;
+  if (/^WITH\b/i.test(s)) {
+    return /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(stripSqlCommentsAndStrings(s));
+  }
+  return false;
 }
 
 /** `ceil(measuredCpuMicros / 1000)` per execution or sampling window. */

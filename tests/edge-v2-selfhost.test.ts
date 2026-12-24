@@ -719,7 +719,8 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
   test("Queue & QueueConsumer support immutable queueName, MessageBatch ack/retry/DLQ, and single consumer guard", async () => {
     const dir = makeTempDir();
     let clockMs = Date.UTC(2026, 11, 22, 12, 0, 0);
-    const queue = createSelfHostQueuePort({ rootDir: dir, now: () => clockMs });
+    const meters = new EdgeV2MeterCollector();
+    const queue = createSelfHostQueuePort({ rootDir: dir, meters, now: () => clockMs });
     try {
       const q1 = await queue.create({
         job: makeJob({
@@ -808,6 +809,26 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       expect(r2).toEqual({ delivered: 1, acked: 0, retried: 0, deadLettered: 1 });
       expect(queue.backlogSize("org-selfhost", "res_q1")).toBe(0);
       expect(queue.backlogSize("org-selfhost", "res_dlq")).toBe(1);
+
+      // Delivery read metering on consumerUid: 1-unit small message + 2-unit >64 KiB message = 3 reads.
+      const beforeReads =
+        meters
+          .snapshot()
+          .find((m) => m.resourceUid === "res_qc1" && m.meter === STORAGE_READS_METER)?.quantity ??
+        0;
+      expect(beforeReads).toBe(3); // r1 (2 small msgs) + r2 (1 small msg retried)
+      await producer.send("x".repeat(70_000), { contentType: "text" });
+      await producer.send("small", { contentType: "text" });
+      const r3 = await queue.deliverBatch("org-selfhost", "res_qc1", (batch) => {
+        batch.ackAll();
+      });
+      expect(r3).toEqual({ delivered: 2, acked: 2, retried: 0, deadLettered: 0 });
+      const afterReads =
+        meters
+          .snapshot()
+          .find((m) => m.resourceUid === "res_qc1" && m.meter === STORAGE_READS_METER)?.quantity ??
+        0;
+      expect(afterReads).toBe(6); // +2 (70 KiB) +1 (small)
     } finally {
       queue.close();
     }

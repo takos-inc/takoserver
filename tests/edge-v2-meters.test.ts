@@ -218,6 +218,8 @@ describe("Edge Forms 2.0.0 Meters", () => {
     expect(isMutatingOrDdlSql("/* lead */ -- c\nCREATE TABLE t (id INT)")).toBe(true);
     expect(isMutatingOrDdlSql("  UPDATE t SET x = 1 WHERE id = 999")).toBe(true);
     expect(isMutatingOrDdlSql("SELECT * FROM t")).toBe(false);
+    expect(isMutatingOrDdlSql("WITH c AS (SELECT 1) INSERT INTO t VALUES (1)")).toBe(true);
+    expect(isMutatingOrDdlSql("WITH c AS (SELECT 'INSERT' AS s) SELECT * FROM c")).toBe(false);
 
     // Unsorted intervals with equal remainders must allocate leftover to earliest startMs.
     const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
