@@ -190,7 +190,7 @@ export interface SelfHostEdgeV2 {
 /**
  * Wires all 11 Edge Forms 2.0.0 onto OSS self-hosted Linux backends (`workerd`,
  * native SQLite, filesystem ObjectBucket, SQLite KV/Queue, Vixie cron, Caddy,
- * and rootless Docker) with Exit Grace export and all 6 Meters.
+ * and rootless Docker) with Exit Grace export and all 9 Meters.
  */
 export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEdgeV2 {
   const now = options.now ?? Date.now;

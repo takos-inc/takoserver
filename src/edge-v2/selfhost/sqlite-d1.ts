@@ -3,7 +3,12 @@ import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
-import { type EdgeV2MeterCollector, STORAGE_READS_METER, STORAGE_WRITES_METER } from "../meters.ts";
+import {
+  type EdgeV2MeterCollector,
+  isMutatingOrDdlSql,
+  STORAGE_READS_METER,
+  STORAGE_WRITES_METER,
+} from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type SqlitePort } from "../ports.ts";
 
 const MAX_SQL_BYTES = 100 * 1024;
@@ -314,7 +319,7 @@ function createPreparedStatement(
     const sizeAfter = statSync(dbPath).size;
     const duration = performance.now() - start;
     const rowsRead = columns.length > 0 ? results.length : 0;
-    const rowsWritten = changes;
+    const rowsWritten = isMutatingOrDdlSql(sql) ? Math.max(1, changes) : changes;
     recordOp(rowsRead, rowsWritten);
 
     const meta: D1Meta = {
@@ -719,6 +724,13 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               new Date(ctx.now()).toISOString(),
             );
             db.exec("COMMIT");
+            options.meters?.record(
+              ctx.job.organization,
+              ctx.job.resourceUid,
+              STORAGE_WRITES_METER,
+              Math.max(1, statements.length),
+              ctx.now(),
+            );
           } catch {
             try {
               db.exec("ROLLBACK");

@@ -8,6 +8,7 @@ import {
   actorActiveMiBSeconds,
   EDGE_REQUESTS_METER,
   type EdgeV2MeterCollector,
+  isMutatingOrDdlSql,
   STORAGE_READS_METER,
   STORAGE_WRITES_METER,
 } from "../meters.ts";
@@ -303,7 +304,8 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         const after = Number(
           (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
         );
-        const rowsWritten = Math.max(0, after - before);
+        const rawChanges = Math.max(0, after - before);
+        const rowsWritten = isMutatingOrDdlSql(query) ? Math.max(1, rawChanges) : rawChanges;
         if (rowsWritten > 0) {
           recordWrite(rowsWritten);
           if (rows.length > 0) recordRead(rows.length);
@@ -351,7 +353,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
     const storage: EdgeV2ActorStorage = {
       sql,
       async get(keyOrKeys: string | string[]): Promise<never> {
-        recordRead(1);
+        recordRead(Array.isArray(keyOrKeys) ? Math.max(1, keyOrKeys.length) : 1);
         if (Array.isArray(keyOrKeys)) {
           const map = new Map<string, unknown>();
           for (const k of keyOrKeys) {
@@ -368,7 +370,9 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         return (row ? JSON.parse(row.v) : undefined) as never;
       },
       async put(keyOrEntries: string | Record<string, unknown>, value?: unknown) {
-        recordWrite(1);
+        recordWrite(
+          typeof keyOrEntries === "string" ? 1 : Math.max(1, Object.keys(keyOrEntries).length),
+        );
         if (typeof keyOrEntries === "string") {
           db.prepare(
             "INSERT INTO _actor_kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -383,7 +387,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         }
       },
       async delete(keyOrKeys: string | string[]): Promise<never> {
-        recordWrite(1);
+        recordWrite(Array.isArray(keyOrKeys) ? Math.max(1, keyOrKeys.length) : 1);
         if (Array.isArray(keyOrKeys)) {
           let removed = 0;
           for (const k of keyOrKeys) {
@@ -630,6 +634,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
             const req = input instanceof Request ? input : new Request(input, init);
             return enqueueActorTurn(lockKey, async () => {
               const turnStartMs = now();
+              const turnStartPerf = performance.now();
               options.meters?.record(
                 organization,
                 resourceUid,
@@ -643,7 +648,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
                   return new Response("Actor fetch not implemented", { status: 501 });
                 return await activeHandler.fetch(req, state);
               } finally {
-                const elapsedMs = Math.max(1, now() - turnStartMs);
+                const elapsedMs = Math.max(1, Math.ceil(performance.now() - turnStartPerf));
                 options.meters?.record(
                   organization,
                   resourceUid,

@@ -62,6 +62,7 @@ export {
   edgeV2MeterDefinition,
   formatUsageQuantity,
   isEdgeV2MeterUrl,
+  isMutatingOrDdlSql,
   isValidUsageQuantity,
   kvUnits4KiB,
   MAX_USAGE_QUANTITY,
@@ -75,6 +76,7 @@ export {
   splitProportionalMeter,
   splitProportionalUsageQuantity,
   storageByteSeconds,
+  storageByteSecondsBigInt,
 } from "./meters.ts";
 export {
   canonicalCustomDomainHostname,

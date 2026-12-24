@@ -9,6 +9,7 @@ import {
   EDGE_V2_QUEUE_CONSUMER_FORM,
   EDGE_V2_QUEUE_FORM,
   EDGE_V2_SQLITE_DATABASE_FORM,
+  EDGE_V2_SQLITE_MIGRATION_FORM,
   EDGE_V2_WORKER_FORM,
 } from "./catalog.ts";
 
@@ -97,8 +98,10 @@ export const EDGE_V2_METERS: readonly EdgeV2MeterDefinition[] = Object.freeze([
     kind: "event",
     forms: [
       EDGE_V2_SQLITE_DATABASE_FORM,
+      EDGE_V2_SQLITE_MIGRATION_FORM,
       EDGE_V2_KV_NAMESPACE_FORM,
       EDGE_V2_OBJECT_BUCKET_FORM,
+      EDGE_V2_QUEUE_CONSUMER_FORM,
       EDGE_V2_ACTOR_NAMESPACE_FORM,
     ],
   },
@@ -108,6 +111,7 @@ export const EDGE_V2_METERS: readonly EdgeV2MeterDefinition[] = Object.freeze([
     kind: "event",
     forms: [
       EDGE_V2_SQLITE_DATABASE_FORM,
+      EDGE_V2_SQLITE_MIGRATION_FORM,
       EDGE_V2_KV_NAMESPACE_FORM,
       EDGE_V2_OBJECT_BUCKET_FORM,
       EDGE_V2_QUEUE_FORM,
@@ -200,12 +204,38 @@ function assertNonNegativeSafeInt(value: number, label: string): number {
   return value;
 }
 
+const MUTATING_OR_DDL_RE =
+  /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|VACUUM|REINDEX|ANALYZE|ATTACH|DETACH)\b/i;
+
+/** Returns true when the leading SQL statement keyword mutates rows or schema (DDL/DML). */
+export function isMutatingOrDdlSql(sql: string): boolean {
+  let s = sql;
+  for (;;) {
+    s = s.trimStart();
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\n");
+      if (nl === -1) return false;
+      s = s.slice(nl + 1);
+      continue;
+    }
+    if (s.startsWith("/*")) {
+      const end = s.indexOf("*/");
+      if (end === -1) return false;
+      s = s.slice(end + 2);
+      continue;
+    }
+    break;
+  }
+  return MUTATING_OR_DDL_RE.test(s);
+}
+
 /** `ceil(measuredCpuMicros / 1000)` per execution or sampling window. */
 export function computeCpuMs(measuredCpuMicros: number): number {
   if (!Number.isFinite(measuredCpuMicros) || measuredCpuMicros < 0) {
     throw new RangeError("measuredCpuMicros must be non-negative");
   }
-  return assertNonNegativeSafeInt(Math.ceil(measuredCpuMicros / 1000), "computeCpuMs");
+  const out = Math.ceil(measuredCpuMicros / 1000);
+  return assertNonNegativeSafeInt(out === 0 ? 0 : out, "computeCpuMs");
 }
 
 /** `ceil(sum(activeMillis * round(realizedCpu * 1000)) / 1000)` where 1000 = 1 vCPU-second. */
@@ -281,6 +311,33 @@ export function queueUnits64KiB(bytes: number): number {
   return bytes <= 0 ? 1 : assertNonNegativeSafeInt(Math.ceil(bytes / 65536), "queueUnits64KiB");
 }
 
+/** Exact `BigInt` `ceil(averageStoredBytes * intervalMs / 1000)` bounded by `MAX_USAGE_QUANTITY`. */
+export function storageByteSecondsBigInt(
+  averageStoredBytes: bigint | number,
+  intervalMs: bigint | number,
+): bigint {
+  const bytesBig =
+    typeof averageStoredBytes === "bigint"
+      ? averageStoredBytes
+      : Number.isSafeInteger(averageStoredBytes)
+        ? BigInt(averageStoredBytes)
+        : null;
+  const msBig =
+    typeof intervalMs === "bigint"
+      ? intervalMs
+      : Number.isSafeInteger(intervalMs)
+        ? BigInt(intervalMs)
+        : null;
+  if (bytesBig === null || msBig === null || bytesBig < 0n || msBig < 0n) {
+    throw new RangeError("Invalid storage byte-seconds integer inputs");
+  }
+  const out = (bytesBig * msBig + 999n) / 1000n;
+  if (out > MAX_USAGE_QUANTITY) {
+    throw new RangeError("storageByteSeconds exceeds MAX_USAGE_QUANTITY");
+  }
+  return out;
+}
+
 /** `ceil(averageStoredBytes * intervalSeconds)` over `[periodStart, periodEnd)`. */
 export function storageByteSeconds(averageStoredBytes: number, intervalMs: number): number {
   if (
@@ -290,6 +347,13 @@ export function storageByteSeconds(averageStoredBytes: number, intervalMs: numbe
     intervalMs < 0
   ) {
     throw new RangeError("Invalid storage byte-seconds inputs");
+  }
+  if (Number.isSafeInteger(averageStoredBytes) && Number.isSafeInteger(intervalMs)) {
+    const exact = storageByteSecondsBigInt(averageStoredBytes, intervalMs);
+    if (exact > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new RangeError("storageByteSeconds exceeds Number.MAX_SAFE_INTEGER");
+    }
+    return Number(exact);
   }
   return assertNonNegativeSafeInt(
     Math.ceil((averageStoredBytes * intervalMs) / 1000),
@@ -423,6 +487,9 @@ export function splitProportionalUsageQuantity(
       const durA = durations[a.idx]!;
       const durB = durations[b.idx]!;
       if (durB !== durA) return durB > durA ? 1 : -1;
+      const startA = intervals[a.idx]!.startMs;
+      const startB = intervals[b.idx]!.startMs;
+      if (startA !== startB) return startA - startB;
       return a.idx - b.idx;
     });
     for (let i = 0; i < leftover; i += 1) {

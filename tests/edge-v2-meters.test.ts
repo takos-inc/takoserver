@@ -17,6 +17,7 @@ import {
   EGRESS_BYTES_METER,
   formatUsageQuantity,
   isEdgeV2MeterUrl,
+  isMutatingOrDdlSql,
   isValidUsageQuantity,
   kvUnits4KiB,
   MAX_USAGE_QUANTITY,
@@ -28,6 +29,7 @@ import {
   splitProportionalMeter,
   splitProportionalUsageQuantity,
   storageByteSeconds,
+  storageByteSecondsBigInt,
 } from "../src/edge-v2/index.ts";
 
 describe("Edge Forms 2.0.0 Meters", () => {
@@ -205,5 +207,27 @@ describe("Edge Forms 2.0.0 Meters", () => {
     expect(drained.find((r) => r.meter === EDGE_REQUESTS_METER)?.quantity).toBe(10);
     expect(collector.snapshot()).toHaveLength(1);
     expect(collector.snapshot()[0]?.meter).toBe(EGRESS_BYTES_METER);
+  });
+
+  test("preserves exact BigInt storageByteSeconds precision, normalizes -0, classifies DDL/DML SQL, and breaks ties chronologically", () => {
+    expect(storageByteSeconds(3_000_000_001, 3_600_001)).toBe(10_800_003_003_601);
+    expect(storageByteSecondsBigInt(2_502_000_000_000n, 3_600_000n)).toBe(9_007_200_000_000_000n);
+    expect(() => storageByteSeconds(2_502_000_000_000, 3_600_000)).toThrow(RangeError);
+    expect(Object.is(computeCpuMs(-0), 0)).toBe(true);
+
+    expect(isMutatingOrDdlSql("/* lead */ -- c\nCREATE TABLE t (id INT)")).toBe(true);
+    expect(isMutatingOrDdlSql("  UPDATE t SET x = 1 WHERE id = 999")).toBe(true);
+    expect(isMutatingOrDdlSql("SELECT * FROM t")).toBe(false);
+
+    // Unsorted intervals with equal remainders must allocate leftover to earliest startMs.
+    const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const t1 = t0 + 60_000;
+    const t2 = t1 + 60_000;
+    const split = splitProportionalUsageQuantity(1n, [
+      { startMs: t1, endMs: t2 },
+      { startMs: t0, endMs: t1 },
+    ]);
+    expect(split[0]!.quantity).toBe("0");
+    expect(split[1]!.quantity).toBe("1");
   });
 });

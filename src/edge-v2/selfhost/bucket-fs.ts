@@ -601,11 +601,11 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
 
       async list(opts?: R2ListOptions): Promise<EdgeV2R2Objects> {
         const handle = ensureHandle();
-        recordWrite();
         const limit = opts?.limit ?? 1000;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
           throw new RangeError("ObjectBucket list limit must be 1 to 1000");
         }
+        recordWrite();
         const prefix = opts?.prefix ?? "";
         const delimiter = opts?.delimiter;
         const after = opts?.cursor

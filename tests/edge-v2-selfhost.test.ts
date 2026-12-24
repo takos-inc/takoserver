@@ -1604,4 +1604,81 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       edge.close();
     }
   });
+
+  test("meters DDL/0-row DML and SQLiteMigration writes, and refuses invalid bucket list limits without billing", async () => {
+    const dir = makeTempDir();
+    const edge = createSelfHostEdgeV2({ rootDir: dir });
+    try {
+      await edge.ports.sqlite.create({
+        job: makeJob({
+          organization: "org-m",
+          resourceUid: "db_m",
+          form: EDGE_V2_SQLITE_DATABASE_FORM,
+          spec: {},
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+
+      const migBytes = new TextEncoder().encode("CREATE TABLE m_t (id INTEGER PRIMARY KEY);");
+      const migSha = await sha256Hex(migBytes);
+      const manifestSha = await sha256Hex(new TextEncoder().encode(`m:${migSha}`));
+      await edge.ports.sqlite.migrate({
+        job: makeJob({
+          organization: "org-m",
+          resourceUid: "mig_m",
+          form: EDGE_V2_SQLITE_MIGRATION_FORM,
+          spec: {
+            database: { resourceUid: "db_m" },
+            manifest: { url: "https://artifacts.example/m.json", sha256: manifestSha },
+            ledgerTable: "_takoform_migrations",
+          },
+        }),
+        inputs: {},
+        artifacts: {
+          fetchManifest: async () => ({
+            sha256: manifestSha,
+            files: [{ path: "0001.sql", sha256: migSha, bytes: migBytes }],
+          }),
+        },
+        now: Date.now,
+      });
+
+      const db = edge.ports.sqlite.binding("org-m", "db_m");
+      await db.prepare("CREATE TABLE extra_t (id INTEGER PRIMARY KEY)").run();
+      await db.prepare("UPDATE extra_t SET id = 2 WHERE id = 999").run();
+
+      await edge.ports.bucket.create({
+        job: makeJob({
+          organization: "org-m",
+          resourceUid: "bkt_m",
+          form: EDGE_V2_OBJECT_BUCKET_FORM,
+          spec: {},
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      await expect(edge.ports.bucket.binding("org-m", "bkt_m").list({ limit: 0 })).rejects.toThrow(
+        RangeError,
+      );
+
+      const snap = edge.meters.snapshot();
+      expect(
+        snap.find((r) => r.resourceUid === "mig_m" && r.meter === STORAGE_WRITES_METER)?.quantity,
+      ).toBe(1);
+      expect(
+        snap.find((r) => r.resourceUid === "db_m" && r.meter === STORAGE_WRITES_METER)?.quantity,
+      ).toBe(2);
+      expect(
+        snap.find((r) => r.resourceUid === "db_m" && r.meter === STORAGE_READS_METER),
+      ).toBeUndefined();
+      expect(
+        snap.find((r) => r.resourceUid === "bkt_m" && r.meter === STORAGE_WRITES_METER),
+      ).toBeUndefined();
+    } finally {
+      edge.close();
+    }
+  });
 });
