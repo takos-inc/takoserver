@@ -11,6 +11,8 @@ import {
 } from "./rates.ts";
 import { validCardStatement } from "./card-settlement.ts";
 import { constantEqual } from "./http.ts";
+import { EDGE_V2_FORM_URLS } from "../edge-v2/catalog.ts";
+import { edgeV2MeterDefinition } from "../edge-v2/meters.ts";
 
 export type AccountPageSession =
   | {
@@ -717,11 +719,17 @@ function headers(): Headers {
       "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   });
 }
-function html(title: string, main: string, status = 200, extra?: HeadersInit): Response {
+function html(
+  title: string,
+  main: string,
+  status = 200,
+  extra?: HeadersInit,
+  refreshUrl?: string,
+): Response {
   const h = headers();
   if (extra) for (const [key, value] of new Headers(extra)) h.set(key, value);
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light dark;--bg:#ffffff;--surface:#f8f9fa;--surface-2:#f1f3f5;--ink:#111214;--sub:#4b5058;--muted:#6b7280;--line:#e2e5e9;--line-strong:#cdd2d9;--accent:#f38020;--accent-ink:#b94e00;--accent-hover:#d96b12;--accent-soft:#fff4eb;--red:#c62828;--red-soft:#fef2f2;--ok:#137333;--ok-soft:#ecfdf3;--warn-bg:#fff8eb;--warn-line:#f0c36d}@media(prefers-color-scheme:dark){:root{--bg:#0c0d0f;--surface:#14161a;--surface-2:#1c1f25;--ink:#f3f4f6;--sub:#a0a7b4;--muted:#767e8c;--line:#252932;--line-strong:#343a46;--accent:#f38020;--accent-ink:#ff9c42;--accent-hover:#ff8c2b;--accent-soft:#2a1a0c;--red:#f87171;--red-soft:#2b1414;--ok:#4ade80;--ok-soft:#0f2418;--warn-bg:#271f0e;--warn-line:#6e5018}}*,*::before,*::after{box-sizing:border-box}html,body{overflow-x:clip}body{margin:0;background:var(--surface);color:var(--ink);font:15px/1.6 "Inter",-apple-system,BlinkMacSystemFont,"Hiragino Kaku Gothic ProN","Yu Gothic UI","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}header{display:flex;align-items:center;gap:.6rem;background:var(--bg);color:var(--ink);border-bottom:1px solid var(--line);padding:.85rem max(1.25rem,calc((100vw - 68rem)/2))}header strong{display:inline-flex;align-items:center;gap:.5rem;font-size:.95rem;font-weight:600;letter-spacing:-.01em}header strong::before{content:"";width:10px;height:10px;border-radius:2px;background:var(--accent);flex-shrink:0}header .sep{color:var(--muted)}header .label{color:var(--sub);font-size:.9rem}main{max-width:68rem;margin:auto;padding:clamp(1.25rem,3vw,2.25rem) 1.25rem}h1,h2,h3{line-height:1.25;letter-spacing:-.02em;font-style:normal}h1{font-size:clamp(1.5rem,3vw,2rem);font-weight:600;margin:.25rem 0 1.25rem}h2{font-size:1.05rem;font-weight:600;margin:0 0 .75rem}.eyebrow{font-size:.75rem;letter-spacing:.06em;font-weight:600;color:var(--muted);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:1.25rem;margin-bottom:1rem;overflow-wrap:anywhere;min-width:0}.hero{background:var(--bg);border-top:2px solid var(--accent)}.amount{font-size:clamp(1.75rem,4vw,2.5rem);font-weight:600;line-height:1.1;letter-spacing:-.03em;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.muted{color:var(--sub)}.pill{display:inline-flex;align-items:center;border-radius:999px;background:var(--ok-soft);color:var(--ok);border:1px solid currentColor;padding:.12rem .6rem;font-size:.75rem;font-weight:600;white-space:nowrap}.off{background:var(--surface-2);color:var(--sub);border-color:var(--line-strong)}.fund{display:inline-flex;align-items:center;justify-content:center;min-height:2.5rem;padding:.45rem 1rem;border-radius:6px;background:var(--accent);color:#111214;font-weight:600;font-size:.9rem;text-decoration:none;white-space:nowrap}.fund:hover{background:var(--accent-hover)}.fund:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.notice{border:1px solid var(--line);border-left:3px solid var(--accent);padding:.75rem 1rem;background:var(--accent-soft);border-radius:6px;margin-bottom:1rem}.error{border-color:var(--red);border-left-color:var(--red);background:var(--red-soft);color:var(--ink)}label{display:block;font-weight:550;font-size:.9rem;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.6rem;border:1px solid var(--line-strong);border-radius:6px;padding:.5rem .65rem;background:var(--bg);color:var(--ink)}input[type=checkbox]{width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.5rem;accent-color:var(--accent)}button{font:inherit;font-size:.9rem;font-weight:600;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#111214;min-height:2.6rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%;white-space:nowrap;transition:background-color 120ms ease}button:hover{background:var(--accent-hover)}button.secondary{background:var(--bg);color:var(--ink);border:1px solid var(--line-strong)}button.secondary:hover{background:var(--surface-2)}button.danger{background:var(--red);border-color:var(--red);color:#fff}button.danger:hover{opacity:.9}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.55rem 0;font-size:.92rem}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:600;flex-shrink:0;max-width:50%;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86rem}.small{font-size:.85rem}meter{width:100%;height:.75rem}ul{padding-left:1.25rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.8rem;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.rate-refs li{padding:.18rem .5rem;background:var(--surface-2);border:1px solid var(--line);border-radius:4px;max-width:100%}.warning{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:6px;padding:.9rem 1rem}form{margin-top:.8rem}footer{color:var(--muted);font-size:.8rem;margin:2rem 0 .5rem;padding-top:1rem;border-top:1px solid var(--line)}@media(max-width:39rem){header{padding:.85rem 1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong><span class="sep" aria-hidden="true">/</span><span class="label">アカウント</span></header><main>${main}<footer>表示通貨は契約により USD または JPY。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refreshUrl ? `<meta http-equiv="refresh" content="5;url=${esc(refreshUrl)}">` : ""}<title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light dark;--bg:#ffffff;--surface:#f8f9fa;--surface-2:#f1f3f5;--ink:#111214;--sub:#4b5058;--muted:#6b7280;--line:#e2e5e9;--line-strong:#cdd2d9;--accent:#f38020;--accent-ink:#b94e00;--accent-hover:#d96b12;--accent-soft:#fff4eb;--red:#c62828;--red-soft:#fef2f2;--ok:#137333;--ok-soft:#ecfdf3;--warn-bg:#fff8eb;--warn-line:#f0c36d}@media(prefers-color-scheme:dark){:root{--bg:#0c0d0f;--surface:#14161a;--surface-2:#1c1f25;--ink:#f3f4f6;--sub:#a0a7b4;--muted:#767e8c;--line:#252932;--line-strong:#343a46;--accent:#f38020;--accent-ink:#ff9c42;--accent-hover:#ff8c2b;--accent-soft:#2a1a0c;--red:#f87171;--red-soft:#2b1414;--ok:#4ade80;--ok-soft:#0f2418;--warn-bg:#271f0e;--warn-line:#6e5018}}*,*::before,*::after{box-sizing:border-box}html,body{overflow-x:clip}body{margin:0;background:var(--surface);color:var(--ink);font:15px/1.6 "Inter",-apple-system,BlinkMacSystemFont,"Hiragino Kaku Gothic ProN","Yu Gothic UI","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}header{display:flex;align-items:center;gap:.6rem;background:var(--bg);color:var(--ink);border-bottom:1px solid var(--line);padding:.85rem max(1.25rem,calc((100vw - 68rem)/2))}header strong{display:inline-flex;align-items:center;gap:.5rem;font-size:.95rem;font-weight:600;letter-spacing:-.01em}header strong::before{content:"";width:10px;height:10px;border-radius:2px;background:var(--accent);flex-shrink:0}header .sep{color:var(--muted)}header .label{color:var(--sub);font-size:.9rem}main{max-width:68rem;margin:auto;padding:clamp(1.25rem,3vw,2.25rem) 1.25rem}h1,h2,h3{line-height:1.25;letter-spacing:-.02em;font-style:normal}h1{font-size:clamp(1.5rem,3vw,2rem);font-weight:600;margin:.25rem 0 1.25rem}h2{font-size:1.05rem;font-weight:600;margin:0 0 .75rem}.eyebrow{font-size:.75rem;letter-spacing:.06em;font-weight:600;color:var(--muted);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:1.25rem;margin-bottom:1rem;overflow-wrap:anywhere;min-width:0}.hero{background:var(--bg);border-top:2px solid var(--accent)}.amount{font-size:clamp(1.75rem,4vw,2.5rem);font-weight:600;line-height:1.1;letter-spacing:-.03em;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.muted{color:var(--sub)}.pill{display:inline-flex;align-items:center;border-radius:999px;background:var(--ok-soft);color:var(--ok);border:1px solid currentColor;padding:.12rem .6rem;font-size:.75rem;font-weight:600;white-space:nowrap}.off{background:var(--surface-2);color:var(--sub);border-color:var(--line-strong)}.fund{display:inline-flex;align-items:center;justify-content:center;min-height:2.5rem;padding:.45rem 1rem;border-radius:6px;background:var(--accent);color:#111214;font-weight:600;font-size:.9rem;text-decoration:none;white-space:nowrap}.fund:hover{background:var(--accent-hover)}.fund:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.notice{border:1px solid var(--line);border-left:3px solid var(--accent);padding:.75rem 1rem;background:var(--accent-soft);border-radius:6px;margin-bottom:1rem}.error{border-color:var(--red);border-left-color:var(--red);background:var(--red-soft);color:var(--ink)}label{display:block;font-weight:550;font-size:.9rem;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.6rem;border:1px solid var(--line-strong);border-radius:6px;padding:.5rem .65rem;background:var(--bg);color:var(--ink)}input[type=checkbox]{width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.5rem;accent-color:var(--accent)}button{font:inherit;font-size:.9rem;font-weight:600;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#111214;min-height:2.6rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%;white-space:nowrap;transition:background-color 120ms ease}button:hover{background:var(--accent-hover)}button.secondary{background:var(--bg);color:var(--ink);border:1px solid var(--line-strong)}button.secondary:hover{background:var(--surface-2)}button.danger{background:var(--red);border-color:var(--red);color:#fff}button.danger:hover{opacity:.9}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.55rem 0;font-size:.92rem}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:600;flex-shrink:0;max-width:50%;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86rem}.small{font-size:.85rem}meter{width:100%;height:.75rem}ul{padding-left:1.25rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.8rem;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.rate-refs li{padding:.18rem .5rem;background:var(--surface-2);border:1px solid var(--line);border-radius:4px;max-width:100%}.warning{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:6px;padding:.9rem 1rem}form{margin-top:.8rem}footer{color:var(--muted);font-size:.8rem;margin:2rem 0 .5rem;padding-top:1rem;border-top:1px solid var(--line)}@media(max-width:39rem){header{padding:.85rem 1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong><span class="sep" aria-hidden="true">/</span><span class="label">アカウント</span></header><main>${main}<footer>表示通貨は契約により USD または JPY。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
     { status, headers: h },
   );
 }
@@ -1095,6 +1103,44 @@ function matchingRates(offers: readonly RuntimeRate[]) {
   }
   return groups.values();
 }
+const edgeFormNames: Record<string, string> = {
+  Worker: "Worker（アプリ）",
+  SQLiteDatabase: "SQLite データベース",
+  SQLiteMigration: "SQLite マイグレーション",
+  KVNamespace: "KV ストレージ",
+  ObjectBucket: "オブジェクトストレージ",
+  Queue: "キュー",
+  QueueConsumer: "キュー処理",
+  CronTrigger: "定期実行",
+  ActorNamespace: "Actor",
+  Container: "コンテナ",
+};
+const edgeMeterNames: Record<string, { label: string; unit: string }> = {
+  "edge-requests": { label: "リクエスト", unit: "回" },
+  "compute-cpu-ms": { label: "CPU 使用時間", unit: "ミリ秒" },
+  "container-milli-vcpu-seconds": { label: "コンテナ CPU 使用量", unit: "ミリ vCPU 秒" },
+  "container-memory-mib-seconds": { label: "コンテナメモリ使用量", unit: "MiB 秒" },
+  "actor-active-mib-seconds": { label: "Actor メモリ使用量", unit: "MiB 秒" },
+  "storage-byte-seconds": { label: "保存容量と時間", unit: "バイト秒" },
+  "storage-reads": { label: "ストレージ読取", unit: "回" },
+  "storage-writes": { label: "ストレージ書込", unit: "回" },
+  "egress-bytes": { label: "外向き転送量", unit: "バイト" },
+};
+function edgeFormName(form: string): string | undefined {
+  if (!EDGE_V2_FORM_URLS.some((known) => known === form)) return undefined;
+  const name = /\/forms\/([^/]+)\/2\.0\.0\/$/.exec(form)?.[1];
+  return name ? edgeFormNames[name] : undefined;
+}
+function edgeMeterName(form: string, meter: string): { label: string; unit: string } | undefined {
+  const definition = edgeV2MeterDefinition(meter);
+  return definition?.forms.includes(form) ? edgeMeterNames[definition.slug] : undefined;
+}
+function japaneseQuantity(quantity: string): string {
+  const value = BigInt(quantity);
+  if (value % 100_000_000n === 0n) return `${value / 100_000_000n}億`;
+  if (value % 10_000n === 0n) return `${value / 10_000n}万`;
+  return new Intl.NumberFormat("ja-JP").format(value);
+}
 function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string {
   const currency = terms.currency;
   const row = (label: string, value: string) =>
@@ -1152,24 +1198,49 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
       );
     let metered = false;
     for (const { offer, members } of matchingRates(runtime)) {
+      const formName = edgeFormName(offer.form);
       const title =
         members.length === 1
-          ? `<strong>${esc(offer.id)}</strong> · リビジョン ${esc(offer.revision)}`
+          ? formName
+            ? `<strong>${esc(formName)}</strong>`
+            : `<strong>${esc(offer.id)}</strong> · リビジョン ${esc(offer.revision)}`
           : `<strong>${members.length} 件に共通の単価</strong>`;
-      parts.push(`<p>${title}<br><span class="small muted">Form ${esc(offer.form)}</span></p>`);
+      parts.push(
+        `<p>${title}${formName ? "" : `<br><span class="small muted">Form ${esc(offer.form)}</span>`}</p>`,
+      );
+      if (formName)
+        parts.push(
+          `<details class="small muted"><summary>適用先と Form の詳細</summary>Offering ${esc(offer.id)} · リビジョン ${esc(offer.revision)} · Form ${esc(offer.form)}</details>`,
+        );
       for (const component of offer.components) {
         const id = esc(component.id);
         if (component.kind === "action") {
           const action = component.action === "create" ? "作成" : "更新";
-          parts.push(row(`${action} 1回 · ${id}`, decimalPrice(component.price, currency)));
-        } else {
-          metered = true;
           parts.push(
             row(
-              `${id} · ${esc(component.unitQuantity)}単位ごと<br><span class="small muted">計測項目 ${esc(component.meter)}</span>`,
+              `${action} 1回${formName ? "" : ` · ${id}`}`,
+              decimalPrice(component.price, currency),
+            ),
+          );
+          if (formName)
+            parts.push(
+              `<details class="small muted"><summary>料金項目の詳細</summary>項目 ${id}</details>`,
+            );
+        } else {
+          metered = true;
+          const known = formName && edgeMeterName(offer.form, component.meter);
+          parts.push(
+            row(
+              known
+                ? `${esc(known.label)} · ${japaneseQuantity(component.unitQuantity)}${esc(known.unit)}ごと`
+                : `${id} · ${esc(component.unitQuantity)}単位ごと<br><span class="small muted">計測項目 ${esc(component.meter)}</span>`,
               decimalPrice(component.unitPrice, currency),
             ),
           );
+          if (known)
+            parts.push(
+              `<details class="small muted"><summary>計測と契約単位の詳細</summary>項目 ${id} · 計測項目 ${esc(component.meter)} · 契約単位 ${esc(component.unitQuantity)}</details>`,
+            );
         }
       }
       if (members.length > 1) {
@@ -1272,7 +1343,7 @@ function orderCard(
     notice === null
       ? ""
       : typeof notice === "string"
-        ? `<p class="notice${state === "approved" ? "" : " error"}">${esc(notice)}</p>`
+        ? `<p class="notice${state === "approved" || state === "collecting" ? "" : " error"}">${esc(notice)}</p>`
         : `<div class="notice"><strong>基本料の支払いに必要な入金額は ${money(notice.depositMicros, "JPY")} です</strong><p class="small">この契約はまだ有効化されていません。入金だけでは契約は始まりません。入金後にこの見積もりを確認し、承認してください。</p>${session.fundingPath ? `<a class="fund" href="${esc(session.fundingPath)}">入金額を選ぶ</a>` : ""}</div>`;
   const confirmation =
     notice === null
@@ -1379,12 +1450,15 @@ function accountOverviewCard(
           ? "確認が必要"
           : "未登録";
   const pending = view.order?.state;
+  const refreshPath = view.order
+    ? `${view.postUrl}?order=${encodeURIComponent(view.order.order.id)}`
+    : view.postUrl;
   const next = !webSession
     ? '<p class="small muted">契約の変更は購入権限のあるWebセッションで行えます。</p>'
     : pending === "pending"
       ? '<a class="fund" href="#order-title">見積もりと上限を確認する</a>'
       : pending === "collecting"
-        ? '<p class="small muted">基本料の支払いを確認しています。成功するまで有料サービスは開始しません。</p>'
+        ? `<p class="small muted">基本料の支払いを確認しています。成功するまで有料サービスは開始しません。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
         : pending === "payment-failed"
           ? paymentPath
             ? `<a class="fund" href="${esc(paymentPath)}">支払い方法を確認する</a>`
@@ -1401,7 +1475,7 @@ function accountOverviewCard(
                   ? '<a class="fund" href="#payment-action">支払いを確認する</a>'
                   : '<p class="small muted">支払い状況を確認し、アカウント管理者に連絡してください。</p>'
                 : status.collection?.state === "pending" || status.collection?.state === "due"
-                  ? '<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい有料処理を停止します。</p>'
+                  ? `<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい有料処理を停止します。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
                   : status.wallet?.suspended || view.usage.blocked
                     ? '<p class="notice error">支払いの確認が必要です。新しい有料処理は停止しています。</p>'
                     : signup && (status.quoteUnavailable || status.availableServices?.length === 0)
@@ -1431,6 +1505,7 @@ function render(
   session: AccountPageSession,
   notice?: string,
   problem?: string,
+  refreshCount?: number,
 ): Response {
   const banner = problem
     ? `<div class="notice error" role="alert">${esc(problem)}</div>`
@@ -1461,14 +1536,34 @@ function render(
     ? '<p class="notice" role="status">テスト環境です。決済はシミュレーションで、実際の請求は発生しません。</p>'
     : "";
   const heading = `${sandbox}<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
+  const processing =
+    view.status.collection?.state !== "failed" &&
+    view.status.collection?.state !== "action-required" &&
+    view.order?.state !== "payment-failed" &&
+    !view.status.wallet?.suspended &&
+    (view.order?.state === "collecting" || view.status.collection?.state === "pending");
   const blocked = view.usage.blocked
-    ? '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
+    ? processing
+      ? '<div class="notice" role="status">決済結果を確認中です。確認が終わるまで新しい有料処理は開始しません。</div>'
+      : '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
   const overview = accountOverviewCard(view, session, web, signup);
   const paymentMethodLink = web ? paymentLink(view, session) : "";
+  const refreshUrl =
+    refreshCount !== undefined && refreshCount < 6 && processing
+      ? (() => {
+          const target = new URL(view.postUrl);
+          if (view.order) target.searchParams.set("order", view.order.order.id);
+          target.searchParams.set("refresh", String(refreshCount + 1));
+          return target.toString();
+        })()
+      : undefined;
   return html(
     "アカウント",
     `${heading}${banner}${blocked}${overview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    200,
+    undefined,
+    refreshUrl,
   );
 }
 
@@ -1694,18 +1789,22 @@ export function createAccountPage(
     if (request.method === "GET") {
       if (
         [...url.searchParams.keys()].some(
-          (key) => !["order", "statement", "after"].includes(key),
+          (key) => !["order", "statement", "after", "refresh"].includes(key),
         ) ||
-        ["order", "statement", "after"].some((key) => url.searchParams.getAll(key).length > 1)
+        ["order", "statement", "after", "refresh"].some(
+          (key) => url.searchParams.getAll(key).length > 1,
+        )
       )
         return error("表示内容を確認できません。", 400);
       const order = url.searchParams.get("order");
       if (order !== null && !safeId(order)) return error("注文を確認できません。", 400);
       const statement = url.searchParams.get("statement");
       const after = url.searchParams.get("after");
+      const refresh = url.searchParams.get("refresh");
       if (
         (statement === null) !== (after === null) ||
         (statement !== null && order !== null) ||
+        (refresh !== null && (statement !== null || !/^[1-6]$/.test(refresh))) ||
         (statement !== null &&
           (!/^(?:0|[1-9][0-9]*)$/.test(statement) ||
             !/^(?:0|[1-9][0-9]*)$/.test(after ?? "") ||
@@ -1722,6 +1821,9 @@ export function createAccountPage(
             statement === null ? null : { startMs: Number(statement), after: Number(after) },
           ),
           session,
+          undefined,
+          undefined,
+          statement === null ? Number(refresh ?? 0) : undefined,
         );
       } catch (reason) {
         return reason instanceof RangeError

@@ -11,6 +11,8 @@ import type { Authorize, Grants, Principal } from "../src/core/access.ts";
 import { Problem } from "../src/core/problem.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
+import { EDGE_V2_WORKER_FORM } from "../src/edge-v2/catalog.ts";
+import { COMPUTE_CPU_MS_METER, EDGE_REQUESTS_METER } from "../src/edge-v2/meters.ts";
 
 const pageUrl = "https://host.example/account";
 const apiBaseUrl = "https://host.example/api/v1";
@@ -71,7 +73,8 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
   });
   const ledger = new BillingLedger(store, authorize);
   const seen: string[] = [];
-  let decorateOrder: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | null = null;
+  let decorateOrder: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | "edge" | null =
+    null;
   let decorateUsage = false;
   const api = createAccountApi({
     baseUrl: apiBaseUrl,
@@ -140,6 +143,31 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
             },
           } as CheckoutTerms;
           if (value.state === "pending") value.state = "expired";
+        } else if (decorateOrder === "edge" && "rates" in value.order.terms) {
+          value.order.terms.rates.runtime = [
+            {
+              id: "worker-offer",
+              revision: "revision-edge-2",
+              form: EDGE_V2_WORKER_FORM,
+              billingPrecision: 6,
+              components: [
+                {
+                  id: "m1",
+                  kind: "metered",
+                  meter: EDGE_REQUESTS_METER,
+                  unitQuantity: "1000000",
+                  unitPrice: "0.75000000",
+                },
+                {
+                  id: "m2",
+                  kind: "metered",
+                  meter: COMPUTE_CPU_MS_METER,
+                  unitQuantity: "1000000",
+                  unitPrice: "0.12500000",
+                },
+              ],
+            },
+          ];
         } else if (decorateOrder === "runtime" && "rates" in value.order.terms) {
           value.order.terms.rates.runtime = [
             {
@@ -262,7 +290,7 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
     },
     seen,
     setDecorateOrder: (
-      value: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | null,
+      value: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | "edge" | null,
     ) => {
       decorateOrder = value;
     },
@@ -561,6 +589,47 @@ describe("server-rendered account page", () => {
     postTarget(after);
   });
 
+  test("collecting payment is neutral and refreshes by bounded GET without resubmitting forms", async () => {
+    const f = await fixture(true);
+    f.sellCard();
+    const quoted = await quote(f, ["management"]);
+    await approve(f, quoted.url);
+    const first = await f.get(quoted.url);
+    const screen = await first.text();
+    expect(screen).toContain("基本料の決済を処理中です");
+    expect(screen).toContain("支払い状況を更新");
+    expect(screen).not.toContain('class="notice error">基本料の決済を処理中');
+    expect(screen).not.toContain('role="alert">支払いの確認が必要です');
+    expect(screen).toContain(
+      'http-equiv="refresh" content="5;url=https://host.example/account?order=order-1&amp;refresh=1"',
+    );
+    const final = await (await f.get(`${quoted.url}&refresh=6`)).text();
+    expect(final).toContain("支払い状況を更新");
+    expect(final).not.toContain('http-equiv="refresh"');
+    expect((await f.post([["action", "cancel"]], `${quoted.url}&refresh=1`)).status).toBe(403);
+    for (const [, target] of screen.matchAll(/<form method="post" action="([^"]+)"/g))
+      expect(target).toBe(pageUrl);
+  });
+
+  test("a failed payment remains actionable and does not auto refresh", async () => {
+    const f = await fixture(true);
+    f.sellCard();
+    const quoted = await quote(f, ["management"]);
+    await approve(f, quoted.url);
+    await f.checkout.advanceCollection("acme", {
+      async lookup() {
+        return null;
+      },
+      async collect(request) {
+        return { ...request, eventId: "declined-test", outcome: "failed" as const };
+      },
+    });
+    const screen = await (await f.get(quoted.url)).text();
+    expect(screen).toContain("支払いに失敗しました。支払い方法を確認してください");
+    expect(screen).toContain('class="notice error"');
+    expect(screen).not.toContain('http-equiv="refresh"');
+  });
+
   test("quote is inert, resume shows terms, explicit POST approves and replay is safe", async () => {
     const f = await fixture();
     const quoted = await quote(f);
@@ -659,6 +728,30 @@ describe("server-rendered account page", () => {
     expect(html).toContain("USD 0.12345678");
     expect(html).toContain("小数点以下6桁に切り上げ");
     expect(html).toContain("選んだサービスを有効にする");
+  });
+
+  test("known Edge v2 meters use readable exact units and retain original contract identifiers", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("edge");
+    const screen = await (await f.get(quoted.url)).text();
+    expect(screen).toContain("Worker（アプリ）");
+    expect(screen).toContain("リクエスト · 100万回ごと");
+    expect(screen).toContain("CPU 使用時間 · 100万ミリ秒ごと");
+    expect(screen).toContain("USD 0.75000000");
+    expect(screen).toContain("USD 0.12500000");
+    for (const exact of [
+      "worker-offer",
+      "revision-edge-2",
+      EDGE_V2_WORKER_FORM,
+      EDGE_REQUESTS_METER,
+      COMPUTE_CPU_MS_METER,
+      "項目 m1",
+      "項目 m2",
+      "契約単位 1000000",
+    ])
+      expect(screen).toContain(exact);
+    expect(screen).toContain("<summary>計測と契約単位の詳細</summary>");
   });
 
   test("review groups only identical tariffs and keeps every Offering and revision visible", async () => {
