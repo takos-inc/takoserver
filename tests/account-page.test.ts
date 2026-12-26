@@ -11,8 +11,22 @@ import type { Authorize, Grants, Principal } from "../src/core/access.ts";
 import { Problem } from "../src/core/problem.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
-import { EDGE_V2_WORKER_FORM } from "../src/edge-v2/catalog.ts";
-import { COMPUTE_CPU_MS_METER, EDGE_REQUESTS_METER } from "../src/edge-v2/meters.ts";
+import {
+  EDGE_V2_KV_NAMESPACE_FORM,
+  EDGE_V2_OBJECT_BUCKET_FORM,
+  EDGE_V2_QUEUE_CONSUMER_FORM,
+  EDGE_V2_QUEUE_FORM,
+  EDGE_V2_SQLITE_DATABASE_FORM,
+  EDGE_V2_SQLITE_MIGRATION_FORM,
+  EDGE_V2_WORKER_FORM,
+} from "../src/edge-v2/catalog.ts";
+import {
+  COMPUTE_CPU_MS_METER,
+  EDGE_REQUESTS_METER,
+  STORAGE_BYTE_SECONDS_METER,
+  STORAGE_READS_METER,
+  STORAGE_WRITES_METER,
+} from "../src/edge-v2/meters.ts";
 
 const pageUrl = "https://host.example/account";
 const apiBaseUrl = "https://host.example/api/v1";
@@ -73,8 +87,17 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
   });
   const ledger = new BillingLedger(store, authorize);
   const seen: string[] = [];
-  let decorateOrder: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | "edge" | null =
-    null;
+  let decorateOrder:
+    | "allowance"
+    | "runtime"
+    | "grouped"
+    | "legacy"
+    | "tampered"
+    | "edge"
+    | "edge-units"
+    | "edge-unaligned"
+    | "custom-unit"
+    | null = null;
   let decorateUsage = false;
   const api = createAccountApi({
     baseUrl: apiBaseUrl,
@@ -143,6 +166,87 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
             },
           } as CheckoutTerms;
           if (value.state === "pending") value.state = "expired";
+        } else if (
+          (decorateOrder === "edge-units" || decorateOrder === "edge-unaligned") &&
+          "rates" in value.order.terms
+        ) {
+          const metered = (id: string, meter: string, unitQuantity = "1000000") => ({
+            id,
+            kind: "metered" as const,
+            meter,
+            unitQuantity,
+            unitPrice: "0.10000000",
+          });
+          value.order.terms.rates.runtime = [
+            {
+              id: "db",
+              revision: "r1",
+              form: EDGE_V2_SQLITE_DATABASE_FORM,
+              billingPrecision: 6 as const,
+              components: [
+                metered("read", STORAGE_READS_METER),
+                metered(
+                  "storage",
+                  STORAGE_BYTE_SECONDS_METER,
+                  decorateOrder === "edge-unaligned" ? "2592000000000001" : "2592000000000000",
+                ),
+                metered("write", STORAGE_WRITES_METER),
+              ],
+            },
+            {
+              id: "migration",
+              revision: "r1",
+              form: EDGE_V2_SQLITE_MIGRATION_FORM,
+              billingPrecision: 6 as const,
+              components: [metered("write", STORAGE_WRITES_METER)],
+            },
+            {
+              id: "kv",
+              revision: "r1",
+              form: EDGE_V2_KV_NAMESPACE_FORM,
+              billingPrecision: 6 as const,
+              components: [metered("read", STORAGE_READS_METER)],
+            },
+            {
+              id: "queue",
+              revision: "r1",
+              form: EDGE_V2_QUEUE_FORM,
+              billingPrecision: 6 as const,
+              components: [metered("write", STORAGE_WRITES_METER)],
+            },
+            {
+              id: "consumer",
+              revision: "r1",
+              form: EDGE_V2_QUEUE_CONSUMER_FORM,
+              billingPrecision: 6 as const,
+              components: [metered("read", STORAGE_READS_METER)],
+            },
+            {
+              id: "bucket",
+              revision: "r1",
+              form: EDGE_V2_OBJECT_BUCKET_FORM,
+              billingPrecision: 6 as const,
+              components: [metered("read", STORAGE_READS_METER)],
+            },
+          ].sort((a, b) => a.id.localeCompare(b.id));
+        } else if (decorateOrder === "custom-unit" && "rates" in value.order.terms) {
+          value.order.terms.rates.runtime = [
+            {
+              id: "custom",
+              revision: "r1",
+              form: "https://example.com/forms/custom",
+              billingPrecision: 6,
+              components: [
+                {
+                  id: "read",
+                  kind: "metered",
+                  meter: STORAGE_READS_METER,
+                  unitQuantity: "1000000",
+                  unitPrice: "0.10000000",
+                },
+              ],
+            },
+          ];
         } else if (decorateOrder === "edge" && "rates" in value.order.terms) {
           value.order.terms.rates.runtime = [
             {
@@ -290,7 +394,17 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
     },
     seen,
     setDecorateOrder: (
-      value: "allowance" | "runtime" | "grouped" | "legacy" | "tampered" | "edge" | null,
+      value:
+        | "allowance"
+        | "runtime"
+        | "grouped"
+        | "legacy"
+        | "tampered"
+        | "edge"
+        | "edge-units"
+        | "edge-unaligned"
+        | "custom-unit"
+        | null,
     ) => {
       decorateOrder = value;
     },
@@ -752,6 +866,46 @@ describe("server-rendered account page", () => {
     ])
       expect(screen).toContain(exact);
     expect(screen).toContain("<summary>計測と契約単位の詳細</summary>");
+  });
+
+  test("Edge v2 storage units follow the Form, and only exact byte-seconds become GB over 30 days", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("edge-units");
+    const screen = await (await f.get(quoted.url)).text();
+    expect(screen).toContain("読み取った行 · 100万行ごと");
+    expect(screen).toContain("書き込んだ行 · 100万行ごと");
+    expect(screen).toContain("保存容量と時間 · 1 GB・30日ごと");
+    expect(screen).toContain("契約単位 2592000000000000");
+    expect(screen).toContain("マイグレーションの書込 · 100万単位ごと");
+    expect(screen).toContain("KV データの読取 · 100万単位（各4 KiB）ごと");
+    expect(screen).toContain("キューデータの書込 · 100万単位（各64 KiB）ごと");
+    expect(screen).toContain("キューデータの読取 · 100万単位（各64 KiB）ごと");
+    expect(screen).toContain("ストレージ読取 · 100万回ごと");
+    expect(screen).toContain("料金と計測条件は連携先ごとの契約で異なります");
+    for (const original of [
+      EDGE_V2_SQLITE_DATABASE_FORM,
+      EDGE_V2_SQLITE_MIGRATION_FORM,
+      STORAGE_BYTE_SECONDS_METER,
+      STORAGE_READS_METER,
+      STORAGE_WRITES_METER,
+    ])
+      expect(screen).toContain(original);
+    f.setDecorateOrder("edge-unaligned");
+    const unaligned = await (await f.get(quoted.url)).text();
+    expect(unaligned).toContain("2,592,000,000,000,001バイト秒ごと");
+    expect(unaligned).not.toContain("1 GB・30日ごと");
+  });
+
+  test("an unknown Host Form retains the generic unit and raw meter URL", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("custom-unit");
+    const screen = await (await f.get(quoted.url)).text();
+    expect(screen).toContain("read · 1000000単位ごと");
+    expect(screen).toContain(`計測項目 ${STORAGE_READS_METER}`);
+    expect(screen).not.toContain("読み取った行");
+    expect(screen).not.toContain("単位（各4 KiB）ごと");
   });
 
   test("review groups only identical tariffs and keeps every Offering and revision visible", async () => {

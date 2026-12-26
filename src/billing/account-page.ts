@@ -11,7 +11,14 @@ import {
 } from "./rates.ts";
 import { validCardStatement } from "./card-settlement.ts";
 import { constantEqual } from "./http.ts";
-import { EDGE_V2_FORM_URLS } from "../edge-v2/catalog.ts";
+import {
+  EDGE_V2_FORM_URLS,
+  EDGE_V2_KV_NAMESPACE_FORM,
+  EDGE_V2_QUEUE_CONSUMER_FORM,
+  EDGE_V2_QUEUE_FORM,
+  EDGE_V2_SQLITE_DATABASE_FORM,
+  EDGE_V2_SQLITE_MIGRATION_FORM,
+} from "../edge-v2/catalog.ts";
 import { edgeV2MeterDefinition } from "../edge-v2/meters.ts";
 
 export type AccountPageSession =
@@ -1133,13 +1140,38 @@ function edgeFormName(form: string): string | undefined {
 }
 function edgeMeterName(form: string, meter: string): { label: string; unit: string } | undefined {
   const definition = edgeV2MeterDefinition(meter);
-  return definition?.forms.includes(form) ? edgeMeterNames[definition.slug] : undefined;
+  if (!definition?.forms.includes(form)) return undefined;
+  if (definition.slug === "storage-reads" || definition.slug === "storage-writes") {
+    const read = definition.slug === "storage-reads";
+    if (form === EDGE_V2_SQLITE_DATABASE_FORM)
+      return { label: read ? "読み取った行" : "書き込んだ行", unit: "行" };
+    if (form === EDGE_V2_SQLITE_MIGRATION_FORM)
+      return { label: read ? "マイグレーションの読取" : "マイグレーションの書込", unit: "単位" };
+    if (form === EDGE_V2_KV_NAMESPACE_FORM)
+      return { label: read ? "KV データの読取" : "KV データの書込", unit: "単位（各4 KiB）" };
+    if (form === EDGE_V2_QUEUE_FORM || form === EDGE_V2_QUEUE_CONSUMER_FORM)
+      return {
+        label: read ? "キューデータの読取" : "キューデータの書込",
+        unit: "単位（各64 KiB）",
+      };
+  }
+  return edgeMeterNames[definition.slug];
 }
 function japaneseQuantity(quantity: string): string {
   const value = BigInt(quantity);
   if (value % 100_000_000n === 0n) return `${value / 100_000_000n}億`;
   if (value % 10_000n === 0n) return `${value / 10_000n}万`;
   return new Intl.NumberFormat("ja-JP").format(value);
+}
+function edgeQuantity(quantity: string, meter: string, unit: string): string {
+  if (edgeV2MeterDefinition(meter)?.slug === "storage-byte-seconds") {
+    // The meter is byte-seconds. A GB-month label is exact only for 30 days
+    // of decimal GB, not for an arbitrary quantity or calendar month.
+    const gb30 = 1_000_000_000n * 30n * 24n * 60n * 60n;
+    const value = BigInt(quantity);
+    if (value >= gb30 && value % gb30 === 0n) return `${value / gb30} GB・30日`;
+  }
+  return `${japaneseQuantity(quantity)}${unit}`;
 }
 function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string {
   const currency = terms.currency;
@@ -1192,6 +1224,9 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
   }
   if (runtime) {
     parts.push("<h3>Takoserver の稼働費</h3>");
+    parts.push(
+      '<p class="small muted">計測名は既知の Edge v2 Form の説明です。料金と計測条件は連携先ごとの契約で異なります。各項目の詳細で Form、計測項目、契約単位、単価を確認してください。</p>',
+    );
     if (!runtime.length)
       parts.push(
         '<p class="small muted">この注文には従量課金の対象となる稼働項目がありません。</p>',
@@ -1232,7 +1267,7 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
           parts.push(
             row(
               known
-                ? `${esc(known.label)} · ${japaneseQuantity(component.unitQuantity)}${esc(known.unit)}ごと`
+                ? `${esc(known.label)} · ${esc(edgeQuantity(component.unitQuantity, component.meter, known.unit))}ごと`
                 : `${id} · ${esc(component.unitQuantity)}単位ごと<br><span class="small muted">計測項目 ${esc(component.meter)}</span>`,
               decimalPrice(component.unitPrice, currency),
             ),
