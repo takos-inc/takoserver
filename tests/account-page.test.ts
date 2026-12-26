@@ -446,6 +446,7 @@ describe("server-rendered account page", () => {
     expect(html).not.toContain("<script");
     expect(html).not.toContain("session=trusted");
     expect(html).not.toContain("mock-pm");
+    expect(response.headers.get("referrer-policy")).toBe("same-origin");
     expect(response.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(response.headers.get("cache-control")).toContain("no-store");
   });
@@ -742,6 +743,7 @@ describe("server-rendered account page", () => {
       ["service", "runtime"],
     ];
     expect((await f.post(base, pageUrl, "https://evil.example")).status).toBe(403);
+    expect((await f.post(base, pageUrl, "null")).status).toBe(403);
     expect((await f.post(base.map(([k, v]) => [k, k === "csrf" ? "wrong" : v]))).status).toBe(403);
     expect(
       (await f.post(base.map(([k, v]) => [k, k === "csrf" ? "x".repeat(300) : v]))).status,

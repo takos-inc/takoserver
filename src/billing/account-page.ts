@@ -705,7 +705,7 @@ function headers(): Headers {
   return new Headers({
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store, private",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Cross-Origin-Opener-Policy": "same-origin",

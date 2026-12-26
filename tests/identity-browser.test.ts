@@ -109,7 +109,7 @@ describe("interactive verification", () => {
     expect(html).not.toContain("<script");
     expect(html).not.toContain(f.pending.pollSecret);
     expect(response.headers.get("cache-control")).toContain("no-store");
-    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(response.headers.get("referrer-policy")).toBe("same-origin");
     expect(
       (await f.identity.pollLogin({ id: f.pending.id, pollSecret: f.pending.pollSecret }, now))
         .status,

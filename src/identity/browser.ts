@@ -85,7 +85,7 @@ function cookieValue(header: string | null, name: string): string | null {
 function headers(): Headers {
   return new Headers({
     "Cache-Control": "no-store, private",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Cross-Origin-Opener-Policy": "same-origin",
