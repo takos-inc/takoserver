@@ -326,9 +326,9 @@ function safeFundingPath(value: string): boolean {
   );
 }
 function activeServiceName(status: Status, name: Service) {
-  if (name === "management" && status.collection) {
-    if (status.activeRunnerOnly) return executionName;
-    if (!status.active.management) return "Takoserver での実行（旧契約の管理費を含む）";
+  if (status.collection) {
+    if (name === "management") return executionName;
+    return "Takoserver の稼働";
   }
   return serviceNames[name];
 }
@@ -825,7 +825,7 @@ function usageCard(view: View): string {
   const maximum = status.consent?.maximumMicros ?? 0;
   const limit =
     maximum > 0
-      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="月間上限に対する請求見込み"></meter><p class="small muted">合意した月間上限 ${money(maximum, currency)}。超過する新しい有料処理は停止します。</p>${threshold ? `<div class="row"><span>今期の残り上限</span><span>${remainingDollars(maximum, usage.projectedMicros, usage.projectedSubmicros)}</span></div>` : ""}`
+      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="月間総額上限に対する請求見込み"></meter><p class="small muted">${threshold ? "上に表示した契約済み上限を超える新しい有料処理は停止します。" : `合意した月間上限 ${money(maximum, currency)}。超過する新しい有料処理は停止します。`}</p>${threshold ? `<div class="row"><span>今期の残り上限</span><span>${remainingDollars(maximum, usage.projectedMicros, usage.projectedSubmicros)}</span></div>` : ""}`
       : '<p class="muted">有料契約はありません。</p>';
   const baseCharge =
     usage.baseChargeMicros === undefined ? "—" : money(usage.baseChargeMicros, currency);
@@ -885,11 +885,7 @@ function collectionCard(summary: ThresholdSummary): string {
   const closing = period
     ? `<p class="notice">前の請求期間を精算中です。下の支払い状況は ${esc(period.start)} から ${esc(period.end)} までの分です。</p>`
     : "";
-  const cardTerms =
-    summary.cardMinimumMicros === undefined
-      ? ""
-      : `<div class="row"><span>カード決済の最低額</span><span>${money(summary.cardMinimumMicros, "USD")}</span></div><p class="small muted">月次締めでは利用額を組織単位で合算し、1セント未満を切り捨てて翌月へ持ち越しません。両サービスの契約がなく、締め日の残額がこの最低額未満なら運営が負担します。</p>`;
-  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2>${closing}<p class="small muted">${labels[summary.state]}。月額基本料 ${money(summary.monthlyBaseMicros, "USD")}。未精算の利用料が ${money(summary.thresholdMicros, "USD")} に達するたびに請求します。月次更新時は残額を精算します。</p>${cardTerms}${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
+  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2>${closing}<p class="small muted">${labels[summary.state]}。上に表示した契約条件に基づく精算状況です。</p>${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
 }
 function walletHistoryCard(usage: AccountUsage): string {
   const history = usage.walletHistory;
@@ -970,7 +966,7 @@ function walletCard(view: View, session: AccountPageSession): string {
     session.audience === "web" && wallet.monthlyBaseMicros !== null
       ? session.fundingPath
       : undefined;
-  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。Runner を実行しなくても公式の管理契約には基本料がかかります。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div>${remainingBudget(view)}<div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div>${wallet.deficitMicros ? `<div class="row"><span>入金取消による不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div>` : ""}<p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。今期の利用には月間上限も適用します。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
+  return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。サービスを利用しない月でも、契約中の基本料は発生します。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div>${remainingBudget(view)}<div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div>${wallet.deficitMicros ? `<div class="row"><span>入金取消による不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div>` : ""}<p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。今期の利用には月間上限も適用します。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${esc(wallet.fundedThrough)} UTC までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
 }
 function paymentLink(
   view: View,
@@ -980,7 +976,7 @@ function paymentLink(
   const state = view.status.collection?.state;
   if (!path || !state || state === "pending" || state === "due") return "";
   if (state === "failed" || state === "action-required")
-    return `<section class="card"><h2>お支払い</h2><p>手続き後、この画面で支払い状況をご確認ください。結果が確定するまで、新しい有料処理は停止します。</p><a class="fund" href="${path}">支払いを確認する</a></section>`;
+    return `<section id="payment-action" class="card"><h2>お支払い</h2><p>手続き後、この画面で支払い状況をご確認ください。結果が確定するまで、新しい有料処理は停止します。</p><a class="fund" href="${esc(path)}">支払いを確認する</a></section>`;
   if (
     !view.status.consent &&
     (!session.paymentMethod ||
@@ -1039,9 +1035,9 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
       !session.paymentMethod &&
       session.paymentMethodPath;
     const action = setup
-      ? `<p>登録だけでは請求は始まりません。登録後に見積もりを確認し、承認すると基本料の支払いが始まります。</p><a class="fund" href="${setup}">支払い方法を登録する</a>`
+      ? "<p>登録だけでは請求は始まりません。登録後に見積もりを確認し、承認すると基本料の支払いが始まります。</p>"
       : `<p>${view.status.consent ? "前の支払い方法を現在利用できません。支払い方法を確認してから、この画面を開き直してください。" : "登録済みの支払い方法が必要です。アカウント管理者に確認してください。"}</p>`;
-    return `<section class="card"><h2>${setup ? "支払い方法" : "サービスの追加"}</h2>${newThreshold && baseMicros !== undefined && thresholdMicros !== undefined ? `<p>組織共通の月額基本料は ${money(baseMicros, "USD")} です。使った分を加え、未精算の従量額が ${money(thresholdMicros, "USD")} に達するたびに請求します。残額は月次更新時に精算します。</p>` : ""}${cardTerms}${action}</section>`;
+    return `<section id="signup-title" class="card"><h2>${setup ? "支払い方法" : "サービスの追加"}</h2>${newThreshold ? "<p>料金概要を確認してください。月間上限には基本料を含み、上限を超える新しい有料利用は停止します。</p>" : ""}${action}</section>`;
   }
   const choices = available
     .map(
@@ -1055,17 +1051,21 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     ? `value="${currency === "JPY" ? String(consent.maximumMicros / 1_000_000) : dollars(consent.maximumMicros).slice(1).replaceAll(",", "")}" readonly`
     : currency === "JPY"
       ? `placeholder="例: ${view.status.wallet?.monthlyBaseMicros ? view.status.wallet.monthlyBaseMicros / 1_000_000 : "1"} 以上" required`
-      : `placeholder="例: ${newThreshold && baseMicros ? dollars(baseMicros).slice(1) : "10.00"}" required`;
+      : newThreshold && baseMicros !== undefined
+        ? `placeholder="例: ${dollars(baseMicros).slice(1)} 以上" required`
+        : newThreshold
+          ? "required"
+          : 'placeholder="例: 10.00" required';
   const hint = consent
     ? currency === "JPY"
       ? `月額基本料 ${money(consent.monthlyBaseMicros ?? 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
       : threshold
-        ? `月額基本料 ${money(consent.monthlyBaseMicros, "USD")}、${money(consent.thresholdMicros, "USD")} ごとの自動請求、月間上限、支払い方法、請求期間を引き継ぎます。${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
+        ? `上の料金概要に表示した基本料と従量精算の条件を引き継ぎます。月間上限、支払い方法、請求期間もそのままです。${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
         : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
     : currency === "JPY"
-      ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。Runner などの従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
+      ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
       : newThreshold && baseMicros !== undefined && thresholdMicros !== undefined
-        ? `月額基本料 ${money(baseMicros, "USD")} に利用分を加えます。未精算の利用料 ${money(thresholdMicros, "USD")} ごとに請求し、残額は月次更新時に精算します。上限には基本料を含めます。`
+        ? "上の料金概要を確認してください。月間上限には基本料を含め、上限を超える新しい有料利用は停止します。"
         : "追加利用に同意しない場合は、見積もりに表示される最低月額と同じ額を選べます。";
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
@@ -1077,7 +1077,6 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
     <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
-    ${newThreshold ? '<p class="small">Takosumi のアプリ管理は無料です。実行先とアプリの配備先は別々に選べます。Takoserver では実行と稼働の両方を使っても基本料は組織ごとに月に一度だけで、それぞれの利用分が加算されます。他のクラウドの利用料は接続先にお支払いください。</p>' : ""}
     <form method="post">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
@@ -1111,23 +1110,34 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
   const { management, runtime } = terms.rates;
   const parts: string[] = [];
   if (management) {
-    parts.push(management.state ? "<h3>Takosumi の管理費</h3>" : "<h3>Takoserver での実行費</h3>");
+    const threshold = terms.collectionMode === "threshold-v1";
+    parts.push(
+      threshold
+        ? "<h3>Takoserver での実行</h3>"
+        : management.state
+          ? "<h3>Takosumi の管理費</h3>"
+          : "<h3>Takoserver での実行費</h3>",
+    );
     for (const key of ["runner", "state"] as const) {
       const rate = management[key];
       if (!rate) continue;
       const { unit, unitMicros } = rate;
-      const label =
-        key === "state" ? "管理データの保存" : management.state ? "Runner の実行" : "実行時間";
+      const label = key === "state" ? "管理データの保存" : "実行時間";
       const stateMonthly = key === "state" && unit === "state-86400000000000-byte-ms";
+      const runnerMinute = unit.toLowerCase() === "runner-minute";
       const quantity =
-        unit === "runner-minute" || unit === "minute"
+        runnerMinute || unit.toLowerCase() === "minute"
           ? "1分"
           : stateMonthly
             ? "1 GB・30日"
             : `1 ${esc(unit)}`;
       const displayed = stateMonthly ? unitMicros * 30_000 : unitMicros;
       if (!Number.isSafeInteger(displayed)) throw new TypeError("Invalid display price");
-      parts.push(row(`${label} · ${quantity}あたり`, money(displayed, currency)));
+      const exactUnit =
+        runnerMinute || stateMonthly
+          ? `<br><span class="small muted">契約単位 ${esc(unit)}</span>`
+          : "";
+      parts.push(row(`${label} · ${quantity}あたり${exactUnit}`, money(displayed, currency)));
     }
   }
   if (runtime) {
@@ -1239,16 +1249,19 @@ function orderCard(
     .map((name) => (name === "management" && runnerOnly ? executionName : serviceNames[name]))
     .join("、");
   const threshold = terms.collectionMode === "threshold-v1";
+  const contractContext = threshold
+    ? '<p class="small muted">Takosumi のアプリ管理は無料です。この注文はTakoserverでの実行・稼働に関する契約です。別の実行先の利用料金は各提供元から請求されます。</p>'
+    : "";
   const cardMinimum = threshold ? terms.cardMinimumMicros : undefined;
   const cardTerms =
     cardMinimum === undefined
       ? ""
       : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。両方を解約しても締め日までは再開分を合算します。締め日に契約がなく、残額が ${money(cardMinimum, "USD")} 未満なら運営が負担します。継続する場合は、残額を翌月の基本料とまとめて請求します。月間上限は端数を引く前の金額で判定します。</p>`;
-  const prices = orderPrices(order.terms, order.services);
+  const prices = `<details class="price-details" open><summary>全ての単価と適用先</summary>${orderPrices(order.terms, order.services)}</details>`;
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
-      ? `<div class="row"><span>実行サービスの利用枠 / ${esc(allowance.method)}</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料と他の利用分を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p>`
+      ? `<div class="row"><span>実行サービスの利用枠</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料と他の利用分を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p><p class="small muted">精算方式 <code>${esc(allowance.method)}</code></p>`
       : "";
   const notice = orderNotice(orderStatus, session, view);
   const message =
@@ -1273,7 +1286,7 @@ function orderCard(
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
       ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, terms.currency)} / 月</span></div>`
       : `<div class="row"><span>最低月額</span><span>${money(terms.minimumMicros, terms.currency)}</span></div>`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p><div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${cardTerms}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? "初回は基本料の支払いが成功してから利用を開始します。継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p>${contractContext}<div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${cardTerms}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? "初回は基本料の支払いが成功してから利用を開始します。継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,
@@ -1285,8 +1298,10 @@ function cancelCards(
       const other = name === "management" ? "runtime" : "management";
       const impact =
         name === "management"
-          ? view.status.activeRunnerOnly
-            ? "Takoserver での実行を終了します。Takosumi のアプリ管理と State の保存は引き続き無料です。実行先は設定から対応クラウドや Docker に変更できます。"
+          ? view.status.collection
+            ? view.status.activeRunnerOnly
+              ? "Takoserver での実行を終了します。Takosumi のアプリ管理は無料で続けられます。別の実行先を利用する場合は、その提供元の契約と料金が適用されます。"
+              : "Takoserver での実行サービスを終了します。Takosumi のアプリ管理は無料で続けられます。Takoserver 上のアプリとデータは残ります。"
             : "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
           : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
@@ -1298,6 +1313,113 @@ function cancelCards(
     })
     .join("");
 }
+
+function accountOverviewCard(
+  view: View,
+  session: AccountPageSession,
+  web: boolean,
+  signup: boolean,
+): string {
+  const { status } = view;
+  const canSignup =
+    web && signup && !status.quoteUnavailable && status.availableServices?.length !== 0;
+  const thresholdTerms =
+    !view.order &&
+    status.consent?.currency === "USD" &&
+    status.consent.collectionMode === "threshold-v1"
+      ? status.consent
+      : !view.order &&
+          status.rateCard?.currency === "USD" &&
+          status.rateCard.collectionMode === "threshold-v1"
+        ? status.rateCard
+        : !view.order
+          ? status.collection
+          : undefined;
+  const hasAgreement =
+    !!status.consent || (!!status.collection && status.collection.state !== "unstarted");
+  const serviceRows = (["management", "runtime"] as const)
+    .map((name) => {
+      const state = status.active[name]
+        ? "利用中"
+        : hasAgreement
+          ? "停止中"
+          : status.availableServices?.includes(name)
+            ? "申込可能"
+            : "未契約";
+      return `<div class="row"><span>${activeServiceName(status, name)}</span><span><span class="pill ${status.active[name] ? "" : "off"}">${state}</span></span></div>`;
+    })
+    .join("");
+  const cap = view.order?.order.consent.maximumMicros ?? status.consent?.maximumMicros;
+  const capRow =
+    cap !== undefined
+      ? `<div class="row"><span>月間総額上限</span><span>${money(cap, status.consent?.currency ?? view.order?.order.terms.currency ?? "USD")}</span></div>`
+      : signup && thresholdTerms
+        ? '<div class="row"><span>月間総額上限</span><span>見積もり時に設定</span></div>'
+        : "";
+  const baseRows = thresholdTerms
+    ? `<div class="row"><span>${status.active.management || status.active.runtime ? "組織共通の月額基本料" : hasAgreement ? "契約時の月額基本料" : "月額基本料"}</span><span>${money(thresholdTerms.monthlyBaseMicros, "USD")} / 月</span></div><div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(thresholdTerms.thresholdMicros, "USD")} ごと</span></div>${capRow}`
+    : capRow;
+  const cardMinimum = thresholdTerms?.cardMinimumMicros;
+  const cardTerms =
+    cardMinimum === undefined
+      ? ""
+      : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。契約終了後も残額を確認し、最低額未満なら運営が負担します。</p>`;
+  const method =
+    session.audience !== "web"
+      ? "Webで確認"
+      : view.paymentMethodAvailable && session.paymentMethod
+        ? `利用可能 · ${esc(session.paymentMethod.label)}`
+        : status.consent || view.order
+          ? "確認が必要"
+          : "未登録";
+  const pending = view.order?.state;
+  const next = !web
+    ? '<p class="small muted">契約の変更は購入権限のあるWebセッションで行えます。</p>'
+    : pending === "pending"
+      ? '<a class="fund" href="#order-title">見積もりと上限を確認する</a>'
+      : pending === "collecting"
+        ? '<p class="small muted">基本料の支払いを確認しています。成功するまで有料サービスは開始しません。</p>'
+        : pending === "payment-failed"
+          ? session.paymentMethodPath
+            ? `<a class="fund" href="${esc(session.paymentMethodPath)}">支払い方法を確認する</a>`
+            : '<p class="small muted">支払い方法を確認し、アカウント管理者に連絡してください。</p>'
+          : pending === "expired"
+            ? signup
+              ? '<a class="fund" href="#signup-title">新しい見積もりを作成する</a>'
+              : '<p class="small muted">期限切れの見積もりです。サービスを再開するには新しい見積もりを作成してください。</p>'
+            : pending === "approved"
+              ? '<a class="fund" href="#usage-title">利用状況を確認する</a>'
+              : status.collection?.state === "failed" ||
+                  status.collection?.state === "action-required"
+                ? session.paymentMethodPath
+                  ? '<a class="fund" href="#payment-action">支払いを確認する</a>'
+                  : '<p class="small muted">支払い状況を確認し、アカウント管理者に連絡してください。</p>'
+                : status.collection?.state === "pending" || status.collection?.state === "due"
+                  ? '<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい有料処理を停止します。</p>'
+                  : status.wallet?.suspended || view.usage.blocked
+                    ? '<p class="notice error">支払いの確認が必要です。新しい有料処理は停止しています。</p>'
+                    : signup && (status.quoteUnavailable || status.availableServices?.length === 0)
+                      ? '<p class="notice">現在、新たに申し込めるサービスはありません。利用状況や明細の確認、契約の終了は引き続き行えます。</p>'
+                      : canSignup && (!session.paymentMethod || !view.paymentMethodAvailable)
+                        ? session.paymentMethodPath
+                          ? `<a class="fund" href="${esc(session.paymentMethodPath)}">支払い方法を登録する</a>`
+                          : '<p class="small muted">支払い方法が必要です。アカウント管理者に確認してください。</p>'
+                        : canSignup
+                          ? '<a class="fund" href="#signup-title">サービスと月間上限を選ぶ</a>'
+                          : '<a href="#usage-title">利用状況を見る</a> · <a href="#collection-title">支払い状況を見る</a>';
+  const thresholdNote = thresholdTerms
+    ? '<p class="small muted">Takosumi のアプリ管理は無料です。このページはTakoserverでの実行・稼働に関する請求を表示します。実行先とアプリの配備先は別々に選べます。別の実行先の利用料金は各提供元から請求されます。基本料は選んだTakoserverサービス全体で組織あたり月に一度です。</p>'
+    : "";
+  const rateDetails =
+    canSignup && status.rateCard && status.availableServices?.length
+      ? `<details class="price-details"><summary>全ての単価と適用先を確認</summary><p class="small muted">料金バージョン ${esc(status.rateCard.priceVersion)} · 税込み</p>${orderPrices(status.rateCard, status.availableServices)}</details>`
+      : "";
+  const methodRow = web
+    ? `<div class="row"><span>支払い方法</span><span>${method}</span></div>`
+    : "";
+  return `<section class="card hero" aria-labelledby="account-overview-title"><p class="eyebrow">契約と支払い</p><h2 id="account-overview-title">サービスの状態</h2>${serviceRows}${methodRow}${baseRows}${cardTerms}${thresholdNote}<p class="small">次の手順</p>${next}${rateDetails}</section>`;
+}
+
 function render(
   view: View,
   session: AccountPageSession,
@@ -1321,7 +1443,7 @@ function render(
         )
       : "";
   const signup =
-    !order &&
+    (!view.order || view.order.state === "expired") &&
     !view.status.active.management &&
     !view.status.active.runtime &&
     !view.usage.blocked &&
@@ -1333,15 +1455,11 @@ function render(
   const blocked = view.usage.blocked
     ? '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
-  const { rateCard, availableServices } = view.status;
-  const preview =
-    web && signup && rateCard && availableServices?.length
-      ? `<section class="card"><h2>従量料金の単価（税込み）</h2><p class="small muted">料金のバージョン ${esc(rateCard.priceVersion)}</p>${orderPrices(rateCard, availableServices)}</section>`
-      : "";
+  const overview = accountOverviewCard(view, session, web, signup);
   const paymentMethodLink = web ? paymentLink(view, session) : "";
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${preview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
   );
 }
 

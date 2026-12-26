@@ -62,6 +62,7 @@ function fixture(
         csrfToken: csrf,
         paymentMethod:
           options.method === false ? null : { id: "method-opaque", label: "Card 4242" },
+        ...(options.method === false ? { paymentMethodPath: "/account/payment-method" } : {}),
       };
   const cardMinimum = options.cardMinimum ? 500_000 : undefined;
   const cardTerms = cardMinimum === undefined ? {} : { cardMinimumMicros: cardMinimum };
@@ -97,6 +98,24 @@ function fixture(
         },
       }
     : { ...terms, ...cardTerms };
+  const catalogRuntimeRate = {
+    id: "catalog-offer",
+    revision: "catalog-rev-1",
+    form: "https://api.takoserver.com/takoform/v1/forms/catalog-offer",
+    billingPrecision: 8 as const,
+    components: [
+      {
+        id: "catalog-request",
+        kind: "metered" as const,
+        meter: "request",
+        unitQuantity: "1000",
+        unitPrice: "0.00000123",
+      },
+    ],
+  };
+  const catalogTerms = options.availableServices?.includes("runtime")
+    ? { ...terms, ...cardTerms, rates: { ...terms.rates, runtime: [catalogRuntimeRate] } }
+    : quotedTerms;
   const quotedConsent = { ...consent, ...cardTerms };
   const order = {
     id: "quote-1",
@@ -114,6 +133,7 @@ function fixture(
   const status = {
     consent: options.enrolled ? quotedConsent : null,
     availableServices: options.availableServices,
+    ...(!options.enrolled && options.availableServices?.length ? { rateCard: catalogTerms } : {}),
     active: { management: !!options.enrolled, runtime: false },
     anchor: options.enrolled ? "2026-12-14T00:00:00.000Z" : null,
     collection: options.enrolled
@@ -310,12 +330,36 @@ function fixture(
 
 describe("threshold account page", () => {
   test("shows operator price before payment registration without old minimum or top-up", async () => {
-    const f = fixture({ method: false });
+    const f = fixture({ method: false, availableServices: ["management", "runtime"] });
     const response = await f.get();
     const html = await response.text();
     expect(response.status).toBe(200);
-    expect(html).toContain("月額基本料は $2.00");
-    expect(html).toContain("$10.00 に達するたび");
+    expect(html).toContain("<span>月額基本料</span><span>$2.00 / 月</span>");
+    expect(html).toContain("<span>従量料金の自動精算</span><span>未精算 $10.00 ごと</span>");
+    expect(html).toContain("月間総額上限");
+    expect(html).toContain("見積もり時に設定");
+    expect(html).toContain("支払い方法を登録する");
+    expect(html).toContain("申込可能");
+    expect(html).toContain('class="price-details"');
+    expect(html).not.toContain('class="price-details" open');
+    expect(html).toContain("料金バージョン operator-quote-1");
+    expect(html).toContain("catalog-offer");
+    expect(html).toContain("catalog-rev-1");
+    const detailsStart = html.indexOf('<details class="price-details">');
+    expect(detailsStart).toBeGreaterThan(-1);
+    expect(
+      html.indexOf("https://api.takoserver.com/takoform/v1/forms/catalog-offer"),
+    ).toBeGreaterThan(detailsStart);
+    expect(html.slice(0, detailsStart)).not.toContain(
+      "https://api.takoserver.com/takoform/v1/forms/catalog-offer",
+    );
+    expect(html.indexOf('id="account-overview-title"')).toBeLessThan(
+      html.indexOf('id="signup-title"'),
+    );
+    expect(html.indexOf("<span>月額基本料</span><span>$2.00 / 月</span>")).toBeLessThan(
+      html.indexOf("料金バージョン"),
+    );
+    expect(html.match(/\$2\.00 \/ 月/g)?.length).toBe(1);
     expect(html).not.toContain("最低月額");
     expect(html).not.toContain("入金額を選ぶ");
     expect(html).not.toContain("<form");
@@ -385,6 +429,15 @@ describe("threshold account page", () => {
     const response = await f.get();
     const html = await response.text();
     expect(response.status).toBe(200);
+    expect(html).toContain('Takoserver での実行 <span class="pill ">利用中</span>');
+    expect(html).toContain("組織共通の月額基本料");
+    expect(html).toContain("<span>月間総額上限</span><span>$30.00</span>");
+    expect(html.match(/\$2\.00 \/ 月/g)?.length).toBe(1);
+    expect(html.match(/<span>月間総額上限<\/span>/g)?.length).toBe(1);
+    expect(html.indexOf('id="account-overview-title"')).toBeLessThan(
+      html.indexOf('id="usage-title"'),
+    );
+    expect(html).toContain("契約の変更は購入権限のあるWebセッションで行えます。");
     expect(html).toContain("$2.00000101");
     expect(html).toContain("$27.99999899");
     expect(html).toContain("未精算の従量料金");

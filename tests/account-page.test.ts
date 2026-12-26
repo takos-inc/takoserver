@@ -320,12 +320,18 @@ describe("server-rendered account page", () => {
     f.sellCard();
     const signup = await (await f.get()).text();
     expect(signup).toContain('value="management">Takoserver での実行');
-    expect(signup).toContain("基本料は組織ごとに月に一度だけ");
+    expect(signup).toContain("Takosumi のアプリ管理は無料です");
+    expect(signup).toContain("基本料は選んだTakoserverサービス全体で組織あたり月に一度です");
     expect(signup).toContain("実行先とアプリの配備先は別々に選べます");
     const approved = await approve(f, (await quote(f, ["management"])).url);
     expect(approved.screen).toContain('<h2 id="order-title">Takoserver での実行</h2>');
-    expect(approved.screen).toContain("Takoserver での実行費");
-    expect(approved.screen).toContain("実行時間 · 1 Runner-minuteあたり");
+    expect(approved.screen).toContain("Takosumi のアプリ管理は無料です");
+    expect(approved.screen).toContain("別の実行先の利用料金は各提供元から請求されます");
+    expect(approved.screen).not.toContain("Runner の実行");
+    expect(approved.screen).toContain('<details class="price-details" open>');
+    expect(approved.screen).toContain("<h3>Takoserver での実行</h3>");
+    expect(approved.screen).toContain("実行時間 · 1分あたり");
+    expect(approved.screen).toContain("契約単位 Runner-minute");
     expect(approved.response.status).toBe(303);
     await f.checkout.advanceCollection("acme", {
       async lookup() {
@@ -337,7 +343,7 @@ describe("server-rendered account page", () => {
     });
     const active = await (await f.get()).text();
     expect(active).toContain("Takoserver での実行を終了");
-    expect(active).toContain("実行先は設定から対応クラウドや Docker に変更できます");
+    expect(active).toContain("別の実行先を利用する場合は、その提供元の契約と料金が適用されます");
     expect(active).not.toContain("Takosumi の管理機能を終了します");
   });
 
@@ -601,7 +607,9 @@ describe("server-rendered account page", () => {
     const quoted = await quote(f);
     f.setDecorateOrder("runtime");
     const html = await (await f.get(quoted.url)).text();
-    expect(html).toContain("Runner の実行 · 1 Runner-minuteあたり");
+    expect(html).toContain('<details class="price-details" open>');
+    expect(html).toContain("実行時間 · 1分あたり");
+    expect(html).toContain("契約単位 Runner-minute");
     expect(html).toContain("管理データの保存 · 1 MiB-hourあたり");
     expect(html).toContain("<strong>runtime-offer</strong>");
     expect(html).toContain("リビジョン revision-2");
