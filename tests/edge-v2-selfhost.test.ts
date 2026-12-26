@@ -883,10 +883,51 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
 });
 
 describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
+  test("code Worker provisioning fails before mutation unless a test handler is explicitly mounted", async () => {
+    const dir = makeTempDir();
+    const worker = createSelfHostWorkerPort({ rootDir: dir });
+    const bundle = await makeMockManifest(
+      [
+        {
+          path: "index.js",
+          body: "export default { fetch() { return new Response('never mounted'); } };",
+        },
+      ],
+      "index.js",
+    );
+    await expect(
+      worker.deploy({
+        job: makeJob({
+          form: EDGE_V2_WORKER_FORM,
+          resourceUid: "res_without_runtime",
+          spec: {
+            compatibilityDate: "2026-12-22",
+            compatibilityFlags: [],
+            code: { manifest: bundle.ref },
+            vars: {},
+            requiredSecrets: [],
+          },
+        }),
+        inputs: {},
+        artifacts: bundle.fetcher,
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "target_unavailable" });
+    expect(worker.inspect("org-selfhost", "res_without_runtime")).toBeNull();
+    expect(() =>
+      worker.registerHandler(
+        "org-selfhost",
+        "res_without_runtime",
+        async () => new Response("unsafe"),
+      ),
+    ).toThrow("In-process Worker handlers are disabled");
+  });
+
   test("Worker handles blue/green swap, htmlHandling, hyphenated notFoundHandling, 405 on assets-only POST, and actor class export checks", async () => {
     const dir = makeTempDir();
     const worker = createSelfHostWorkerPort({
       rootDir: dir,
+      allowTestHandlers: true,
       resolveActorClass: (_org, uid) => (uid === "res_actor1" ? "ChatRoom" : null),
     });
 
@@ -1022,6 +1063,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       [{ path: "index.js", body: "export default { fetch() { return new Response('hi'); } };" }],
       "index.js",
     );
+    worker.registerHandler("org-selfhost", "res_dyn", async () => new Response("test runtime"));
     await expect(
       worker.deploy({
         job: makeJob({

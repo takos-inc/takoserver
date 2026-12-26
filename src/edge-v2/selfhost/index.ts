@@ -147,6 +147,8 @@ export async function checkPublicDnsHost(hostname: string): Promise<void> {
 export interface SelfHostEdgeV2Options {
   readonly rootDir: string;
   readonly baseDomain?: string;
+  /** Enables only the in-process test handler hook; this is not a Worker runtime. */
+  readonly allowTestHandlers?: boolean;
   readonly cnameTarget?: string;
   readonly artifacts?: ArtifactFetcher;
   readonly receipts?: EdgeV2ReceiptStore;
@@ -229,6 +231,7 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
   const worker = createSelfHostWorkerPort({
     rootDir: options.rootDir,
     baseDomain: options.baseDomain,
+    allowTestHandlers: options.allowTestHandlers,
     meters,
     now,
     resolveActorClass: (org, uid) => actor.classNameFor(org, uid),

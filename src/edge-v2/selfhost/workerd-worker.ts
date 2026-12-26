@@ -294,6 +294,8 @@ export interface SelfHostWorkerOptions {
   readonly baseDomain?: string;
   readonly meters?: EdgeV2MeterCollector;
   readonly now?: () => number;
+  /** Permit operator-supplied in-process test handlers. Never use for tenant Worker code. */
+  readonly allowTestHandlers?: boolean;
   /** Optional resolver mapping an ActorNamespace UID to its declared className. */
   readonly resolveActorClass?: (organization: string, actorUid: string) => string | null;
   /** Optional custom runtime bindings resolver for local dispatch testing. */
@@ -304,7 +306,7 @@ export interface SelfHostWorkerOptions {
 }
 
 export interface SelfHostWorkerPort extends WorkerPort {
-  /** Registers an in-process JS fetch handler for testing Worker dispatch & assets interaction. */
+  /** Registers an operator-supplied in-process handler for tests only. */
   registerHandler(organization: string, resourceUid: string, handler: WorkerFetchHandler): void;
   /** Dispatches an HTTP request to the active blue/green revision. */
   handleRequest(organization: string, resourceUid: string, request: Request): Promise<Response>;
@@ -339,6 +341,9 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
 
   const port: SelfHostWorkerPort = {
     registerHandler(organization, resourceUid, handler) {
+      if (!options.allowTestHandlers) {
+        throw new Error("In-process Worker handlers are disabled; use an isolated Workerd runtime");
+      }
       handlers.set(hashKey(organization, resourceUid), handler);
     },
 
@@ -465,6 +470,13 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
     async deploy(ctx: PortContext): Promise<Observation> {
       const spec = ctx.job.spec;
       const codeSpec = spec.code as { manifest: { url: string; sha256: string } } | undefined;
+      if (codeSpec && !handlers.has(hashKey(ctx.job.organization, ctx.job.resourceUid))) {
+        throw new EdgeV2PortError(
+          "target_unavailable",
+          "SelfHost has no isolated Worker runtime configured; refusing to provision a Worker that cannot serve requests",
+          "none",
+        );
+      }
       const assetsSpec = spec.assets as
         | {
             manifest: { url: string; sha256: string };

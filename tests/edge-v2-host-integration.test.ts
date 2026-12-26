@@ -99,6 +99,7 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
     const edge = createSelfHostEdgeV2({
       rootDir: dir,
       artifacts,
+      allowTestHandlers: true,
       docker: {
         async run() {
           return { stdout: "ok\n", stderr: "", exitCode: 0 };
@@ -170,12 +171,56 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       });
       expect(resp.status).toBe(202);
       const op = (await resp.json()) as { id: string; resourceUid: string };
+      if (form === EDGE_V2_WORKER_FORM && spec.code) {
+        edge.ports.worker.registerHandler(
+          "org-a",
+          op.resourceUid,
+          async () => new Response("test runtime"),
+        );
+      }
       const settled = await api.host.dispatch("org-a", op.id, edge.target);
       expect(settled?.status).toBe("succeeded");
       return op.resourceUid;
     };
 
     try {
+      const noRuntime = await call("POST", "/resources", {
+        token: "org-a-token",
+        body: {
+          form: EDGE_V2_WORKER_FORM,
+          name: "worker-without-runtime",
+          spec: {
+            compatibilityDate: "2026-12-22",
+            code: { manifest: workerManifest },
+          },
+        },
+      });
+      expect(noRuntime.status).toBe(202);
+      const noRuntimeOp = (await noRuntime.json()) as { id: string; resourceUid: string };
+      const noRuntimeResult = await api.host.dispatch("org-a", noRuntimeOp.id, edge.target);
+      expect(noRuntimeResult).toMatchObject({
+        status: "failed",
+        error: { code: "target_unavailable" },
+      });
+      expect(edge.ports.worker.inspect("org-a", noRuntimeOp.resourceUid)).toBeNull();
+      const noRuntimeReadback = await call("GET", `/operations/${noRuntimeOp.id}`, {
+        token: "org-a-token",
+      });
+      expect(noRuntimeReadback.status).toBe(200);
+      expect(await noRuntimeReadback.json()).toMatchObject({
+        status: "failed",
+        error: { code: "target_unavailable" },
+      });
+      const cleanupNoRuntime = await call("DELETE", `/resources/${noRuntimeOp.resourceUid}`, {
+        token: "org-a-token",
+        generation: 1,
+      });
+      expect(cleanupNoRuntime.status).toBe(202);
+      const cleanupNoRuntimeOp = (await cleanupNoRuntime.json()) as { id: string };
+      expect((await api.host.dispatch("org-a", cleanupNoRuntimeOp.id, edge.target))?.status).toBe(
+        "succeeded",
+      );
+
       // 1. Discovery & catalog list all 11 Edge Forms 2.0.0 + export extension
       const discResp = await api.fetch(
         new Request("https://host.selfhost.net/.well-known/takoform"),
@@ -327,6 +372,11 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       });
       expect(orgBWorkerResp.status).toBe(202);
       const orgBWorkerOp = (await orgBWorkerResp.json()) as { id: string; resourceUid: string };
+      edge.ports.worker.registerHandler(
+        "org-b",
+        orgBWorkerOp.resourceUid,
+        async () => new Response("test runtime"),
+      );
       expect((await api.host.dispatch("org-b", orgBWorkerOp.id, edge.target))?.status).toBe(
         "succeeded",
       );
