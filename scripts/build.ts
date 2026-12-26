@@ -15,7 +15,7 @@ for (const [entry, target] of [
     external: target === "bun" ? Object.keys(pkg.dependencies) : ["cloudflare:workers"],
   });
   if (!build.success || !build.outputs.length || build.outputs.some((output) => output.size === 0))
-    throw new AggregateError(build.logs, "Build failed for " + entry);
+    throw new AggregateError(build.logs, `Build failed for ${entry}`);
   console.log(
     "built",
     entry,
