@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Host } from "../src/core/host.ts";
 import { HostKeys } from "../src/core/keys.ts";
-import { get } from "../src/storage/transaction.ts";
+import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 import { probeForms, probeTarget } from "./probe-fixtures.ts";
 
@@ -13,6 +13,9 @@ test("accepted management grant is private and rechecked before external dispatc
     actor: "tsub_grant",
     sessionId: "hgr_0123456789abcdef0123456789abcdef_v1",
   };
+  await store.transact(principal.organization, function* () {
+    yield* put("test-grants", principal.actor, { write: true, billing: false });
+  });
   let allowed = true;
   let executed = 0;
   const target = probeTarget();
@@ -21,8 +24,10 @@ test("accepted management grant is private and rechecked before external dispatc
     keys,
     forms: probeForms,
     capacity: 5,
-    authorize: function* () {
-      return { write: true, billing: false };
+    authorize: function* (current) {
+      const grant = yield* get<{ write: boolean; billing: boolean }>("test-grants", current.actor);
+      if (!grant) throw new Error("Missing fixture authorization");
+      return grant;
     },
     authorizeDispatchCredential: async (org, actor, credentialId) =>
       allowed &&
