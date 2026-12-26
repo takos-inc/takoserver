@@ -1,30 +1,31 @@
-import { requireRuntimeRate } from "./approved-rates.ts";
 import type { Principal } from "../core/access.ts";
 import { canonical, identifier } from "../core/json.ts";
 import type { Resource } from "../core/model.ts";
-import type { RecordState } from "../core/records.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
+import type { RecordState } from "../core/records.ts";
 import type { MeterReading, Settlement, StoredMeteredHold } from "../settlement/domain.ts";
 import {
   MAX_METER_WINDOW_MS,
   type MeterWindowMs,
   validMeterWindowMs,
 } from "../settlement/interval.ts";
-import { amount, ceilCharge, decimal } from "../settlement/money.ts";
 import type { OfferingRef, UsageRecord } from "../settlement/model.ts";
-import { get, put, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import { amount, ceilCharge, decimal } from "../settlement/money.ts";
+import { get, put, type Store, scan, type Transaction } from "../storage/transaction.ts";
+import { requireRuntimeRate } from "./approved-rates.ts";
+import { ATTRIBUTION, type Attribution } from "./attribution.ts";
+import { atoms, split } from "./fraction.ts";
 import {
   type BillingLedger,
   finishMeasurement,
-  releaseReservation,
   type Period,
   type Reservation,
+  releaseReservation,
 } from "./ledger.ts";
-import { ATTRIBUTION, type Attribution } from "./attribution.ts";
-import { atoms, split } from "./fraction.ts";
 
 const ALLOCATION = "billing-meter-allocation";
 const RANGE = "billing-meter-range";
+const PAIR = "billing-meter-pair";
 export type RuntimeGrantRequest = {
   id: string;
   resourceUid: string;
@@ -51,6 +52,31 @@ export type RuntimeMeterResult = {
   usage: UsageRecord;
   reservation: Reservation;
   absorbedAmount: string;
+};
+export type RuntimePairedMeterResult = {
+  first: UsageRecord;
+  second: UsageRecord;
+  reservation: Reservation;
+  absorbedFirst: string;
+  absorbedSecond: string;
+  absorbedAmount: string;
+};
+type RuntimePair = {
+  id: string;
+  first: RuntimeGrantRequest;
+  second: RuntimeGrantRequest;
+  appId: string;
+  priceVersion: string;
+  reservationId: string;
+  rates: readonly [
+    { unitPrice: string; unitQuantity: string },
+    { unitPrice: string; unitQuantity: string },
+  ];
+  precision: number;
+  heldAmount: string;
+  status: "held" | "settled";
+  readings?: readonly [MeterReading, MeterReading];
+  result?: RuntimePairedMeterResult;
 };
 
 function moneyParts(value: bigint) {
@@ -329,6 +355,366 @@ export class RuntimeMeterAllocator {
     yield* put(ALLOCATION, request.id, grant);
     yield* put(RANGE, rangeKey(request), request);
     return reservation;
+  }
+
+  /** One monetary reservation covers two immutable component rates. This
+   * permits the final measured mix to use the whole pre-authorized amount. */
+  *reservePairedTransaction(
+    principal: Principal,
+    organization: string,
+    id: string,
+    first: RuntimeGrantRequest,
+    second: RuntimeGrantRequest,
+    windowMs: MeterWindowMs = 60_000,
+  ): Transaction<Reservation> {
+    yield* this.ledger.authorizeTransaction(principal, organization);
+    if (
+      !identifier(id) ||
+      !validMeterWindowMs(windowMs) ||
+      !identifier(first.id) ||
+      !identifier(second.id) ||
+      first.id === second.id ||
+      first.resourceUid !== second.resourceUid ||
+      first.allowanceId !== second.allowanceId ||
+      canonical(first.offering) !== canonical(second.offering) ||
+      first.componentId === second.componentId ||
+      first.periodStart !== second.periodStart ||
+      first.periodEnd !== second.periodEnd ||
+      first.reservedAt !== second.reservedAt ||
+      [first, second].some(
+        (r) =>
+          !identifier(r.resourceUid) || !identifier(r.allowanceId) || !identifier(r.componentId),
+      )
+    )
+      invalid();
+    const reservationId = `meter_pair_${id}`;
+    if (!identifier(reservationId)) invalid();
+    const prior = yield* get<RuntimePair>(PAIR, id);
+    if (prior) {
+      if (
+        canonical(prior.first) !== canonical(first) ||
+        canonical(prior.second) !== canonical(second)
+      )
+        throw new Problem(409, "idempotency-conflict");
+      const reservation = yield* get<Reservation>("billing-reservation", reservationId);
+      const a = yield* get<StoredMeteredHold>("settlement_meter_hold", first.id);
+      const b = yield* get<StoredMeteredHold>("settlement_meter_hold", second.id);
+      const attribution = yield* get<Attribution>(ATTRIBUTION, reservationId);
+      if (
+        !reservation ||
+        !a ||
+        !b ||
+        !attribution ||
+        attribution.allowanceId !== first.allowanceId ||
+        attribution.uid !== first.resourceUid ||
+        reservation.id !== reservationId ||
+        reservation.service !== "runtime" ||
+        reservation.meter !== "resource" ||
+        reservation.reservedAt !== first.periodStart ||
+        atoms(reservation.reservedMicros, reservation.reservedSubmicros) !==
+          amount(prior.heldAmount) ||
+        (a.windowMs ?? 60_000) !== windowMs ||
+        (b.windowMs ?? 60_000) !== windowMs ||
+        a.id !== first.id ||
+        b.id !== second.id ||
+        a.resourceUid !== first.resourceUid ||
+        b.resourceUid !== second.resourceUid ||
+        a.allowanceId !== first.allowanceId ||
+        b.allowanceId !== second.allowanceId ||
+        a.componentId !== first.componentId ||
+        b.componentId !== second.componentId ||
+        a.periodStart !== first.periodStart ||
+        b.periodStart !== second.periodStart ||
+        a.periodEnd !== first.periodEnd ||
+        b.periodEnd !== second.periodEnd ||
+        a.reservedAt !== first.reservedAt ||
+        b.reservedAt !== second.reservedAt ||
+        !a.heldRate ||
+        !b.heldRate ||
+        a.heldRate.unitPrice !== prior.rates[0].unitPrice ||
+        b.heldRate.unitPrice !== prior.rates[1].unitPrice ||
+        a.heldRate.unitQuantity !== prior.rates[0].unitQuantity ||
+        b.heldRate.unitQuantity !== prior.rates[1].unitQuantity ||
+        a.heldRate.billingPrecision !== prior.precision ||
+        b.heldRate.billingPrecision !== prior.precision ||
+        prior.appId !== reservation.appId ||
+        reservation.priceVersion !== prior.priceVersion ||
+        canonical(a.offering) !== canonical(first.offering) ||
+        canonical(b.offering) !== canonical(second.offering) ||
+        a.amount !==
+          decimal(
+            ceilCharge(
+              first.maxQuantity,
+              prior.rates[0].unitPrice,
+              prior.rates[0].unitQuantity,
+              prior.precision,
+            ),
+          ) ||
+        b.amount !==
+          decimal(
+            ceilCharge(
+              second.maxQuantity,
+              prior.rates[1].unitPrice,
+              prior.rates[1].unitQuantity,
+              prior.precision,
+            ),
+          ) ||
+        (prior.status === "held" &&
+          (a.status !== "held" || b.status !== "held" || reservation.status !== "reserved")) ||
+        (prior.status === "settled" &&
+          (a.status !== "settled" || b.status !== "settled" || reservation.status !== "settled"))
+      )
+        throw new Error("Incomplete paired allocation");
+      return reservation;
+    }
+    if (
+      (yield* get("billing-reservation", reservationId)) ||
+      (yield* get("settlement_meter_hold", first.id)) ||
+      (yield* get("settlement_meter_hold", second.id))
+    )
+      throw new Error("Incomplete paired allocation");
+    const state = yield* get<RecordState>("resource", first.resourceUid);
+    if (!state?.resource.confirmed) invalidSpec();
+    const appId = this.appFor(organization, state.resource);
+    if (!identifier(appId)) invalid();
+    const offering = this.settlement.offering(first.offering);
+    if (
+      offering.pricing !== "metered" ||
+      offering.asset !== (this.settlement.config.currency ?? "USD") ||
+      (offering.billingPrecision !== 6 &&
+        !(
+          this.settlement.config.collectionMode === "threshold-v1" &&
+          offering.asset === "USD" &&
+          offering.billingPrecision === 8
+        ))
+    )
+      invalidSpec();
+    const component = (request: RuntimeGrantRequest) =>
+      offering.components.find((c) => c.kind === "metered" && c.id === request.componentId);
+    const a = component(first),
+      b = component(second);
+    if (
+      a?.kind !== "metered" ||
+      b?.kind !== "metered" ||
+      amount(a.unitPrice) === 0n ||
+      amount(b.unitPrice) === 0n
+    )
+      invalidSpec();
+    const costA = ceilCharge(
+      first.maxQuantity,
+      a.unitPrice,
+      a.unitQuantity,
+      offering.billingPrecision,
+    );
+    const costB = ceilCharge(
+      second.maxQuantity,
+      b.unitPrice,
+      b.unitQuantity,
+      offering.billingPrecision,
+    );
+    const reserved = moneyParts(costA + costB);
+    yield* requireRuntimeRate(organization, this.priceVersion, first.allowanceId, offering);
+    const reservation = yield* this.ledger.reserveMeteredWindow(
+      principal,
+      organization,
+      {
+        id: reservationId,
+        service: "runtime",
+        meter: "resource",
+        appId,
+        at: first.periodStart,
+        priceVersion: this.priceVersion,
+        amountMicros: reserved.micros,
+        ...(reserved.submicros ? { amountSubmicros: reserved.submicros } : {}),
+      },
+      first.reservedAt,
+    );
+    if ((reservation.currency ?? "USD") !== offering.asset) invalidSpec();
+    const period = yield* get<Period>("billing-period", reservation.periodStart);
+    if (!period || first.periodEnd > period.end) invalidSpec();
+    for (const [request, cost] of [
+      [first, costA],
+      [second, costB],
+    ] as const) {
+      yield* this.settlement.reserveMeteredHold(
+        request.id,
+        request.allowanceId,
+        decimal(cost),
+        request.resourceUid,
+        request.componentId,
+        request.offering,
+        request.periodStart,
+        request.periodEnd,
+        request.reservedAt,
+        windowMs,
+      );
+      const prefix = rangeHourPrefix(request);
+      let after: string | null = null;
+      while (true) {
+        const rows: { key: string; value: RuntimeGrantRequest }[] = yield* scan(
+          RANGE,
+          prefix,
+          after,
+          256,
+        );
+        if (
+          rows.some(
+            (row) =>
+              row.value.id !== request.id &&
+              row.value.allowanceId === request.allowanceId &&
+              canonical(row.value.offering) === canonical(request.offering) &&
+              row.value.periodStart < request.periodEnd &&
+              row.value.periodEnd > request.periodStart,
+          )
+        )
+          throw new Problem(409, "idempotency-conflict");
+        if (rows.length < 256) break;
+        after = rows.at(-1)?.key ?? null;
+      }
+    }
+    yield* put(ATTRIBUTION, reservationId, {
+      allowanceId: first.allowanceId,
+      uid: first.resourceUid,
+    } satisfies Attribution);
+    yield* put(RANGE, rangeKey(first), first);
+    yield* put(RANGE, rangeKey(second), second);
+    yield* put(PAIR, id, {
+      id,
+      first,
+      second,
+      appId,
+      priceVersion: this.priceVersion,
+      reservationId,
+      rates: [
+        { unitPrice: a.unitPrice, unitQuantity: a.unitQuantity },
+        { unitPrice: b.unitPrice, unitQuantity: b.unitQuantity },
+      ],
+      precision: offering.billingPrecision,
+      heldAmount: decimal(costA + costB),
+      status: "held",
+    } satisfies RuntimePair);
+    return reservation;
+  }
+
+  /** Exact final readings draw from the pair's one pre-funded monetary cap.
+   * A missing reading keeps both component holds and the ledger hold intact. */
+  *recordPairedTransaction(
+    id: string,
+    firstReading: MeterReading,
+    secondReading: MeterReading,
+    now: string,
+  ): Transaction<RuntimePairedMeterResult> {
+    if (!identifier(id)) invalid();
+    const pair = yield* get<RuntimePair>(PAIR, id);
+    if (!pair) notFound();
+    if (pair.status === "settled") {
+      if (
+        !pair.readings ||
+        !pair.result ||
+        canonical(pair.readings) !== canonical([firstReading, secondReading])
+      )
+        throw new Problem(409, "idempotency-conflict");
+      const a = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.first.id);
+      const b = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.second.id);
+      const reservation = yield* get<Reservation>("billing-reservation", pair.reservationId);
+      if (
+        a?.status !== "settled" ||
+        b?.status !== "settled" ||
+        reservation?.status !== "settled" ||
+        !a.record ||
+        !b.record ||
+        canonical(a.reading) !== canonical(firstReading) ||
+        canonical(b.reading) !== canonical(secondReading) ||
+        canonical(a.record) !== canonical(pair.result.first) ||
+        canonical(b.record) !== canonical(pair.result.second) ||
+        canonical(reservation) !== canonical(pair.result.reservation)
+      )
+        throw new Error("Incomplete paired settlement");
+      return pair.result;
+    }
+    if (
+      firstReading.resourceUid !== pair.first.resourceUid ||
+      secondReading.resourceUid !== pair.second.resourceUid ||
+      firstReading.componentId !== pair.first.componentId ||
+      secondReading.componentId !== pair.second.componentId ||
+      firstReading.periodStart !== pair.first.periodStart ||
+      secondReading.periodStart !== pair.second.periodStart ||
+      firstReading.periodEnd !== secondReading.periodEnd ||
+      firstReading.periodEnd > pair.first.periodEnd ||
+      firstReading.recordedAt !== secondReading.recordedAt
+    )
+      invalidSpec();
+    const measured =
+      ceilCharge(
+        firstReading.quantity,
+        pair.rates[0].unitPrice,
+        pair.rates[0].unitQuantity,
+        pair.precision,
+      ) +
+      ceilCharge(
+        secondReading.quantity,
+        pair.rates[1].unitPrice,
+        pair.rates[1].unitQuantity,
+        pair.precision,
+      );
+    const records = yield* this.settlement.recordPairedMeteredAgainstHolds(
+      { id: pair.first.id, reading: firstReading },
+      { id: pair.second.id, reading: secondReading },
+      now,
+    );
+    const measuredParts = split(measured);
+    const reservation = yield* finishMeasurement(
+      pair.reservationId,
+      measuredParts.micros,
+      firstReading.recordedAt,
+      measuredParts.submicros,
+    );
+    const applied = atoms(reservation.settledMicros, reservation.settledSubmicros);
+    if (
+      reservation.appId !== pair.appId ||
+      reservation.priceVersion !== pair.priceVersion ||
+      amount(records.first.amount) + amount(records.second.amount) !== applied ||
+      records.absorbedAmount !== decimal(measured - applied)
+    )
+      throw new Error("Paired metered charge mismatch");
+    for (const request of [pair.first, pair.second]) {
+      if (firstReading.periodEnd < request.periodEnd) {
+        const key = rangeKey(request);
+        const range = yield* get<RuntimeGrantRequest>(RANGE, key);
+        if (!range || canonical(range) !== canonical(request))
+          throw new Error("Paired metered range missing");
+        yield* put(RANGE, key, { ...request, periodEnd: firstReading.periodEnd });
+      }
+    }
+    const result: RuntimePairedMeterResult = {
+      first: records.first,
+      second: records.second,
+      reservation,
+      absorbedFirst: decimal(
+        ceilCharge(
+          firstReading.quantity,
+          pair.rates[0].unitPrice,
+          pair.rates[0].unitQuantity,
+          pair.precision,
+        ) - amount(records.first.amount),
+      ),
+      absorbedSecond: decimal(
+        ceilCharge(
+          secondReading.quantity,
+          pair.rates[1].unitPrice,
+          pair.rates[1].unitQuantity,
+          pair.precision,
+        ) - amount(records.second.amount),
+      ),
+      absorbedAmount: records.absorbedAmount,
+    };
+    yield* put(PAIR, id, {
+      ...pair,
+      status: "settled",
+      readings: [firstReading, secondReading],
+      result,
+    } satisfies RuntimePair);
+    return result;
   }
 
   /** The trusted selector must have fenced this grant and proven that no

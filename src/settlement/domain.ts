@@ -591,6 +591,141 @@ export class Settlement {
     yield* put("settlement_meter_hold", id, hold);
     return record;
   }
+  /** One immutable pair of component rates shares its already held exposure.
+   * Only the trusted paired allocator may call this, in the same transaction
+   * as the single BillingLedger reservation settlement. */
+  *recordPairedMeteredAgainstHolds(
+    first: { id: string; reading: MeterReading },
+    second: { id: string; reading: MeterReading },
+    now: string,
+  ): Transaction<{ first: UsageRecord; second: UsageRecord; absorbedAmount: string }> {
+    if (!identifier(first.id) || !identifier(second.id) || first.id === second.id) invalid();
+    now = normalizeTimestamp(now);
+    const normalize = (reading: MeterReading): MeterReading => ({
+      ...reading,
+      periodStart: normalizeTimestamp(reading.periodStart),
+      periodEnd: normalizeTimestamp(reading.periodEnd),
+      recordedAt: normalizeTimestamp(reading.recordedAt),
+    });
+    const aReading = normalize(first.reading),
+      bReading = normalize(second.reading);
+    const a = yield* get<StoredMeteredHold>("settlement_meter_hold", first.id);
+    const b = yield* get<StoredMeteredHold>("settlement_meter_hold", second.id);
+    if (!a || !b) notFound();
+    if (a.status === "settled" || b.status === "settled") {
+      if (
+        a.status !== "settled" ||
+        b.status !== "settled" ||
+        !a.record ||
+        !b.record ||
+        !a.heldRate ||
+        !b.heldRate ||
+        canonical(a.reading) !== canonical(aReading) ||
+        canonical(b.reading) !== canonical(bReading)
+      )
+        problem(409, "idempotency-conflict");
+      const measured =
+        ceilCharge(
+          aReading.quantity,
+          a.heldRate.unitPrice,
+          a.heldRate.unitQuantity,
+          a.heldRate.billingPrecision,
+        ) +
+        ceilCharge(
+          bReading.quantity,
+          b.heldRate.unitPrice,
+          b.heldRate.unitQuantity,
+          b.heldRate.billingPrecision,
+        );
+      return {
+        first: a.record,
+        second: b.record,
+        absorbedAmount: decimal(measured - amount(a.record.amount) - amount(b.record.amount)),
+      };
+    }
+    if (
+      a.status !== "held" ||
+      b.status !== "held" ||
+      !a.heldRate ||
+      !b.heldRate ||
+      a.reading !== null ||
+      b.reading !== null ||
+      a.record !== null ||
+      b.record !== null ||
+      a.allowanceId !== b.allowanceId ||
+      a.resourceUid !== b.resourceUid ||
+      canonical(a.offering) !== canonical(b.offering) ||
+      a.periodStart !== b.periodStart ||
+      a.periodEnd !== b.periodEnd ||
+      a.reservedAt !== b.reservedAt ||
+      a.componentId === b.componentId ||
+      aReading.resourceUid !== a.resourceUid ||
+      bReading.resourceUid !== b.resourceUid ||
+      aReading.componentId !== a.componentId ||
+      bReading.componentId !== b.componentId ||
+      aReading.periodStart !== a.periodStart ||
+      bReading.periodStart !== b.periodStart ||
+      aReading.periodEnd > a.periodEnd ||
+      bReading.periodEnd > b.periodEnd ||
+      aReading.periodEnd !== bReading.periodEnd ||
+      aReading.recordedAt !== bReading.recordedAt ||
+      aReading.recordedAt < aReading.periodEnd ||
+      aReading.recordedAt > now ||
+      aReading.measurementId === bReading.measurementId
+    )
+      invalidSpec();
+    const firstActual = ceilCharge(
+      aReading.quantity,
+      a.heldRate.unitPrice,
+      a.heldRate.unitQuantity,
+      a.heldRate.billingPrecision,
+    );
+    const secondActual = ceilCharge(
+      bReading.quantity,
+      b.heldRate.unitPrice,
+      b.heldRate.unitQuantity,
+      b.heldRate.billingPrecision,
+    );
+    const cap = amount(a.amount) + amount(b.amount);
+    const charged = firstActual + secondActual < cap ? firstActual + secondActual : cap;
+    const firstCharge = firstActual < charged ? firstActual : charged;
+    const secondCharge = charged - firstCharge;
+    const allowance = fromRow(yield* get<Allowance>("allowance", a.allowanceId));
+    if (amount(allowance.heldAmount) < cap) throw new Error("Paired hold invariant");
+    allowance.heldAmount = decimal(amount(allowance.heldAmount) - cap);
+    updateBalance(allowance);
+    yield* put("allowance", allowance.id, allowance);
+    const firstRecord = yield* this.recordMeteredInternal(aReading, now, a, firstCharge);
+    const secondRecord = yield* this.recordMeteredInternal(bReading, now, b, secondCharge);
+    if (
+      !firstRecord ||
+      !secondRecord ||
+      amount(firstRecord.amount) !== firstCharge ||
+      amount(secondRecord.amount) !== secondCharge ||
+      firstRecord.allowanceId !== a.allowanceId ||
+      secondRecord.allowanceId !== b.allowanceId ||
+      canonical(firstRecord.offering) !== canonical(a.offering) ||
+      canonical(secondRecord.offering) !== canonical(b.offering)
+    )
+      throw new Error("Paired meter charge invariant");
+    yield* put("settlement_meter_hold", first.id, {
+      ...a,
+      status: "settled",
+      reading: aReading,
+      record: firstRecord,
+    } satisfies StoredMeteredHold);
+    yield* put("settlement_meter_hold", second.id, {
+      ...b,
+      status: "settled",
+      reading: bReading,
+      record: secondRecord,
+    } satisfies StoredMeteredHold);
+    return {
+      first: firstRecord,
+      second: secondRecord,
+      absorbedAmount: decimal(firstActual + secondActual - charged),
+    };
+  }
   /** Persist the binding at the same transaction boundary as Core resource acceptance. */
   *acceptBinding(
     uid: string,
@@ -908,8 +1043,9 @@ export class Settlement {
     reading: MeterReading,
     now: string,
     grant?: StoredMeteredHold,
+    sharedCap?: bigint,
   ): Transaction<UsageRecord | null> {
-    const capAmount = grant && amount(grant.amount);
+    const capAmount = sharedCap ?? (grant && amount(grant.amount));
     reading = {
       ...reading,
       periodStart: normalizeTimestamp(reading.periodStart),

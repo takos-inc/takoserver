@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
-import { Host, HostKeys } from "../src/index.ts";
-import { type Binding, retiredMeterForm } from "../src/settlement/interval.ts";
-import { form as recordForm, target, key, operation } from "./host-contract.ts";
-import { RuntimeMeterAllocator, type RuntimeGrantRequest } from "../src/billing/allocation.ts";
+import { type RuntimeGrantRequest, RuntimeMeterAllocator } from "../src/billing/allocation.ts";
 import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
-import { Settlement, type MeterReading } from "../src/settlement/domain.ts";
+import { Host, HostKeys } from "../src/index.ts";
+import { type MeterReading, Settlement } from "../src/settlement/domain.ts";
+import { type Binding, retiredMeterForm } from "../src/settlement/interval.ts";
 import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
 import { get, put, remove, scan } from "../src/storage/transaction.ts";
+import { key, operation, form as recordForm, target } from "./host-contract.ts";
 import { memoryStore } from "./memory.ts";
 
 const anchor = "2026-01-31T12:30:00.000Z",
@@ -80,10 +80,15 @@ const reading = (
   ...overrides,
 });
 
-async function fixture(allowanceCap = "10", budget = 10_000_000, auth = authorize) {
+async function fixture(
+  allowanceCap = "10",
+  budget = 10_000_000,
+  auth = authorize,
+  selected = offering,
+) {
   const store = memoryStore();
   const settlement = new Settlement({
-    offerings: [offering],
+    offerings: [selected],
     active: [ref],
     methods: [payment],
     taxMode: "inclusive",
@@ -825,4 +830,100 @@ test("a clipped receipt is read-only on replay and cannot recreate a missing ran
     "Inconsistent metered cutoff",
   );
   expect((await f.balance()).chargedAmount).toBe("0.000001");
+});
+
+const pairedOffering: Offering = {
+  ...offering,
+  components: [
+    { id: "reads", kind: "metered", meter, unitQuantity: "1", unitPrice: "0.000001" },
+    {
+      id: "writes",
+      kind: "metered",
+      meter: "https://example.test/write/1.0.0",
+      unitQuantity: "1",
+      unitPrice: "0.000002",
+    },
+  ],
+};
+const pairedGrants = () =>
+  [
+    request("paired_reads", { componentId: "reads", maxQuantity: "1000" }),
+    request("paired_writes", { componentId: "writes", maxQuantity: "1000" }),
+  ] as const;
+const pairedReadings = (reads: string, writes: string) =>
+  [
+    reading("paired_read_result", reads, { componentId: "reads" }),
+    reading("paired_write_result", writes, { componentId: "writes" }),
+  ] as const;
+
+test("paired holds use the full authorized amount for a different final meter mix", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  const reserved = await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "paired_1", a, b),
+  );
+  expect(reserved.reservedMicros).toBe(3000);
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3000);
+  expect(
+    await f.store.transact("org", () =>
+      f.allocator.reservePairedTransaction(principal, "org", "paired_1", a, b),
+    ),
+  ).toEqual(reserved);
+  const [ra, rb] = pairedReadings("0", "1100");
+  const result = await f.store.transact("org", () =>
+    f.allocator.recordPairedTransaction("paired_1", ra, rb, ra.recordedAt),
+  );
+  expect(result.first.amount).toBe("0");
+  expect(result.second.amount).toBe("0.0022");
+  expect(result.absorbedAmount).toBe("0");
+  expect(result.absorbedSecond).toBe("0");
+  expect(result.reservation.settledMicros).toBe(2200);
+  expect((await f.balance()).heldAmount).toBe("0");
+  expect((await f.balance()).chargedAmount).toBe("0.0022");
+  expect(
+    await f.store.transact("org", () =>
+      f.allocator.recordPairedTransaction("paired_1", ra, rb, ra.recordedAt),
+    ),
+  ).toEqual(result);
+});
+
+test("paired meter loss starts only beyond the combined hold", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "paired_2", a, b),
+  );
+  const [ra, rb] = pairedReadings("0", "2500");
+  const result = await f.store.transact("org", () =>
+    f.allocator.recordPairedTransaction("paired_2", ra, rb, ra.recordedAt),
+  );
+  expect(result.first.amount).toBe("0");
+  expect(result.second.amount).toBe("0.003");
+  expect(result.absorbedAmount).toBe("0.002");
+  expect(result.absorbedSecond).toBe("0.002");
+  expect(result.reservation.settledMicros).toBe(3000);
+  expect((await f.balance()).chargedAmount).toBe("0.003");
+});
+
+test("a missing paired component cannot settle or recreate its monetary hold", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "paired_3", a, b),
+  );
+  await f.store.transact("org", () => remove("settlement_meter_hold", b.id));
+  const [ra, rb] = pairedReadings("100", "100");
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordPairedTransaction("paired_3", ra, rb, ra.recordedAt),
+    ),
+  ).rejects.toMatchObject({ code: "not-found" });
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3000);
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.reservePairedTransaction(principal, "org", "paired_3", a, b),
+    ),
+  ).rejects.toThrow("Incomplete paired allocation");
 });
