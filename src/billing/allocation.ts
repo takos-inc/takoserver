@@ -25,6 +25,7 @@ import {
 
 const ALLOCATION = "billing-meter-allocation";
 const RANGE = "billing-meter-range";
+const RANGE_HEAD = "billing-meter-range-head";
 const PAIR = "billing-meter-pair";
 export type RuntimeGrantRequest = {
   id: string;
@@ -73,6 +74,8 @@ type RuntimePair = {
     { unitPrice: string; unitQuantity: string },
   ];
   precision: number;
+  funding?: "full" | "available";
+  heldComponents?: readonly [string, string];
   heldAmount: string;
   status: "held" | "settled";
   readings?: readonly [MeterReading, MeterReading];
@@ -195,6 +198,67 @@ function rangeHourPrefix(request: RuntimeGrantRequest): string {
 }
 function rangeKey(request: RuntimeGrantRequest): string {
   return `${rangePrefix(request)}${request.periodStart}:${request.id}`;
+}
+type RangeHead = { key: string; end: string; ambiguous?: true; otherEnd?: string };
+function* checkRange(request: RuntimeGrantRequest, sequential: boolean): Transaction<void> {
+  const prefix = rangeHourPrefix(request);
+  const head = yield* get<RangeHead>(RANGE_HEAD, prefix);
+  if (sequential && head) {
+    if (head.end > request.periodStart) throw new Problem(409, "idempotency-conflict");
+    return;
+  }
+  let after: string | null = null;
+  let latest = head?.end ?? "";
+  while (true) {
+    const rows: { key: string; value: RuntimeGrantRequest }[] = yield* scan(
+      RANGE,
+      prefix,
+      after,
+      256,
+    );
+    for (const row of rows) {
+      if (row.value.periodEnd > latest) latest = row.value.periodEnd;
+      if (
+        row.value.id !== request.id &&
+        row.value.allowanceId === request.allowanceId &&
+        canonical(row.value.offering) === canonical(request.offering) &&
+        row.value.periodStart < request.periodEnd &&
+        row.value.periodEnd > request.periodStart
+      )
+        throw new Problem(409, "idempotency-conflict");
+    }
+    if (rows.length < 256) break;
+    after = rows.at(-1)?.key ?? null;
+  }
+  // A first sequential admission bootstraps the hour from legacy ranges once.
+  if (sequential && latest > request.periodStart) throw new Problem(409, "idempotency-conflict");
+}
+function* advanceRangeHead(request: RuntimeGrantRequest, create: boolean): Transaction<void> {
+  const prefix = rangeHourPrefix(request);
+  const head = yield* get<RangeHead>(RANGE_HEAD, prefix);
+  if ((create && !head) || (head && request.periodEnd > head.end))
+    yield* put(RANGE_HEAD, prefix, {
+      key: rangeKey(request),
+      end: request.periodEnd,
+    } satisfies RangeHead);
+  else if (head && request.periodEnd === head.end && head.key !== rangeKey(request))
+    yield* put(RANGE_HEAD, prefix, { ...head, ambiguous: true } satisfies RangeHead);
+  else if (
+    head &&
+    request.periodEnd < head.end &&
+    head.key !== rangeKey(request) &&
+    (!head.otherEnd || request.periodEnd > head.otherEnd)
+  )
+    yield* put(RANGE_HEAD, prefix, { ...head, otherEnd: request.periodEnd } satisfies RangeHead);
+}
+function* clipRangeHead(request: RuntimeGrantRequest, end: string): Transaction<void> {
+  const prefix = rangeHourPrefix(request);
+  const head = yield* get<RangeHead>(RANGE_HEAD, prefix);
+  if (head?.key === rangeKey(request) && head.end === request.periodEnd && !head.ambiguous)
+    yield* put(RANGE_HEAD, prefix, {
+      ...head,
+      end: head.otherEnd && head.otherEnd > end ? head.otherEnd : end,
+    } satisfies RangeHead);
 }
 
 /** Internal adapter boundary. appFor derives attribution from Host-owned resource state. */
@@ -324,29 +388,7 @@ export class RuntimeMeterAllocator {
     );
     // Every valid windowMs (1m/15m/60m) divides 1h and stays inside one UTC hour,
     // so scanning the full hour prefix detects overlaps across mixed window sizes.
-    const prefix = rangeHourPrefix(request);
-    let after: string | null = null;
-    while (true) {
-      const rows: { key: string; value: RuntimeGrantRequest }[] = yield* scan(
-        RANGE,
-        prefix,
-        after,
-        256,
-      );
-      if (
-        rows.some(
-          (row) =>
-            row.value.id !== request.id &&
-            row.value.allowanceId === request.allowanceId &&
-            canonical(row.value.offering) === canonical(request.offering) &&
-            row.value.periodStart < request.periodEnd &&
-            row.value.periodEnd > request.periodStart,
-        )
-      )
-        throw new Problem(409, "idempotency-conflict");
-      if (rows.length < 256) break;
-      after = rows.at(-1)?.key ?? null;
-    }
+    yield* checkRange(request, false);
     const attribution = {
       allowanceId: request.allowanceId,
       uid: request.resourceUid,
@@ -354,6 +396,7 @@ export class RuntimeMeterAllocator {
     yield* put(ATTRIBUTION, reservationId, attribution);
     yield* put(ALLOCATION, request.id, grant);
     yield* put(RANGE, rangeKey(request), request);
+    yield* advanceRangeHead(request, false);
     return reservation;
   }
 
@@ -366,11 +409,13 @@ export class RuntimeMeterAllocator {
     first: RuntimeGrantRequest,
     second: RuntimeGrantRequest,
     windowMs: MeterWindowMs = 60_000,
+    funding: "full" | "available" = "full",
   ): Transaction<Reservation> {
     yield* this.ledger.authorizeTransaction(principal, organization);
     if (
       !identifier(id) ||
       !validMeterWindowMs(windowMs) ||
+      (funding !== "full" && funding !== "available") ||
       !identifier(first.id) ||
       !identifier(second.id) ||
       first.id === second.id ||
@@ -393,7 +438,8 @@ export class RuntimeMeterAllocator {
     if (prior) {
       if (
         canonical(prior.first) !== canonical(first) ||
-        canonical(prior.second) !== canonical(second)
+        canonical(prior.second) !== canonical(second) ||
+        (prior.funding ?? "full") !== funding
       )
         throw new Problem(409, "idempotency-conflict");
       const reservation = yield* get<Reservation>("billing-reservation", reservationId);
@@ -413,6 +459,7 @@ export class RuntimeMeterAllocator {
         reservation.reservedAt !== first.periodStart ||
         atoms(reservation.reservedMicros, reservation.reservedSubmicros) !==
           amount(prior.heldAmount) ||
+        amount(a.amount) + amount(b.amount) !== amount(prior.heldAmount) ||
         (a.windowMs ?? 60_000) !== windowMs ||
         (b.windowMs ?? 60_000) !== windowMs ||
         a.id !== first.id ||
@@ -442,23 +489,25 @@ export class RuntimeMeterAllocator {
         canonical(a.offering) !== canonical(first.offering) ||
         canonical(b.offering) !== canonical(second.offering) ||
         a.amount !==
-          decimal(
-            ceilCharge(
-              first.maxQuantity,
-              prior.rates[0].unitPrice,
-              prior.rates[0].unitQuantity,
-              prior.precision,
-            ),
-          ) ||
+          (prior.heldComponents?.[0] ??
+            decimal(
+              ceilCharge(
+                first.maxQuantity,
+                prior.rates[0].unitPrice,
+                prior.rates[0].unitQuantity,
+                prior.precision,
+              ),
+            )) ||
         b.amount !==
-          decimal(
-            ceilCharge(
-              second.maxQuantity,
-              prior.rates[1].unitPrice,
-              prior.rates[1].unitQuantity,
-              prior.precision,
-            ),
-          ) ||
+          (prior.heldComponents?.[1] ??
+            decimal(
+              ceilCharge(
+                second.maxQuantity,
+                prior.rates[1].unitPrice,
+                prior.rates[1].unitQuantity,
+                prior.precision,
+              ),
+            )) ||
         (prior.status === "held" &&
           (a.status !== "held" || b.status !== "held" || reservation.status !== "reserved")) ||
         (prior.status === "settled" &&
@@ -512,8 +561,33 @@ export class RuntimeMeterAllocator {
       b.unitQuantity,
       offering.billingPrecision,
     );
-    const reserved = moneyParts(costA + costB);
     yield* requireRuntimeRate(organization, this.priceVersion, first.allowanceId, offering);
+    let heldA = costA,
+      heldB = costB;
+    if (funding === "available") {
+      if (
+        this.settlement.config.collectionMode !== "threshold-v1" ||
+        offering.billingPrecision !== 8
+      )
+        invalidSpec();
+      const allowance = yield* this.settlement.allowance(true, first.allowanceId);
+      const ledgerAvailable = yield* this.ledger.remainingMeteredAtomsTransaction(
+        principal,
+        organization,
+        this.priceVersion,
+        first.periodStart,
+        first.reservedAt,
+      );
+      const available = amount(allowance.availableAmount);
+      const cap = [costA + costB, available, ledgerAvailable].reduce((a, b) => (a < b ? a : b));
+      const minimumA = ceilCharge("1", a.unitPrice, a.unitQuantity, offering.billingPrecision);
+      const minimumB = ceilCharge("1", b.unitPrice, b.unitQuantity, offering.billingPrecision);
+      if (costA < minimumA || costB < minimumB || cap < minimumA + minimumB)
+        throw new Problem(409, "billing-limit");
+      heldA = costA < cap - minimumB ? costA : cap - minimumB;
+      heldB = cap - heldA;
+    }
+    const reserved = moneyParts(heldA + heldB);
     const reservation = yield* this.ledger.reserveMeteredWindow(
       principal,
       organization,
@@ -533,8 +607,8 @@ export class RuntimeMeterAllocator {
     const period = yield* get<Period>("billing-period", reservation.periodStart);
     if (!period || first.periodEnd > period.end) invalidSpec();
     for (const [request, cost] of [
-      [first, costA],
-      [second, costB],
+      [first, heldA],
+      [second, heldB],
     ] as const) {
       yield* this.settlement.reserveMeteredHold(
         request.id,
@@ -548,29 +622,7 @@ export class RuntimeMeterAllocator {
         request.reservedAt,
         windowMs,
       );
-      const prefix = rangeHourPrefix(request);
-      let after: string | null = null;
-      while (true) {
-        const rows: { key: string; value: RuntimeGrantRequest }[] = yield* scan(
-          RANGE,
-          prefix,
-          after,
-          256,
-        );
-        if (
-          rows.some(
-            (row) =>
-              row.value.id !== request.id &&
-              row.value.allowanceId === request.allowanceId &&
-              canonical(row.value.offering) === canonical(request.offering) &&
-              row.value.periodStart < request.periodEnd &&
-              row.value.periodEnd > request.periodStart,
-          )
-        )
-          throw new Problem(409, "idempotency-conflict");
-        if (rows.length < 256) break;
-        after = rows.at(-1)?.key ?? null;
-      }
+      yield* checkRange(request, funding === "available");
     }
     yield* put(ATTRIBUTION, reservationId, {
       allowanceId: first.allowanceId,
@@ -578,6 +630,8 @@ export class RuntimeMeterAllocator {
     } satisfies Attribution);
     yield* put(RANGE, rangeKey(first), first);
     yield* put(RANGE, rangeKey(second), second);
+    yield* advanceRangeHead(first, funding === "available");
+    yield* advanceRangeHead(second, funding === "available");
     yield* put(PAIR, id, {
       id,
       first,
@@ -590,7 +644,9 @@ export class RuntimeMeterAllocator {
         { unitPrice: b.unitPrice, unitQuantity: b.unitQuantity },
       ],
       precision: offering.billingPrecision,
-      heldAmount: decimal(costA + costB),
+      funding,
+      heldComponents: [decimal(heldA), decimal(heldB)],
+      heldAmount: decimal(heldA + heldB),
       status: "held",
     } satisfies RuntimePair);
     return reservation;
@@ -684,6 +740,7 @@ export class RuntimeMeterAllocator {
         if (!range || canonical(range) !== canonical(request))
           throw new Error("Paired metered range missing");
         yield* put(RANGE, key, { ...request, periodEnd: firstReading.periodEnd });
+        yield* clipRangeHead(request, firstReading.periodEnd);
       }
     }
     const result: RuntimePairedMeterResult = {
@@ -779,7 +836,10 @@ export class RuntimeMeterAllocator {
       const range = yield* get<RuntimeGrantRequest>(RANGE, key);
       if (!range || canonical(range) !== canonical(wasHeld ? grant.request : clipped))
         throw new Error("Inconsistent metered cutoff");
-      if (wasHeld) yield* put(RANGE, key, clipped);
+      if (wasHeld) {
+        yield* put(RANGE, key, clipped);
+        yield* clipRangeHead(grant.request, trustedReading.periodEnd);
+      }
     }
     const measured = ceilCharge(
       trustedReading.quantity,

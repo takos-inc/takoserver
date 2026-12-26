@@ -1,20 +1,8 @@
-import {
-  issueWalletStatement,
-  nextStatement,
-  scheduleStatement,
-  walletHistory,
-  type WalletHistory,
-} from "./wallet-history.ts";
-import { issueStanding, accrueStanding } from "./invoice.ts";
-import { atoms, split } from "./fraction.ts";
-import { cardClosing, type CardAdjustment } from "./card-settlement.ts";
-import { isThreshold, wholeCents } from "./rates.ts";
-import {
-  recentThresholdStatements,
-  sealThresholdStatement,
-  thresholdStatementPage,
-  type ThresholdStatement,
-} from "./threshold-statements.ts";
+import type { Authorize, Principal } from "../core/access.ts";
+import { canonical, identifier } from "../core/json.ts";
+import { invalid, notFound, Problem } from "../core/problem.ts";
+import { get, put, remove, type Store, scan, type Transaction } from "../storage/transaction.ts";
+import { type CardAdjustment, cardClosing } from "./card-settlement.ts";
 import {
   checkExposure,
   collectionBlocked,
@@ -28,6 +16,15 @@ import {
   updateCollectionDue,
   voidUnsubmittedRenewal,
 } from "./collection.ts";
+import { atoms, split } from "./fraction.ts";
+import { accrueStanding, issueStanding } from "./invoice.ts";
+import { isThreshold, wholeCents } from "./rates.ts";
+import {
+  recentThresholdStatements,
+  sealThresholdStatement,
+  type ThresholdStatement,
+  thresholdStatementPage,
+} from "./threshold-statements.ts";
 import {
   acceptsYenWallet,
   finishWallet,
@@ -38,10 +35,13 @@ import {
   walletStatus,
   wholeYen,
 } from "./wallet.ts";
-import type { Authorize, Principal } from "../core/access.ts";
-import { canonical, identifier } from "../core/json.ts";
-import { Problem, invalid, notFound } from "../core/problem.ts";
-import { get, put, remove, scan, type Store, type Transaction } from "../storage/transaction.ts";
+import {
+  issueWalletStatement,
+  nextStatement,
+  scheduleStatement,
+  type WalletHistory,
+  walletHistory,
+} from "./wallet-history.ts";
 
 export type Service = "management" | "runtime";
 export type Meter = "hosted-runner" | "hosted-state" | "resource";
@@ -1051,6 +1051,39 @@ export class BillingLedger {
     if (input.service !== "runtime" || input.meter !== "resource" || !input.id.startsWith("meter_"))
       invalid();
     return yield* this.reserveAt(principal, organization, input, fundedAt);
+  }
+
+  /** Internal threshold-v1 admission quote in 1e-8 USD units. The following
+   * reservation must occur in the same organization transaction. */
+  *remainingMeteredAtomsTransaction(
+    principal: Principal,
+    organization: string,
+    priceVersion: string,
+    at: string,
+    fundedAt: string,
+  ): Transaction<bigint> {
+    yield* auth(this.authorize, principal, organization, false);
+    instant(at);
+    instant(fundedAt);
+    if (fundedAt > at) invalid();
+    const a = yield* account();
+    if (!isThreshold(a.consent) || priceVersion !== a.consent.priceVersion) conflict();
+    const interval = a.intervals.runtime.at(-1);
+    if (!interval || interval.stop !== null || fundedAt < interval.start) conflict();
+    if (yield* blocked()) throw new Problem(409, "payment-delinquent");
+    const p = yield* loadPeriod(a, at);
+    if (p.closed || !(yield* periodFunded(a, p, fundedAt)))
+      throw new Problem(409, "payment-required");
+    const monthly =
+      atoms(a.consent.maximumMicros) -
+      atoms(a.consent.monthlyBaseMicros) -
+      periodUsage(p) -
+      periodHeld(p);
+    const h = yield* requiredHead(organization);
+    if (h.currentStart !== p.start || h.outstanding !== null || h.due || h.enrollment) conflict();
+    const exposure = atoms(h.limitMicros) - (yield* outstandingUsage(p, a.consent)) - periodHeld(p);
+    const remaining = monthly < exposure ? monthly : exposure;
+    return remaining > 0n ? remaining : 0n;
   }
 
   private *reserveAt(

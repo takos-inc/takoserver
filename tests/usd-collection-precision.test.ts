@@ -9,6 +9,147 @@ import type { Offering } from "../src/settlement/model.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
+test("an opted paired hold uses remaining monthly budget at exact submicro precision", async () => {
+  const f = await meteredAccount("card");
+  await f.ledger.reserve(buyer, org, {
+    id: "prior_monthly_hold",
+    service: "runtime",
+    meter: "resource",
+    appId: "other_app",
+    at: start,
+    priceVersion: "usd-v1",
+    amountMicros: 12_999_998,
+  });
+  const a = { ...f.request("adaptive_reads", "requests"), maxQuantity: "1000" };
+  const b = { ...f.request("adaptive_cpu", "cpu"), maxQuantity: "1000" };
+  await expect(
+    f.store.transact(org, () =>
+      f.allocator.reservePairedTransaction(buyer, org, "adaptive_pair", a, b),
+    ),
+  ).rejects.toMatchObject({ code: "billing-limit" });
+  const reservation = await f.store.transact(org, () =>
+    f.allocator.reservePairedTransaction(buyer, org, "adaptive_pair", a, b, 60_000, "available"),
+  );
+  expect(reservation.reservedMicros).toBe(2);
+  expect(
+    (await f.store.transact(org, () => f.settlement.allowance(true, f.grant.allowanceId)))
+      .heldAmount,
+  ).toBe("0.000002");
+  expect(
+    await f.store.transact(org, () =>
+      f.allocator.reservePairedTransaction(buyer, org, "adaptive_pair", a, b, 60_000, "available"),
+    ),
+  ).toEqual(reservation);
+  await expect(
+    f.store.transact(org, () =>
+      f.allocator.reservePairedTransaction(buyer, org, "adaptive_pair", a, b),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  const denied = new RuntimeMeterAllocator(
+    f.store,
+    new BillingLedger(f.store, function* () {
+      yield* get("test", "denied");
+      return { write: false, billing: false };
+    }),
+    f.settlement,
+    "usd-v1",
+    () => "app_1",
+  );
+  await expect(
+    f.store.transact(org, () =>
+      denied.reservePairedTransaction(buyer, org, "adaptive_pair", a, b, 60_000, "available"),
+    ),
+  ).rejects.toMatchObject({ code: "forbidden" });
+  const cutoff = "2026-01-14T00:00:15.000Z";
+  const firstReading = {
+    ...f.reading("adaptive_reads", "requests"),
+    quantity: "0",
+    periodEnd: cutoff,
+  };
+  const secondReading = { ...f.reading("adaptive_cpu", "cpu"), quantity: "1", periodEnd: cutoff };
+  const settled = await f.store.transact(org, () =>
+    f.allocator.recordPairedTransaction("adaptive_pair", firstReading, secondReading, end),
+  );
+  expect(settled.absorbedAmount).toBe("0");
+  expect(settled.second.amount).toBe("0.00000003");
+  const followingEnd = "2026-01-14T00:00:30.000Z";
+  const nextA = {
+    ...f.request("next_reads", "requests"),
+    maxQuantity: "1000",
+    periodStart: cutoff,
+    periodEnd: followingEnd,
+    reservedAt: cutoff,
+  };
+  const nextB = {
+    ...f.request("next_cpu", "cpu"),
+    maxQuantity: "1000",
+    periodStart: cutoff,
+    periodEnd: followingEnd,
+    reservedAt: cutoff,
+  };
+  let rangeScans = 0;
+  const nextReservation = await f.store.transact(org, function* () {
+    const tx = f.allocator.reservePairedTransaction(
+      buyer,
+      org,
+      "next_pair",
+      nextA,
+      nextB,
+      60_000,
+      "available",
+    );
+    let step = tx.next();
+    while (!step.done) {
+      if (step.value.op === "scan" && step.value.bucket === "billing-meter-range") rangeScans++;
+      step = tx.next(yield step.value);
+    }
+    return step.value;
+  });
+  expect(nextReservation.reservedMicros).toBe(1);
+  expect(rangeScans).toBe(0);
+});
+
+test("adaptive paired admission respects collection exposure and both minimum priced units", async () => {
+  const f = await meteredAccount("card", 10_000_000);
+  await f.ledger.reserve(buyer, org, {
+    id: "prior_exposure_hold",
+    service: "runtime",
+    meter: "resource",
+    appId: "other_app",
+    at: start,
+    priceVersion: "usd-v1",
+    amountMicros: 9_999_998,
+  });
+  const a = { ...f.request("exposure_reads", "requests"), maxQuantity: "1000" };
+  const b = { ...f.request("exposure_cpu", "cpu"), maxQuantity: "1000" };
+  const reservation = await f.store.transact(org, () =>
+    f.allocator.reservePairedTransaction(buyer, org, "exposure_pair", a, b, 60_000, "available"),
+  );
+  expect(reservation.reservedMicros).toBe(2);
+  const g = await meteredAccount("card");
+  await g.ledger.reserve(buyer, org, {
+    id: "too_little_headroom",
+    service: "runtime",
+    meter: "resource",
+    appId: "other_app",
+    at: start,
+    priceVersion: "usd-v1",
+    amountMicros: 12_999_999,
+    amountSubmicros: 50,
+  });
+  const before = await g.ledger.usageBreakdown(buyer, org, start);
+  const ga = { ...g.request("minimum_reads", "requests"), maxQuantity: "1000" };
+  const gb = { ...g.request("minimum_cpu", "cpu"), maxQuantity: "1000" };
+  await expect(
+    g.store.transact(org, () =>
+      g.allocator.reservePairedTransaction(buyer, org, "min_pair", ga, gb, 60_000, "available"),
+    ),
+  ).rejects.toMatchObject({ code: "billing-limit" });
+  const after = await g.ledger.usageBreakdown(buyer, org, start);
+  expect(after.reservedMicros).toBe(before.reservedMicros);
+  expect(await g.store.transact(org, () => get("billing-meter-pair", "min_pair"))).toBeNull();
+});
+
 const org = "usd-precision";
 const buyer = { organization: org, actor: "owner", sessionId: null };
 const first = "2026-01-14T00:00:00.000Z";
@@ -49,7 +190,10 @@ const authorize: Authorize = function* () {
   return { write: true, billing: true };
 };
 
-async function meteredAccount(mode: "renew" | "end-after-both" | "recover-activation" | "card") {
+async function meteredAccount(
+  mode: "renew" | "end-after-both" | "recover-activation" | "card",
+  exposureMicros = 20_000_000,
+) {
   const store = memoryStore();
   const ledger = new BillingLedger(store, authorize);
   const settlement = new Settlement({
@@ -101,7 +245,7 @@ async function meteredAccount(mode: "renew" | "end-after-both" | "recover-activa
       priceVersion: "usd-v1",
       billingPeriod: "utc-monthly-anniversary",
     }),
-    collection: { maximumUncollectedMicros: 20_000_000 },
+    collection: { maximumUncollectedMicros: exposureMicros },
     paymentMethodUsable: function* () {
       yield* get("test", "method");
       return true;
