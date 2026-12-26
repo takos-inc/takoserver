@@ -107,6 +107,32 @@ test("an opted paired hold uses remaining monthly budget at exact submicro preci
   });
   expect(nextReservation.reservedMicros).toBe(1);
   expect(rangeScans).toBe(0);
+  const rejectedAt = "2026-01-14T00:00:16.000Z";
+  const rejected = await f.store.transact(org, () =>
+    f.allocator.releaseRejectedPairTransaction("next_pair", "native_atomic_rollback_1", rejectedAt),
+  );
+  expect(rejected.status).toBe("released");
+  const laterA = { ...nextA, id: "later_reads", periodStart: rejectedAt, reservedAt: rejectedAt };
+  const laterB = { ...nextB, id: "later_cpu", periodStart: rejectedAt, reservedAt: rejectedAt };
+  let laterScans = 0;
+  await f.store.transact(org, function* () {
+    const tx = f.allocator.reservePairedTransaction(
+      buyer,
+      org,
+      "later_pair",
+      laterA,
+      laterB,
+      60_000,
+      "available",
+    );
+    let step = tx.next();
+    while (!step.done) {
+      if (step.value.op === "scan" && step.value.bucket === "billing-meter-range") laterScans++;
+      step = tx.next(yield step.value);
+    }
+    return step.value;
+  });
+  expect(laterScans).toBe(0);
 });
 
 test("adaptive paired admission respects collection exposure and both minimum priced units", async () => {

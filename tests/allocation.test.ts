@@ -927,3 +927,136 @@ test("a missing paired component cannot settle or recreate its monetary hold", a
     ),
   ).rejects.toThrow("Incomplete paired allocation");
 });
+
+test("a trusted atomic SQL rejection releases the paired hold without measured usage", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "rejected_pair", a, b),
+  );
+  const rejectedAt = "2026-01-31T12:31:10.000Z";
+  const released = await f.store.transact("org", () =>
+    f.allocator.releaseRejectedPairTransaction("rejected_pair", "native_rejection_1", rejectedAt),
+  );
+  expect(released.status).toBe("released");
+  expect((await f.balance()).heldAmount).toBe("0");
+  expect((await f.balance()).chargedAmount).toBe("0");
+  const period = (await f.ledger.view(principal, "org", start)).period;
+  expect(period?.reservedMicros).toBe(0);
+  expect(period?.usageMicros).toBe(0);
+  for (const grant of [a, b]) {
+    const hold = await f.store.transact("org", () =>
+      get<{ status: string; rejectionEvidenceId?: string; reading: unknown; record: unknown }>(
+        "settlement_meter_hold",
+        grant.id,
+      ),
+    );
+    expect(hold).toMatchObject({
+      status: "released",
+      rejectionEvidenceId: "native_rejection_1",
+      reading: null,
+      record: null,
+    });
+  }
+  const restarted = new RuntimeMeterAllocator(
+    f.store,
+    f.ledger,
+    f.settlement,
+    "mock_1",
+    () => "app_1",
+  );
+  expect(
+    await f.store.transact("org", () =>
+      restarted.releaseRejectedPairTransaction("rejected_pair", "native_rejection_1", rejectedAt),
+    ),
+  ).toEqual(released);
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction("rejected_pair", "native_rejection_2", rejectedAt),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction(
+        "rejected_pair",
+        "native_rejection_1",
+        "2026-01-31T12:31:11.000Z",
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  const [ra, rb] = pairedReadings("0", "0");
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordPairedTransaction("rejected_pair", ra, rb, ra.recordedAt),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect(
+    await f.store.transact("org", () => get("settlement_measurement", ra.measurementId)),
+  ).toBeNull();
+});
+
+test("a rejection evidence ID cannot release another pair or an already measured pair", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  const rejectedAt = "2026-01-31T12:31:10.000Z";
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "first_rejection", a, b),
+  );
+  await f.store.transact("org", () =>
+    f.allocator.releaseRejectedPairTransaction("first_rejection", "one_native_result", rejectedAt),
+  );
+  const nextA = { ...a, id: "next_reads" },
+    nextB = { ...b, id: "next_writes" };
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "second_rejection", nextA, nextB),
+  );
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction(
+        "second_rejection",
+        "one_native_result",
+        rejectedAt,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  const [ra, rb] = pairedReadings("1", "1");
+  await f.store.transact("org", () =>
+    f.allocator.recordPairedTransaction("second_rejection", ra, rb, ra.recordedAt),
+  );
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction(
+        "second_rejection",
+        "fresh_native_result",
+        ra.recordedAt,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).chargedAmount).toBe("0.000003");
+});
+
+test("a missing paired hold rolls back rejection without releasing the ledger reservation", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "partial_rejection", a, b),
+  );
+  await f.store.transact("org", () => remove("settlement_meter_hold", b.id));
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction(
+        "partial_rejection",
+        "partial_native_result",
+        "2026-01-31T12:31:10.000Z",
+      ),
+    ),
+  ).rejects.toThrow("Incomplete paired rejection allocation");
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3000);
+  expect(
+    await f.store.transact("org", () =>
+      get("billing-meter-rejected-evidence", "partial_native_result"),
+    ),
+  ).toBeNull();
+});

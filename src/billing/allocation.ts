@@ -3,6 +3,7 @@ import { canonical, identifier } from "../core/json.ts";
 import type { Resource } from "../core/model.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
 import type { RecordState } from "../core/records.ts";
+import { parseTimestamp } from "../core/time.ts";
 import type { MeterReading, Settlement, StoredMeteredHold } from "../settlement/domain.ts";
 import {
   MAX_METER_WINDOW_MS,
@@ -27,6 +28,7 @@ const ALLOCATION = "billing-meter-allocation";
 const RANGE = "billing-meter-range";
 const RANGE_HEAD = "billing-meter-range-head";
 const PAIR = "billing-meter-pair";
+const REJECTED_EVIDENCE = "billing-meter-rejected-evidence";
 export type RuntimeGrantRequest = {
   id: string;
   resourceUid: string;
@@ -77,9 +79,10 @@ type RuntimePair = {
   funding?: "full" | "available";
   heldComponents?: readonly [string, string];
   heldAmount: string;
-  status: "held" | "settled";
+  status: "held" | "settled" | "rejected";
   readings?: readonly [MeterReading, MeterReading];
   result?: RuntimePairedMeterResult;
+  rejection?: { evidenceId: string; recordedAt: string; reservation: Reservation };
 };
 
 function moneyParts(value: bigint) {
@@ -436,6 +439,7 @@ export class RuntimeMeterAllocator {
     if (!identifier(reservationId)) invalid();
     const prior = yield* get<RuntimePair>(PAIR, id);
     if (prior) {
+      if (prior.status === "rejected") throw new Problem(409, "idempotency-conflict");
       if (
         canonical(prior.first) !== canonical(first) ||
         canonical(prior.second) !== canonical(second) ||
@@ -663,6 +667,7 @@ export class RuntimeMeterAllocator {
     if (!identifier(id)) invalid();
     const pair = yield* get<RuntimePair>(PAIR, id);
     if (!pair) notFound();
+    if (pair.status === "rejected") throw new Problem(409, "idempotency-conflict");
     if (pair.status === "settled") {
       if (
         !pair.readings ||
@@ -772,6 +777,170 @@ export class RuntimeMeterAllocator {
       result,
     } satisfies RuntimePair);
     return result;
+  }
+
+  /** Internal-only terminal path for a broker-authenticated native SQL rejection
+   * with proven atomic rollback. Unknown exceptions must keep the pair held. */
+  *releaseRejectedPairTransaction(
+    pairId: string,
+    evidenceId: string,
+    recordedAt: string,
+  ): Transaction<Reservation> {
+    if (!identifier(pairId) || !identifier(evidenceId)) invalid();
+    const timestamp = parseTimestamp(recordedAt);
+    if (!timestamp) invalid();
+    recordedAt = timestamp.canonical;
+    const pair = yield* get<RuntimePair>(PAIR, pairId);
+    if (!pair) notFound();
+    const evidence = yield* get<{ pairId: string; reservationId: string; recordedAt: string }>(
+      REJECTED_EVIDENCE,
+      evidenceId,
+    );
+    const reservation = yield* get<Reservation>("billing-reservation", pair.reservationId);
+    const first = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.first.id);
+    const second = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.second.id);
+    const attribution = yield* get<Attribution>(ATTRIBUTION, pair.reservationId);
+    if (
+      !reservation ||
+      !first ||
+      !second ||
+      !attribution ||
+      pair.reservationId !== `meter_pair_${pairId}` ||
+      reservation.id !== pair.reservationId ||
+      reservation.service !== "runtime" ||
+      reservation.meter !== "resource" ||
+      reservation.appId !== pair.appId ||
+      reservation.priceVersion !== pair.priceVersion ||
+      reservation.reservedAt !== pair.first.periodStart ||
+      atoms(reservation.reservedMicros, reservation.reservedSubmicros) !==
+        amount(pair.heldAmount) ||
+      attribution.uid !== pair.first.resourceUid ||
+      attribution.allowanceId !== pair.first.allowanceId ||
+      first.id !== pair.first.id ||
+      second.id !== pair.second.id ||
+      first.resourceUid !== pair.first.resourceUid ||
+      second.resourceUid !== pair.second.resourceUid ||
+      first.allowanceId !== pair.first.allowanceId ||
+      second.allowanceId !== pair.second.allowanceId ||
+      first.componentId !== pair.first.componentId ||
+      second.componentId !== pair.second.componentId ||
+      canonical(first.offering) !== canonical(pair.first.offering) ||
+      canonical(second.offering) !== canonical(pair.second.offering) ||
+      first.periodStart !== pair.first.periodStart ||
+      second.periodStart !== pair.second.periodStart ||
+      first.periodEnd !== pair.first.periodEnd ||
+      second.periodEnd !== pair.second.periodEnd ||
+      first.reservedAt !== pair.first.reservedAt ||
+      second.reservedAt !== pair.second.reservedAt ||
+      !first.heldRate ||
+      !second.heldRate ||
+      first.heldRate.unitPrice !== pair.rates[0].unitPrice ||
+      second.heldRate.unitPrice !== pair.rates[1].unitPrice ||
+      first.heldRate.unitQuantity !== pair.rates[0].unitQuantity ||
+      second.heldRate.unitQuantity !== pair.rates[1].unitQuantity ||
+      first.heldRate.billingPrecision !== pair.precision ||
+      second.heldRate.billingPrecision !== pair.precision ||
+      first.amount !==
+        (pair.heldComponents?.[0] ??
+          decimal(
+            ceilCharge(
+              pair.first.maxQuantity,
+              pair.rates[0].unitPrice,
+              pair.rates[0].unitQuantity,
+              pair.precision,
+            ),
+          )) ||
+      second.amount !==
+        (pair.heldComponents?.[1] ??
+          decimal(
+            ceilCharge(
+              pair.second.maxQuantity,
+              pair.rates[1].unitPrice,
+              pair.rates[1].unitQuantity,
+              pair.precision,
+            ),
+          )) ||
+      amount(first.amount) + amount(second.amount) !== amount(pair.heldAmount)
+    )
+      throw new Error("Incomplete paired rejection allocation");
+    if (recordedAt < pair.first.periodStart) invalidSpec();
+    if (pair.status === "rejected") {
+      if (
+        pair.rejection?.evidenceId !== evidenceId ||
+        pair.rejection.recordedAt !== recordedAt ||
+        evidence?.pairId !== pairId ||
+        evidence.reservationId !== pair.reservationId ||
+        evidence.recordedAt !== recordedAt ||
+        reservation.status !== "released" ||
+        reservation.settledMicros !== 0 ||
+        reservation.absorbedMicros !== 0 ||
+        canonical(reservation) !== canonical(pair.rejection.reservation) ||
+        first.status !== "released" ||
+        second.status !== "released" ||
+        first.rejectionEvidenceId !== evidenceId ||
+        second.rejectionEvidenceId !== evidenceId ||
+        first.releasedAt !== recordedAt ||
+        second.releasedAt !== recordedAt ||
+        first.reading !== null ||
+        second.reading !== null ||
+        first.record !== null ||
+        second.record !== null
+      )
+        throw new Problem(409, "idempotency-conflict");
+      for (const request of [pair.first, pair.second]) {
+        const range = yield* get<RuntimeGrantRequest>(RANGE, rangeKey(request));
+        if (
+          !range ||
+          canonical(range) !== canonical({ ...request, periodEnd: request.periodStart })
+        )
+          throw new Error("Incomplete paired rejection range");
+      }
+      return reservation;
+    }
+    if (
+      pair.status !== "held" ||
+      evidence ||
+      pair.rejection ||
+      pair.readings ||
+      pair.result ||
+      reservation.status !== "reserved" ||
+      first.status !== "held" ||
+      second.status !== "held" ||
+      first.reading !== null ||
+      second.reading !== null ||
+      first.record !== null ||
+      second.record !== null ||
+      first.rejectionEvidenceId ||
+      second.rejectionEvidenceId
+    )
+      throw new Problem(409, "idempotency-conflict");
+    for (const request of [pair.first, pair.second]) {
+      const range = yield* get<RuntimeGrantRequest>(RANGE, rangeKey(request));
+      if (!range || canonical(range) !== canonical(request))
+        throw new Error("Paired rejection range missing");
+    }
+    yield* this.settlement.releaseRejectedPairedMeteredHolds(
+      pair.first.id,
+      pair.second.id,
+      evidenceId,
+      recordedAt,
+    );
+    const released = yield* releaseReservation(pair.reservationId);
+    for (const request of [pair.first, pair.second]) {
+      yield* put(RANGE, rangeKey(request), { ...request, periodEnd: request.periodStart });
+      yield* clipRangeHead(request, request.periodStart);
+    }
+    yield* put(REJECTED_EVIDENCE, evidenceId, {
+      pairId,
+      reservationId: pair.reservationId,
+      recordedAt,
+    });
+    yield* put(PAIR, pairId, {
+      ...pair,
+      status: "rejected",
+      rejection: { evidenceId, recordedAt, reservation: released },
+    } satisfies RuntimePair);
+    return released;
   }
 
   /** The trusted selector must have fenced this grant and proven that no

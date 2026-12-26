@@ -94,7 +94,10 @@ type HeldMeterRate = {
   unitQuantity: string;
   billingPrecision: number;
 };
-export type StoredMeteredHold = MeteredHold & { heldRate?: HeldMeterRate };
+export type StoredMeteredHold = MeteredHold & {
+  heldRate?: HeldMeterRate;
+  rejectionEvidenceId?: string;
+};
 type StoredActionHold = OperationSettlement & {
   uid: string;
   offering: OfferingRef;
@@ -104,7 +107,7 @@ type StoredActionHold = OperationSettlement & {
   heldComponentId?: string;
 };
 function publicMeteredHold(hold: StoredMeteredHold): MeteredHold {
-  const { heldRate: _heldRate, ...publicHold } = hold;
+  const { heldRate: _heldRate, rejectionEvidenceId: _rejectionEvidenceId, ...publicHold } = hold;
   return publicHold;
 }
 
@@ -418,6 +421,7 @@ export class Settlement {
         reading: _reading,
         record: _record,
         heldRate: _heldRate,
+        rejectionEvidenceId: _rejectionEvidenceId,
         ...original
       } = prior;
       if (canonical(original) !== canonical(requested)) problem(409, "idempotency-conflict");
@@ -517,7 +521,8 @@ export class Settlement {
     const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
     if (hold.status === "released") {
-      if (hold.releasedAt !== stoppedAt) problem(409, "idempotency-conflict");
+      if (hold.releasedAt !== stoppedAt || hold.rejectionEvidenceId)
+        problem(409, "idempotency-conflict");
       return;
     }
     const a = fromRow(yield* get<Allowance>("allowance", hold.allowanceId));
@@ -538,6 +543,63 @@ export class Settlement {
       status: "released",
       releasedAt: stoppedAt,
     } satisfies StoredMeteredHold);
+  }
+
+  /** Trusted executor proved the native batch was rejected atomically. This
+   * releases money without emitting a fabricated zero-unit measurement. */
+  *releaseRejectedPairedMeteredHolds(
+    firstId: string,
+    secondId: string,
+    evidenceId: string,
+    recordedAt: string,
+  ): Transaction<void> {
+    if (
+      !identifier(firstId) ||
+      !identifier(secondId) ||
+      firstId === secondId ||
+      !identifier(evidenceId)
+    )
+      invalid();
+    recordedAt = normalizeTimestamp(recordedAt);
+    const first = yield* get<StoredMeteredHold>("settlement_meter_hold", firstId);
+    const second = yield* get<StoredMeteredHold>("settlement_meter_hold", secondId);
+    if (!first || !second) notFound();
+    if (
+      first.status !== "held" ||
+      second.status !== "held" ||
+      first.rejectionEvidenceId !== undefined ||
+      second.rejectionEvidenceId !== undefined ||
+      first.releasedAt !== undefined ||
+      second.releasedAt !== undefined ||
+      first.reading !== null ||
+      second.reading !== null ||
+      first.record !== null ||
+      second.record !== null ||
+      !first.heldRate ||
+      !second.heldRate ||
+      first.allowanceId !== second.allowanceId ||
+      first.resourceUid !== second.resourceUid ||
+      canonical(first.offering) !== canonical(second.offering) ||
+      first.periodStart !== second.periodStart ||
+      first.periodEnd !== second.periodEnd ||
+      first.reservedAt !== second.reservedAt ||
+      first.componentId === second.componentId ||
+      recordedAt < first.periodStart
+    )
+      problem(409, "allowance-state-conflict");
+    const allowance = fromRow(yield* get<Allowance>("allowance", first.allowanceId));
+    const released = amount(first.amount) + amount(second.amount);
+    if (amount(allowance.heldAmount) < released) throw new Error("Paired rejected hold invariant");
+    allowance.heldAmount = decimal(amount(allowance.heldAmount) - released);
+    updateBalance(allowance);
+    yield* put("allowance", allowance.id, allowance);
+    for (const hold of [first, second])
+      yield* put("settlement_meter_hold", hold.id, {
+        ...hold,
+        status: "released",
+        releasedAt: recordedAt,
+        rejectionEvidenceId: evidenceId,
+      } satisfies StoredMeteredHold);
   }
 
   /** A trusted final reading consumes the grant once. Unknown execution leaves it held. */
