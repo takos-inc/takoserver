@@ -210,6 +210,9 @@ export function* accept(a: Admission): Transaction<Result> {
   yield* put("outbox", id, {
     claimed: false,
     key,
+    ...(a.principal.sessionId && m.action !== "delete"
+      ? { managementCredentialId: a.principal.sessionId, managementActor: a.principal.actor }
+      : {}),
     ...(m.action !== "delete" && state.staged?.names.length
       ? { privateSource: sealed || !r.confirmed ? "temporary" : "retained" }
       : {}),

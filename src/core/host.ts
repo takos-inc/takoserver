@@ -58,6 +58,12 @@ export type HostOptions = {
   forms: readonly Form[];
   capacity: number;
   authorize: Authorize;
+  /** Private acceptance authority recheck before a queued external mutation. */
+  authorizeDispatchCredential?: (
+    organization: string,
+    actor: string,
+    credentialId: string,
+  ) => Promise<boolean>;
   operationTimeoutSeconds?: number;
   temporaryInputSeconds?: number;
   dispatchLeaseMs?: number;
@@ -441,7 +447,28 @@ export class Host {
     try {
       let evidence: Evidence;
       try {
-        if (!reconcile && secrets?.expiresAt !== undefined && secrets.expiresAt <= this.time()) {
+        if (
+          !reconcile &&
+          intent.managementCredentialId &&
+          this.options.authorizeDispatchCredential &&
+          (!intent.managementActor ||
+            !(await this.options.authorizeDispatchCredential(
+              organization,
+              intent.managementActor,
+              intent.managementCredentialId,
+            )))
+        ) {
+          evidence = {
+            status: "failed",
+            effect: "none",
+            fenced: true,
+            code: "execution_failed",
+          };
+        } else if (
+          !reconcile &&
+          secrets?.expiresAt !== undefined &&
+          secrets.expiresAt <= this.time()
+        ) {
           evidence = {
             status: "failed",
             effect: "none",
@@ -472,17 +499,35 @@ export class Host {
           } catch {
             inputs = undefined;
           }
-          evidence = inputs
-            ? await target.execute(job, inputs)
-            : {
-                status: "failed",
-                effect: "none",
-                fenced: true,
-                code:
-                  intent.privateSource === "retained"
-                    ? "secret_unavailable"
-                    : "private_inputs_expired",
-              };
+          if (
+            inputs &&
+            intent.managementCredentialId &&
+            this.options.authorizeDispatchCredential &&
+            (!intent.managementActor ||
+              !(await this.options.authorizeDispatchCredential(
+                organization,
+                intent.managementActor,
+                intent.managementCredentialId,
+              )))
+          ) {
+            evidence = {
+              status: "failed",
+              effect: "none",
+              fenced: true,
+              code: "execution_failed",
+            };
+          } else
+            evidence = inputs
+              ? await target.execute(job, inputs)
+              : {
+                  status: "failed",
+                  effect: "none",
+                  fenced: true,
+                  code:
+                    intent.privateSource === "retained"
+                      ? "secret_unavailable"
+                      : "private_inputs_expired",
+                };
         }
       } catch {
         // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.

@@ -18,6 +18,9 @@ export type Receipt = { digest: string; operationId: string | null; deletedUid?:
 export type Pending = {
   claimed: boolean;
   key: string;
+  // Internal acceptance proof. Never included in Operation, Job, or HTTP output.
+  managementCredentialId?: string;
+  managementActor?: string;
   privateSource?: "temporary" | "retained";
   leaseUntil?: number;
   attemptToken?: string;

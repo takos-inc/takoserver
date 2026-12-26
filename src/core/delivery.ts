@@ -18,6 +18,8 @@ function leaseIndexKey(leaseUntil: number, id: string): string {
 
 type Claim = {
   job: Job;
+  managementCredentialId?: string;
+  managementActor?: string;
   secrets: Sealed | null;
   privateSource?: Pending["privateSource"];
   privateCommitment?: string;
@@ -76,6 +78,8 @@ export function* claim(
   }
   return {
     job,
+    managementCredentialId: pending.managementCredentialId,
+    managementActor: pending.managementActor,
     secrets: op.action === "delete" ? null : state.staged,
     privateSource: pending.privateSource,
     privateCommitment: op.action === "delete" ? undefined : state.privateCommitment,
