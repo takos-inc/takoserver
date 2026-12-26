@@ -30,7 +30,7 @@ const authorize: Authorize = function* (p) {
   return rights;
 };
 
-async function fixture(runnerOnly = false) {
+async function fixture(runnerOnly = false, paymentSandbox = false) {
   const store = memoryStore();
   await store.transact("acme", function* () {
     yield* put("test-grants", "owner", { write: true, billing: true });
@@ -86,6 +86,7 @@ async function fixture(runnerOnly = false) {
           : null,
   });
   const page = createAccountPage({
+    paymentSandbox,
     pageUrl,
     apiBaseUrl,
     authenticate: async () => session,
@@ -525,6 +526,41 @@ describe("server-rendered account page", () => {
       });
     });
 
+  test("review, approval and cancellation forms never POST to the order URL", async () => {
+    const f = await fixture(false, true);
+    const signup = await (await f.get()).text();
+    expect(signup).toContain('id="signup-title"');
+    expect(signup).toContain("テスト環境です");
+    const live = await fixture();
+    expect(await (await live.get()).text()).not.toContain("テスト環境です");
+    const quoted = await quote(f);
+    const review = await (await f.get(quoted.url)).text();
+    const fields: [string, string][] = [
+      ["action", "approve"],
+      ["csrf", hidden(form(review, "approve"), "csrf")],
+      ["orderId", hidden(form(review, "approve"), "orderId")],
+      ["confirm", "yes"],
+    ];
+    expect((await f.post(fields, quoted.url)).status).toBe(403);
+    const postTarget = (html: string) => {
+      const targets = [...html.matchAll(/<form method="post" action="([^"]+)"/g)];
+      expect(targets.length).toBeGreaterThan(0);
+      expect(targets.length).toBe(html.split("<form ").length - 1);
+      for (const [, url] of targets) expect(url).toBe(pageUrl);
+      const url = targets[0]?.[1];
+      if (!url) throw new Error("Missing form action");
+      return url;
+    };
+    postTarget(signup);
+    const approved = await f.post(fields, postTarget(review));
+    expect(approved.status).toBe(303);
+    const location = approved.headers.get("location");
+    if (!location) throw new Error("Missing order redirect");
+    const after = await (await f.get(location)).text();
+    expect(after).toContain('name="action" value="cancel"');
+    postTarget(after);
+  });
+
   test("quote is inert, resume shows terms, explicit POST approves and replay is safe", async () => {
     const f = await fixture();
     const quoted = await quote(f);
@@ -596,7 +632,7 @@ describe("server-rendered account page", () => {
     const quoted = await quote(f);
     f.setDecorateOrder("allowance");
     const html = await (await f.get(quoted.url)).text();
-    expect(html).toContain("実行サービスの利用枠");
+    expect(html).toContain("アプリ稼働の利用枠");
     expect(html).toContain("USD 10.00000000");
     expect(html).toContain("https://method.example/postpaid?x=&lt;tag&gt;");
     expect(html).toContain("別の料金は加算されません");

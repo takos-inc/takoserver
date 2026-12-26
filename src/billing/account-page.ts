@@ -25,6 +25,8 @@ export type AccountPageSession =
 export type AccountPageOptions = {
   pageUrl: string;
   apiBaseUrl: string;
+  /** Set by a host using a test payment rail. */
+  paymentSandbox?: boolean;
   // The host authenticates the incoming browser request and decides audience.
   authenticate: (request: Request) => Promise<AccountPageSession | null>;
   // Local composition with createAccountApi. The host forwards verified auth
@@ -113,6 +115,8 @@ type ThresholdSummary = {
   recent: CollectionItem[];
 };
 type View = {
+  postUrl: string;
+  sandbox: boolean;
   status: Status;
   usage: AccountUsage;
   order: CheckoutStatus | null;
@@ -1073,11 +1077,11 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice(threshold) : ""}
     <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
     <button type="submit">選択したサービスの見積もりへ</button>`;
-  return `<section class="card" aria-labelledby="quote-title">
+  return `<section id="signup-title" class="card" aria-labelledby="quote-title">
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
     <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
-    <form method="post">${formFields("quote", session.csrfToken, details)}</form></section>`;
+    <form method="post" action="${esc(view.postUrl)}">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
 // combine different Forms, components, quantities, prices or precision.
@@ -1261,7 +1265,7 @@ function orderCard(
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
-      ? `<div class="row"><span>実行サービスの利用枠</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料と他の利用分を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p><p class="small muted">精算方式 <code>${esc(allowance.method)}</code></p>`
+      ? `<div class="row"><span>アプリ稼働の利用枠</span><span>${decimalPrice(allowance.maximumAmount, allowance.asset)}</span></div><p class="small muted">${allowance.renewal === "monthly-usage-v1" ? (threshold ? "毎月、前の期間までに確定した稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料と他の利用分を含む月間上限と支払い状況の範囲で利用できます。利用枠の補充自体には追加の請求はありません。" : "毎月、前の期間までに支払った稼働費の分だけ利用枠を補います。未使用の予約は含みません。基本料・管理費を含む月間上限と残高の範囲で利用できます。枠の補充で入金やカード決済は発生しません。") : allowance.asset === "JPY" ? "この利用枠は累計です。月が替わっても自動で補充されません。基本料・管理費を含む月間上限も適用します。" : "この枠は稼働費の累計上限です。月間上限も適用され、利用枠に別の料金は加算されません。"}</p><p class="small muted">精算方式 <code>${esc(allowance.method)}</code></p>`
       : "";
   const notice = orderNotice(orderStatus, session, view);
   const message =
@@ -1272,7 +1276,7 @@ function orderCard(
         : `<div class="notice"><strong>基本料の支払いに必要な入金額は ${money(notice.depositMicros, "JPY")} です</strong><p class="small">この契約はまだ有効化されていません。入金だけでは契約は始まりません。入金後にこの見積もりを確認し、承認してください。</p>${session.fundingPath ? `<a class="fund" href="${esc(session.fundingPath)}">入金額を選ぶ</a>` : ""}</div>`;
   const confirmation =
     notice === null
-      ? `<form method="post">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件${cardMinimum === undefined ? "" : "、カード決済の最低額と月次端数処理"}を確認して申し込みます。</label><button type="submit">${threshold ? "基本料の支払いに進む" : "選んだサービスを有効にする"}</button>`)}</form>`
+      ? `<form method="post" action="${esc(view.postUrl)}">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件${cardMinimum === undefined ? "" : "、カード決済の最低額と月次端数処理"}を確認して申し込みます。</label><button type="submit">${threshold ? "基本料の支払いに進む" : "選んだサービスを有効にする"}</button>`)}</form>`
       : "";
   const meteredLimit =
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
@@ -1309,7 +1313,7 @@ function cancelCards(
         : view.status.wallet || view.status.consent?.collectionMode === "threshold-v1"
           ? "両方の有料サービスが終了すると、次の期間から月額基本料はかかりません。"
           : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
-      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${activeServiceName(view.status, name)}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${activeServiceName(view.status, name)}を終了する</button>`)}</form></section>`;
+      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${activeServiceName(view.status, name)}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post" action="${esc(view.postUrl)}">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${activeServiceName(view.status, name)}を終了する</button>`)}</form></section>`;
     })
     .join("");
 }
@@ -1453,7 +1457,10 @@ function render(
   const purchase = web
     ? `<div class="grid">${quoteForm(view, session)}${cancelCards(view, session)}</div>`
     : "";
-  const heading = `<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
+  const sandbox = view.sandbox
+    ? '<p class="notice" role="status">テスト環境です。決済はシミュレーションで、実際の請求は発生しません。</p>'
+    : "";
+  const heading = `${sandbox}<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
   const blocked = view.usage.blocked
     ? '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
@@ -1631,6 +1638,9 @@ export function createAccountPage(
       statementPage = decoded;
     }
     return {
+      // GET accepts a review cursor or order ID, while POST must never inherit either.
+      postUrl: page.href,
+      sandbox: options.paymentSandbox === true,
       status,
       usage,
       order,
