@@ -53,10 +53,12 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   const setup = await get();
   expect(setup).toContain('href="/account/payment-method">支払い方法を登録する</a>');
   expect(setup).toContain("登録だけでは請求は始まりません。");
-  expect(setup).toContain("料金のバージョン new-usd");
-  expect(setup).toContain("Runner の実行 · 1分あたり</span><span>$0.01");
-  expect(setup).toContain("管理データの保存 · 1 GB・30日あたり</span><span>$0.03");
-  expect(setup.indexOf("Runner の実行")).toBeLessThan(setup.indexOf("支払い方法を登録する"));
+  expect(setup).toContain("料金バージョン new-usd");
+  expect(setup).toContain(
+    '実行時間 · 1分あたり<br><span class="small muted">契約単位 runner-minute',
+  );
+  expect(setup).toContain("管理データの保存 · 1 GB・30日あたり<br>");
+  expect(setup.indexOf("支払い方法を登録する")).toBeLessThan(setup.indexOf("実行時間 · 1分あたり"));
   expect(setup).not.toContain('name="orderId"');
   expect(setup).not.toContain('name="action" value="approve"');
   expect(setup).not.toContain("入金");
@@ -82,9 +84,11 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   };
   const beforeQuote = await get();
   expect(beforeQuote).toContain("$2");
-  expect(beforeQuote).toContain("Runner の実行 · 1分あたり</span><span>$0.01");
+  expect(beforeQuote).toContain(
+    '実行時間 · 1分あたり<br><span class="small muted">契約単位 runner-minute',
+  );
   expect(beforeQuote).toContain("選択したサービスの見積もりへ");
-  expect(beforeQuote.indexOf("Runner の実行")).toBeLessThan(
+  expect(beforeQuote.indexOf("実行時間 · 1分あたり")).toBeLessThan(
     beforeQuote.indexOf("選択したサービスの見積もりへ"),
   );
   const url = await post({
@@ -96,7 +100,7 @@ test("direct Web checkout reads real partial, failed, recovered and collected le
   const review = await get(url.href);
   expect(review).toContain("$10");
   expect(review).not.toContain("従量料金の単価");
-  expect(review.match(/Runner の実行 · 1分あたり/g)).toHaveLength(1);
+  expect(review.match(/実行時間 · 1分あたり/g)).toHaveLength(1);
   expect(review).not.toContain("最低月額");
   const id = url.searchParams.get("order");
   if (!id) throw new Error("Missing order");

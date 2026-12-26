@@ -1321,6 +1321,8 @@ function accountOverviewCard(
   signup: boolean,
 ): string {
   const { status } = view;
+  const webSession = session.audience === "web" && web ? session : undefined;
+  const paymentPath = webSession?.paymentMethodPath;
   const canSignup =
     web && signup && !status.quoteUnavailable && status.availableServices?.length !== 0;
   const thresholdTerms =
@@ -1373,15 +1375,15 @@ function accountOverviewCard(
           ? "確認が必要"
           : "未登録";
   const pending = view.order?.state;
-  const next = !web
+  const next = !webSession
     ? '<p class="small muted">契約の変更は購入権限のあるWebセッションで行えます。</p>'
     : pending === "pending"
       ? '<a class="fund" href="#order-title">見積もりと上限を確認する</a>'
       : pending === "collecting"
         ? '<p class="small muted">基本料の支払いを確認しています。成功するまで有料サービスは開始しません。</p>'
         : pending === "payment-failed"
-          ? session.paymentMethodPath
-            ? `<a class="fund" href="${esc(session.paymentMethodPath)}">支払い方法を確認する</a>`
+          ? paymentPath
+            ? `<a class="fund" href="${esc(paymentPath)}">支払い方法を確認する</a>`
             : '<p class="small muted">支払い方法を確認し、アカウント管理者に連絡してください。</p>'
           : pending === "expired"
             ? signup
@@ -1391,7 +1393,7 @@ function accountOverviewCard(
               ? '<a class="fund" href="#usage-title">利用状況を確認する</a>'
               : status.collection?.state === "failed" ||
                   status.collection?.state === "action-required"
-                ? session.paymentMethodPath
+                ? paymentPath
                   ? '<a class="fund" href="#payment-action">支払いを確認する</a>'
                   : '<p class="small muted">支払い状況を確認し、アカウント管理者に連絡してください。</p>'
                 : status.collection?.state === "pending" || status.collection?.state === "due"
@@ -1400,9 +1402,9 @@ function accountOverviewCard(
                     ? '<p class="notice error">支払いの確認が必要です。新しい有料処理は停止しています。</p>'
                     : signup && (status.quoteUnavailable || status.availableServices?.length === 0)
                       ? '<p class="notice">現在、新たに申し込めるサービスはありません。利用状況や明細の確認、契約の終了は引き続き行えます。</p>'
-                      : canSignup && (!session.paymentMethod || !view.paymentMethodAvailable)
-                        ? session.paymentMethodPath
-                          ? `<a class="fund" href="${esc(session.paymentMethodPath)}">支払い方法を登録する</a>`
+                      : canSignup && (!webSession.paymentMethod || !view.paymentMethodAvailable)
+                        ? paymentPath
+                          ? `<a class="fund" href="${esc(paymentPath)}">支払い方法を登録する</a>`
                           : '<p class="small muted">支払い方法が必要です。アカウント管理者に確認してください。</p>'
                         : canSignup
                           ? '<a class="fund" href="#signup-title">サービスと月間上限を選ぶ</a>'
@@ -1414,7 +1416,7 @@ function accountOverviewCard(
     canSignup && status.rateCard && status.availableServices?.length
       ? `<details class="price-details"><summary>全ての単価と適用先を確認</summary><p class="small muted">料金バージョン ${esc(status.rateCard.priceVersion)} · 税込み</p>${orderPrices(status.rateCard, status.availableServices)}</details>`
       : "";
-  const methodRow = web
+  const methodRow = webSession
     ? `<div class="row"><span>支払い方法</span><span>${method}</span></div>`
     : "";
   return `<section class="card hero" aria-labelledby="account-overview-title"><p class="eyebrow">契約と支払い</p><h2 id="account-overview-title">サービスの状態</h2>${serviceRows}${methodRow}${baseRows}${cardTerms}${thresholdNote}<p class="small">次の手順</p>${next}${rateDetails}</section>`;
