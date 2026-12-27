@@ -8,7 +8,9 @@ export function installSelfHostSqlAuthority(db: DatabaseSync): { exec(sql: strin
     typeof db.enableDefensive !== "function" ||
     typeof db.enableLoadExtension !== "function"
   )
-    throw new Error("Self-host SQLite requires Node.js 24.10.0 or newer");
+    throw new Error(
+      "Self-host SQLite requires setAuthorizer and enableDefensive (Node.js 24.12.0+ on 24.x)",
+    );
   db.enableLoadExtension(false);
   db.enableDefensive(true);
   let operatorDepth = 0;

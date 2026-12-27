@@ -4,7 +4,7 @@ Takoserver is an independent Takoform v1 Host implementing Edge Forms 2.0.0 nati
 
 ## Run the checks
 
-Use Bun 1.4.3 and Node.js 24+. The portable suite uses a temporary Miniflare instance with local SQLite Durable Objects. The PostgreSQL suite requires Docker and a locally available `postgres:17-alpine` image.
+Use Bun 1.4.3 and Node.js 24+. Self-host SQLiteDatabase and ActorNamespace on Node.js 24 require **24.12.0+**: the connection guard uses [`setAuthorizer`](https://nodejs.org/download/release/v24.10.0/docs/api/sqlite.html#databasesetauthorizercallback) (added in 24.10.0) and [`enableDefensive`](https://nodejs.org/download/release/v24.12.0/docs/api/sqlite.html#databaseenabledefensiveactive) (added in 24.12.0). Other Node.js releases must provide both APIs; older runtimes fail closed. The portable suite uses a temporary Miniflare instance with local SQLite Durable Objects. The PostgreSQL suite requires Docker and a locally available `postgres:17-alpine` image.
 
 ```sh
 bun install --frozen-lockfile
