@@ -28,6 +28,7 @@ export async function probeApi(
   tokens: ProbeTokens,
   loginStore = store,
   settlement = false,
+  settlementProfile?: ReturnType<typeof probeProfile>,
 ) {
   const target = probeTarget();
   const baseUrl = origin + "/takoform/v1";
@@ -39,7 +40,7 @@ export async function probeApi(
   });
   const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2));
   const app = createApi({
-    ...(settlement ? { settlement: probeProfile() } : {}),
+    ...(settlement ? { settlement: settlementProfile ?? probeProfile() } : {}),
     baseUrl,
     keys,
     store,

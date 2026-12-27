@@ -449,8 +449,20 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
             ? current.maxAmount
             : decimal(moneyAmount(current.maxAmount) + moneyAmount(addAmount));
         const backed = await options.verifyPostpaid(p, current.method, current.asset, newCap);
-        const result = await run(p, (billing, write) =>
-          settlement.fund(
+        const result = await run(p, function* (billing, write) {
+          // The external credit check covered this exact payer, asset and cap.
+          // Re-evaluate under the same storage transaction that applies funds.
+          const prior = yield* get("replay", c.key);
+          if (!prior) {
+            const latest = yield* settlement.allowance(billing, allowanceId);
+            if (
+              latest.method !== current.method ||
+              latest.asset !== current.asset ||
+              latest.maxAmount !== current.maxAmount
+            )
+              throw new Problem(409, "allowance-state-conflict");
+          }
+          return yield* settlement.fund(
             billing,
             c.key,
             digest,
@@ -459,8 +471,8 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
             new Date(clock()).toISOString(),
             backed,
             write,
-          ),
-        );
+          );
+        });
         return { status: 200, body: result };
       },
     },

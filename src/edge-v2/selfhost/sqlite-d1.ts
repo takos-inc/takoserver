@@ -10,6 +10,7 @@ import {
   STORAGE_WRITES_METER,
 } from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type SqlitePort } from "../ports.ts";
+import { installSelfHostSqlAuthority } from "./sqlite-authority.ts";
 
 const MAX_SQL_BYTES = 100 * 1024;
 const MAX_BIND_PARAMS = 999;
@@ -398,7 +399,15 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
   const dir = join(options.rootDir, "sqlite");
   mkdirSync(dir, { recursive: true });
   const now = options.now ?? Date.now;
-  const openDbs = new Map<string, { db: DatabaseSync; path: string; version: string }>();
+  const openDbs = new Map<
+    string,
+    {
+      db: DatabaseSync;
+      path: string;
+      version: string;
+      authority: ReturnType<typeof installSelfHostSqlAuthority>;
+    }
+  >();
   const dbLocks = new Map<string, Promise<void>>();
 
   const withDbLock = async <T>(
@@ -455,7 +464,8 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         "none",
       );
     }
-    const handle = { db, path, version };
+    const authority = installSelfHostSqlAuthority(db);
+    const handle = { db, path, version, authority };
     openDbs.set(key, handle);
     return handle;
   };
@@ -503,7 +513,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         return withDbLock(organization, resourceUid, () => {
           const handle = ensureOpen();
           const results: D1Result<T>[] = [];
-          handle.db.exec("BEGIN IMMEDIATE");
+          handle.authority.exec("BEGIN IMMEDIATE");
           try {
             for (const stmt of statements) {
               const internal = (stmt as unknown as Record<symbol, InternalStatement | undefined>)[
@@ -514,11 +524,11 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               }
               results.push(internal.runAllSync<T>());
             }
-            handle.db.exec("COMMIT");
+            handle.authority.exec("COMMIT");
             return results;
           } catch (err) {
             try {
-              handle.db.exec("ROLLBACK");
+              handle.authority.exec("ROLLBACK");
             } catch {
               // Already rolled back by SQLite
             }
@@ -705,7 +715,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
             );
           }
 
-          db.exec("BEGIN IMMEDIATE");
+          handle.authority.exec("BEGIN IMMEDIATE");
           try {
             for (const stmt of statements) {
               const kw = leadingSqlKeyword(stmt);
@@ -723,7 +733,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               file.sha256,
               new Date(ctx.now()).toISOString(),
             );
-            db.exec("COMMIT");
+            handle.authority.exec("COMMIT");
             options.meters?.record(
               ctx.job.organization,
               ctx.job.resourceUid,
@@ -733,7 +743,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
             );
           } catch {
             try {
-              db.exec("ROLLBACK");
+              handle.authority.exec("ROLLBACK");
             } catch {
               // Ignore rollback error
             }
@@ -803,8 +813,8 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
       if (!handle) return null;
       const tempPath = join(dir, `.export-${randomUUID()}.sqlite`);
       try {
-        handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        handle.db.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
+        handle.authority.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        handle.authority.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
         return new Uint8Array(readFileSync(tempPath));
       } finally {
         rmSync(tempPath, { force: true });

@@ -187,6 +187,39 @@ describe("Edge v2 artifact fetcher SSRF and integrity", () => {
 });
 
 describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
+  test("tenant D1 SQL cannot change connection or transaction authority", async () => {
+    const sqlite = createSelfHostSqlitePort({ rootDir: makeTempDir() });
+    try {
+      await sqlite.create({
+        job: makeJob({ resourceUid: "res_guarded_db" }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      const db = sqlite.binding("org-selfhost", "res_guarded_db");
+      await db.prepare("CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT)").run();
+      await db.prepare("INSERT INTO entries(value) VALUES ('ok')").run();
+      for (const sql of [
+        "ATTACH DATABASE ':memory:' AS other",
+        "BEGIN IMMEDIATE",
+        "COMMIT",
+        "SAVEPOINT tenant",
+        "PRAGMA foreign_keys = OFF",
+      ])
+        await expect(Promise.resolve().then(() => db.prepare(sql).run())).rejects.toThrow();
+      expect(await db.prepare("SELECT value FROM entries").first<{ value: string }>()).toEqual({
+        value: "ok",
+      });
+      expect((await db.prepare("PRAGMA table_info(entries)").all()).success).toBe(true);
+      const batch = await db.batch([
+        db.prepare("INSERT INTO entries(value) VALUES ('one')"),
+        db.prepare("INSERT INTO entries(value) VALUES ('two')"),
+      ]);
+      expect(batch).toHaveLength(2);
+    } finally {
+      sqlite.close();
+    }
+  });
   test("supports FTS5, JSON1, FK, trigger-inclusive changes, >=100 params/batch rollback, 1050+ stmt / >1MiB migration, fail-closed transactional:false, and snapshot export", async () => {
     const dir = makeTempDir();
     const meters = new EdgeV2MeterCollector();
@@ -1322,6 +1355,45 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       } finally {
         restartedPort.close();
       }
+    } finally {
+      actorPort.close();
+    }
+  });
+
+  test("tenant Actor SQL cannot change connection or transaction authority", async () => {
+    const actorPort = createSelfHostActorPort({ rootDir: makeTempDir() });
+    try {
+      await actorPort.create({
+        job: makeJob({
+          form: EDGE_V2_ACTOR_NAMESPACE_FORM,
+          resourceUid: "res_guarded_actor",
+          spec: { className: "GuardedActor" },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      const storage = actorPort
+        .namespace("org-selfhost", "res_guarded_actor")
+        .getByName("room")
+        .state().storage;
+      storage.sql.exec("CREATE TABLE messages (body TEXT)");
+      for (const sql of [
+        "ATTACH DATABASE ':memory:' AS other",
+        "BEGIN IMMEDIATE",
+        "COMMIT",
+        "SAVEPOINT tenant",
+        "PRAGMA foreign_keys = OFF",
+      ])
+        expect(() => storage.sql.exec(sql)).toThrow();
+      await storage.transaction(async (txn) => {
+        txn.sql.exec("INSERT INTO messages(body) VALUES ('ok')");
+      });
+      storage.transactionSync(() => storage.sql.exec("INSERT INTO messages(body) VALUES ('sync')"));
+      expect(storage.sql.exec<{ body: string }>("SELECT body FROM messages").toArray()).toEqual([
+        { body: "ok" },
+        { body: "sync" },
+      ]);
     } finally {
       actorPort.close();
     }

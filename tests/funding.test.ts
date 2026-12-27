@@ -4,17 +4,20 @@ import { applyFundingDecision, beginOpen, confirmFunding } from "../src/settleme
 import { get } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 import { probeApi } from "./probe-api.ts";
-import { checkoutMethod, probeProfile } from "./probe-profile.ts";
+import { checkoutMethod, method as postpaidMethod, probeProfile } from "./probe-profile.ts";
 
 const origin = "http://127.0.0.1:9876";
 const path = `${origin}/takoform/v1`;
 const tokens = { token: "writer", secondaryToken: "secondary", readOnlyToken: "reader" };
 type Body = Record<string, unknown>;
 
-async function fixture() {
+async function fixture(
+  options: { method?: string; profile?: ReturnType<typeof probeProfile> } = {},
+) {
   const store = memoryStore();
-  const api = await probeApi(origin, store, tokens, store, true);
-  const domain = probeProfile().domain;
+  const profile = options.profile ?? probeProfile();
+  const api = await probeApi(origin, store, tokens, store, true, profile);
+  const domain = profile.domain;
   let serial = 0;
   const request = async (
     suffix: string,
@@ -44,7 +47,7 @@ async function fixture() {
       "/allowances",
       "POST",
       {
-        method: checkoutMethod,
+        method: options.method ?? checkoutMethod,
         asset: "USD",
         maxAmount: "5.00",
         windowSeconds: 3600,
@@ -61,6 +64,42 @@ function attemptId(body: Body): string {
 }
 
 describe("correlated async funding", () => {
+  test("postpaid top-up applies only the cap checked for that same allowance state", async () => {
+    const profile = probeProfile();
+    let nested: (() => Promise<void>) | null = null;
+    profile.verifyPostpaid = async () => {
+      if (nested) {
+        const run = nested;
+        nested = null;
+        await run();
+      }
+      return true;
+    };
+    const f = await fixture({ method: postpaidMethod, profile });
+    const opened = await f.open();
+    expect(opened.status).toBe(200);
+    const allowanceId = opened.body.id as string;
+    nested = async () => {
+      const second = await f.request(
+        `/allowances/${allowanceId}/fund`,
+        "POST",
+        { addAmount: "1.00" },
+        tokens.token,
+        "nested-postpaid-topup",
+      );
+      expect(second.status).toBe(200);
+    };
+    const first = await f.request(
+      `/allowances/${allowanceId}/fund`,
+      "POST",
+      { addAmount: "1.00" },
+      tokens.token,
+      "initial-postpaid-topup",
+    );
+    expect(first.status).toBe(409);
+    const current = await f.request(`/allowances/${allowanceId}`);
+    expect(current.body.maxAmount).toBe("6");
+  });
   test("open is pending, redacted, replayable, and confirms from durable evidence", async () => {
     const f = await fixture();
     const key = "funding-open-replay-01";
