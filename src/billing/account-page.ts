@@ -1,16 +1,4 @@
-import { validWalletHistory } from "./wallet-history.ts";
 import { canonical, identifier, object } from "../core/json.ts";
-import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
-import type { Service, UsageBreakdown } from "./ledger.ts";
-import type { StatementPayment, ThresholdStatement } from "./threshold-statements.ts";
-import {
-  type CheckoutTerms,
-  type RuntimeRate,
-  validCheckoutAgreement,
-  validCheckoutTerms,
-} from "./rates.ts";
-import { validCardStatement } from "./card-settlement.ts";
-import { constantEqual } from "./http.ts";
 import {
   EDGE_V2_FORM_URLS,
   EDGE_V2_KV_NAMESPACE_FORM,
@@ -20,6 +8,18 @@ import {
   EDGE_V2_SQLITE_MIGRATION_FORM,
 } from "../edge-v2/catalog.ts";
 import { edgeV2MeterDefinition } from "../edge-v2/meters.ts";
+import { validCardStatement } from "./card-settlement.ts";
+import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
+import { constantEqual } from "./http.ts";
+import type { Service, UsageBreakdown } from "./ledger.ts";
+import {
+  type CheckoutTerms,
+  type RuntimeRate,
+  validCheckoutAgreement,
+  validCheckoutTerms,
+} from "./rates.ts";
+import type { StatementPayment, ThresholdStatement } from "./threshold-statements.ts";
+import { validWalletHistory } from "./wallet-history.ts";
 
 export type AccountPageSession =
   | {
@@ -736,7 +736,7 @@ function html(
   const h = headers();
   if (extra) for (const [key, value] of new Headers(extra)) h.set(key, value);
   return new Response(
-    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refreshUrl ? `<meta http-equiv="refresh" content="5;url=${esc(refreshUrl)}">` : ""}<title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light dark;--bg:#ffffff;--surface:#f8f9fa;--surface-2:#f1f3f5;--ink:#111214;--sub:#4b5058;--muted:#6b7280;--line:#e2e5e9;--line-strong:#cdd2d9;--accent:#f38020;--accent-ink:#b94e00;--accent-hover:#d96b12;--accent-soft:#fff4eb;--red:#c62828;--red-soft:#fef2f2;--ok:#137333;--ok-soft:#ecfdf3;--warn-bg:#fff8eb;--warn-line:#f0c36d}@media(prefers-color-scheme:dark){:root{--bg:#0c0d0f;--surface:#14161a;--surface-2:#1c1f25;--ink:#f3f4f6;--sub:#a0a7b4;--muted:#767e8c;--line:#252932;--line-strong:#343a46;--accent:#f38020;--accent-ink:#ff9c42;--accent-hover:#ff8c2b;--accent-soft:#2a1a0c;--red:#f87171;--red-soft:#2b1414;--ok:#4ade80;--ok-soft:#0f2418;--warn-bg:#271f0e;--warn-line:#6e5018}}*,*::before,*::after{box-sizing:border-box}html,body{overflow-x:clip}body{margin:0;background:var(--surface);color:var(--ink);font:15px/1.6 "Inter",-apple-system,BlinkMacSystemFont,"Hiragino Kaku Gothic ProN","Yu Gothic UI","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}header{display:flex;align-items:center;gap:.6rem;background:var(--bg);color:var(--ink);border-bottom:1px solid var(--line);padding:.85rem max(1.25rem,calc((100vw - 68rem)/2))}header strong{display:inline-flex;align-items:center;gap:.5rem;font-size:.95rem;font-weight:600;letter-spacing:-.01em}header strong::before{content:"";width:10px;height:10px;border-radius:2px;background:var(--accent);flex-shrink:0}header .sep{color:var(--muted)}header .label{color:var(--sub);font-size:.9rem}main{max-width:68rem;margin:auto;padding:clamp(1.25rem,3vw,2.25rem) 1.25rem}h1,h2,h3{line-height:1.25;letter-spacing:-.02em;font-style:normal}h1{font-size:clamp(1.5rem,3vw,2rem);font-weight:600;margin:.25rem 0 1.25rem}h2{font-size:1.05rem;font-weight:600;margin:0 0 .75rem}.eyebrow{font-size:.75rem;letter-spacing:.06em;font-weight:600;color:var(--muted);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:1.25rem;margin-bottom:1rem;overflow-wrap:anywhere;min-width:0}.hero{background:var(--bg);border-top:2px solid var(--accent)}.amount{font-size:clamp(1.75rem,4vw,2.5rem);font-weight:600;line-height:1.1;letter-spacing:-.03em;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.muted{color:var(--sub)}.pill{display:inline-flex;align-items:center;border-radius:999px;background:var(--ok-soft);color:var(--ok);border:1px solid currentColor;padding:.12rem .6rem;font-size:.75rem;font-weight:600;white-space:nowrap}.off{background:var(--surface-2);color:var(--sub);border-color:var(--line-strong)}.fund{display:inline-flex;align-items:center;justify-content:center;min-height:2.5rem;padding:.45rem 1rem;border-radius:6px;background:var(--accent);color:#111214;font-weight:600;font-size:.9rem;text-decoration:none;white-space:nowrap}.fund:hover{background:var(--accent-hover)}.fund:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.notice{border:1px solid var(--line);border-left:3px solid var(--accent);padding:.75rem 1rem;background:var(--accent-soft);border-radius:6px;margin-bottom:1rem}.error{border-color:var(--red);border-left-color:var(--red);background:var(--red-soft);color:var(--ink)}label{display:block;font-weight:550;font-size:.9rem;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.6rem;border:1px solid var(--line-strong);border-radius:6px;padding:.5rem .65rem;background:var(--bg);color:var(--ink)}input[type=checkbox]{width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.5rem;accent-color:var(--accent)}button{font:inherit;font-size:.9rem;font-weight:600;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#111214;min-height:2.6rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%;white-space:nowrap;transition:background-color 120ms ease}button:hover{background:var(--accent-hover)}button.secondary{background:var(--bg);color:var(--ink);border:1px solid var(--line-strong)}button.secondary:hover{background:var(--surface-2)}button.danger{background:var(--red);border-color:var(--red);color:#fff}button.danger:hover{opacity:.9}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.55rem 0;font-size:.92rem}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:600;flex-shrink:0;max-width:50%;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86rem}.small{font-size:.85rem}meter{width:100%;height:.75rem}ul{padding-left:1.25rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.8rem;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.rate-refs li{padding:.18rem .5rem;background:var(--surface-2);border:1px solid var(--line);border-radius:4px;max-width:100%}.warning{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:6px;padding:.9rem 1rem}form{margin-top:.8rem}footer{color:var(--muted);font-size:.8rem;margin:2rem 0 .5rem;padding-top:1rem;border-top:1px solid var(--line)}@media(max-width:39rem){header{padding:.85rem 1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong><span class="sep" aria-hidden="true">/</span><span class="label">アカウント</span></header><main>${main}<footer>表示通貨は契約により USD または JPY。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
+    `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${refreshUrl ? `<meta http-equiv="refresh" content="5;url=${esc(refreshUrl)}">` : ""}<title>${esc(title)} | Takoserver</title><style>:root{color-scheme:light dark;--bg:#ffffff;--surface:#f8f9fa;--surface-2:#f1f3f5;--ink:#111214;--sub:#4b5058;--muted:#6b7280;--line:#e2e5e9;--line-strong:#cdd2d9;--accent:#f38020;--accent-ink:#b94e00;--accent-hover:#d96b12;--accent-soft:#fff4eb;--red:#c62828;--red-soft:#fef2f2;--ok:#137333;--ok-soft:#ecfdf3;--warn-bg:#fff8eb;--warn-line:#f0c36d}@media(prefers-color-scheme:dark){:root{--bg:#0c0d0f;--surface:#14161a;--surface-2:#1c1f25;--ink:#f3f4f6;--sub:#a0a7b4;--muted:#767e8c;--line:#252932;--line-strong:#343a46;--accent:#f38020;--accent-ink:#ff9c42;--accent-hover:#ff8c2b;--accent-soft:#2a1a0c;--red:#f87171;--red-soft:#2b1414;--ok:#4ade80;--ok-soft:#0f2418;--warn-bg:#271f0e;--warn-line:#6e5018}}*,*::before,*::after{box-sizing:border-box}html,body{overflow-x:clip}body{margin:0;background:var(--surface);color:var(--ink);font:15px/1.6 "Inter",-apple-system,BlinkMacSystemFont,"Hiragino Kaku Gothic ProN","Yu Gothic UI","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}header{display:flex;align-items:center;gap:.6rem;background:var(--bg);color:var(--ink);border-bottom:1px solid var(--line);padding:.85rem max(1.25rem,calc((100vw - 68rem)/2))}header strong{display:inline-flex;align-items:center;gap:.5rem;font-size:.95rem;font-weight:600;letter-spacing:-.01em}header strong::before{content:"";width:10px;height:10px;border-radius:2px;background:var(--accent);flex-shrink:0}header .sep{color:var(--muted)}header .label{color:var(--sub);font-size:.9rem}main{max-width:68rem;margin:auto;padding:clamp(1.25rem,3vw,2.25rem) 1.25rem}h1,h2,h3{line-height:1.25;letter-spacing:-.02em;font-style:normal}h1{font-size:clamp(1.5rem,3vw,2rem);font-weight:600;margin:.25rem 0 1.25rem}h2{font-size:1.05rem;font-weight:600;margin:0 0 .75rem}.eyebrow{font-size:.75rem;letter-spacing:.06em;font-weight:600;color:var(--muted);text-transform:uppercase}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,20rem),1fr));gap:1rem}.card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:1.25rem;margin-bottom:1rem;overflow-wrap:anywhere;min-width:0}.hero{background:var(--bg);border-top:2px solid var(--accent)}.amount{font-size:clamp(1.75rem,4vw,2.5rem);font-weight:600;line-height:1.1;letter-spacing:-.03em;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.billing-summary{margin:.85rem 0 1rem;padding:1rem;background:var(--surface);border:1px solid var(--line);border-radius:6px}.billing-summary h3{font-size:1rem;font-weight:600;margin:.1rem 0 .55rem}.billing-summary .amount{margin:.15rem 0 .8rem;font-size:clamp(2rem,6vw,3rem)}.billing-summary .row>span:last-child{max-width:60%;font-size:.92rem}.summary-status{margin-top:.75rem;padding:.75rem;background:var(--bg);border:1px solid var(--line);border-radius:6px}.summary-status strong{display:block;font-size:.95rem}.summary-status p{margin:.35rem 0 0}.billing-terms{margin:.75rem 0;font-size:.9rem}.billing-terms summary{cursor:pointer;font-weight:600;color:var(--sub)}.billing-terms summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.muted{color:var(--sub)}.pill{display:inline-flex;align-items:center;border-radius:999px;background:var(--ok-soft);color:var(--ok);border:1px solid currentColor;padding:.12rem .6rem;font-size:.75rem;font-weight:600;white-space:nowrap}.off{background:var(--surface-2);color:var(--sub);border-color:var(--line-strong)}.fund{display:inline-flex;align-items:center;justify-content:center;min-height:2.5rem;padding:.45rem 1rem;border-radius:6px;background:var(--accent);color:#111214;font-weight:600;font-size:.9rem;text-decoration:none;white-space:nowrap}.fund:hover{background:var(--accent-hover)}.fund:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.notice{border:1px solid var(--line);border-left:3px solid var(--accent);padding:.75rem 1rem;background:var(--accent-soft);border-radius:6px;margin-bottom:1rem}.error{border-color:var(--red);border-left-color:var(--red);background:var(--red-soft);color:var(--ink)}label{display:block;font-weight:550;font-size:.9rem;margin:.75rem 0 .3rem}input[type=text],select{font:inherit;width:100%;min-height:2.6rem;border:1px solid var(--line-strong);border-radius:6px;padding:.5rem .65rem;background:var(--bg);color:var(--ink)}input[type=checkbox]{width:1.1rem;height:1.1rem;vertical-align:middle;margin-right:.5rem;accent-color:var(--accent)}button{font:inherit;font-size:.9rem;font-weight:600;border:1px solid var(--accent);border-radius:6px;background:var(--accent);color:#111214;min-height:2.6rem;padding:.5rem 1rem;cursor:pointer;margin-top:1rem;width:100%;white-space:nowrap;transition:background-color 120ms ease}button:hover{background:var(--accent-hover)}button.secondary{background:var(--bg);color:var(--ink);border:1px solid var(--line-strong)}button.secondary:hover{background:var(--surface-2)}button.danger{background:var(--red);border-color:var(--red);color:#fff}button.danger:hover{opacity:.9}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.row{display:flex;justify-content:space-between;gap:1rem;border-bottom:1px solid var(--line);padding:.55rem 0;font-size:.92rem}.row:last-child{border:0}.row>span{min-width:0}.row>span:last-child{text-align:right;font-weight:600;flex-shrink:0;max-width:50%;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86rem}.small{font-size:.85rem}meter{width:100%;height:.75rem}ul{padding-left:1.25rem}.rate-refs{display:flex;flex-wrap:wrap;list-style:none;padding:0;gap:.35rem;font-size:.8rem;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.rate-refs li{padding:.18rem .5rem;background:var(--surface-2);border:1px solid var(--line);border-radius:4px;max-width:100%}.warning{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:6px;padding:.9rem 1rem}form{margin-top:.8rem}footer{color:var(--muted);font-size:.8rem;margin:2rem 0 .5rem;padding-top:1rem;border-top:1px solid var(--line)}@media(max-width:39rem){header{padding:.85rem 1rem}main{padding:1rem}.card{padding:1rem}.row{align-items:flex-start}}</style></head><body><header><strong>Takoserver</strong><span class="sep" aria-hidden="true">/</span><span class="label">アカウント</span></header><main>${main}<footer>表示通貨は契約により USD または JPY。利用実績と予約は表示時点の記録です。契約とデータの削除は別の操作です。</footer></main></body></html>`,
     { status, headers: h },
   );
 }
@@ -833,7 +833,7 @@ function apiUrl(base: URL, path: string): string {
 function formFields(action: string, csrf: string, extra: string): string {
   return `<input type="hidden" name="action" value="${esc(action)}"><input type="hidden" name="csrf" value="${esc(csrf)}">${extra}`;
 }
-function usageCard(view: View): string {
+function usageCard(view: View, summaryInOverview = false): string {
   const { status, usage } = view;
   const currency = status.consent?.currency ?? status.wallet?.currency ?? usage.currency ?? "USD";
   const threshold =
@@ -862,6 +862,9 @@ function usageCard(view: View): string {
           `<div class="row"><span>${esc(name)}</span><span>${shown(amounts.usageMicros, amounts.usageSubmicros)}<br><small class="muted">予約 ${shown(amounts.reservedMicros, amounts.reservedSubmicros)}</small></span></div>`,
       )
       .join("") || '<p class="muted">この期間のアプリ別利用はありません。</p>';
+  if (summaryInOverview) {
+    return `<section class="card" aria-labelledby="usage-title"><p class="eyebrow">利用状況</p><h2 id="usage-title">利用内訳</h2><p class="small muted">集計時点 ${esc(usage.asOf)} UTC</p><h3 id="product-title">サービス別の利用</h3>${products}<h3 id="app-title">アプリ別の利用</h3>${apps}</section>`;
+  }
   return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${shown(usage.projectedMicros, usage.projectedSubmicros)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${shown(usage.usageMicros, usage.usageSubmicros)} ・予約中 ${shown(usage.reservedMicros, usage.reservedSubmicros)}${currency === "USD" && !threshold ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${esc(usage.asOf)} UTC</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">アプリ別の内訳</h2>${apps}</section></div>`;
 }
 function collectionCard(summary: ThresholdSummary): string {
@@ -1449,6 +1452,10 @@ function accountOverviewCard(
           : undefined;
   const hasAgreement =
     !!status.consent || (!!status.collection && status.collection.state !== "unstarted");
+  const activeThreshold =
+    !!thresholdTerms &&
+    view.usage.collectionMode === "threshold-v1" &&
+    (status.active.management || status.active.runtime);
   const serviceRows = (["management", "runtime"] as const)
     .map((name) => {
       const state = status.active[name]
@@ -1458,24 +1465,31 @@ function accountOverviewCard(
           : status.availableServices?.includes(name)
             ? "申込可能"
             : "未契約";
-      return `<div class="row"><span>${activeServiceName(status, name)}</span><span><span class="pill ${status.active[name] ? "" : "off"}">${state}</span></span></div>`;
+      const cancel =
+        webSession && status.active[name]
+          ? `<br><a class="small" href="#cancel-${name}">契約を終了</a>`
+          : "";
+      return `<div class="row"><span>${activeServiceName(status, name)}</span><span><span class="pill ${status.active[name] ? "" : "off"}">${state}</span>${cancel}</span></div>`;
     })
     .join("");
   const cap = view.order?.order.consent.maximumMicros ?? status.consent?.maximumMicros;
   const capRow =
-    cap !== undefined
+    !activeThreshold && cap !== undefined
       ? `<div class="row"><span>月間総額上限</span><span>${money(cap, status.consent?.currency ?? view.order?.order.terms.currency ?? "USD")}</span></div>`
-      : signup && thresholdTerms
+      : !activeThreshold && signup && thresholdTerms
         ? '<div class="row"><span>月間総額上限</span><span>見積もり時に設定</span></div>'
         : "";
-  const baseRows = thresholdTerms
-    ? `<div class="row"><span>${status.active.management || status.active.runtime ? "組織共通の月額基本料" : hasAgreement ? "契約時の月額基本料" : "月額基本料"}</span><span>${money(thresholdTerms.monthlyBaseMicros, "USD")} / 月</span></div><div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(thresholdTerms.thresholdMicros, "USD")} ごと</span></div>${capRow}`
-    : capRow;
+  const baseRows =
+    thresholdTerms && !activeThreshold
+      ? `<div class="row"><span>${status.active.management || status.active.runtime ? "組織共通の月額基本料" : hasAgreement ? "契約時の月額基本料" : "月額基本料"}</span><span>${money(thresholdTerms.monthlyBaseMicros, "USD")} / 月</span></div><div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(thresholdTerms.thresholdMicros, "USD")} ごと</span></div>${capRow}`
+      : capRow;
   const cardMinimum = thresholdTerms?.cardMinimumMicros;
   const cardTerms =
     cardMinimum === undefined
       ? ""
-      : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。契約終了後も残額を確認し、最低額未満なら運営が負担します。</p>`;
+      : activeThreshold
+        ? `<details class="billing-terms"><summary>カード決済と端数処理</summary><p class="small muted">カード決済の最低額は ${money(cardMinimum, "USD")} です。月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。契約終了後も残額を確認し、最低額未満なら運営が負担します。</p></details>`
+        : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。契約終了後も残額を確認し、最低額未満なら運営が負担します。</p>`;
   const method =
     session.audience !== "web"
       ? "Webで確認"
@@ -1484,6 +1498,41 @@ function accountOverviewCard(
         : status.consent || view.order
           ? "確認が必要"
           : "未登録";
+  const collectionState = status.collection?.state;
+  const needsPaymentAction = collectionState === "failed" || collectionState === "action-required";
+  const canOpenPaymentSettings =
+    !!paymentPath && collectionState !== "pending" && collectionState !== "due";
+  const methodValue =
+    activeThreshold && webSession && canOpenPaymentSettings && !needsPaymentAction
+      ? `<a href="${esc(paymentPath)}">支払い方法を確認・変更</a><br><small>${method}</small>`
+      : method;
+  const billingSummary =
+    activeThreshold && thresholdTerms
+      ? (() => {
+          const stateLabel = {
+            unstarted: "未契約",
+            current: "利用中",
+            pending: "決済中",
+            failed: "支払い失敗",
+            "action-required": "追加確認が必要",
+            due: "精算待ち",
+          } as const;
+          const periodEnd = view.usage.period?.end;
+          const nextCollection = `未精算分が ${money(thresholdTerms.thresholdMicros, "USD")} に達したとき、または請求期間の終了時に自動精算します。${periodEnd ? `次回更新 ${esc(periodEnd.slice(0, 16).replace("T", " "))} UTC` : ""}`;
+          const capSummary =
+            cap === undefined
+              ? ""
+              : `<div class="row"><span>月間総額上限</span><span>${money(cap, "USD")}</span></div><div class="row"><span>上限まで残り</span><span>${remainingDollars(cap, view.usage.projectedMicros, view.usage.projectedSubmicros)}</span></div>`;
+          const paymentState = status.collection
+            ? stateLabel[status.collection.state]
+            : "利用状況を確認中";
+          const pending =
+            status.collection && usdUnits(status.collection.pendingAmount) > 0n
+              ? ` · 決済中 ${usdText(status.collection.pendingAmount)}`
+              : "";
+          return `<section class="billing-summary" aria-labelledby="billing-summary-title"><p class="eyebrow">今期の請求</p><h3 id="billing-summary-title">請求見込み</h3><p class="amount">${exactDollars(view.usage.projectedMicros, view.usage.projectedSubmicros)}</p><div class="row"><span>組織共通の月額基本料</span><span>${money(view.usage.baseChargeMicros ?? thresholdTerms.monthlyBaseMicros, "USD")} / 月</span></div><div class="row"><span>従量利用</span><span>${exactDollars(view.usage.usageMicros, view.usage.usageSubmicros)}</span></div><div class="row"><span>予約中</span><span>${exactDollars(view.usage.reservedMicros, view.usage.reservedSubmicros)}</span></div>${capSummary}<div class="summary-status"><strong>${paymentState}${pending}</strong><p>${nextCollection}</p><p class="small muted">集計時点 ${esc(view.usage.asOf)} UTC</p></div></section>`;
+        })()
+      : "";
   const pending = view.order?.state;
   const refreshPath = view.order
     ? `${view.postUrl}?order=${encodeURIComponent(view.order.order.id)}`
@@ -1523,16 +1572,20 @@ function accountOverviewCard(
                           ? '<a class="fund" href="#signup-title">サービスと月間上限を選ぶ</a>'
                           : '<a href="#usage-title">利用状況を見る</a> · <a href="#collection-title">支払い状況を見る</a>';
   const thresholdNote = thresholdTerms
-    ? '<p class="small muted">Takosumi のアプリ管理は無料です。このページはTakoserverでの実行・稼働に関する請求を表示します。実行先とアプリの配備先は別々に選べます。別の実行先の利用料金は各提供元から請求されます。基本料は選んだTakoserverサービス全体で組織あたり月に一度です。</p>'
+    ? `<details class="billing-terms"><summary>契約内容と請求先</summary><p class="small muted">Takosumi のアプリ管理は無料です。このページはTakoserverでの実行・稼働に関する請求を表示します。実行先とアプリの配備先は別々に選べます。別の実行先の利用料金は各提供元から請求されます。基本料は選んだTakoserverサービス全体で組織あたり月に一度です。</p></details>`
     : "";
   const rateDetails =
     canSignup && status.rateCard && status.availableServices?.length
       ? `<details class="price-details"><summary>全ての単価と適用先を確認</summary><p class="small muted">料金バージョン ${esc(status.rateCard.priceVersion)} · 税込み</p>${orderPrices(status.rateCard, status.availableServices)}</details>`
       : "";
   const methodRow = webSession
-    ? `<div class="row"><span>支払い方法</span><span>${method}</span></div>`
+    ? `<div class="row"><span>支払い方法</span><span>${methodValue}</span></div>`
     : "";
-  return `<section class="card hero" aria-labelledby="account-overview-title"><p class="eyebrow">契約と支払い</p><h2 id="account-overview-title">サービスの状態</h2>${serviceRows}${methodRow}${baseRows}${cardTerms}${thresholdNote}<p class="small">次の手順</p>${next}${rateDetails}</section>`;
+  const nextStep =
+    canSignup && webSession?.paymentMethod && view.paymentMethodAvailable
+      ? ""
+      : `<p class="small">次の手順</p>${next}`;
+  return `<section class="card hero" aria-labelledby="account-overview-title"><p class="eyebrow">契約と支払い</p><h2 id="account-overview-title">サービスの状態</h2>${billingSummary}${serviceRows}${methodRow}${baseRows}${cardTerms}${thresholdNote}${nextStep}${rateDetails}</section>`;
 }
 
 function render(
@@ -1583,7 +1636,15 @@ function render(
       : '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
   const overview = accountOverviewCard(view, session, web, signup);
-  const paymentMethodLink = web ? paymentLink(view, session) : "";
+  const thresholdSubscriber =
+    !view.order &&
+    view.usage.collectionMode === "threshold-v1" &&
+    (view.status.active.management || view.status.active.runtime);
+  const needsPaymentAction =
+    view.status.collection?.state === "failed" ||
+    view.status.collection?.state === "action-required";
+  const paymentMethodLink =
+    web && (!thresholdSubscriber || needsPaymentAction) ? paymentLink(view, session) : "";
   const refreshUrl =
     refreshCount !== undefined && refreshCount < 6 && processing
       ? (() => {
@@ -1595,7 +1656,7 @@ function render(
       : undefined;
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
     200,
     undefined,
     refreshUrl,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createAccountPage, type AccountPageSession } from "../src/billing/account-page.ts";
+import { type AccountPageSession, createAccountPage } from "../src/billing/account-page.ts";
 
 const pageUrl = "https://host.example/account";
 const csrf = "account-csrf-0123456789-0123456789";
@@ -62,7 +62,7 @@ function fixture(
         csrfToken: csrf,
         paymentMethod:
           options.method === false ? null : { id: "method-opaque", label: "Card 4242" },
-        ...(options.method === false ? { paymentMethodPath: "/account/payment-method" } : {}),
+        paymentMethodPath: "/account/payment-method",
       };
   const cardMinimum = options.cardMinimum ? 500_000 : undefined;
   const cardTerms = cardMinimum === undefined ? {} : { cardMinimumMicros: cardMinimum };
@@ -430,20 +430,56 @@ describe("threshold account page", () => {
     const html = await response.text();
     expect(response.status).toBe(200);
     expect(html).toContain('Takoserver での実行 <span class="pill ">利用中</span>');
-    expect(html).toContain("組織共通の月額基本料");
+    expect(html).toContain('aria-labelledby="billing-summary-title"');
+    expect(html).toContain('<h3 id="billing-summary-title">請求見込み</h3>');
+    expect(html).toContain("<span>組織共通の月額基本料</span><span>$2.00 / 月</span>");
+    expect(html).toContain("<span>従量利用</span><span>$0.00000101</span>");
+    expect(html).toContain("<span>予約中</span><span>$0.00</span>");
     expect(html).toContain("<span>月間総額上限</span><span>$30.00</span>");
+    expect(html).toContain("<span>上限まで残り</span><span>$27.99999899</span>");
+    expect(html).toContain(
+      "未精算分が $10.00 に達したとき、または請求期間の終了時に自動精算します。",
+    );
+    expect(html).toContain("次回更新 2027-01-14 00:00 UTC");
     expect(html.match(/\$2\.00 \/ 月/g)?.length).toBe(1);
     expect(html.match(/<span>月間総額上限<\/span>/g)?.length).toBe(1);
     expect(html.indexOf('id="account-overview-title"')).toBeLessThan(
+      html.indexOf('id="billing-summary-title"'),
+    );
+    expect(html.indexOf('id="billing-summary-title"')).toBeLessThan(
       html.indexOf('id="usage-title"'),
     );
     expect(html).toContain("契約の変更は購入権限のあるWebセッションで行えます。");
     expect(html).toContain("$2.00000101");
-    expect(html).toContain("$27.99999899");
+    expect(html.match(/\$2\.00000101/g)?.length).toBe(1);
     expect(html).toContain("未精算の従量料金");
     expect(html).toContain("$0.00000001");
     expect(html).toContain("最近の支払い");
+    expect(html).not.toContain('href="#cancel-management"');
+    expect(html).not.toContain('href="/account/payment-method"');
     expect(html).not.toContain("<form");
+  });
+  test("active web subscription has one readable summary and direct payment and individual-cancel access", async () => {
+    const html = await (await fixture({ enrolled: true }).get()).text();
+    expect(html.indexOf('id="billing-summary-title"')).toBeLessThan(
+      html.indexOf('id="usage-title"'),
+    );
+    expect(html).toContain('href="/account/payment-method">支払い方法を確認・変更</a>');
+    expect(html).toContain('href="#cancel-management">契約を終了</a>');
+    expect(html).toContain('id="cancel-management"');
+    expect(html).not.toContain('href="#payment-action"');
+    expect(html.match(/支払い方法を確認・変更/g)?.length).toBe(1);
+  });
+  test("a new USD subscriber gets one quote action after costs and terms, without a duplicate overview CTA", async () => {
+    const html = await (
+      await fixture({ availableServices: ["management", "runtime"] }).get()
+    ).text();
+    expect(html).toContain("$2.00 / 月");
+    expect(html).toContain("未精算 $10.00 ごと");
+    expect(html).toContain('id="signup-title"');
+    expect(html).toContain("選択したサービスの見積もりへ");
+    expect(html).not.toContain('href="#signup-title"');
+    expect(html.match(/選択したサービスの見積もりへ/g)?.length).toBe(1);
   });
   test("mobile page shows a closed statement and its redacted allocations", async () => {
     const f = fixture({ enrolled: true, mobile: true, history: true });
