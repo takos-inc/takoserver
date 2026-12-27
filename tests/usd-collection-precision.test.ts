@@ -4,8 +4,10 @@ import { type CheckoutOptions, SubscriptionCheckout } from "../src/billing/check
 import { BillingLedger } from "../src/billing/ledger.ts";
 import { BINDING, type Grant } from "../src/billing/runtime-renewal.ts";
 import type { Authorize } from "../src/core/access.ts";
+import { STORAGE_BYTE_SECONDS_METER } from "../src/edge-v2/meters.ts";
 import { type MeterReading, Settlement } from "../src/settlement/domain.ts";
 import type { Offering } from "../src/settlement/model.ts";
+import { ceilCharge } from "../src/settlement/money.ts";
 import { get, put } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -219,13 +221,14 @@ const authorize: Authorize = function* () {
 async function meteredAccount(
   mode: "renew" | "end-after-both" | "recover-activation" | "card",
   exposureMicros = 20_000_000,
+  selectedOffering: Offering = offering,
 ) {
   const store = memoryStore();
   const ledger = new BillingLedger(store, authorize);
   const settlement = new Settlement({
     currency: "USD",
     collectionMode: "threshold-v1",
-    offerings: [offering],
+    offerings: [selectedOffering],
     active: [ref],
     methods: [
       {
@@ -667,3 +670,61 @@ for (const sample of [
     expect(closed.status).toBe("closed");
     expect(await ledger.statementPage(buyer, org, Date.parse(first), 0)).toEqual(page);
   });
+
+test("one-byte hourly storage uses one 10^-8 USD atom, with the 30-day rate pinned", async () => {
+  const storageOffering: Offering = {
+    ...offering,
+    components: [
+      {
+        id: "storage",
+        kind: "metered",
+        meter: STORAGE_BYTE_SECONDS_METER,
+        unitQuantity: "2592000",
+        unitPrice: "0.00000001",
+      },
+    ],
+  };
+  const f = await meteredAccount("renew", 20_000_000, storageOffering);
+  const firstHour = Date.parse("2026-01-14T01:00:00.000Z");
+  let total = 0n;
+  for (let hour = 0; hour < 48; hour++) {
+    const from = new Date(firstHour + hour * 3_600_000).toISOString();
+    const to = new Date(firstHour + (hour + 1) * 3_600_000).toISOString();
+    const id = `storage_hour_${hour}`;
+    await f.allocator.reserve(
+      buyer,
+      org,
+      {
+        ...f.request(id, "storage"),
+        maxQuantity: "3600",
+        periodStart: from,
+        periodEnd: to,
+      },
+      3_600_000,
+    );
+    const result = await f.store.transact(org, () =>
+      f.allocator.recordStorageTransaction(
+        id,
+        {
+          measurementId: `reading_${id}`,
+          resourceUid: "res_1",
+          componentId: "storage",
+          byteMilliseconds: "3600000",
+          periodStart: from,
+          periodEnd: to,
+          recordedAt: to,
+        },
+        to,
+      ),
+    );
+    total += BigInt(result.usage.amount === "0.00000001" ? 1 : 0);
+    if (hour === 0) expect(result.usage.amount).toBe("0.00000001");
+    else expect(result.usage.amount).toBe("0");
+  }
+  expect(total).toBe(1n);
+  expect(ceilCharge("2592000", "0.00000001", "2592000", 8)).toBe(1n);
+  expect(
+    (await f.store.transact(org, () => f.settlement.allowance(true, f.grant.allowanceId)))
+      .chargedAmount,
+  ).toBe("0.00000001");
+});

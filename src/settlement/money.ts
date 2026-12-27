@@ -20,8 +20,21 @@ export function ceilCharge(
   unitQuantity: string,
   precision: number,
 ): bigint {
+  if (!/^(0|[1-9][0-9]{0,17})$/.test(quantity)) invalid();
+  return cumulativeCharge(BigInt(quantity), unitPrice, unitQuantity, precision);
+}
+
+/** A billing period can include many valid 18-digit readings. Only the
+ * internal cumulative counter is wider; each emitted quantity stays bounded. */
+export function cumulativeCharge(
+  quantity: bigint,
+  unitPrice: string,
+  unitQuantity: string,
+  precision: number,
+): bigint {
   if (
-    !/^(0|[1-9][0-9]{0,17})$/.test(quantity) ||
+    quantity < 0n ||
+    quantity >= 10n ** 26n ||
     !/^[1-9][0-9]{0,17}$/.test(unitQuantity) ||
     !Number.isInteger(precision) ||
     precision < 0 ||
@@ -29,7 +42,7 @@ export function ceilCharge(
   )
     invalid();
   const factor = 10n ** BigInt(8 - precision);
-  const numerator = BigInt(quantity) * amount(unitPrice);
+  const numerator = quantity * amount(unitPrice);
   const denominator = BigInt(unitQuantity) * factor;
   return ((numerator + denominator - 1n) / denominator) * factor;
 }

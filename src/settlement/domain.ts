@@ -3,6 +3,7 @@ import type { Operation } from "../core/model.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
 import type { RecordState } from "../core/records.ts";
 import { parseTimestamp } from "../core/time.ts";
+import { STORAGE_BYTE_SECONDS_METER } from "../edge-v2/meters.ts";
 import { validAssetCode } from "../http/urls.ts";
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { type Binding, type MeterWindowMs, meterInterval, validMeterWindowMs } from "./interval.ts";
@@ -17,7 +18,7 @@ import type {
   SettlementConfig,
   UsageRecord,
 } from "./model.ts";
-import { amount, ceilCharge, decimal, MAX_CAP } from "./money.ts";
+import { amount, ceilCharge, cumulativeCharge, decimal, MAX_CAP } from "./money.ts";
 
 const EXPIRY_INDEX = "settlement_expiry";
 function expiryIndexKey(windowExpiresAt: string, id: string): string {
@@ -65,6 +66,54 @@ export type MeterReading = {
   periodEnd: string;
   recordedAt: string;
 };
+/** Raw byte × millisecond evidence from an authenticated runtime meter. */
+export type StorageMeterReading = Omit<MeterReading, "quantity"> & {
+  byteMilliseconds: string;
+};
+type StorageScope = {
+  resourceUid: string;
+  componentId: string;
+  meter: string;
+  offering: OfferingRef;
+  priceVersion: string;
+  unitPrice: string;
+  unitQuantity: string;
+  billingPrecision: number;
+  billingPeriodStart: string;
+  billingPeriodEnd: string;
+};
+type StorageCursor = {
+  scope: StorageScope;
+  lastEnd: string;
+  byteMilliseconds: string;
+  quantity: string;
+  charge: string;
+};
+type StorageProof = {
+  scopeKey: string;
+  evidence: StorageMeterReading;
+  previousByteMilliseconds: string;
+  quantity: string;
+  measuredCharge: string;
+};
+const STORAGE_CURSOR = "settlement_storage_cursor";
+const STORAGE_PROOF = "settlement_storage_proof";
+const STORAGE_ANCHOR = "settlement_storage_anchor";
+function storageIntegral(value: string): bigint {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,28})$/.test(value)) invalid();
+  return BigInt(value);
+}
+function storageTotals(scope: StorageScope, integral: bigint) {
+  const quantity = (integral + 999n) / 1000n;
+  const charge = cumulativeCharge(
+    quantity,
+    scope.unitPrice,
+    scope.unitQuantity,
+    scope.billingPrecision,
+  );
+  if (charge > MAX_CAP) invalidSpec();
+  return { quantity, charge };
+}
 export type MeterPart = {
   periodStart: string;
   periodEnd: string;
@@ -608,6 +657,14 @@ export class Settlement {
     reading: MeterReading,
     now: string,
   ): Transaction<UsageRecord | null> {
+    return yield* this.recordMeteredAgainstHoldInternal(id, reading, now);
+  }
+  private *recordMeteredAgainstHoldInternal(
+    id: string,
+    reading: MeterReading,
+    now: string,
+    storageCharge?: bigint,
+  ): Transaction<UsageRecord | null> {
     if (!identifier(id)) invalid();
     now = normalizeTimestamp(now);
     const normalizedReading: MeterReading = {
@@ -640,7 +697,13 @@ export class Settlement {
     a.heldAmount = decimal(amount(a.heldAmount) - amount(hold.amount));
     updateBalance(a);
     yield* put("allowance", a.id, a);
-    const record = yield* this.recordMeteredInternal(normalizedReading, now, hold);
+    const record = yield* this.recordMeteredInternal(
+      normalizedReading,
+      now,
+      hold,
+      undefined,
+      storageCharge,
+    );
     if (
       !record ||
       record.allowanceId !== hold.allowanceId ||
@@ -652,6 +715,138 @@ export class Settlement {
     hold.record = record;
     yield* put("settlement_meter_hold", id, hold);
     return record;
+  }
+
+  /** @internal Authenticate the source of this evidence before calling. The
+   * held rate, period and prior integral determine the charge; no amount is
+   * accepted from the caller. A proof row fences old single-meter records. */
+  *recordStorageMeteredAgainstHold(
+    id: string,
+    evidence: StorageMeterReading,
+    now: string,
+    period: { start: string; end: string; priceVersion: string; maxQuantity: string },
+  ): Transaction<{ usage: UsageRecord; measuredCharge: string }> {
+    if (!identifier(id)) invalid();
+    const normalized: StorageMeterReading = {
+      ...evidence,
+      periodStart: normalizeTimestamp(evidence.periodStart),
+      periodEnd: normalizeTimestamp(evidence.periodEnd),
+      recordedAt: normalizeTimestamp(evidence.recordedAt),
+    };
+    const raw = storageIntegral(normalized.byteMilliseconds);
+    const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
+    if (!hold) notFound();
+    if (hold.status === "released") problem(409, "idempotency-conflict");
+    if (
+      !hold.heldRate ||
+      hold.heldRate.meter !== STORAGE_BYTE_SECONDS_METER ||
+      !identifier(period.priceVersion) ||
+      !/^[1-9][0-9]{0,17}$/.test(period.maxQuantity) ||
+      hold.periodStart < period.start ||
+      hold.periodEnd > period.end ||
+      (normalized.periodStart === normalized.periodEnd && raw !== 0n) ||
+      normalized.resourceUid !== hold.resourceUid ||
+      normalized.componentId !== hold.componentId ||
+      normalized.periodStart !== hold.periodStart ||
+      normalized.periodEnd > hold.periodEnd ||
+      normalized.periodEnd < normalized.periodStart ||
+      normalized.recordedAt < normalized.periodEnd
+    )
+      invalidSpec();
+    const scope: StorageScope = {
+      resourceUid: hold.resourceUid,
+      componentId: hold.componentId,
+      meter: hold.heldRate.meter,
+      offering: hold.offering,
+      priceVersion: period.priceVersion,
+      unitPrice: hold.heldRate.unitPrice,
+      unitQuantity: hold.heldRate.unitQuantity,
+      billingPrecision: hold.heldRate.billingPrecision,
+      billingPeriodStart: period.start,
+      billingPeriodEnd: period.end,
+    };
+    const scopeKey = canonical(scope);
+    const cursor = yield* get<StorageCursor>(STORAGE_CURSOR, scopeKey);
+    const anchor = yield* get<StorageScope>(STORAGE_ANCHOR, scopeKey);
+    const proof = yield* get<StorageProof>(STORAGE_PROOF, id);
+    const maxQuantity = BigInt(period.maxQuantity);
+    if (hold.status === "settled") {
+      if (
+        !proof ||
+        !cursor ||
+        !anchor ||
+        proof.scopeKey !== scopeKey ||
+        canonical(proof.evidence) !== canonical(normalized) ||
+        canonical(cursor.scope) !== scopeKey
+      )
+        problem(409, "idempotency-conflict");
+      const before = storageIntegral(proof.previousByteMilliseconds);
+      const after = before + raw;
+      const { quantity: beforeQuantity, charge: chargeBefore } = storageTotals(scope, before);
+      const { quantity: afterQuantity, charge: chargeAfter } = storageTotals(scope, after);
+      if (
+        raw > maxQuantity * 1000n ||
+        canonical(anchor) !== scopeKey ||
+        afterQuantity - beforeQuantity > maxQuantity ||
+        proof.quantity !== (afterQuantity - beforeQuantity).toString() ||
+        proof.measuredCharge !== decimal(chargeAfter - chargeBefore) ||
+        storageIntegral(cursor.byteMilliseconds) < after ||
+        cursor.lastEnd < normalized.periodEnd
+      )
+        throw new Error("Storage replay proof mismatch");
+      const usage = yield* this.recordMeteredAgainstHoldInternal(
+        id,
+        { ...normalized, quantity: proof.quantity },
+        now,
+      );
+      if (!usage) throw new Error("Storage replay lost usage");
+      return { usage, measuredCharge: proof.measuredCharge };
+    }
+    if (proof) throw new Error("Incomplete storage settlement");
+    if (raw > maxQuantity * 1000n) invalidSpec();
+    if ((cursor === null) !== (anchor === null))
+      throw new Error("Incomplete storage cumulative history");
+    if (anchor && canonical(anchor) !== scopeKey)
+      throw new Error("Storage cumulative anchor mismatch");
+    if (cursor && canonical(cursor.scope) !== scopeKey)
+      throw new Error("Storage cumulative scope mismatch");
+    if (cursor && normalized.periodStart < cursor.lastEnd) invalidSpec();
+    const priorRaw = cursor ? storageIntegral(cursor.byteMilliseconds) : 0n;
+    const { quantity: priorQuantity, charge: priorCharge } = storageTotals(scope, priorRaw);
+    if (
+      cursor &&
+      (cursor.quantity !== priorQuantity.toString() || cursor.charge !== decimal(priorCharge))
+    )
+      throw new Error("Storage cumulative money mismatch");
+    const cumulative = priorRaw + raw;
+    const { quantity, charge: totalCharge } = storageTotals(scope, cumulative);
+    const deltaQuantity = quantity - priorQuantity;
+    if (deltaQuantity > maxQuantity) invalidSpec();
+    const measuredCharge = totalCharge - priorCharge;
+    if (measuredCharge < 0n || measuredCharge > amount(hold.amount)) invalidSpec();
+    const usage = yield* this.recordMeteredAgainstHoldInternal(
+      id,
+      { ...normalized, quantity: deltaQuantity.toString() },
+      now,
+      measuredCharge,
+    );
+    if (!usage) throw new Error("Storage settlement lost usage");
+    if (!anchor) yield* put(STORAGE_ANCHOR, scopeKey, scope);
+    yield* put(STORAGE_CURSOR, scopeKey, {
+      scope,
+      lastEnd: normalized.periodEnd,
+      byteMilliseconds: cumulative.toString(),
+      quantity: quantity.toString(),
+      charge: decimal(totalCharge),
+    } satisfies StorageCursor);
+    yield* put(STORAGE_PROOF, id, {
+      scopeKey,
+      evidence: normalized,
+      previousByteMilliseconds: priorRaw.toString(),
+      quantity: deltaQuantity.toString(),
+      measuredCharge: decimal(measuredCharge),
+    } satisfies StorageProof);
+    return { usage, measuredCharge: decimal(measuredCharge) };
   }
   /** One immutable pair of component rates shares its already held exposure.
    * Only the trusted paired allocator may call this, in the same transaction
@@ -1106,6 +1301,7 @@ export class Settlement {
     now: string,
     grant?: StoredMeteredHold,
     sharedCap?: bigint,
+    storageCharge?: bigint,
   ): Transaction<UsageRecord | null> {
     const capAmount = sharedCap ?? (grant && amount(grant.amount));
     reading = {
@@ -1236,12 +1432,9 @@ export class Settlement {
       if (stops.length < 256) break;
       stopAfter = stops.at(-1)?.key ?? null;
     }
-    const precap = ceilCharge(
-      reading.quantity,
-      rate.unitPrice,
-      rate.unitQuantity,
-      rate.billingPrecision,
-    );
+    const precap =
+      storageCharge ??
+      ceilCharge(reading.quantity, rate.unitPrice, rate.unitQuantity, rate.billingPrecision);
     const available = amount(a.availableAmount);
     // A grant issued before the stop owns its held slice. The stop snapshot tracks
     // only unheld headroom and must not take that slice or receive it back.

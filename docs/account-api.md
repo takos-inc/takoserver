@@ -173,6 +173,16 @@ Each new order stores a `terms.rates` object with exactly the selected service k
 
 A Runner-only catalog emits just `management.runner`. Omission of `management.state` excludes State from metering. Management units have positive integer prices in millionths of the contract currency. The runtime list contains active metered Offerings that accept the selected method, ordered by ID. Components are also ordered by ID. An empty list means no usage-based runtime rates are offered. Preserve `price`, `unitPrice` and `unitQuantity` as their original strings. The interval precision is eight decimal places for threshold USD and six for other contracts. Round up at the quoted precision. A small quoted unit price can therefore have more digits than the amount on the invoice. The optional runtime Allowance remains inside the organization's monthly cap.
 
+For a funded storage meter with confirmed byte-millisecond evidence, apply the
+quoted precision once to cumulative usage within the same organization,
+resource, component, Offering revision, pinned price and billing period.
+Each statement line carries only the change since the preceding measurement.
+For example, 250 and 750 byte-milliseconds in two consecutive readings produce
+one byte-second in total. A later reading may legitimately add no new rounded
+quantity or charge. Intervals without funding or confirmed evidence do not
+contribute to that total. A change of billing period or pinned rate starts a
+new total. Individual statement quantities retain the 18-digit limit.
+
 Both the review and the approval use the immutable order. Pending orders become ineligible when the account revision or selected terms change. An exact replay of a previously approved order returns its history and current service status, even after cancellation. A replay never starts another service or opens another Allowance. Legacy orders have `terms.prices` in place of `terms.rates`. Retain their original bytes and approval history. A pending legacy order reports `expired`, cannot be approved, and requires a new quote key. A retry with its old key still identifies the original order.
 
 Once all previous service intervals have ended, the organization can request a fresh quote at a different price version. Keep the original minimum or monthly base, maximum, payment method, currency and tax mode. Show all selected rates again. Only exact approval of that new order changes the version and activates the selected services. While either service continues, adding the other requires the existing version. A new approval preserves the billing anniversary, cumulative usage, outstanding reservations and prior orders. Apply the base or inclusive minimum once for the whole billing period. Settle earlier reservations at their original prices.

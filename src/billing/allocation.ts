@@ -4,7 +4,13 @@ import type { Resource } from "../core/model.ts";
 import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
 import type { RecordState } from "../core/records.ts";
 import { parseTimestamp } from "../core/time.ts";
-import type { MeterReading, Settlement, StoredMeteredHold } from "../settlement/domain.ts";
+import { STORAGE_BYTE_SECONDS_METER } from "../edge-v2/meters.ts";
+import type {
+  MeterReading,
+  Settlement,
+  StorageMeterReading,
+  StoredMeteredHold,
+} from "../settlement/domain.ts";
 import {
   MAX_METER_WINDOW_MS,
   type MeterWindowMs,
@@ -140,7 +146,15 @@ function* ensureHeldRate(id: string, grant: RuntimeGrant): Transaction<boolean> 
 
 // A prior allocation is a readback. Never recreate a missing half of the
 // reservation pair or evaluate a later price catalog to replay its receipt.
-function* replayAllocation(grant: RuntimeGrant, windowMs: MeterWindowMs): Transaction<Reservation> {
+function* verifiedAllocation(
+  grant: RuntimeGrant,
+  windowMs?: MeterWindowMs,
+): Transaction<{
+  reservation: Reservation;
+  hold: StoredMeteredHold;
+  period: Period;
+  range: RuntimeGrantRequest;
+}> {
   const { request, appId, reservedMicros, reservedSubmicros, priceVersion } = grant;
   const id = billingId(request.id);
   const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", request.id);
@@ -148,7 +162,7 @@ function* replayAllocation(grant: RuntimeGrant, windowMs: MeterWindowMs): Transa
   const attribution = yield* get<Attribution>(ATTRIBUTION, id);
   if (hold?.status === "released" || reservation?.status === "released")
     throw new Problem(409, "idempotency-conflict");
-  if (hold && (hold.windowMs ?? 60_000) !== windowMs)
+  if (hold && windowMs !== undefined && (hold.windowMs ?? 60_000) !== windowMs)
     throw new Problem(409, "idempotency-conflict");
   if (
     !hold ||
@@ -181,7 +195,7 @@ function* replayAllocation(grant: RuntimeGrant, windowMs: MeterWindowMs): Transa
     (hold.status === "held" && canonical(range) !== canonical(request))
   )
     throw new Error("Incomplete metered allocation");
-  return reservation;
+  return { reservation, hold, period, range };
 }
 
 function rangePrefix(request: RuntimeGrantRequest): string {
@@ -311,7 +325,7 @@ export class RuntimeMeterAllocator {
     if (!identifier(appId)) invalid();
     if (previous) {
       if (previous.appId !== appId) throw new Problem(409, "idempotency-conflict");
-      return yield* replayAllocation(previous, windowMs);
+      return (yield* verifiedAllocation(previous, windowMs)).reservation;
     }
     // These records are created together. A partial restore must not turn
     // a replay into a new allocation at a potentially different price.
@@ -982,8 +996,95 @@ export class RuntimeMeterAllocator {
       invalidSpec();
     const wasHeld = yield* ensureHeldRate(id, grant);
     const usage = yield* this.settlement.recordMeteredAgainstHold(id, trustedReading, now);
+    if (!usage) throw new Error("Metered attribution invariant");
+    const measured = ceilCharge(
+      trustedReading.quantity,
+      grant.unitPrice,
+      grant.unitQuantity,
+      grant.precision,
+    );
+    return yield* this.finishReading(id, grant, wasHeld, trustedReading, usage, measured);
+  }
+
+  /** @internal Direct trusted runtime boundary. An authenticated storage
+   * meter proves the integral; this adapter never accepts a monetary amount. */
+  *recordStorageTransaction(
+    id: string,
+    trustedReading: StorageMeterReading,
+    now: string,
+  ): Transaction<RuntimeMeterResult> {
     if (
-      !usage ||
+      !identifier(id) ||
+      !trustedReading ||
+      typeof trustedReading !== "object" ||
+      Array.isArray(trustedReading)
+    )
+      invalid();
+    const keys = Object.keys(trustedReading).sort();
+    if (
+      canonical(keys) !==
+      canonical(
+        [
+          "measurementId",
+          "resourceUid",
+          "componentId",
+          "byteMilliseconds",
+          "periodStart",
+          "periodEnd",
+          "recordedAt",
+        ].sort(),
+      )
+    )
+      invalid();
+    const grant = yield* get<RuntimeGrant>(ALLOCATION, id);
+    if (!grant) notFound();
+    if (
+      grant.meter !== STORAGE_BYTE_SECONDS_METER ||
+      trustedReading.resourceUid !== grant.request.resourceUid ||
+      trustedReading.componentId !== grant.request.componentId ||
+      trustedReading.periodStart !== grant.request.periodStart ||
+      trustedReading.periodEnd > grant.request.periodEnd
+    )
+      invalidSpec();
+    const { hold, period, range: previousRange } = yield* verifiedAllocation(grant);
+    const expectedRange =
+      hold.status === "settled" && hold.reading
+        ? { ...grant.request, periodEnd: hold.reading.periodEnd }
+        : grant.request;
+    if (!previousRange || canonical(previousRange) !== canonical(expectedRange))
+      throw new Error("Incomplete storage allocation range");
+    if (!hold.heldRate) throw new Error("Storage hold lacks its pinned rate");
+    const wasHeld = hold.status === "held";
+    const { usage, measuredCharge } = yield* this.settlement.recordStorageMeteredAgainstHold(
+      id,
+      trustedReading,
+      now,
+      {
+        start: period.start,
+        end: period.end,
+        priceVersion: grant.priceVersion,
+        maxQuantity: grant.request.maxQuantity,
+      },
+    );
+    return yield* this.finishReading(
+      id,
+      grant,
+      wasHeld,
+      trustedReading,
+      usage,
+      amount(measuredCharge),
+    );
+  }
+
+  private *finishReading(
+    id: string,
+    grant: RuntimeGrant,
+    wasHeld: boolean,
+    trustedReading: Pick<MeterReading, "periodEnd" | "recordedAt">,
+    usage: UsageRecord,
+    measured: bigint,
+  ): Transaction<RuntimeMeterResult> {
+    if (
       usage.meter !== grant.meter ||
       usage.allowanceId !== grant.request.allowanceId ||
       canonical(usage.offering) !== canonical(grant.request.offering)
@@ -1010,12 +1111,6 @@ export class RuntimeMeterAllocator {
         yield* clipRangeHead(grant.request, trustedReading.periodEnd);
       }
     }
-    const measured = ceilCharge(
-      trustedReading.quantity,
-      grant.unitPrice,
-      grant.unitQuantity,
-      grant.precision,
-    );
     const cap = atoms(grant.reservedMicros, grant.reservedSubmicros);
     if (charge !== (measured < cap ? measured : cap)) throw new Error("Metered charge invariant");
     return { usage, reservation, absorbedAmount: decimal(measured - charge) };

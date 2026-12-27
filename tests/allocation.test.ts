@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { type RuntimeGrantRequest, RuntimeMeterAllocator } from "../src/billing/allocation.ts";
 import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
+import { STORAGE_BYTE_SECONDS_METER } from "../src/edge-v2/meters.ts";
 import { Host, HostKeys } from "../src/index.ts";
 import { type MeterReading, Settlement } from "../src/settlement/domain.ts";
 import { type Binding, retiredMeterForm } from "../src/settlement/interval.ts";
@@ -1059,4 +1060,348 @@ test("a missing paired hold rolls back rejection without releasing the ledger re
       get("billing-meter-rejected-evidence", "partial_native_result"),
     ),
   ).toBeNull();
+});
+
+const storageOffering: Offering = {
+  ...offering,
+  components: [
+    {
+      id: "storage",
+      kind: "metered",
+      meter: STORAGE_BYTE_SECONDS_METER,
+      unitQuantity: "120",
+      unitPrice: "0.000001",
+    },
+  ],
+};
+const storageRequest = (id: string, from: string, to: string, maxQuantity = "60") =>
+  request(id, {
+    componentId: "storage",
+    maxQuantity,
+    periodStart: from,
+    periodEnd: to,
+  });
+const storageReading = (id: string, from: string, to: string, byteMilliseconds: string) => ({
+  measurementId: `reading_${id}`,
+  resourceUid: "res_1",
+  componentId: "storage",
+  byteMilliseconds,
+  periodStart: from,
+  periodEnd: to,
+  recordedAt: to,
+});
+
+test("trusted storage rounds cumulative usage and money once across windows, gaps and replay", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  const second = "2026-01-31T12:33:00.000Z";
+  const third = "2026-01-31T12:34:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("storage_1", start, end));
+  const first = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "storage_1",
+      storageReading("storage_1", start, end, "60000"),
+      end,
+    ),
+  );
+  expect(first.usage).toMatchObject({ quantity: "60", amount: "0.000001" });
+  await f.allocator.reserve(principal, "org", storageRequest("storage_2", second, third));
+  const later = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "storage_2",
+      storageReading("storage_2", second, third, "60000"),
+      third,
+    ),
+  );
+  expect(later.usage).toMatchObject({ quantity: "60", amount: "0" });
+  expect(later.reservation.settledMicros).toBe(0);
+  const replay = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "storage_1",
+      storageReading("storage_1", start, end, "60000"),
+      third,
+    ),
+  );
+  expect(replay.usage.id).toBe(first.usage.id);
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        "storage_1",
+        storageReading("storage_1", start, end, "61000"),
+        third,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+});
+
+test("storage evidence rejects wrong meter, excess integral, overlap, stale time and extra quantity", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  await f.allocator.reserve(principal, "org", storageRequest("storage_1", start, end));
+  const direct = (id: string, evidence: ReturnType<typeof storageReading>, now = end) =>
+    f.store.transact("org", () => f.allocator.recordStorageTransaction(id, evidence, now));
+  await expect(
+    direct("storage_1", storageReading("storage_1", start, end, "60001")),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  await expect(
+    direct("storage_1", storageReading("storage_1", start, end, "-1")),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  await expect(
+    direct("storage_1", storageReading("storage_1", start, end, "60000"), start),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  await expect(
+    direct("storage_1", { ...storageReading("storage_1", start, end, "60000"), recordedAt: start }),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  await expect(
+    direct("storage_1", {
+      ...storageReading("storage_1", start, end, "60000"),
+      recordedAt: "2026-01-31T12:32:01.000Z",
+    }),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  await expect(
+    direct("storage_1", {
+      ...storageReading("storage_1", start, end, "60000"),
+      quantity: "0",
+    } as ReturnType<typeof storageReading>),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  const first = await direct("storage_1", storageReading("storage_1", start, end, "60000"));
+  expect(first.usage.amount).toBe("0.000001");
+  const second = "2026-01-31T12:33:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("storage_2", end, second));
+  await expect(
+    direct("storage_2", storageReading("storage_2", start, second, "60000"), second),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  const generic = await fixture("0.00001", 10);
+  await generic.allocator.reserve(principal, "org", request());
+  await expect(
+    generic.store.transact("org", () =>
+      generic.allocator.recordStorageTransaction(
+        "grant_1",
+        storageReading("grant_1", start, end, "1000"),
+        end,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+});
+
+test("tiny storage integrals, zero cutoff and billing renewal retain exact boundaries", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  const minute3 = "2026-01-31T12:33:00.000Z";
+  const minute4 = "2026-01-31T12:34:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("tiny_1", start, end, "1"));
+  const tiny = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction("tiny_1", storageReading("tiny_1", start, end, "1"), end),
+  );
+  expect(tiny.usage).toMatchObject({ quantity: "1", amount: "0.000001" });
+  await f.allocator.reserve(principal, "org", storageRequest("tiny_2", end, minute3, "1"));
+  const rest = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "tiny_2",
+      storageReading("tiny_2", end, minute3, "999"),
+      minute3,
+    ),
+  );
+  expect(rest.usage).toMatchObject({ quantity: "0", amount: "0" });
+  await f.allocator.reserve(principal, "org", storageRequest("zero_cut", minute3, minute4, "1"));
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        "zero_cut",
+        storageReading("zero_cut", minute3, minute3, "1"),
+        minute3,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  const cutoff = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "zero_cut",
+      storageReading("zero_cut", minute3, minute3, "0"),
+      minute3,
+    ),
+  );
+  expect(cutoff.usage).toMatchObject({ quantity: "0", amount: "0" });
+  const before = "2026-02-28T12:29:00.000Z";
+  const boundary = "2026-02-28T12:30:00.000Z";
+  const after = "2026-02-28T12:31:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("period_1", before, boundary));
+  const oldPeriod = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "period_1",
+      storageReading("period_1", before, boundary, "60000"),
+      boundary,
+    ),
+  );
+  await f.allocator.reserve(principal, "org", storageRequest("period_2", boundary, after));
+  const nextPeriod = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "period_2",
+      storageReading("period_2", boundary, after, "60000"),
+      after,
+    ),
+  );
+  expect(oldPeriod.usage.amount).toBe("0");
+  expect(nextPeriod.usage.amount).toBe("0.000001");
+  expect(oldPeriod.reservation.periodStart).not.toBe(nextPeriod.reservation.periodStart);
+});
+
+test("storage cutoff after a funded switch keeps the original hold and cumulative rate", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  await f.allocator.reserve(principal, "org", storageRequest("storage_old", start, end));
+  await f.store.transact("org", () =>
+    f.settlement.open(
+      true,
+      "open_key_87654321",
+      "digest",
+      "alw_2",
+      { method, asset: "USD", maxAmount: "1" },
+      anchor,
+      true,
+    ),
+  );
+  const cutoff = "2026-01-31T12:31:30.000Z";
+  await f.store.transact("org", () =>
+    f.settlement.switchBinding(
+      "org",
+      "res_1",
+      form,
+      { offering: ref, allowanceId: "alw_2" },
+      cutoff,
+    ),
+  );
+  const prior = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "storage_old",
+      storageReading("storage_old", start, cutoff, "30000"),
+      end,
+    ),
+  );
+  await f.allocator.reserve(principal, "org", {
+    ...storageRequest("storage_new", cutoff, end, "30"),
+    allowanceId: "alw_2",
+  });
+  const after = await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "storage_new",
+      storageReading("storage_new", cutoff, end, "30000"),
+      end,
+    ),
+  );
+  expect(prior.usage).toMatchObject({ allowanceId: "alw_1", quantity: "30", amount: "0.000001" });
+  expect(after.usage).toMatchObject({ allowanceId: "alw_2", quantity: "30", amount: "0" });
+});
+
+test("storage path does not reinterpret a previously settled ordinary reading", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  await f.allocator.reserve(principal, "org", storageRequest("ordinary", start, end));
+  const ordinary = await f.allocator.record(
+    "org",
+    "ordinary",
+    reading("ordinary_reading", "60", { componentId: "storage", recordedAt: end }),
+    end,
+  );
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        "ordinary",
+        storageReading("ordinary", start, end, "60000"),
+        end,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).chargedAmount).toBe(ordinary.usage.amount);
+});
+
+test("lost storage cursor or proof fails closed without spending a new grant", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  await f.allocator.reserve(principal, "org", storageRequest("stored_1", start, end));
+  await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "stored_1",
+      storageReading("stored_1", start, end, "60000"),
+      end,
+    ),
+  );
+  await f.store.transact("org", () => remove("settlement_storage_proof", "stored_1"));
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        "stored_1",
+        storageReading("stored_1", start, end, "60000"),
+        end,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  await f.store.transact("org", function* () {
+    const rows = yield* scan("settlement_storage_cursor", "", null, 1);
+    if (!rows[0]) throw new Error("Missing cursor");
+    yield* remove("settlement_storage_cursor", rows[0].key);
+  });
+  const next = "2026-01-31T12:33:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("stored_2", end, next));
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        "stored_2",
+        storageReading("stored_2", end, next, "60000"),
+        next,
+      ),
+    ),
+  ).rejects.toThrow("Incomplete storage cumulative history");
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+});
+
+test("a later storage receipt fences a delayed earlier receipt without releasing its hold", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  const next = "2026-01-31T12:33:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("delayed_1", start, end));
+  await f.allocator.reserve(principal, "org", storageRequest("delayed_2", end, next));
+  await f.store.transact("org", () =>
+    f.allocator.recordStorageTransaction(
+      "delayed_2",
+      storageReading("delayed_2", end, next, "60000"),
+      next,
+    ),
+  );
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        "delayed_1",
+        storageReading("delayed_1", start, end, "60000"),
+        next,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  expect((await f.balance()).heldAmount).toBe("0.000001");
+});
+
+test("a cumulative quantity may cross 18 digits while every metered reading stays bounded", async () => {
+  const wide: Offering = {
+    ...storageOffering,
+    components: [
+      {
+        id: "storage",
+        kind: "metered",
+        meter: STORAGE_BYTE_SECONDS_METER,
+        unitQuantity: "900000000000000000",
+        unitPrice: "0.000001",
+      },
+    ],
+  };
+  const f = await fixture("0.00001", 10, authorize, wide);
+  const next = "2026-01-31T12:33:00.000Z";
+  for (const [id, from, to] of [
+    ["huge_a", start, end],
+    ["huge_b", end, next],
+  ] as const) {
+    await f.allocator.reserve(principal, "org", storageRequest(id, from, to, "600000000000000000"));
+    const result = await f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(
+        id,
+        storageReading(id, from, to, "600000000000000000000"),
+        to,
+      ),
+    );
+    expect(result.usage.quantity).toBe("600000000000000000");
+  }
+  expect((await f.balance()).chargedAmount).toBe("0.000002");
 });
