@@ -255,7 +255,13 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         attachment TEXT
       );
     `);
-    const authority = installSelfHostSqlAuthority(db);
+    let authority: ReturnType<typeof installSelfHostSqlAuthority>;
+    try {
+      authority = installSelfHostSqlAuthority(db);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
     const handle = { db, path, authority };
     actorDbs.set(cacheKey, handle);
     return handle;

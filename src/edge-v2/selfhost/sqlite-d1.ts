@@ -464,7 +464,13 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         "none",
       );
     }
-    const authority = installSelfHostSqlAuthority(db);
+    let authority: ReturnType<typeof installSelfHostSqlAuthority>;
+    try {
+      authority = installSelfHostSqlAuthority(db);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
     const handle = { db, path, version, authority };
     openDbs.set(key, handle);
     return handle;

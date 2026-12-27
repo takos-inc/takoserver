@@ -3,6 +3,12 @@ import { constants, type DatabaseSync } from "node:sqlite";
 /** Keep the tenant policy on the connection itself, including prepared SQL and
  * trigger bodies. Operator statements use a synchronous, non-awaiting scope. */
 export function installSelfHostSqlAuthority(db: DatabaseSync): { exec(sql: string): void } {
+  if (
+    typeof db.setAuthorizer !== "function" ||
+    typeof db.enableDefensive !== "function" ||
+    typeof db.enableLoadExtension !== "function"
+  )
+    throw new Error("Self-host SQLite requires Node.js 24.10.0 or newer");
   db.enableLoadExtension(false);
   db.enableDefensive(true);
   let operatorDepth = 0;
