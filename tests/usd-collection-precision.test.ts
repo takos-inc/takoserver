@@ -178,6 +178,29 @@ test("adaptive paired admission respects collection exposure and both minimum pr
   expect(await g.store.transact(org, () => get("billing-meter-pair", "min_pair"))).toBeNull();
 });
 
+test("dispatched waiver releases the exact X.8 hold without usage or collection", async () => {
+  const f = await meteredAccount("card");
+  const a = f.request("waiver_reads", "requests");
+  const b = f.request("waiver_cpu", "cpu");
+  const reserved = await f.store.transact(org, () =>
+    f.allocator.reservePairedTransaction(buyer, org, "waiver_pair", a, b),
+  );
+  expect(reserved.reservedMicros).toBe(0);
+  expect(reserved.reservedSubmicros).toBe(53);
+  expect((await f.ledger.usageBreakdown(buyer, org, start)).reservedSubmicros).toBe(53);
+  const released = await f.store.transact(org, () =>
+    f.allocator.waiveDispatchedPairTransaction("waiver_pair", "accepted_loss_1", end),
+  );
+  expect(released.status).toBe("released");
+  expect((await f.ledger.usageBreakdown(buyer, org, start)).reservedSubmicros ?? 0).toBe(0);
+  expect((await f.ledger.usageBreakdown(buyer, org, start)).usageMicros).toBe(0);
+  const allowance = await f.store.transact(org, () =>
+    f.settlement.allowance(true, f.grant.allowanceId),
+  );
+  expect(allowance.heldAmount).toBe("0");
+  expect(allowance.chargedAmount).toBe("0");
+});
+
 const org = "usd-precision";
 const buyer = { organization: org, actor: "owner", sessionId: null };
 const first = "2026-01-14T00:00:00.000Z";

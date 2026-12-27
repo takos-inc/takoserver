@@ -146,6 +146,7 @@ type HeldMeterRate = {
 export type StoredMeteredHold = MeteredHold & {
   heldRate?: HeldMeterRate;
   rejectionEvidenceId?: string;
+  waiverEvidenceId?: string;
 };
 type StoredActionHold = OperationSettlement & {
   uid: string;
@@ -156,7 +157,12 @@ type StoredActionHold = OperationSettlement & {
   heldComponentId?: string;
 };
 function publicMeteredHold(hold: StoredMeteredHold): MeteredHold {
-  const { heldRate: _heldRate, rejectionEvidenceId: _rejectionEvidenceId, ...publicHold } = hold;
+  const {
+    heldRate: _heldRate,
+    rejectionEvidenceId: _rejectionEvidenceId,
+    waiverEvidenceId: _waiverEvidenceId,
+    ...publicHold
+  } = hold;
   return publicHold;
 }
 
@@ -471,6 +477,7 @@ export class Settlement {
         record: _record,
         heldRate: _heldRate,
         rejectionEvidenceId: _rejectionEvidenceId,
+        waiverEvidenceId: _waiverEvidenceId,
         ...original
       } = prior;
       if (canonical(original) !== canonical(requested)) problem(409, "idempotency-conflict");
@@ -570,7 +577,7 @@ export class Settlement {
     const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
     if (!hold) notFound();
     if (hold.status === "released") {
-      if (hold.releasedAt !== stoppedAt || hold.rejectionEvidenceId)
+      if (hold.releasedAt !== stoppedAt || hold.rejectionEvidenceId || hold.waiverEvidenceId)
         problem(409, "idempotency-conflict");
       return;
     }
@@ -602,6 +609,27 @@ export class Settlement {
     evidenceId: string,
     recordedAt: string,
   ): Transaction<void> {
+    yield* this.releasePairedMeteredHolds(firstId, secondId, evidenceId, recordedAt, "rejection");
+  }
+
+  /** @internal Only after a durable physical database disposition, circuit
+   * fence, and operator acceptance. This does not assert zero native usage. */
+  *waiveDispatchedPairedMeteredHolds(
+    firstId: string,
+    secondId: string,
+    evidenceId: string,
+    recordedAt: string,
+  ): Transaction<void> {
+    yield* this.releasePairedMeteredHolds(firstId, secondId, evidenceId, recordedAt, "waiver");
+  }
+
+  private *releasePairedMeteredHolds(
+    firstId: string,
+    secondId: string,
+    evidenceId: string,
+    recordedAt: string,
+    disposition: "rejection" | "waiver",
+  ): Transaction<void> {
     if (
       !identifier(firstId) ||
       !identifier(secondId) ||
@@ -618,6 +646,8 @@ export class Settlement {
       second.status !== "held" ||
       first.rejectionEvidenceId !== undefined ||
       second.rejectionEvidenceId !== undefined ||
+      first.waiverEvidenceId !== undefined ||
+      second.waiverEvidenceId !== undefined ||
       first.releasedAt !== undefined ||
       second.releasedAt !== undefined ||
       first.reading !== null ||
@@ -633,12 +663,17 @@ export class Settlement {
       first.periodEnd !== second.periodEnd ||
       first.reservedAt !== second.reservedAt ||
       first.componentId === second.componentId ||
-      recordedAt < first.periodStart
+      recordedAt < (disposition === "waiver" ? first.periodEnd : first.periodStart)
     )
       problem(409, "allowance-state-conflict");
     const allowance = fromRow(yield* get<Allowance>("allowance", first.allowanceId));
     const released = amount(first.amount) + amount(second.amount);
-    if (amount(allowance.heldAmount) < released) throw new Error("Paired rejected hold invariant");
+    if (amount(allowance.heldAmount) < released)
+      throw new Error(
+        disposition === "waiver"
+          ? "Paired waiver hold invariant"
+          : "Paired rejected hold invariant",
+      );
     allowance.heldAmount = decimal(amount(allowance.heldAmount) - released);
     updateBalance(allowance);
     yield* put("allowance", allowance.id, allowance);
@@ -647,7 +682,9 @@ export class Settlement {
         ...hold,
         status: "released",
         releasedAt: recordedAt,
-        rejectionEvidenceId: evidenceId,
+        ...(disposition === "waiver"
+          ? { waiverEvidenceId: evidenceId }
+          : { rejectionEvidenceId: evidenceId }),
       } satisfies StoredMeteredHold);
   }
 

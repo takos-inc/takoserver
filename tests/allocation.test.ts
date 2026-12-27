@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { type RuntimeGrantRequest, RuntimeMeterAllocator } from "../src/billing/allocation.ts";
-import { BillingLedger, cancelCheckout } from "../src/billing/ledger.ts";
+import { BillingLedger, cancelCheckout, type Reservation } from "../src/billing/ledger.ts";
 import type { Authorize, Principal } from "../src/core/access.ts";
 import { STORAGE_BYTE_SECONDS_METER } from "../src/edge-v2/meters.ts";
 import { Host, HostKeys } from "../src/index.ts";
@@ -1059,6 +1059,235 @@ test("a missing paired hold rolls back rejection without releasing the ledger re
     await f.store.transact("org", () =>
       get("billing-meter-rejected-evidence", "partial_native_result"),
     ),
+  ).toBeNull();
+});
+
+test("a dispatched pair waiver releases money after its window but retains the covered interval", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "lost_native_pair", a, b),
+  );
+  const waive = (at: string, evidence = "operator_disposition_1") =>
+    f.store.transact("org", () =>
+      f.allocator.waiveDispatchedPairTransaction("lost_native_pair", evidence, at),
+    );
+  await expect(waive("2026-01-31T12:31:59.999Z")).rejects.toMatchObject({
+    code: "invalid-spec",
+  });
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3000);
+  expect(
+    await f.store.transact("org", () =>
+      get("billing-meter-rejected-evidence", "operator_disposition_1"),
+    ),
+  ).toBeNull();
+
+  const released = await waive(end);
+  expect(released.status).toBe("released");
+  expect(await waive(end)).toEqual(released);
+  const restarted = new RuntimeMeterAllocator(
+    f.store,
+    f.ledger,
+    f.settlement,
+    "mock_1",
+    () => "app_1",
+  );
+  expect(
+    await f.store.transact("org", () =>
+      restarted.waiveDispatchedPairTransaction("lost_native_pair", "operator_disposition_1", end),
+    ),
+  ).toEqual(released);
+  expect((await f.balance()).heldAmount).toBe("0");
+  expect((await f.balance()).chargedAmount).toBe("0");
+  const period = (await f.ledger.view(principal, "org", start)).period;
+  expect(period?.reservedMicros).toBe(0);
+  expect(period?.usageMicros).toBe(0);
+  for (const grant of [a, b]) {
+    expect(
+      await f.store.transact("org", () =>
+        get<{ status: string; waiverEvidenceId: string; reading: unknown; record: unknown }>(
+          "settlement_meter_hold",
+          grant.id,
+        ),
+      ),
+    ).toMatchObject({
+      status: "released",
+      waiverEvidenceId: "operator_disposition_1",
+      reading: null,
+      record: null,
+    });
+  }
+  expect(await f.store.transact("org", () => scan("usage", "alw_1:", null, 256))).toEqual([]);
+  expect(
+    await f.store.transact("org", () => scan("settlement_measurement", "", null, 256)),
+  ).toEqual([]);
+  const ranges = await f.store.transact("org", () =>
+    scan<RuntimeGrantRequest>("billing-meter-range", "res_1:", null, 256),
+  );
+  expect(ranges.map((row) => row.value.periodEnd)).toEqual([end, end]);
+  const [ra, rb] = pairedReadings("0", "0");
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.recordPairedTransaction("lost_native_pair", ra, rb, end),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.reservePairedTransaction(principal, "org", "lost_native_pair", a, b),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.reservePairedTransaction(
+        principal,
+        "org",
+        "overlap_pair",
+        { ...a, id: "overlap_reads" },
+        { ...b, id: "overlap_writes" },
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).heldAmount).toBe("0");
+});
+
+test("waiver and atomic rejection claim evidence once and cannot relabel a terminal pair", async () => {
+  const f = await fixture("0.006", 6000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "waived_pair", a, b),
+  );
+  const waiver = (pairId: string, evidenceId: string, at = end) =>
+    f.store.transact("org", () =>
+      f.allocator.waiveDispatchedPairTransaction(pairId, evidenceId, at),
+    );
+  await waiver("waived_pair", "shared_evidence");
+  await expect(waiver("waived_pair", "other_evidence")).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  await expect(
+    waiver("waived_pair", "shared_evidence", "2026-01-31T12:32:01.000Z"),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction("waived_pair", "shared_evidence", end),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  const nextA = {
+    ...a,
+    id: "later_reads",
+    periodStart: end,
+    periodEnd: "2026-01-31T12:33:00.000Z",
+    reservedAt: end,
+  };
+  const nextB = {
+    ...b,
+    id: "later_writes",
+    periodStart: end,
+    periodEnd: nextA.periodEnd,
+    reservedAt: end,
+  };
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "later_pair", nextA, nextB),
+  );
+  await expect(waiver("later_pair", "shared_evidence", nextA.periodEnd)).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.releaseRejectedPairTransaction("later_pair", "shared_evidence", nextA.periodEnd),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  await f.store.transact("org", () =>
+    f.allocator.releaseRejectedPairTransaction("later_pair", "later_rejection", nextA.periodEnd),
+  );
+  await expect(waiver("waived_pair", "later_rejection")).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  expect((await f.balance()).heldAmount).toBe("0");
+});
+
+test("waiver refuses missing or modified paired state and leaves both holds intact", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "forged_waiver", a, b),
+  );
+  const waive = () =>
+    f.store.transact("org", () =>
+      f.allocator.waiveDispatchedPairTransaction("forged_waiver", "operator_disposition_2", end),
+    );
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.waiveDispatchedPairTransaction("forged_waiver", "bad evidence", end),
+    ),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.waiveDispatchedPairTransaction(
+        "forged_waiver",
+        "operator_disposition_2",
+        "bad time",
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "invalid-request" });
+  const hold = await f.store.transact("org", () => get("settlement_meter_hold", b.id));
+  await f.store.transact("org", () => remove("settlement_meter_hold", b.id));
+  await expect(waive()).rejects.toThrow("Incomplete paired waiver allocation");
+  await f.store.transact("org", () => put("settlement_meter_hold", b.id, hold));
+  const reservation = await f.store.transact("org", () =>
+    get<Reservation>("billing-reservation", "meter_pair_forged_waiver"),
+  );
+  await f.store.transact("org", () =>
+    put("billing-reservation", "meter_pair_forged_waiver", { ...reservation, reservedMicros: 1 }),
+  );
+  await expect(waive()).rejects.toThrow("Incomplete paired waiver allocation");
+  await f.store.transact("org", () =>
+    put("billing-reservation", "meter_pair_forged_waiver", reservation),
+  );
+  const pair = await f.store.transact("org", () =>
+    get<{ first: RuntimeGrantRequest; second: RuntimeGrantRequest }>(
+      "billing-meter-pair",
+      "forged_waiver",
+    ),
+  );
+  if (!pair) throw new Error("Missing paired allocation");
+  await f.store.transact("org", () =>
+    put("billing-meter-pair", "forged_waiver", {
+      ...pair,
+      second: { ...pair.second, periodEnd: "2026-01-31T12:33:00.000Z" },
+    }),
+  );
+  await expect(waive()).rejects.toThrow("Incomplete paired waiver allocation");
+  await f.store.transact("org", () => put("billing-meter-pair", "forged_waiver", pair));
+  expect((await f.balance()).heldAmount).toBe("0.003");
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3000);
+  expect(
+    await f.store.transact("org", () =>
+      get("billing-meter-rejected-evidence", "operator_disposition_2"),
+    ),
+  ).toBeNull();
+});
+
+test("a measured pair cannot be waived after settlement", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "measured_pair", a, b),
+  );
+  const [ra, rb] = pairedReadings("1", "1");
+  await f.store.transact("org", () =>
+    f.allocator.recordPairedTransaction("measured_pair", ra, rb, ra.recordedAt),
+  );
+  await expect(
+    f.store.transact("org", () =>
+      f.allocator.waiveDispatchedPairTransaction("measured_pair", "false_loss_1", ra.recordedAt),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
+  expect((await f.balance()).chargedAmount).toBe("0.000003");
+  expect(
+    await f.store.transact("org", () => get("billing-meter-rejected-evidence", "false_loss_1")),
   ).toBeNull();
 });
 

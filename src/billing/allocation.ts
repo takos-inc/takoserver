@@ -34,6 +34,7 @@ const ALLOCATION = "billing-meter-allocation";
 const RANGE = "billing-meter-range";
 const RANGE_HEAD = "billing-meter-range-head";
 const PAIR = "billing-meter-pair";
+// Keep this persisted bucket shared so either disposition claims an evidence ID once.
 const REJECTED_EVIDENCE = "billing-meter-rejected-evidence";
 export type RuntimeGrantRequest = {
   id: string;
@@ -85,10 +86,11 @@ type RuntimePair = {
   funding?: "full" | "available";
   heldComponents?: readonly [string, string];
   heldAmount: string;
-  status: "held" | "settled" | "rejected";
+  status: "held" | "settled" | "rejected" | "waived";
   readings?: readonly [MeterReading, MeterReading];
   result?: RuntimePairedMeterResult;
   rejection?: { evidenceId: string; recordedAt: string; reservation: Reservation };
+  waiver?: { evidenceId: string; recordedAt: string; reservation: Reservation };
 };
 
 function moneyParts(value: bigint) {
@@ -453,7 +455,8 @@ export class RuntimeMeterAllocator {
     if (!identifier(reservationId)) invalid();
     const prior = yield* get<RuntimePair>(PAIR, id);
     if (prior) {
-      if (prior.status === "rejected") throw new Problem(409, "idempotency-conflict");
+      if (prior.status === "rejected" || prior.status === "waived")
+        throw new Problem(409, "idempotency-conflict");
       if (
         canonical(prior.first) !== canonical(first) ||
         canonical(prior.second) !== canonical(second) ||
@@ -681,7 +684,8 @@ export class RuntimeMeterAllocator {
     if (!identifier(id)) invalid();
     const pair = yield* get<RuntimePair>(PAIR, id);
     if (!pair) notFound();
-    if (pair.status === "rejected") throw new Problem(409, "idempotency-conflict");
+    if (pair.status === "rejected" || pair.status === "waived")
+      throw new Problem(409, "idempotency-conflict");
     if (pair.status === "settled") {
       if (
         !pair.readings ||
@@ -800,16 +804,38 @@ export class RuntimeMeterAllocator {
     evidenceId: string,
     recordedAt: string,
   ): Transaction<Reservation> {
+    return yield* this.releaseTerminalPairTransaction(pairId, evidenceId, recordedAt, "rejection");
+  }
+
+  /** @internal A trusted operator may release a dispatched pair only after the
+   * physical database is durably disposed, its circuit is fenced, and the
+   * loss has been accepted. No native usage measurement is inferred. */
+  *waiveDispatchedPairTransaction(
+    pairId: string,
+    evidenceId: string,
+    recordedAt: string,
+  ): Transaction<Reservation> {
+    return yield* this.releaseTerminalPairTransaction(pairId, evidenceId, recordedAt, "waiver");
+  }
+
+  private *releaseTerminalPairTransaction(
+    pairId: string,
+    evidenceId: string,
+    recordedAt: string,
+    disposition: "rejection" | "waiver",
+  ): Transaction<Reservation> {
     if (!identifier(pairId) || !identifier(evidenceId)) invalid();
     const timestamp = parseTimestamp(recordedAt);
     if (!timestamp) invalid();
     recordedAt = timestamp.canonical;
     const pair = yield* get<RuntimePair>(PAIR, pairId);
     if (!pair) notFound();
-    const evidence = yield* get<{ pairId: string; reservationId: string; recordedAt: string }>(
-      REJECTED_EVIDENCE,
-      evidenceId,
-    );
+    const evidence = yield* get<{
+      pairId: string;
+      reservationId: string;
+      recordedAt: string;
+      kind?: "rejection" | "waiver";
+    }>(REJECTED_EVIDENCE, evidenceId);
     const reservation = yield* get<Reservation>("billing-reservation", pair.reservationId);
     const first = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.first.id);
     const second = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.second.id);
@@ -819,6 +845,15 @@ export class RuntimeMeterAllocator {
       !first ||
       !second ||
       !attribution ||
+      pair.id !== pairId ||
+      pair.first.id === pair.second.id ||
+      pair.first.resourceUid !== pair.second.resourceUid ||
+      pair.first.allowanceId !== pair.second.allowanceId ||
+      canonical(pair.first.offering) !== canonical(pair.second.offering) ||
+      pair.first.componentId === pair.second.componentId ||
+      pair.first.periodStart !== pair.second.periodStart ||
+      pair.first.periodEnd !== pair.second.periodEnd ||
+      pair.first.reservedAt !== pair.second.reservedAt ||
       pair.reservationId !== `meter_pair_${pairId}` ||
       reservation.id !== pair.reservationId ||
       reservation.service !== "runtime" ||
@@ -876,23 +911,35 @@ export class RuntimeMeterAllocator {
           )) ||
       amount(first.amount) + amount(second.amount) !== amount(pair.heldAmount)
     )
-      throw new Error("Incomplete paired rejection allocation");
-    if (recordedAt < pair.first.periodStart) invalidSpec();
-    if (pair.status === "rejected") {
+      throw new Error(
+        disposition === "waiver"
+          ? "Incomplete paired waiver allocation"
+          : "Incomplete paired rejection allocation",
+      );
+    if (recordedAt < (disposition === "waiver" ? pair.first.periodEnd : pair.first.periodStart))
+      invalidSpec();
+    if (pair.status === (disposition === "waiver" ? "waived" : "rejected")) {
+      const receipt = disposition === "waiver" ? pair.waiver : pair.rejection;
       if (
-        pair.rejection?.evidenceId !== evidenceId ||
-        pair.rejection.recordedAt !== recordedAt ||
+        receipt?.evidenceId !== evidenceId ||
+        receipt.recordedAt !== recordedAt ||
+        (disposition === "waiver" ? pair.rejection !== undefined : pair.waiver !== undefined) ||
+        pair.readings !== undefined ||
+        pair.result !== undefined ||
         evidence?.pairId !== pairId ||
         evidence.reservationId !== pair.reservationId ||
         evidence.recordedAt !== recordedAt ||
+        (evidence.kind ?? "rejection") !== disposition ||
         reservation.status !== "released" ||
         reservation.settledMicros !== 0 ||
         reservation.absorbedMicros !== 0 ||
-        canonical(reservation) !== canonical(pair.rejection.reservation) ||
+        canonical(reservation) !== canonical(receipt.reservation) ||
         first.status !== "released" ||
         second.status !== "released" ||
-        first.rejectionEvidenceId !== evidenceId ||
-        second.rejectionEvidenceId !== evidenceId ||
+        first.waiverEvidenceId !== (disposition === "waiver" ? evidenceId : undefined) ||
+        second.waiverEvidenceId !== (disposition === "waiver" ? evidenceId : undefined) ||
+        first.rejectionEvidenceId !== (disposition === "rejection" ? evidenceId : undefined) ||
+        second.rejectionEvidenceId !== (disposition === "rejection" ? evidenceId : undefined) ||
         first.releasedAt !== recordedAt ||
         second.releasedAt !== recordedAt ||
         first.reading !== null ||
@@ -905,9 +952,16 @@ export class RuntimeMeterAllocator {
         const range = yield* get<RuntimeGrantRequest>(RANGE, rangeKey(request));
         if (
           !range ||
-          canonical(range) !== canonical({ ...request, periodEnd: request.periodStart })
+          canonical(range) !==
+            canonical(
+              disposition === "waiver" ? request : { ...request, periodEnd: request.periodStart },
+            )
         )
-          throw new Error("Incomplete paired rejection range");
+          throw new Error(
+            disposition === "waiver"
+              ? "Incomplete paired waiver range"
+              : "Incomplete paired rejection range",
+          );
       }
       return reservation;
     }
@@ -915,6 +969,7 @@ export class RuntimeMeterAllocator {
       pair.status !== "held" ||
       evidence ||
       pair.rejection ||
+      pair.waiver ||
       pair.readings ||
       pair.result ||
       reservation.status !== "reserved" ||
@@ -925,34 +980,52 @@ export class RuntimeMeterAllocator {
       first.record !== null ||
       second.record !== null ||
       first.rejectionEvidenceId ||
-      second.rejectionEvidenceId
+      second.rejectionEvidenceId ||
+      first.waiverEvidenceId ||
+      second.waiverEvidenceId
     )
       throw new Problem(409, "idempotency-conflict");
     for (const request of [pair.first, pair.second]) {
       const range = yield* get<RuntimeGrantRequest>(RANGE, rangeKey(request));
       if (!range || canonical(range) !== canonical(request))
-        throw new Error("Paired rejection range missing");
+        throw new Error(
+          disposition === "waiver"
+            ? "Paired waiver range missing"
+            : "Paired rejection range missing",
+        );
     }
-    yield* this.settlement.releaseRejectedPairedMeteredHolds(
-      pair.first.id,
-      pair.second.id,
-      evidenceId,
-      recordedAt,
-    );
+    if (disposition === "waiver")
+      yield* this.settlement.waiveDispatchedPairedMeteredHolds(
+        pair.first.id,
+        pair.second.id,
+        evidenceId,
+        recordedAt,
+      );
+    else
+      yield* this.settlement.releaseRejectedPairedMeteredHolds(
+        pair.first.id,
+        pair.second.id,
+        evidenceId,
+        recordedAt,
+      );
     const released = yield* releaseReservation(pair.reservationId);
-    for (const request of [pair.first, pair.second]) {
-      yield* put(RANGE, rangeKey(request), { ...request, periodEnd: request.periodStart });
-      yield* clipRangeHead(request, request.periodStart);
-    }
+    if (disposition === "rejection")
+      for (const request of [pair.first, pair.second]) {
+        yield* put(RANGE, rangeKey(request), { ...request, periodEnd: request.periodStart });
+        yield* clipRangeHead(request, request.periodStart);
+      }
     yield* put(REJECTED_EVIDENCE, evidenceId, {
       pairId,
       reservationId: pair.reservationId,
       recordedAt,
+      kind: disposition,
     });
     yield* put(PAIR, pairId, {
       ...pair,
-      status: "rejected",
-      rejection: { evidenceId, recordedAt, reservation: released },
+      status: disposition === "waiver" ? "waived" : "rejected",
+      ...(disposition === "waiver"
+        ? { waiver: { evidenceId, recordedAt, reservation: released } }
+        : { rejection: { evidenceId, recordedAt, reservation: released } }),
     } satisfies RuntimePair);
     return released;
   }
