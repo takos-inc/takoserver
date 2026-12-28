@@ -9,8 +9,6 @@ import { type AccountAuthentication, createAccountApi } from "../src/billing/htt
 import { BillingLedger } from "../src/billing/ledger.ts";
 import type { Authorize, Grants, Principal } from "../src/core/access.ts";
 import { Problem } from "../src/core/problem.ts";
-import { get, put } from "../src/storage/transaction.ts";
-import { memoryStore } from "./memory.ts";
 import {
   EDGE_V2_KV_NAMESPACE_FORM,
   EDGE_V2_OBJECT_BUCKET_FORM,
@@ -27,6 +25,8 @@ import {
   STORAGE_READS_METER,
   STORAGE_WRITES_METER,
 } from "../src/edge-v2/meters.ts";
+import { get, put } from "../src/storage/transaction.ts";
+import { memoryStore } from "./memory.ts";
 
 const pageUrl = "https://host.example/account";
 const apiBaseUrl = "https://host.example/api/v1";
@@ -486,6 +486,7 @@ describe("server-rendered account page", () => {
     });
     const active = await (await f.get()).text();
     expect(active).toContain("Takoserver での実行を終了");
+    expect(active).toContain("配備済みのアプリは停止しません");
     expect(active).toContain("別の実行先を利用する場合は、その提供元の契約と料金が適用されます");
     expect(active).not.toContain("Takosumi の管理機能を終了します");
   });
@@ -808,6 +809,24 @@ describe("server-rendered account page", () => {
     const historical = await (await f.get(next.url)).text();
     expect(historical).toContain("登録時の支払い方法");
     expect(historical).not.toContain("mock-pm");
+  });
+
+  test("runtime cancellation explains delivery stop and restart requirements", async () => {
+    const f = await fixture();
+    expect((await approve(f, (await quote(f)).url)).response.status).toBe(303);
+
+    const activePage = await (await f.get()).text();
+    expect(activePage).toContain("稼働契約を終了するとアプリの配信も停止します");
+
+    f.setNow("2026-12-12T10:00:01.000Z");
+    await f.checkout.cancel(principal, "acme", {
+      service: "runtime",
+      operationId: "runtime-stop-for-restart-test",
+    });
+    const restartPage = await (await f.get()).text();
+    expect(restartPage).toContain("再契約しても以前のアプリは自動で再公開されません");
+    expect(restartPage).toContain("新しい稼働契約の利用枠で配備を更新してください");
+    expect(restartPage).toContain("Takosumi の管理");
   });
 
   test("runtime allowance cap and method appear inside the total before approval", async () => {

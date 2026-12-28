@@ -1075,6 +1075,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     .join("");
   const currency = consent?.currency ?? view.status.wallet?.currency ?? "USD";
   const restarting = consent && !view.status.active.management && !view.status.active.runtime;
+  const runtimeRestart = !!consent && !view.status.active.runtime && available.includes("runtime");
   const limit = consent
     ? `value="${currency === "JPY" ? String(consent.maximumMicros / 1_000_000) : dollars(consent.maximumMicros).slice(1).replaceAll(",", "")}" readonly`
     : currency === "JPY"
@@ -1104,7 +1105,8 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   return `<section id="signup-title" class="card" aria-labelledby="quote-title">
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
-    <p class="muted">${restarting ? "現在の単価を確認し、承認すると再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
+    <p class="muted">${restarting ? "現在の単価を確認し、承認すると契約が再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
+    ${runtimeRestart ? '<p class="small muted">稼働を再契約しても以前のアプリは自動で再公開されません。再公開するアプリごとに、新しい稼働契約の利用枠で配備を更新してください。</p>' : ""}
     <form method="post" action="${esc(view.postUrl)}">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
@@ -1419,10 +1421,10 @@ function cancelCards(
         name === "management"
           ? view.status.collection
             ? view.status.activeRunnerOnly
-              ? "Takoserver での実行を終了します。Takosumi のアプリ管理は無料で続けられます。別の実行先を利用する場合は、その提供元の契約と料金が適用されます。"
+              ? "Takoserver での実行を終了します。配備済みのアプリは停止しません。Takosumi のアプリ管理は無料で続けられます。別の実行先を利用する場合は、その提供元の契約と料金が適用されます。"
               : "Takoserver での実行サービスを終了します。Takosumi のアプリ管理は無料で続けられます。Takoserver 上のアプリとデータは残ります。"
             : "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
-          : "アプリの稼働契約を終了します。データの取り出しや削除は別の操作です。";
+          : "稼働契約を終了するとアプリの配信も停止します。データの取り出しや削除は別の操作です。";
       const remaining = view.status.active[other]
         ? `終了後も ${activeServiceName(view.status, other)} は利用中です。`
         : view.status.wallet || view.status.consent?.collectionMode === "threshold-v1"
