@@ -1,16 +1,30 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { dirname, join, resolve, sep } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import { type EdgeV2MeterCollector, STORAGE_READS_METER, STORAGE_WRITES_METER } from "../meters.ts";
 import type { BucketExportItem, BucketExportObject, BucketPort, PortContext } from "../ports.ts";
+import { openHardenedSqlite } from "./sqlite-guard.ts";
 
 const MAX_KEY_BYTES = 1024;
 const MAX_CUSTOM_METADATA_BYTES = 2048;
 const MAX_DELETE_BATCH = 1000;
+const BLOB_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.bin$/;
 const utf8 = new TextEncoder();
 const decodeUtf8 = new TextDecoder("utf-8", { fatal: true });
+
+function resolveSafeBlobPath(blobsDir: string, blobFile: string): string {
+  if (typeof blobFile !== "string" || !BLOB_FILE_RE.test(blobFile)) {
+    throw new Error("Invalid ObjectBucket blob filename");
+  }
+  const baseDir = resolve(blobsDir);
+  const target = resolve(baseDir, blobFile);
+  if (!target.startsWith(`${baseDir}${sep}`) || dirname(target) !== baseDir) {
+    throw new Error("ObjectBucket blob path escapes blobs directory");
+  }
+  return target;
+}
 
 export interface R2HttpMetadata {
   contentType?: string;
@@ -372,7 +386,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
     }
     const blobsDir = join(dir, "blobs");
     mkdirSync(blobsDir, { recursive: true });
-    const db = new DatabaseSync(indexPath);
+    const db = openHardenedSqlite(indexPath);
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec("PRAGMA busy_timeout = 5000;");
@@ -430,7 +444,9 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
           // R2 conditional GET mismatch returns metadata object without body.
           return buildObject(row);
         }
-        const fullBytes = new Uint8Array(readFileSync(join(handle.blobsDir, row.blob_file)));
+        const fullBytes = new Uint8Array(
+          readFileSync(resolveSafeBlobPath(handle.blobsDir, row.blob_file)),
+        );
         const { slice, resolved } = sliceRange(fullBytes, opts?.range);
         const copy = new Uint8Array(slice.byteLength);
         copy.set(slice);
@@ -498,7 +514,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
         const cond = parseConditional(opts?.onlyIf);
 
         writeFileSync(tempPath, bytes);
-        let oldBlob: string | null = null;
+        let oldBlobPath: string | null = null;
         let committed = false;
 
         handle.db.exec("BEGIN IMMEDIATE");
@@ -512,8 +528,11 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
             recordWrite();
             return null;
           }
+          const existingBlob = existing?.blob_file ?? null;
+          if (existingBlob && existingBlob !== blobFile) {
+            oldBlobPath = resolveSafeBlobPath(handle.blobsDir, existingBlob);
+          }
           renameSync(tempPath, finalPath);
-          oldBlob = existing?.blob_file ?? null;
           handle.db
             .prepare(
               `INSERT INTO objects (k, version, blob_file, size, etag, uploaded_ms, http_metadata, custom_metadata)
@@ -549,8 +568,8 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
           if (!committed) rmSync(finalPath, { force: true });
           throw err;
         }
-        if (oldBlob && oldBlob !== blobFile) {
-          rmSync(join(handle.blobsDir, oldBlob), { force: true });
+        if (oldBlobPath) {
+          rmSync(oldBlobPath, { force: true });
         }
         recordWrite();
         return buildObject({
@@ -572,7 +591,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
         }
         for (const k of list) assertValidKey(k);
         const handle = ensureHandle();
-        const removedBlobs: string[] = [];
+        const removedBlobPaths: string[] = [];
         handle.db.exec("BEGIN IMMEDIATE");
         try {
           for (const k of list) {
@@ -580,7 +599,7 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
               | { blob_file: string }
               | undefined;
             if (row) {
-              removedBlobs.push(row.blob_file);
+              removedBlobPaths.push(resolveSafeBlobPath(handle.blobsDir, row.blob_file));
               handle.db.prepare("DELETE FROM objects WHERE k = ?").run(k);
             }
           }
@@ -593,8 +612,8 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
           }
           throw err;
         }
-        for (const blob of removedBlobs) {
-          rmSync(join(handle.blobsDir, blob), { force: true });
+        for (const blobPath of removedBlobPaths) {
+          rmSync(blobPath, { force: true });
         }
         recordWrite();
       },
@@ -753,7 +772,9 @@ export function createSelfHostBucketPort(options: SelfHostBucketOptions): SelfHo
         | StoredMetaRow
         | undefined;
       if (!row) return null;
-      const bytes = new Uint8Array(readFileSync(join(handle.blobsDir, row.blob_file)));
+      const bytes = new Uint8Array(
+        readFileSync(resolveSafeBlobPath(handle.blobsDir, row.blob_file)),
+      );
       const httpMeta = JSON.parse(row.http_metadata) as Record<string, string>;
       return {
         body: bytes,

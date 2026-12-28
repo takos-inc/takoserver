@@ -1349,6 +1349,7 @@ export class Settlement {
     now: string,
     backed: boolean,
     funding = true,
+    approvedCap?: string,
   ): Transaction<Allowance> {
     validKey(key);
     now = normalizeTimestamp(now);
@@ -1398,6 +1399,9 @@ export class Settlement {
       a.windowSeconds = seconds;
     }
     if (!backed) problem(402, "payment-failed");
+    if (approvedCap !== undefined && amount(a.maxAmount) + add > amount(approvedCap)) {
+      problem(409, "allowance-state-conflict");
+    }
     a.maxAmount = decimal(amount(a.maxAmount) + add);
     updateBalance(a);
     yield* this.reactivateFunded(a, now);

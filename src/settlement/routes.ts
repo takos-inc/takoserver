@@ -153,13 +153,20 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
       },
     };
   };
+  const publicOfferings = settlement.config.publicOfferings ?? false;
   return [
     {
       method: "GET",
       path: "/offerings",
-      public: settlement.config.publicOfferings ?? false,
+      public: publicOfferings,
       query: ["cursor", "limit", "form", "interface", "asset", "pricing"],
       handle: async (c) => {
+        let organization: string | null = null;
+        if (!publicOfferings) {
+          const p = required(c);
+          await run(p, function* () {});
+          organization = p.organization;
+        }
         const { cursor, limit: raw, ...filters } = c.query;
         const limit = pageLimit(raw);
         if (
@@ -170,7 +177,8 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
             !(["metered", "free", "included"] as string[]).includes(filters.pricing))
         )
           invalid();
-        const scope = ["offerings", filters];
+        const scope =
+          organization === null ? ["offerings", filters] : ["offerings", organization, filters];
         const after = await keys.resume(scope, cursor, clock());
         const visible = settlement
           .listing(filters)
@@ -191,11 +199,16 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
     {
       method: "GET",
       path: "/offerings/:id/revisions/:revision",
-      public: settlement.config.publicOfferings ?? false,
-      handle: async (c) => ({
-        status: 200,
-        body: settlement.offering({ id: c.params.id ?? "", revision: c.params.revision ?? "" }),
-      }),
+      public: publicOfferings,
+      handle: async (c) => {
+        if (!publicOfferings) {
+          await run(required(c), function* () {});
+        }
+        return {
+          status: 200,
+          body: settlement.offering({ id: c.params.id ?? "", revision: c.params.revision ?? "" }),
+        };
+      },
     },
     {
       method: "GET",
@@ -443,25 +456,43 @@ export function settlementRoutes(options: SettlementRoutesOptions): Route[] {
         });
         if (plan.kind === "response") return plan.response;
         if (plan.kind === "resolve") return resolveAttempt(p, plan.request);
-        const current = plan.current;
-        const newCap =
-          addAmount === undefined
-            ? current.maxAmount
-            : decimal(moneyAmount(current.maxAmount) + moneyAmount(addAmount));
-        const backed = await options.verifyPostpaid(p, current.method, current.asset, newCap);
-        const result = await run(p, (billing, write) =>
-          settlement.fund(
-            billing,
-            c.key,
-            digest,
-            allowanceId,
-            body,
-            new Date(clock()).toISOString(),
-            backed,
-            write,
-          ),
-        );
-        return { status: 200, body: result };
+        let current = plan.current;
+        const requestedAdd = addAmount === undefined ? 0n : moneyAmount(addAmount);
+        const maxAttempts = 4;
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          const newCap =
+            addAmount === undefined
+              ? current.maxAmount
+              : decimal(moneyAmount(current.maxAmount) + requestedAdd);
+          const backed = await options.verifyPostpaid(p, current.method, current.asset, newCap);
+          const step = await run(p, function* (billing, write) {
+            const replay = yield* get("replay", c.key);
+            if (!replay && backed && billing && write) {
+              const latest = yield* settlement.allowance(billing, allowanceId);
+              if (
+                (latest.status === "active" || latest.status === "exhausted") &&
+                moneyAmount(latest.maxAmount) + requestedAdd > moneyAmount(newCap)
+              ) {
+                return { kind: "retry" as const, current: latest };
+              }
+            }
+            const funded = yield* settlement.fund(
+              billing,
+              c.key,
+              digest,
+              allowanceId,
+              body,
+              new Date(clock()).toISOString(),
+              backed,
+              write,
+              backed ? newCap : undefined,
+            );
+            return { kind: "done" as const, result: funded };
+          });
+          if (step.kind === "done") return { status: 200, body: step.result };
+          current = step.current;
+        }
+        throw new Problem(409, "allowance-state-conflict");
       },
     },
     {

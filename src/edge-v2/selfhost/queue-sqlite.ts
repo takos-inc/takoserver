@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import {
   EDGE_REQUESTS_METER,
@@ -11,6 +11,7 @@ import {
   STORAGE_WRITES_METER,
 } from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type QueuePort } from "../ports.ts";
+import { openHardenedSqlite } from "./sqlite-guard.ts";
 
 const MAX_MESSAGE_BYTES = 128 * 1024;
 const MAX_BATCH_MESSAGES = 100;
@@ -78,14 +79,16 @@ interface ConsumerMetaRow {
 
 interface MessageRow {
   id: string;
-  org: string;
-  queue_uid: string;
   content_type: QueueContentType;
   payload: Uint8Array;
   enqueued_ms: number;
   visible_ms: number;
   expires_ms: number;
   attempts: number;
+}
+
+function storageHashKey(organization: string, resourceUid: string): string {
+  return createHash("sha256").update(`${organization}\0${resourceUid}`).digest("hex");
 }
 
 function encodePayload(body: unknown, contentType: QueueContentType): Uint8Array {
@@ -123,10 +126,7 @@ function validateDelay(delaySeconds: number | undefined): number {
 }
 
 function deriveQueueName(organization: string, resourceUid: string): string {
-  const hash = createHash("sha256")
-    .update(`${organization}\0${resourceUid}`)
-    .digest("hex")
-    .slice(0, 20);
+  const hash = storageHashKey(organization, resourceUid).slice(0, 20);
   return `q_${hash}`;
 }
 
@@ -157,62 +157,129 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
   const dir = join(options.rootDir, "queues");
   mkdirSync(dir, { recursive: true });
   const now = options.now ?? Date.now;
-  const db = new DatabaseSync(join(dir, "queues.sqlite"));
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec("PRAGMA busy_timeout = 5000;");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS queues (
-      org TEXT NOT NULL,
-      uid TEXT NOT NULL,
-      queue_name TEXT NOT NULL UNIQUE,
-      retention_seconds INTEGER NOT NULL,
-      PRIMARY KEY (org, uid)
-    );
-    CREATE TABLE IF NOT EXISTS consumers (
-      org TEXT NOT NULL,
-      uid TEXT NOT NULL,
-      queue_uid TEXT NOT NULL,
-      worker_uid TEXT NOT NULL,
-      dlq_uid TEXT,
-      max_batch_size INTEGER NOT NULL,
-      max_batch_timeout_seconds INTEGER NOT NULL,
-      max_retries INTEGER NOT NULL,
-      retry_delay_seconds INTEGER NOT NULL,
-      max_concurrency INTEGER,
-      PRIMARY KEY (org, uid),
-      UNIQUE (org, queue_uid)
-    );
-    CREATE TABLE IF NOT EXISTS messages (
-      id TEXT PRIMARY KEY,
-      org TEXT NOT NULL,
-      queue_uid TEXT NOT NULL,
-      content_type TEXT NOT NULL,
-      payload BLOB NOT NULL,
-      enqueued_ms INTEGER NOT NULL,
-      visible_ms INTEGER NOT NULL,
-      expires_ms INTEGER NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS idx_messages_visible ON messages (org, queue_uid, visible_ms, enqueued_ms);
-  `);
+  const queueDbs = new Map<string, DatabaseSync>();
+  const consumerDbs = new Map<string, DatabaseSync>();
 
-  const readQueue = (org: string, uid: string): QueueMetaRow | null =>
-    (db.prepare("SELECT * FROM queues WHERE org = ? AND uid = ?").get(org, uid) as
-      | QueueMetaRow
-      | undefined) ?? null;
+  const queueDbPath = (org: string, queueUid: string) =>
+    join(dir, `${storageHashKey(org, queueUid)}.sqlite`);
 
-  const readConsumer = (org: string, uid: string): ConsumerMetaRow | null =>
-    (db.prepare("SELECT * FROM consumers WHERE org = ? AND uid = ?").get(org, uid) as
-      | ConsumerMetaRow
-      | undefined) ?? null;
+  const consumerDbPath = (org: string, consumerUid: string) =>
+    join(dir, `consumer-${storageHashKey(org, consumerUid)}.sqlite`);
 
-  const purgeExpired = (org: string, queueUid: string, nowMs: number) => {
-    db.prepare("DELETE FROM messages WHERE org = ? AND queue_uid = ? AND expires_ms <= ?").run(
-      org,
-      queueUid,
-      nowMs,
+  const openQueueDb = (
+    org: string,
+    queueUid: string,
+    createIfMissing: boolean,
+  ): DatabaseSync | null => {
+    const key = storageHashKey(org, queueUid);
+    const cached = queueDbs.get(key);
+    if (cached) return cached;
+    const path = queueDbPath(org, queueUid);
+    if (!createIfMissing) {
+      try {
+        statSync(path);
+      } catch {
+        return null;
+      }
+    }
+    const db = openHardenedSqlite(path);
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS queue_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        org TEXT NOT NULL,
+        uid TEXT NOT NULL,
+        queue_name TEXT NOT NULL,
+        retention_seconds INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS queue_consumer (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        consumer_uid TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        enqueued_ms INTEGER NOT NULL,
+        visible_ms INTEGER NOT NULL,
+        expires_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_visible ON messages (visible_ms, enqueued_ms);
+    `);
+    queueDbs.set(key, db);
+    return db;
+  };
+
+  const openConsumerDb = (
+    org: string,
+    consumerUid: string,
+    createIfMissing: boolean,
+  ): DatabaseSync | null => {
+    const key = storageHashKey(org, consumerUid);
+    const cached = consumerDbs.get(key);
+    if (cached) return cached;
+    const path = consumerDbPath(org, consumerUid);
+    if (!createIfMissing) {
+      try {
+        statSync(path);
+      } catch {
+        return null;
+      }
+    }
+    const db = openHardenedSqlite(path);
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS consumer_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        org TEXT NOT NULL,
+        uid TEXT NOT NULL,
+        queue_uid TEXT NOT NULL,
+        worker_uid TEXT NOT NULL,
+        dlq_uid TEXT,
+        max_batch_size INTEGER NOT NULL,
+        max_batch_timeout_seconds INTEGER NOT NULL,
+        max_retries INTEGER NOT NULL,
+        retry_delay_seconds INTEGER NOT NULL,
+        max_concurrency INTEGER
+      );
+    `);
+    consumerDbs.set(key, db);
+    return db;
+  };
+
+  const readQueueMeta = (db: DatabaseSync): QueueMetaRow | null =>
+    (db
+      .prepare("SELECT org, uid, queue_name, retention_seconds FROM queue_meta WHERE id = 1")
+      .get() as QueueMetaRow | undefined) ?? null;
+
+  const readQueue = (org: string, uid: string): { db: DatabaseSync; meta: QueueMetaRow } | null => {
+    const db = openQueueDb(org, uid, false);
+    if (!db) return null;
+    const meta = readQueueMeta(db);
+    return meta ? { db, meta } : null;
+  };
+
+  const readConsumer = (org: string, uid: string): ConsumerMetaRow | null => {
+    const db = openConsumerDb(org, uid, false);
+    if (!db) return null;
+    return (
+      (db
+        .prepare(
+          `SELECT org, uid, queue_uid, worker_uid, dlq_uid, max_batch_size,
+                  max_batch_timeout_seconds, max_retries, retry_delay_seconds, max_concurrency
+           FROM consumer_meta WHERE id = 1`,
+        )
+        .get() as ConsumerMetaRow | undefined) ?? null
     );
+  };
+
+  const purgeExpired = (db: DatabaseSync, nowMs: number) => {
+    db.prepare("DELETE FROM messages WHERE expires_ms <= ?").run(nowMs);
   };
 
   const enqueueItems = (
@@ -236,28 +303,26 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
     if (totalBytes > MAX_BATCH_BYTES) {
       throw new RangeError(`Queue batch exceeds ${MAX_BATCH_BYTES} bytes`);
     }
-    db.exec("BEGIN IMMEDIATE");
+    queue.db.exec("BEGIN IMMEDIATE");
     try {
-      const insert = db.prepare(
-        `INSERT INTO messages (id, org, queue_uid, content_type, payload, enqueued_ms, visible_ms, expires_ms, attempts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      const insert = queue.db.prepare(
+        `INSERT INTO messages (id, content_type, payload, enqueued_ms, visible_ms, expires_ms, attempts)
+         VALUES (?, ?, ?, ?, ?, ?, 0)`,
       );
       for (const item of encoded) {
         insert.run(
           randomUUID(),
-          org,
-          queueUid,
           item.ct,
           item.bytes,
           nowMs,
           nowMs + item.delay * 1000,
-          nowMs + queue.retention_seconds * 1000,
+          nowMs + queue.meta.retention_seconds * 1000,
         );
       }
-      db.exec("COMMIT");
+      queue.db.exec("COMMIT");
     } catch (err) {
       try {
-        db.exec("ROLLBACK");
+        queue.db.exec("ROLLBACK");
       } catch {
         // Ignore
       }
@@ -318,10 +383,10 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
     binding,
 
     backlogSize(organization: string, queueUid: string): number {
-      purgeExpired(organization, queueUid, now());
-      const row = db
-        .prepare("SELECT COUNT(*) AS c FROM messages WHERE org = ? AND queue_uid = ?")
-        .get(organization, queueUid) as { c: number };
+      const queue = readQueue(organization, queueUid);
+      if (!queue) return 0;
+      purgeExpired(queue.db, now());
+      const row = queue.db.prepare("SELECT COUNT(*) AS c FROM messages").get() as { c: number };
       return Number(row.c);
     },
 
@@ -336,21 +401,17 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
       if (!queue) throw new Error(`Queue ${consumer.queue_uid} does not exist`);
 
       const nowMs = now();
-      purgeExpired(organization, consumer.queue_uid, nowMs);
+      purgeExpired(queue.db, nowMs);
 
-      const rows = db
+      const rows = queue.db
         .prepare(
-          `SELECT * FROM messages
-           WHERE org = ? AND queue_uid = ? AND visible_ms <= ?
+          `SELECT id, content_type, payload, enqueued_ms, visible_ms, expires_ms, attempts
+           FROM messages
+           WHERE visible_ms <= ?
            ORDER BY visible_ms ASC, enqueued_ms ASC
            LIMIT ?`,
         )
-        .all(
-          organization,
-          consumer.queue_uid,
-          nowMs,
-          consumer.max_batch_size,
-        ) as unknown as MessageRow[];
+        .all(nowMs, consumer.max_batch_size) as unknown as MessageRow[];
 
       if (rows.length === 0) return { delivered: 0, acked: 0, retried: 0, deadLettered: 0 };
 
@@ -373,7 +434,7 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
       }));
 
       const batch: EdgeV2MessageBatch<Body> = {
-        queue: queue.queue_name,
+        queue: queue.meta.queue_name,
         messages,
         ackAll() {
           for (const msg of messages) {
@@ -413,98 +474,175 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
       let acked = 0;
       let retried = 0;
       let deadLettered = 0;
-      const dlq = consumer.dlq_uid ? readQueue(organization, consumer.dlq_uid) : null;
+      const dlq = consumer.dlq_uid
+        ? consumer.dlq_uid === consumer.queue_uid
+          ? queue
+          : readQueue(organization, consumer.dlq_uid)
+        : null;
       const settleMs = now();
 
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        for (const row of rows) {
-          const decision = decisions.get(row.id);
-          const shouldAck = decision?.action === "ack" || (!threw && decision === undefined);
-          if (shouldAck) {
-            db.prepare("DELETE FROM messages WHERE id = ?").run(row.id);
-            acked += 1;
-            continue;
-          }
-          const nextAttempts = row.attempts + 1;
-          const maxDeliveries = 1 + consumer.max_retries;
-          if (nextAttempts >= maxDeliveries) {
-            db.prepare("DELETE FROM messages WHERE id = ?").run(row.id);
-            if (dlq) {
-              db.prepare(
-                `INSERT INTO messages (id, org, queue_uid, content_type, payload, enqueued_ms, visible_ms, expires_ms, attempts)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-              ).run(
-                randomUUID(),
-                organization,
-                dlq.uid,
-                row.content_type,
-                row.payload,
-                settleMs,
-                settleMs,
-                settleMs + dlq.retention_seconds * 1000,
-              );
-              options.meters?.record(
-                organization,
-                consumerUid,
-                STORAGE_WRITES_METER,
-                queueUnits64KiB(row.payload.byteLength),
-                settleMs,
-              );
-              deadLettered += 1;
+      const externalDlqRows: MessageRow[] = [];
+      const ackIds: string[] = [];
+      const sameQueueDlqRows: MessageRow[] = [];
+      const retryUpdates: Array<{
+        id: string;
+        nextAttempts: number;
+        visibleMs: number;
+        bytes: number;
+      }> = [];
+
+      for (const row of rows) {
+        const decision = decisions.get(row.id);
+        const shouldAck = decision?.action === "ack" || (!threw && decision === undefined);
+        if (shouldAck) {
+          ackIds.push(row.id);
+          acked += 1;
+          continue;
+        }
+        const nextAttempts = row.attempts + 1;
+        const maxDeliveries = 1 + consumer.max_retries;
+        if (nextAttempts >= maxDeliveries) {
+          ackIds.push(row.id);
+          if (dlq) {
+            if (dlq.db === queue.db) {
+              sameQueueDlqRows.push(row);
             } else {
-              acked += 1;
+              externalDlqRows.push(row);
             }
+            deadLettered += 1;
           } else {
-            const delaySeconds = decision?.delaySeconds ?? consumer.retry_delay_seconds;
-            db.prepare("UPDATE messages SET attempts = ?, visible_ms = ? WHERE id = ?").run(
-              nextAttempts,
-              settleMs + delaySeconds * 1000,
-              row.id,
-            );
-            options.meters?.record(
-              organization,
-              consumerUid,
-              STORAGE_WRITES_METER,
-              queueUnits64KiB(row.payload.byteLength),
+            acked += 1;
+          }
+        } else {
+          const delaySeconds = decision?.delaySeconds ?? consumer.retry_delay_seconds;
+          retryUpdates.push({
+            id: row.id,
+            nextAttempts,
+            visibleMs: settleMs + delaySeconds * 1000,
+            bytes: row.payload.byteLength,
+          });
+          retried += 1;
+        }
+      }
+
+      if (dlq && externalDlqRows.length > 0) {
+        dlq.db.exec("BEGIN IMMEDIATE");
+        try {
+          const insertDlq = dlq.db.prepare(
+            `INSERT INTO messages (id, content_type, payload, enqueued_ms, visible_ms, expires_ms, attempts)
+             VALUES (?, ?, ?, ?, ?, ?, 0)`,
+          );
+          for (const row of externalDlqRows) {
+            insertDlq.run(
+              randomUUID(),
+              row.content_type,
+              row.payload,
               settleMs,
+              settleMs,
+              settleMs + dlq.meta.retention_seconds * 1000,
             );
-            retried += 1;
+          }
+          dlq.db.exec("COMMIT");
+        } catch (err) {
+          try {
+            dlq.db.exec("ROLLBACK");
+          } catch {
+            // Ignore
+          }
+          throw err;
+        }
+      }
+
+      queue.db.exec("BEGIN IMMEDIATE");
+      try {
+        const delStmt = queue.db.prepare("DELETE FROM messages WHERE id = ?");
+        for (const id of ackIds) {
+          delStmt.run(id);
+        }
+        if (dlq && sameQueueDlqRows.length > 0) {
+          const insertSame = queue.db.prepare(
+            `INSERT INTO messages (id, content_type, payload, enqueued_ms, visible_ms, expires_ms, attempts)
+             VALUES (?, ?, ?, ?, ?, ?, 0)`,
+          );
+          for (const row of sameQueueDlqRows) {
+            insertSame.run(
+              randomUUID(),
+              row.content_type,
+              row.payload,
+              settleMs,
+              settleMs,
+              settleMs + dlq.meta.retention_seconds * 1000,
+            );
           }
         }
-        db.exec("COMMIT");
+        const updStmt = queue.db.prepare(
+          "UPDATE messages SET attempts = ?, visible_ms = ? WHERE id = ?",
+        );
+        for (const upd of retryUpdates) {
+          updStmt.run(upd.nextAttempts, upd.visibleMs, upd.id);
+        }
+        queue.db.exec("COMMIT");
       } catch (err) {
         try {
-          db.exec("ROLLBACK");
+          queue.db.exec("ROLLBACK");
         } catch {
           // Ignore
         }
         throw err;
       }
 
+      for (const row of [...externalDlqRows, ...sameQueueDlqRows]) {
+        options.meters?.record(
+          organization,
+          consumerUid,
+          STORAGE_WRITES_METER,
+          queueUnits64KiB(row.payload.byteLength),
+          settleMs,
+        );
+      }
+      for (const upd of retryUpdates) {
+        options.meters?.record(
+          organization,
+          consumerUid,
+          STORAGE_WRITES_METER,
+          queueUnits64KiB(upd.bytes),
+          settleMs,
+        );
+      }
+
       return { delivered: rows.length, acked, retried, deadLettered };
     },
 
     close() {
-      try {
-        db.close();
-      } catch {
-        // Ignore
+      for (const db of queueDbs.values()) {
+        try {
+          db.close();
+        } catch {
+          // Ignore
+        }
       }
+      queueDbs.clear();
+      for (const db of consumerDbs.values()) {
+        try {
+          db.close();
+        } catch {
+          // Ignore
+        }
+      }
+      consumerDbs.clear();
     },
 
     async create(ctx: PortContext): Promise<Observation> {
       const retention = Number(ctx.job.spec.messageRetentionSeconds ?? 345_600);
-      const existing = readQueue(ctx.job.organization, ctx.job.resourceUid);
+      const db = openQueueDb(ctx.job.organization, ctx.job.resourceUid, true);
+      if (!db) throw new Error("Failed to open queue database");
+      const existing = readQueueMeta(db);
       const queueName =
         existing?.queue_name ?? deriveQueueName(ctx.job.organization, ctx.job.resourceUid);
-      const queueId = `qid_${createHash("sha256")
-        .update(`${ctx.job.organization}\0${ctx.job.resourceUid}`)
-        .digest("hex")
-        .slice(0, 16)}`;
+      const queueId = `qid_${storageHashKey(ctx.job.organization, ctx.job.resourceUid).slice(0, 16)}`;
       db.prepare(
-        `INSERT INTO queues (org, uid, queue_name, retention_seconds) VALUES (?, ?, ?, ?)
-         ON CONFLICT(org, uid) DO UPDATE SET retention_seconds = excluded.retention_seconds`,
+        `INSERT INTO queue_meta (id, org, uid, queue_name, retention_seconds) VALUES (1, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET retention_seconds = excluded.retention_seconds`,
       ).run(ctx.job.organization, ctx.job.resourceUid, queueName, retention);
       return {
         observed: { exists: true, messageRetentionSeconds: retention },
@@ -518,43 +656,35 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
     },
 
     async remove(ctx: PortContext): Promise<void> {
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        db.prepare("DELETE FROM messages WHERE org = ? AND queue_uid = ?").run(
-          ctx.job.organization,
-          ctx.job.resourceUid,
-        );
-        db.prepare("DELETE FROM queues WHERE org = ? AND uid = ?").run(
-          ctx.job.organization,
-          ctx.job.resourceUid,
-        );
-        db.exec("COMMIT");
-      } catch (err) {
+      const key = storageHashKey(ctx.job.organization, ctx.job.resourceUid);
+      const cached = queueDbs.get(key);
+      if (cached) {
         try {
-          db.exec("ROLLBACK");
+          cached.close();
         } catch {
           // Ignore
         }
-        throw err;
+        queueDbs.delete(key);
+      }
+      const base = queueDbPath(ctx.job.organization, ctx.job.resourceUid);
+      for (const suffix of ["", "-wal", "-shm"]) {
+        rmSync(`${base}${suffix}`, { force: true });
       }
     },
 
     async observe(organization: string, resource: Resource): Promise<Observation> {
-      const row = readQueue(organization, resource.uid);
-      if (!row) {
+      const queue = readQueue(organization, resource.uid);
+      if (!queue) {
         return {
           observed: { exists: false },
           output: {},
           observedAt: new Date(now()).toISOString(),
         };
       }
-      const queueId = `qid_${createHash("sha256")
-        .update(`${organization}\0${resource.uid}`)
-        .digest("hex")
-        .slice(0, 16)}`;
+      const queueId = `qid_${storageHashKey(organization, resource.uid).slice(0, 16)}`;
       return {
-        observed: { exists: true, messageRetentionSeconds: row.retention_seconds },
-        output: { queueId, queueName: row.queue_name },
+        observed: { exists: true, messageRetentionSeconds: queue.meta.retention_seconds },
+        output: { queueId, queueName: queue.meta.queue_name },
         observedAt: new Date(now()).toISOString(),
       };
     },
@@ -576,44 +706,74 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
         }
       }
 
-      const existingForQueue = db
-        .prepare("SELECT uid FROM consumers WHERE org = ? AND queue_uid = ?")
-        .get(ctx.job.organization, queueUid) as { uid: string } | undefined;
-      if (existingForQueue && existingForQueue.uid !== ctx.job.resourceUid) {
-        throw new EdgeV2PortError(
-          "consumer_already_attached",
-          `Queue ${queueUid} already has an attached QueueConsumer`,
-          "none",
-        );
+      const prevConsumer = readConsumer(ctx.job.organization, ctx.job.resourceUid);
+      const qDb = openQueueDb(ctx.job.organization, queueUid, true);
+      if (!qDb) throw new Error("Failed to open queue database");
+      qDb.exec("BEGIN IMMEDIATE");
+      try {
+        const existingForQueue = qDb
+          .prepare("SELECT consumer_uid FROM queue_consumer WHERE id = 1")
+          .get() as { consumer_uid: string } | undefined;
+        if (existingForQueue && existingForQueue.consumer_uid !== ctx.job.resourceUid) {
+          throw new EdgeV2PortError(
+            "consumer_already_attached",
+            `Queue ${queueUid} already has an attached QueueConsumer`,
+            "none",
+          );
+        }
+        qDb
+          .prepare(
+            `INSERT INTO queue_consumer (id, consumer_uid) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET consumer_uid = excluded.consumer_uid`,
+          )
+          .run(ctx.job.resourceUid);
+        qDb.exec("COMMIT");
+      } catch (err) {
+        try {
+          qDb.exec("ROLLBACK");
+        } catch {
+          // Ignore
+        }
+        throw err;
       }
 
-      db.prepare(
-        `INSERT INTO consumers (org, uid, queue_uid, worker_uid, dlq_uid, max_batch_size, max_batch_timeout_seconds, max_retries, retry_delay_seconds, max_concurrency)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(org, uid) DO UPDATE SET
-           dlq_uid = excluded.dlq_uid,
-           max_batch_size = excluded.max_batch_size,
-           max_batch_timeout_seconds = excluded.max_batch_timeout_seconds,
-           max_retries = excluded.max_retries,
-           retry_delay_seconds = excluded.retry_delay_seconds,
-           max_concurrency = excluded.max_concurrency`,
-      ).run(
-        ctx.job.organization,
-        ctx.job.resourceUid,
-        queueUid,
-        workerUid,
-        dlqUid,
-        Number(ctx.job.spec.maxBatchSize ?? 10),
-        Number(ctx.job.spec.maxBatchTimeoutSeconds ?? 5),
-        Number(ctx.job.spec.maxRetries ?? 3),
-        Number(ctx.job.spec.retryDelaySeconds ?? 0),
-        ctx.job.spec.maxConcurrency !== undefined ? Number(ctx.job.spec.maxConcurrency) : null,
-      );
+      if (prevConsumer && prevConsumer.queue_uid !== queueUid) {
+        const oldQDb = openQueueDb(ctx.job.organization, prevConsumer.queue_uid, false);
+        oldQDb
+          ?.prepare("DELETE FROM queue_consumer WHERE consumer_uid = ?")
+          .run(ctx.job.resourceUid);
+      }
 
-      const consumerId = `qcn_${createHash("sha256")
-        .update(`${ctx.job.organization}\0${ctx.job.resourceUid}`)
-        .digest("hex")
-        .slice(0, 16)}`;
+      const cDb = openConsumerDb(ctx.job.organization, ctx.job.resourceUid, true);
+      if (!cDb) throw new Error("Failed to open consumer database");
+      cDb
+        .prepare(
+          `INSERT INTO consumer_meta (id, org, uid, queue_uid, worker_uid, dlq_uid, max_batch_size, max_batch_timeout_seconds, max_retries, retry_delay_seconds, max_concurrency)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             queue_uid = excluded.queue_uid,
+             worker_uid = excluded.worker_uid,
+             dlq_uid = excluded.dlq_uid,
+             max_batch_size = excluded.max_batch_size,
+             max_batch_timeout_seconds = excluded.max_batch_timeout_seconds,
+             max_retries = excluded.max_retries,
+             retry_delay_seconds = excluded.retry_delay_seconds,
+             max_concurrency = excluded.max_concurrency`,
+        )
+        .run(
+          ctx.job.organization,
+          ctx.job.resourceUid,
+          queueUid,
+          workerUid,
+          dlqUid,
+          Number(ctx.job.spec.maxBatchSize ?? 10),
+          Number(ctx.job.spec.maxBatchTimeoutSeconds ?? 5),
+          Number(ctx.job.spec.maxRetries ?? 3),
+          Number(ctx.job.spec.retryDelaySeconds ?? 0),
+          ctx.job.spec.maxConcurrency !== undefined ? Number(ctx.job.spec.maxConcurrency) : null,
+        );
+
+      const consumerId = `qcn_${storageHashKey(ctx.job.organization, ctx.job.resourceUid).slice(0, 16)}`;
       return {
         observed: { exists: true, active: true },
         output: { consumerId },
@@ -626,18 +786,30 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
     },
 
     async detachConsumer(ctx: PortContext): Promise<void> {
-      db.prepare("DELETE FROM consumers WHERE org = ? AND uid = ?").run(
-        ctx.job.organization,
-        ctx.job.resourceUid,
-      );
+      const existing = readConsumer(ctx.job.organization, ctx.job.resourceUid);
+      if (existing) {
+        const qDb = openQueueDb(ctx.job.organization, existing.queue_uid, false);
+        qDb?.prepare("DELETE FROM queue_consumer WHERE consumer_uid = ?").run(ctx.job.resourceUid);
+      }
+      const key = storageHashKey(ctx.job.organization, ctx.job.resourceUid);
+      const cached = consumerDbs.get(key);
+      if (cached) {
+        try {
+          cached.close();
+        } catch {
+          // Ignore
+        }
+        consumerDbs.delete(key);
+      }
+      const base = consumerDbPath(ctx.job.organization, ctx.job.resourceUid);
+      for (const suffix of ["", "-wal", "-shm"]) {
+        rmSync(`${base}${suffix}`, { force: true });
+      }
     },
 
     async observeConsumer(organization: string, resource: Resource): Promise<Observation> {
       const row = readConsumer(organization, resource.uid);
-      const consumerId = `qcn_${createHash("sha256")
-        .update(`${organization}\0${resource.uid}`)
-        .digest("hex")
-        .slice(0, 16)}`;
+      const consumerId = `qcn_${storageHashKey(organization, resource.uid).slice(0, 16)}`;
       return {
         observed: row ? { exists: true, active: true } : { exists: false },
         output: row ? { consumerId } : {},
