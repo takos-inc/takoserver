@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import {
   type EdgeV2MeterCollector,
@@ -10,6 +10,7 @@ import {
   STORAGE_WRITES_METER,
 } from "../meters.ts";
 import type { KvExportEntry, KvPort, PortContext } from "../ports.ts";
+import { openHardenedSqlite } from "./sqlite-guard.ts";
 
 const MAX_KEY_BYTES = 512;
 const MAX_METADATA_BYTES = 1024;
@@ -200,7 +201,7 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
         return null;
       }
     }
-    const db = new DatabaseSync(path);
+    const db = openHardenedSqlite(path);
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec("PRAGMA busy_timeout = 5000;");
