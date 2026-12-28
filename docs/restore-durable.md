@@ -41,6 +41,29 @@ Replaying the deposit, approval and renewal must have no second effect.
 Reporting JPY 8 twice releases JPY 12 once. After both services are cancelled,
 another restart must show two statements and JPY 192 remaining.
 
+## Restoring an older authority snapshot
+
+The fixture deliberately cancels both JPY services on the source after taking
+the checkpoint. It then asks the real `BillingLedger.serviceFunded` decision on
+both stores at the same instant. The later source rejects management and runtime
+admission, while the restored checkpoint accepts both and still shows the old
+allowance, monthly cap, open reservation, and incomplete statement history.
+Only replaying the later cancellation and final reading makes the restored
+decision reject admission. This is a rollback hazard demonstrated by the test,
+not a safe automatic recovery path.
+
+Keep checkout, management admission, runtime execution, dispatch, and collection
+stopped while restoring an older snapshot. Before reopening, reconcile every
+post-checkpoint authority and ledger change against an independent trusted
+record: membership and grants, service cancellation, consent and spending caps,
+payment attempts and reversals, reservations, measurements, and resource effects.
+Preserve original operation, payment, and measurement IDs when replaying; an
+unknown outcome remains blocked until its original external effect is read back.
+If the later record is missing or its completeness cannot be established, keep
+the affected organization stopped and repair forward. The fixture's `resume`
+route only checks its own outbox, invoice, and hold; the deployed service has no
+restore-wide write barrier or source-generation check demonstrated by this test.
+
 The copied SQLite state is opened in a new Miniflare instance with the copied
 key and artifact files. Assertions check the restored Host generation and
 operation records, pending outbox entry, invoice and payment intent, active
@@ -56,7 +79,8 @@ empty outbox, and successful resume. The output reports those effect and lookup
 counts and the post-restore idempotent operation ID.
 
 This proves the fixture's checkpoint-copy, response-loss recovery, and
-post-reconciliation idempotency behavior only.
+post-reconciliation idempotency behavior only. Its JPY cancellation replay is
+explicitly supplied by the test; the fixture does not discover missed events.
 The synthetic effect witness is process-local, keys and artifact are generated
 fixture files, and the marker timestamps are not an RPO measurement. It makes
 no claim about provider backup guarantees, production recovery-point or

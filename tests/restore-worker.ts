@@ -1,7 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { restoreUsage } from "./restore-usage.ts";
 import { restoreWallet } from "./restore-wallet.ts";
-import { organization as walletOrganization } from "./runtime-renewal-fixture.ts";
+import {
+  buyer as walletBuyer,
+  organization as walletOrganization,
+  renewalFixture,
+} from "./runtime-renewal-fixture.ts";
 import { BillingLedger, type Invoice } from "../src/billing/ledger.ts";
 import { collectPostpaidInvoice, type PaymentReceipt } from "../src/billing/payment.ts";
 import { Host } from "../src/core/host.ts";
@@ -74,6 +78,17 @@ async function digest(value: string): Promise<string> {
 export class RestoreHarness extends DurableObject<Env> {
   async wallet(action: Parameters<typeof restoreWallet>[1]) {
     return restoreWallet(durableStore(this.ctx), action);
+  }
+
+  async walletAdmission() {
+    // Read the same funded-service decision used by the account API. A copied
+    // checkpoint alone cannot know about later cancellations at the source.
+    const f = renewalFixture(durableStore(this.ctx));
+    const at = "2026-02-14T00:00:04.000Z";
+    return {
+      management: await f.ledger.serviceFunded(walletBuyer, walletOrganization, "management", at),
+      runtime: await f.ledger.serviceFunded(walletBuyer, walletOrganization, "runtime", at),
+    };
   }
 
   async run(action: string, pendingId?: string) {
@@ -289,6 +304,9 @@ export default {
     const action = new URL(request.url).pathname.slice(1);
     if (action.startsWith("wallet/")) {
       const step = action.slice("wallet/".length);
+      if (step === "admission") {
+        return Response.json(await env.STORE.getByName(walletOrganization).walletAdmission());
+      }
       if (step !== "seed" && step !== "read" && step !== "reconcile" && step !== "verify") {
         throw new Error("Unknown wallet action");
       }

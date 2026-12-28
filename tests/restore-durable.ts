@@ -129,6 +129,14 @@ async function wallet(instance: Miniflare, step: Parameters<typeof restoreWallet
   assert.equal(result.status, 200);
   return result.body;
 }
+async function walletAdmission(instance: Miniflare) {
+  const result = await request<{ management: boolean; runtime: boolean }>(
+    instance,
+    "wallet/admission",
+  );
+  assert.equal(result.status, 200);
+  return result.body;
+}
 
 function assertCheckpoint(state: Snapshot, expectedArtifact: string): void {
   assert.equal(state.completedStatus, "succeeded");
@@ -173,6 +181,7 @@ try {
   const grantId = prepaid.runtime?.id;
   assert.ok(grantId);
   assert.deepEqual(prepaid, expectedWallet(grantId));
+  assert.deepEqual(await walletAdmission(mf), { management: true, runtime: true });
   assert.deepEqual(calls, {
     operationApply: 1,
     operationLookup: 0,
@@ -206,6 +215,7 @@ try {
   // must still contain the original hold before receiving the final reading.
   const closed = await wallet(mf, "reconcile");
   assert.deepEqual(closed, expectedWallet(grantId, true));
+  assert.deepEqual(await walletAdmission(mf), { management: false, runtime: false });
   assert.equal(
     calls.operationApply,
     1,
@@ -244,6 +254,10 @@ try {
   assert.equal(recovered.status, 200);
   assertCheckpoint(recovered.body, manifest.artifactSha256);
   assert.deepEqual(await wallet(mf, "read"), prepaid);
+  // An older checkpoint revives both funded-service decisions even though the
+  // source has already cancelled them. This is a measured rollback hazard, not
+  // permission to reopen traffic before later authority is independently read.
+  assert.deepEqual(await walletAdmission(mf), { management: true, runtime: true });
   assert.equal(recovered.body.confirmedId, seeded.body.confirmedId);
   assert.equal(recovered.body.pendingOperationId, seeded.body.pendingOperationId);
   const refused = await request<{ allowed: boolean; reason: string }>(mf, "resume");
@@ -294,6 +308,7 @@ try {
   assert.equal(allowed.status, 200);
   assert.equal(allowed.body.allowed, true);
   assert.deepEqual(await wallet(mf, "reconcile"), closed);
+  assert.deepEqual(await walletAdmission(mf), { management: false, runtime: false });
   await mf.dispose();
   mf = undefined;
   mf = await start(restoredState, backupKeys, backupArtifact);
@@ -312,6 +327,7 @@ try {
       settledHoldMicros: reconciled.body.usage.following.usageMicros,
       recoveredPrepaidHoldJPYMicros: prepaid.wallet?.reservedMicros,
       prepaidBalanceJPYMicros: closed.wallet?.balanceMicros,
+      staleAdmissionAfterRollback: true,
       externalOperationEffects: calls.operationApply,
       externalPaymentCollections: calls.paymentCollect,
       operationLookups: calls.operationLookup,
