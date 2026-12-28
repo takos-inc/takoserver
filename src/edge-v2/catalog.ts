@@ -738,6 +738,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
 
   const sqliteDatabaseForm: Form = {
     form: EDGE_V2_SQLITE_DATABASE_FORM,
+    recoverFailedCreate: true,
     update: false,
     privateInputs: false,
     interfaces: [EDGE_V2_SQLITE_DATABASE_INTERFACE],
@@ -786,6 +787,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
 
   const kvNamespaceForm: Form = {
     form: EDGE_V2_KV_NAMESPACE_FORM,
+    recoverFailedCreate: true,
     update: false,
     privateInputs: false,
     interfaces: [EDGE_V2_KV_NAMESPACE_INTERFACE],
@@ -799,6 +801,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
 
   const objectBucketForm: Form = {
     form: EDGE_V2_OBJECT_BUCKET_FORM,
+    recoverFailedCreate: true,
     update: false,
     privateInputs: false,
     interfaces: [EDGE_V2_OBJECT_BUCKET_INTERFACE],
@@ -811,6 +814,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
 
   const queueForm: Form = {
     form: EDGE_V2_QUEUE_FORM,
+    recoverFailedCreate: true,
     update: true,
     privateInputs: false,
     interfaces: [EDGE_V2_MESSAGE_QUEUE_INTERFACE],

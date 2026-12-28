@@ -111,6 +111,8 @@ export interface Form {
   form: string;
   update: boolean;
   privateInputs: boolean;
+  /** Internal, operator-gated proof of an existing object after a failed first Create. */
+  recoverFailedCreate?: boolean;
   // Immutable snapshots can be resupplied after lost temporary data, but a
   // subsequent request must prove it carries exactly the original values.
   immutablePrivateInputs?: boolean;
@@ -180,6 +182,20 @@ export interface Job {
   action: Action;
   spec: Document;
 }
+export interface FailedCreateRecoveryOrigin {
+  operationId: string;
+  generation: number;
+}
+/** Public Core checks identity; the private adapter owns the durable physical proof. */
+export interface FailedCreateRecoveryReceipt extends Document {
+  kind: "failed-create-recovery";
+  operationId: string;
+  resourceUid: string;
+  generation: number;
+  originalOperationId: string;
+  originalGeneration: number;
+  form: string;
+}
 export type Evidence =
   // Trusted, non-public Form evidence stays out of Resource, Operation, and logs.
   | { status: "succeeded"; observation: Observation; receipt?: Document }
@@ -195,6 +211,15 @@ export type Evidence =
 export interface Target {
   execute: (job: Job, inputs: Record<string, string>) => Promise<Evidence>;
   reconcile: (job: Job) => Promise<Evidence>;
+  // Private adapter only: verify an already-created object and durably record
+  // one receipt for this new operation. It must never create or replace it.
+  recoverFailedCreate?: (
+    job: Job,
+    origin: FailedCreateRecoveryOrigin,
+  ) => Promise<
+    | { status: "succeeded"; observation: Observation; receipt: FailedCreateRecoveryReceipt }
+    | Exclude<Evidence, { status: "succeeded" }>
+  >;
   // Returns a definitive receipt or permanently revokes every outstanding attempt.
   fence?: (job: Job) => Promise<Evidence>;
   observe: (organization: string, resource: Resource) => Promise<Observation>;

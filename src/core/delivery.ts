@@ -23,6 +23,7 @@ type Claim = {
   secrets: Sealed | null;
   privateSource?: Pending["privateSource"];
   privateCommitment?: string;
+  failedCreateRecovery?: Pending["failedCreateRecovery"];
   reconcile: boolean;
   accepted: number;
   attemptToken: string;
@@ -83,6 +84,7 @@ export function* claim(
     secrets: op.action === "delete" ? null : state.staged,
     privateSource: pending.privateSource,
     privateCommitment: op.action === "delete" ? undefined : state.privateCommitment,
+    failedCreateRecovery: pending.failedCreateRecovery,
     reconcile: pending.claimed,
     accepted: Date.parse(op.createdAt),
     attemptToken,

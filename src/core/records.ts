@@ -1,7 +1,9 @@
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import { identifier } from "./json.ts";
+import type { FailedCreateRecoveryRequest } from "./failed-create-recovery.ts";
+import type { Principal } from "./access.ts";
 import type { Sealed } from "./keys.ts";
-import type { Form, Operation, Reference, Resource } from "./model.ts";
+import type { FailedCreateRecoveryOrigin, Form, Operation, Reference, Resource } from "./model.ts";
 import { busy, dependencyConflict, invalidSpec, notFound, Problem } from "./problem.ts";
 
 export type RecordState = {
@@ -22,6 +24,11 @@ export type Pending = {
   managementCredentialId?: string;
   managementActor?: string;
   privateSource?: "temporary" | "retained";
+  failedCreateRecovery?: {
+    origin: FailedCreateRecoveryOrigin;
+    principal: Principal;
+    request: FailedCreateRecoveryRequest;
+  };
   leaseUntil?: number;
   attemptToken?: string;
 };

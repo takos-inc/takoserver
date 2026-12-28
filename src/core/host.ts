@@ -3,6 +3,11 @@ import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import { put, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import { accept, validateMutation } from "./accept.ts";
+import {
+  acceptFailedCreateRecovery,
+  checkFailedCreateRecoveryFunding,
+  type FailedCreateRecoveryRequest,
+} from "./failed-create-recovery.ts";
 import type { Authorize, Grants, Principal } from "./access.ts";
 import { currentResource, switchResource } from "./binding.ts";
 import {
@@ -37,7 +42,16 @@ import type { Document } from "./json.ts";
 import type { HostKeys } from "./keys.ts";
 import { type Filters, listOperations, listResources } from "./lists.ts";
 import { nextDeadline, prune } from "./maintenance.ts";
-import type { Evidence, Form, Mutation, Resource, Result, Target } from "./model.ts";
+import type {
+  Evidence,
+  FailedCreateRecoveryOrigin,
+  Form,
+  Job,
+  Mutation,
+  Resource,
+  Result,
+  Target,
+} from "./model.ts";
 import { busy, Problem } from "./problem.ts";
 import { operation, resource } from "./records.ts";
 import {
@@ -58,6 +72,11 @@ export type HostOptions = {
   forms: readonly Form[];
   capacity: number;
   authorize: Authorize;
+  /** Read-only owner check at acceptance and every dispatch, installed only by a trusted adapter. */
+  authorizeFailedCreateRecovery?: (
+    principal: Principal,
+    request: FailedCreateRecoveryRequest,
+  ) => Promise<boolean>;
   /** Private acceptance authority recheck before a queued external mutation. */
   authorizeDispatchCredential?: (
     organization: string,
@@ -69,6 +88,44 @@ export type HostOptions = {
   dispatchLeaseMs?: number;
   clock?: () => number;
 };
+function recoveryReceiptMatches(
+  receipt: unknown,
+  job: Job,
+  origin: FailedCreateRecoveryOrigin,
+): boolean {
+  const fields = [
+    "form",
+    "generation",
+    "kind",
+    "operationId",
+    "originalGeneration",
+    "originalOperationId",
+    "resourceUid",
+  ];
+  return (
+    receipt !== null &&
+    typeof receipt === "object" &&
+    !Array.isArray(receipt) &&
+    Object.keys(receipt)
+      .sort()
+      .every((key, index) => key === fields[index]) &&
+    Object.keys(receipt).length === fields.length &&
+    "kind" in receipt &&
+    receipt.kind === "failed-create-recovery" &&
+    "operationId" in receipt &&
+    receipt.operationId === job.operationId &&
+    "resourceUid" in receipt &&
+    receipt.resourceUid === job.resourceUid &&
+    "generation" in receipt &&
+    receipt.generation === job.generation &&
+    "originalOperationId" in receipt &&
+    receipt.originalOperationId === origin.operationId &&
+    "originalGeneration" in receipt &&
+    receipt.originalGeneration === origin.generation &&
+    "form" in receipt &&
+    receipt.form === job.form
+  );
+}
 export class Host {
   private readonly forms: Map<string, Form>;
   private readonly time: () => number;
@@ -291,6 +348,36 @@ export class Host {
       throw new Problem(503, "temporarily-unavailable");
     }
   }
+  async resumeFailedCreate(
+    principal: Principal,
+    key: string,
+    request: FailedCreateRecoveryRequest,
+  ): Promise<Result> {
+    const authorize = this.options.authorizeFailedCreateRecovery;
+    const expected = structuredClone(request);
+    if (!authorize || !(await authorize(principal, expected))) throw new Problem(403, "forbidden");
+    const digest = await this.options.keys.digest("failed-create-recovery.v1", [
+      principal.organization,
+      expected,
+    ]);
+    const id = `op_${crypto.randomUUID()}`;
+    const now = new Date(this.time()).toISOString();
+    return this.run(principal, (grants) =>
+      acceptFailedCreateRecovery({
+        principal,
+        grants,
+        key,
+        digest,
+        id,
+        now,
+        request: expected,
+        forms: this.forms,
+        capacity: this.options.capacity,
+        profile: this.options.profile,
+        accounting: this.options.accounting,
+      }),
+    );
+  }
   async switchBilling(p: Principal, key: string, uid: string, generation: number, body: Document) {
     const profile = this.options.profile;
     if (!profile) throw new Problem(404, "not-found");
@@ -447,7 +534,27 @@ export class Host {
     try {
       let evidence: Evidence;
       try {
-        if (
+        if (intent.failedCreateRecovery) {
+          // An expired lease or lost response must repeat only the private
+          // proof path. Never fall through to ordinary execute/reconcile/fence.
+          const recovery = intent.failedCreateRecovery;
+          if (
+            recovery.principal.organization !== organization ||
+            !this.options.authorizeFailedCreateRecovery ||
+            !(await this.options.authorizeFailedCreateRecovery(
+              recovery.principal,
+              recovery.request,
+            ))
+          )
+            return;
+          if (!target.recoverFailedCreate) return;
+          evidence = await target.recoverFailedCreate(job, recovery.origin);
+          if (
+            evidence.status === "succeeded" &&
+            !recoveryReceiptMatches(evidence.receipt, job, recovery.origin)
+          )
+            return;
+        } else if (
           !reconcile &&
           intent.managementCredentialId &&
           this.options.authorizeDispatchCredential &&
@@ -541,12 +648,37 @@ export class Host {
         leaseReleased = true;
         return pending;
       }
+      if (intent.failedCreateRecovery) {
+        const recovery = intent.failedCreateRecovery;
+        // The owner may have been revoked while the private target was reading
+        // physical state. Do not confirm even a valid receipt in that case.
+        if (
+          !this.options.authorizeFailedCreateRecovery ||
+          !(await this.options.authorizeFailedCreateRecovery(recovery.principal, recovery.request))
+        )
+          return;
+      }
       const profile = this.options.profile;
       const form = this.forms.get(job.form);
       const settlementTime = new Date(this.time()).toISOString();
+      const { authorize, accounting, capacity } = this.options;
       const result = await store.transact(organization, function* () {
         const before = yield* operation(job.operationId);
         if (before.status !== "pending") return { settled: before, release: false };
+        if (intent.failedCreateRecovery && evidence.status === "succeeded") {
+          const state = yield* resource(job.resourceUid);
+          const grants = yield* authorize(intent.failedCreateRecovery.principal);
+          yield* checkFailedCreateRecoveryFunding(
+            intent.failedCreateRecovery.principal,
+            grants,
+            state.resource,
+            before,
+            settlementTime,
+            capacity,
+            profile,
+            accounting,
+          );
+        }
         const previous = isCustomDomainForm(job.form)
           ? (yield* resource(job.resourceUid)).resource
           : null;
