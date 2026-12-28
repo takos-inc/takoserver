@@ -53,6 +53,8 @@ function fixture(
     cardMinimum?: boolean;
     availableServices?: string[];
     roundingExample?: boolean;
+    usageLabel?: (ref: string) => string | undefined;
+    destinations?: boolean;
   } = {},
 ) {
   const session: AccountPageSession = options.mobile
@@ -198,7 +200,12 @@ function fixture(
           },
           runtime: { usageMicros: 0, reservedMicros: 0 },
         },
-        byApp: {},
+        byApp: options.destinations
+          ? {
+              "app-id": { usageMicros: 1, reservedMicros: 0 },
+              pooled: { usageMicros: 0, usageSubmicros: 1, reservedMicros: 0 },
+            }
+          : {},
         blocked: false,
       }
     : {
@@ -220,6 +227,7 @@ function fixture(
   const page = createAccountPage({
     pageUrl,
     apiBaseUrl: "https://host.example/api/v1",
+    usageLabel: options.usageLabel,
     authenticate: async () => session,
     apiFetch: async (request) => {
       const path = new URL(request.url).pathname;
@@ -431,6 +439,45 @@ describe("threshold account page", () => {
     expect(html).toContain("月間上限と支払い状況の範囲");
     expect(html).not.toContain("残高の範囲");
   });
+  test("usage labels clarify shared destinations without replacing references, timestamps or money", async () => {
+    const f = fixture({
+      enrolled: true,
+      destinations: true,
+      usageLabel: (ref) => (ref === "pooled" ? "アプリの稼働（合算）" : "<img src=x> & 検証"),
+    });
+    const html = await (await f.get()).text();
+    expect(html).toContain("<summary>利用先ごとの内訳</summary>");
+    expect(html).toContain("<bdi>アプリの稼働（合算）</bdi>");
+    expect(html).toContain("利用先ID <bdi>pooled</bdi>");
+    expect(html).toContain("利用先ID <bdi>app-id</bdi>");
+    expect(html).toContain("&lt;img src=x&gt; &amp; 検証");
+    expect(html).not.toContain("<img src=x>");
+    expect(html).toContain("集計時点 2026-12-14 01:00 UTC");
+    expect(html.match(/集計時点/g)).toHaveLength(1);
+    expect(html).not.toContain("Z UTC");
+    expect(html).not.toContain("予約 $0.00<");
+    expect(html).toContain("$0.00000001");
+    expect(html).toContain("$0.000001");
+  });
+
+  test("an absent or invalid display label keeps the original usage and mobile read-only access", async () => {
+    const f = fixture({
+      enrolled: true,
+      mobile: true,
+      destinations: true,
+      usageLabel: (ref) => {
+        if (ref === "pooled") throw new Error("private error");
+        return "private\u202einfo";
+      },
+    });
+    const html = await (await f.get()).text();
+    expect(html).toContain("<bdi>pooled</bdi>");
+    expect(html).toContain("<bdi>app-id</bdi>");
+    expect(html).not.toContain("private");
+    expect(html).not.toContain("Z UTC");
+    expect(html).not.toContain("<form");
+  });
+
   test("current usage and collection keep eight decimal places and monthly headroom", async () => {
     const f = fixture({ enrolled: true, mobile: true });
     const response = await f.get();
