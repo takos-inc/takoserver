@@ -205,6 +205,7 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
         "COMMIT",
         "SAVEPOINT tenant",
         "PRAGMA foreign_keys = OFF",
+        "PRAGMA defer_foreign_keys = ON",
       ])
         await expect(Promise.resolve().then(() => db.prepare(sql).run())).rejects.toThrow();
       expect(await db.prepare("SELECT value FROM entries").first<{ value: string }>()).toEqual({
@@ -216,6 +217,150 @@ describe("SelfHost SQLiteDatabase (D1Database) & SQLiteMigration", () => {
         db.prepare("INSERT INTO entries(value) VALUES ('two')"),
       ]);
       expect(batch).toHaveLength(2);
+    } finally {
+      sqlite.close();
+    }
+  });
+  test("transactional migration defers only its leading FK check and rolls back violations", async () => {
+    const sqlite = createSelfHostSqlitePort({ rootDir: makeTempDir() });
+    const resourceUid = "res_deferred_migration";
+    const initialSql = `
+      PRAGMA defer_foreign_keys = ON;
+      CREATE TABLE parents (id INTEGER PRIMARY KEY);
+      CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id));
+      INSERT INTO parents (id) VALUES (1);
+      INSERT INTO children (id, parent_id) VALUES (1, 1);
+    `;
+    const makeMigrationJob = (ref: { url: string; sha256: string }, generation: number) =>
+      makeJob({
+        form: EDGE_V2_SQLITE_MIGRATION_FORM,
+        resourceUid: "res_deferred_migration_job",
+        generation,
+        spec: {
+          database: { resourceUid },
+          manifest: ref,
+          ledgerTable: "_takoform_migrations",
+        },
+      });
+    try {
+      await sqlite.create({
+        job: makeJob({ resourceUid }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+      const initial = await makeMockManifest([{ path: "0001_init.sql", body: initialSql }]);
+      await sqlite.migrate({
+        job: makeMigrationJob(initial.ref, 1),
+        inputs: {},
+        artifacts: initial.fetcher,
+        now: Date.now,
+      });
+      const db = sqlite.binding("org-selfhost", resourceUid);
+      expect(await db.prepare("PRAGMA foreign_keys").first<{ foreign_keys: number }>()).toEqual({
+        foreign_keys: 1,
+      });
+      expect(
+        await db.prepare("PRAGMA defer_foreign_keys").first<{ defer_foreign_keys: number }>(),
+      ).toEqual({
+        defer_foreign_keys: 0,
+      });
+      await expect(
+        Promise.resolve().then(() => db.prepare("PRAGMA defer_foreign_keys = ON").run()),
+      ).rejects.toThrow();
+
+      const invalid = await makeMockManifest([
+        { path: "0001_init.sql", body: initialSql },
+        {
+          path: "0002_bad.sql",
+          body: "PRAGMA defer_foreign_keys = ON; DELETE FROM parents WHERE id = 1;",
+        },
+      ]);
+      await expect(
+        sqlite.migrate({
+          job: makeMigrationJob(invalid.ref, 2),
+          inputs: {},
+          artifacts: invalid.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "migration_sql_failed" });
+      expect(await db.prepare("SELECT id FROM parents").first<{ id: number }>()).toEqual({ id: 1 });
+      expect(
+        await db.prepare("SELECT COUNT(*) AS n FROM _takoform_migrations").first<{ n: number }>(),
+      ).toEqual({
+        n: 1,
+      });
+      expect(await db.prepare("PRAGMA foreign_keys").first<{ foreign_keys: number }>()).toEqual({
+        foreign_keys: 1,
+      });
+      expect(
+        await db.prepare("PRAGMA defer_foreign_keys").first<{ defer_foreign_keys: number }>(),
+      ).toEqual({
+        defer_foreign_keys: 0,
+      });
+
+      const misplaced = await makeMockManifest([
+        { path: "0001_init.sql", body: initialSql },
+        {
+          path: "0002_bad.sql",
+          body: "INSERT INTO parents (id) VALUES (2); PRAGMA defer_foreign_keys = ON;",
+        },
+      ]);
+      await expect(
+        sqlite.migrate({
+          job: makeMigrationJob(misplaced.ref, 2),
+          inputs: {},
+          artifacts: misplaced.fetcher,
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "migration_sql_failed" });
+      expect(await db.prepare("SELECT id FROM parents WHERE id = 2").first()).toBeNull();
+
+      for (const forbidden of [
+        "PRAGMA foreign_keys = OFF",
+        "PRAGMA trusted_schema = ON",
+        "ATTACH DATABASE ':memory:' AS other",
+      ]) {
+        const unrelated = await makeMockManifest([
+          { path: "0001_init.sql", body: initialSql },
+          { path: "0002_rejected.sql", body: `PRAGMA defer_foreign_keys = ON; ${forbidden};` },
+        ]);
+        await expect(
+          sqlite.migrate({
+            job: makeMigrationJob(unrelated.ref, 2),
+            inputs: {},
+            artifacts: unrelated.fetcher,
+            now: Date.now,
+          }),
+        ).rejects.toMatchObject({ code: "migration_sql_failed" });
+      }
+      expect(
+        await db.prepare("SELECT COUNT(*) AS n FROM _takoform_migrations").first<{ n: number }>(),
+      ).toEqual({ n: 1 });
+
+      const valid = await makeMockManifest([
+        { path: "0001_init.sql", body: initialSql },
+        {
+          path: "0002_repair.sql",
+          body: `PRAGMA defer_foreign_keys = ON;
+            DELETE FROM parents WHERE id = 1;
+            INSERT INTO parents (id) VALUES (1);
+            ALTER TABLE parents ADD COLUMN obsolete TEXT;
+            ALTER TABLE parents DROP COLUMN obsolete;`,
+        },
+      ]);
+      const applied = await sqlite.migrate({
+        job: makeMigrationJob(valid.ref, 2),
+        inputs: {},
+        artifacts: valid.fetcher,
+        now: Date.now,
+      });
+      expect(applied.observed.appliedCount).toBe(2);
+      expect(
+        await db.prepare("SELECT parent_id FROM children").first<{ parent_id: number }>(),
+      ).toEqual({ parent_id: 1 });
+      const columns = await db.prepare("PRAGMA table_info(parents)").all<{ name: string }>();
+      expect(columns.results.map((column) => column.name)).toEqual(["id"]);
     } finally {
       sqlite.close();
     }
@@ -1384,6 +1529,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
         "COMMIT",
         "SAVEPOINT tenant",
         "PRAGMA foreign_keys = OFF",
+        "PRAGMA defer_foreign_keys = ON",
       ])
         expect(() => storage.sql.exec(sql)).toThrow();
       await storage.transaction(async (txn) => {

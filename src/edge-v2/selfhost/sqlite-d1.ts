@@ -723,7 +723,8 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
 
           handle.authority.exec("BEGIN IMMEDIATE");
           try {
-            for (const stmt of statements) {
+            let deferredForeignKeys = false;
+            for (const [index, stmt] of statements.entries()) {
               const kw = leadingSqlKeyword(stmt);
               if (
                 DISALLOWED_FIRST_TOKENS.has(kw) ||
@@ -732,7 +733,20 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               ) {
                 throw new Error(`Disallowed SQL statement in transactional migration: ${kw}`);
               }
+              if (
+                /^PRAGMA\s+defer_foreign_keys\s*=\s*ON$/i.test(stripLeadingSqlComments(stmt).trim())
+              ) {
+                if (index !== 0) {
+                  throw new Error("Deferred foreign keys must be the first migration statement");
+                }
+                handle.authority.deferForeignKeysForMigration();
+                deferredForeignKeys = true;
+                continue;
+              }
               db.exec(stmt);
+            }
+            if (deferredForeignKeys && db.prepare("PRAGMA foreign_key_check").get()) {
+              throw new Error("Migration violates foreign key constraints");
             }
             db.prepare(`INSERT INTO ${tableSql} (path, sha256, applied_at) VALUES (?, ?, ?)`).run(
               file.path,
