@@ -938,21 +938,27 @@ export class SubscriptionCheckout {
     principal: Principal,
     organization: string,
   ): Promise<RuntimeAuthorization> {
-    return this.store.transact(organization, () =>
-      this.runtimeAuthorizationTransaction(principal, organization),
+    return this.store.transact(
+      organization,
+      this.runtimeAuthorizationReader(principal, organization),
     );
   }
 
-  /** Compose the current grant check with a protected write in the same
-   * organization's transaction. Neither the caller nor the browser sets time. */
-  *runtimeAuthorizationTransaction(
+  /** Prepare immediately before the protected organization transaction.
+   * Capture the same trusted time on every storage retry. Grant, account,
+   * allowance, payment method and spend checks always read current rows. */
+  runtimeAuthorizationReader(
     principal: Principal,
     organization: string,
-  ): Transaction<RuntimeAuthorization> {
-    const now = this.now();
+  ): () => Transaction<RuntimeAuthorization> {
+    const now = this.now(),
+      grant = this.grant,
+      options = this.options;
+    const actor = structuredClone(principal);
     if (!isInstant(now)) invalid();
-    return (yield* runtimeGrant(this.grant, principal, organization, now, this.options))
-      .authorization;
+    return function* () {
+      return (yield* runtimeGrant(grant, actor, organization, now, options)).authorization;
+    };
   }
 
   /** Trusted management call; never exposed as a public Resource endpoint. */

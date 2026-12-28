@@ -293,18 +293,15 @@ export async function billingContract(store: Store, organization: string) {
     (await checkout.runtimeAuthorization(p, organization)).id === a.id,
     "management cancellation preserves grant",
   );
+  const readAuthorization = checkout.runtimeAuthorizationReader(p, organization);
   check(
-    (
-      await store.transact(organization, () =>
-        checkout.runtimeAuthorizationTransaction(p, organization),
-      )
-    ).id === a.id,
+    (await store.transact(organization, readAuthorization)).id === a.id,
     "the transaction-local grant matches the current contract",
   );
   await rejectCode(
     store.transact(organization, function* () {
       yield* put("test", "billing-revoked", true);
-      return yield* checkout.runtimeAuthorizationTransaction(p, organization);
+      return yield* readAuthorization();
     }),
     "unauthenticated",
   );
