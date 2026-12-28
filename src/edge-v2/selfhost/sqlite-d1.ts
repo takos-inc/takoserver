@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import {
   type EdgeV2MeterCollector,
@@ -10,7 +10,14 @@ import {
   STORAGE_WRITES_METER,
 } from "../meters.ts";
 import { EdgeV2PortError, type PortContext, type SqlitePort } from "../ports.ts";
-import { installSelfHostSqlAuthority } from "./sqlite-authority.ts";
+import {
+  hasTrailingSql,
+  installTenantSqliteAuthorizer,
+  isAllowedTenantPragma,
+  openHardenedSqlite,
+  stripLeadingSqlComments,
+  type TenantSqliteGuard,
+} from "./sqlite-guard.ts";
 
 const MAX_SQL_BYTES = 100 * 1024;
 const MAX_BIND_PARAMS = 999;
@@ -84,7 +91,11 @@ export function splitSqlStatements(sql: string): string[] {
   let hasCode = false;
   let triggerBeginDepth = 0;
   let caseDepth = 0;
+  let parenDepth = 0;
+  let firstWord = "";
   let lastWord = "";
+  let stmtWordCount = 0;
+  let sawPrefixPunct = false;
   let inCreateTrigger = false;
   let afterDot = false;
 
@@ -95,8 +106,12 @@ export function splitSqlStatements(sql: string): string[] {
     hasCode = false;
     triggerBeginDepth = 0;
     caseDepth = 0;
+    parenDepth = 0;
     inCreateTrigger = false;
+    firstWord = "";
     lastWord = "";
+    stmtWordCount = 0;
+    sawPrefixPunct = false;
     afterDot = false;
   };
 
@@ -125,6 +140,7 @@ export function splitSqlStatements(sql: string): string[] {
     // Quoted literal or identifier
     if (ch === "'" || ch === '"' || ch === "`" || ch === "[") {
       hasCode = true;
+      sawPrefixPunct = true;
       const close = ch === "[" ? "]" : ch;
       i += 1;
       let closed = false;
@@ -152,22 +168,33 @@ export function splitSqlStatements(sql: string): string[] {
       while (i < sql.length && /[A-Za-z0-9_]/.test(sql[i]!)) i += 1;
       const word = sql.slice(wordStart, i).toUpperCase();
       if (!afterDot) {
-        if (
+        if (stmtWordCount === 0 && !sawPrefixPunct) {
+          firstWord = word;
+        } else if (
+          !sawPrefixPunct &&
+          firstWord === "CREATE" &&
           word === "TRIGGER" &&
-          (lastWord === "CREATE" || lastWord === "TEMP" || lastWord === "TEMPORARY")
+          ((stmtWordCount === 1 && lastWord === "CREATE") ||
+            (stmtWordCount === 2 && (lastWord === "TEMP" || lastWord === "TEMPORARY")))
         ) {
           inCreateTrigger = true;
-        } else if (inCreateTrigger && word === "BEGIN" && triggerBeginDepth === 0) {
+        } else if (
+          inCreateTrigger &&
+          word === "BEGIN" &&
+          triggerBeginDepth === 0 &&
+          parenDepth === 0
+        ) {
           triggerBeginDepth = 1;
         } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "CASE") {
           caseDepth += 1;
         } else if (inCreateTrigger && triggerBeginDepth > 0 && word === "END") {
           if (caseDepth > 0) {
             caseDepth -= 1;
-          } else {
+          } else if (parenDepth === 0) {
             triggerBeginDepth -= 1;
           }
         }
+        stmtWordCount += 1;
         lastWord = word;
       } else {
         lastWord = "";
@@ -183,35 +210,33 @@ export function splitSqlStatements(sql: string): string[] {
       i += 1;
       continue;
     }
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+    }
     hasCode = true;
+    sawPrefixPunct = true;
     lastWord = "";
     afterDot = ch === ".";
     i += 1;
+  }
+  if (triggerBeginDepth !== 0 || caseDepth !== 0) {
+    throw new Error("Unterminated SQL trigger or CASE block");
   }
   flush(sql.length);
   return statements;
 }
 
-const DISALLOWED_FIRST_TOKENS = new Set(["ATTACH", "DETACH"]);
-const DISALLOWED_TX_TOKENS = new Set(["BEGIN", "COMMIT", "END", "ROLLBACK"]);
-
-function stripLeadingSqlComments(stmt: string): string {
-  let idx = 0;
-  while (idx < stmt.length) {
-    if (/\s/.test(stmt[idx]!)) {
-      idx += 1;
-    } else if (stmt[idx] === "-" && stmt[idx + 1] === "-") {
-      idx += 2;
-      while (idx < stmt.length && stmt[idx] !== "\n") idx += 1;
-    } else if (stmt[idx] === "/" && stmt[idx + 1] === "*") {
-      const end = stmt.indexOf("*/", idx + 2);
-      idx = end === -1 ? stmt.length : end + 2;
-    } else {
-      break;
-    }
-  }
-  return stmt.slice(idx);
-}
+const DISALLOWED_FIRST_TOKENS = new Set(["ATTACH", "DETACH", "VACUUM"]);
+const DISALLOWED_TX_TOKENS = new Set([
+  "BEGIN",
+  "COMMIT",
+  "END",
+  "ROLLBACK",
+  "SAVEPOINT",
+  "RELEASE",
+]);
 
 function leadingSqlKeyword(stmt: string): string {
   const rest = stripLeadingSqlComments(stmt);
@@ -233,17 +258,29 @@ function assertAllowedRuntimeSql(sql: string): string {
   const stmt = statements[0]!;
   const rest = stripLeadingSqlComments(stmt);
   const leading = leadingSqlKeyword(stmt);
-  if (DISALLOWED_FIRST_TOKENS.has(leading)) {
+  if (DISALLOWED_FIRST_TOKENS.has(leading) || DISALLOWED_TX_TOKENS.has(leading)) {
     throw new Error(`Disallowed SQL statement: ${leading}`);
   }
-  if (
-    leading === "PRAGMA" &&
-    /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?foreign_keys\s*(?:=|\()/i.test(rest)
-  ) {
-    throw new Error("Disallowed PRAGMA foreign_keys mutation");
+  if (leading === "PRAGMA") {
+    const pragmaMatch =
+      /^PRAGMA\s+(?:(?:"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_]*)([\s\S]*)$/i.exec(
+        rest,
+      );
+    if (!pragmaMatch) {
+      throw new Error("Disallowed PRAGMA statement");
+    }
+    const pragmaName = pragmaMatch[1]!;
+    const pragmaTail = stripLeadingSqlComments(pragmaMatch[2] ?? "");
+    const hasValueArg = pragmaTail.startsWith("=") || pragmaTail.startsWith("(");
+    if (!isAllowedTenantPragma(pragmaName, hasValueArg)) {
+      throw new Error(`Disallowed PRAGMA statement: ${pragmaName}`);
+    }
   }
   if (/\bload_extension\s*\(/i.test(stmt)) {
     throw new Error("Disallowed SQL function: load_extension");
+  }
+  if (/\bpragma_database_list\b/i.test(stmt)) {
+    throw new Error("Disallowed PRAGMA table function: pragma_database_list");
   }
   return stmt;
 }
@@ -291,6 +328,9 @@ function createPreparedStatement(
       (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
     );
     const prepared = db.prepare(sql);
+    if (hasTrailingSql(sql.slice(prepared.sourceSQL.length))) {
+      throw new Error("prepare() accepts exactly one SQL statement");
+    }
     const columns = prepared.columns();
     let results: unknown[] = [];
     let lastRowId = 0;
@@ -401,12 +441,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
   const now = options.now ?? Date.now;
   const openDbs = new Map<
     string,
-    {
-      db: DatabaseSync;
-      path: string;
-      version: string;
-      authority: ReturnType<typeof installSelfHostSqlAuthority>;
-    }
+    { db: DatabaseSync; path: string; version: string; guard: TenantSqliteGuard }
   >();
   const dbLocks = new Map<string, Promise<void>>();
 
@@ -450,7 +485,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         return null;
       }
     }
-    const db = new DatabaseSync(path);
+    const db = openHardenedSqlite(path);
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec("PRAGMA foreign_keys = ON;");
@@ -464,14 +499,14 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         "none",
       );
     }
-    let authority: ReturnType<typeof installSelfHostSqlAuthority>;
+    let guard: TenantSqliteGuard;
     try {
-      authority = installSelfHostSqlAuthority(db);
+      guard = installTenantSqliteAuthorizer(db);
     } catch (error) {
       db.close();
       throw error;
     }
-    const handle = { db, path, version, authority };
+    const handle = { db, path, version, guard };
     openDbs.set(key, handle);
     return handle;
   };
@@ -519,7 +554,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         return withDbLock(organization, resourceUid, () => {
           const handle = ensureOpen();
           const results: D1Result<T>[] = [];
-          handle.authority.exec("BEGIN IMMEDIATE");
+          handle.guard.runHost(() => handle.db.exec("BEGIN IMMEDIATE"));
           try {
             for (const stmt of statements) {
               const internal = (stmt as unknown as Record<symbol, InternalStatement | undefined>)[
@@ -530,11 +565,13 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               }
               results.push(internal.runAllSync<T>());
             }
-            handle.authority.exec("COMMIT");
+            handle.guard.runHost(() => handle.db.exec("COMMIT"));
             return results;
           } catch (err) {
             try {
-              handle.authority.exec("ROLLBACK");
+              if (handle.db.isTransaction) {
+                handle.guard.runHost(() => handle.db.exec("ROLLBACK"));
+              }
             } catch {
               // Already rolled back by SQLite
             }
@@ -721,7 +758,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
             );
           }
 
-          handle.authority.exec("BEGIN IMMEDIATE");
+          handle.guard.runHost(() => db.exec("BEGIN IMMEDIATE"));
           try {
             let deferredForeignKeys = false;
             for (const [index, stmt] of statements.entries()) {
@@ -739,11 +776,20 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
                 if (index !== 0) {
                   throw new Error("Deferred foreign keys must be the first migration statement");
                 }
-                handle.authority.deferForeignKeysForMigration();
+                // Only this fixed host statement may defer checks, and only
+                // within this migration transaction.
+                handle.guard.runHost(() => db.exec("PRAGMA defer_foreign_keys = ON"));
                 deferredForeignKeys = true;
                 continue;
               }
-              db.exec(stmt);
+              const prepared = db.prepare(stmt);
+              if (hasTrailingSql(stmt.slice(prepared.sourceSQL.length))) {
+                throw new Error("Migration statement contained unexpected trailing SQL");
+              }
+              prepared.run();
+              if (!db.isTransaction) {
+                throw new Error("Migration exited host transaction");
+              }
             }
             if (deferredForeignKeys && db.prepare("PRAGMA foreign_key_check").get()) {
               throw new Error("Migration violates foreign key constraints");
@@ -753,7 +799,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               file.sha256,
               new Date(ctx.now()).toISOString(),
             );
-            handle.authority.exec("COMMIT");
+            handle.guard.runHost(() => db.exec("COMMIT"));
             options.meters?.record(
               ctx.job.organization,
               ctx.job.resourceUid,
@@ -763,7 +809,9 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
             );
           } catch {
             try {
-              handle.authority.exec("ROLLBACK");
+              if (db.isTransaction) {
+                handle.guard.runHost(() => db.exec("ROLLBACK"));
+              }
             } catch {
               // Ignore rollback error
             }
@@ -833,8 +881,13 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
       if (!handle) return null;
       const tempPath = join(dir, `.export-${randomUUID()}.sqlite`);
       try {
-        handle.authority.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        handle.authority.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
+        handle.guard.runHost(
+          () => {
+            handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+            handle.db.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
+          },
+          { allowAttach: true },
+        );
         return new Uint8Array(readFileSync(tempPath));
       } finally {
         rmSync(tempPath, { force: true });

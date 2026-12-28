@@ -64,10 +64,12 @@ function attemptId(body: Body): string {
 }
 
 describe("correlated async funding", () => {
-  test("postpaid top-up applies only the cap checked for that same allowance state", async () => {
+  test("postpaid top-up rechecks the cap after a concurrent funding change", async () => {
     const profile = probeProfile();
     let nested: (() => Promise<void>) | null = null;
-    profile.verifyPostpaid = async () => {
+    const checkedCaps: string[] = [];
+    profile.verifyPostpaid = async (...args: unknown[]) => {
+      checkedCaps.push(args[3] as string);
       if (nested) {
         const run = nested;
         nested = null;
@@ -96,9 +98,10 @@ describe("correlated async funding", () => {
       tokens.token,
       "initial-postpaid-topup",
     );
-    expect(first.status).toBe(409);
+    expect(first.status).toBe(200);
+    expect(checkedCaps).toEqual(["5.00", "6", "6", "7"]);
     const current = await f.request(`/allowances/${allowanceId}`);
-    expect(current.body.maxAmount).toBe("6");
+    expect(current.body.maxAmount).toBe("7");
   });
   test("open is pending, redacted, replayable, and confirms from durable evidence", async () => {
     const f = await fixture();

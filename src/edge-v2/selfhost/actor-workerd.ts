@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import {
   ACTOR_ACTIVE_MIB_SECONDS_METER,
@@ -13,7 +13,11 @@ import {
   STORAGE_WRITES_METER,
 } from "../meters.ts";
 import type { ActorExportState, ActorPort, PortContext } from "../ports.ts";
-import { installSelfHostSqlAuthority } from "./sqlite-authority.ts";
+import {
+  installTenantSqliteAuthorizer,
+  openHardenedSqlite,
+  type TenantSqliteGuard,
+} from "./sqlite-guard.ts";
 
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 
@@ -186,14 +190,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
   const now = options.now ?? Date.now;
   const namespaces = new Map<string, { className: string; dir: string }>();
   const registeredHandlers = new Map<string, EdgeV2ActorHandler>();
-  const actorDbs = new Map<
-    string,
-    {
-      db: DatabaseSync;
-      path: string;
-      authority: ReturnType<typeof installSelfHostSqlAuthority>;
-    }
-  >();
+  const actorDbs = new Map<string, { db: DatabaseSync; path: string; guard: TenantSqliteGuard }>();
   const actorLocks = new Map<string, Promise<void>>();
   const actorGates = new Map<string, Promise<void>>();
   const actorSockets = new Map<
@@ -235,7 +232,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       }
     }
     mkdirSync(nsDir, { recursive: true });
-    const db = new DatabaseSync(path);
+    const db = openHardenedSqlite(path);
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec("PRAGMA foreign_keys = ON;");
@@ -255,14 +252,14 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         attachment TEXT
       );
     `);
-    let authority: ReturnType<typeof installSelfHostSqlAuthority>;
+    let guard: TenantSqliteGuard;
     try {
-      authority = installSelfHostSqlAuthority(db);
+      guard = installTenantSqliteAuthorizer(db);
     } catch (error) {
       db.close();
       throw error;
     }
-    const handle = { db, path, authority };
+    const handle = { db, path, guard };
     actorDbs.set(cacheKey, handle);
     return handle;
   };
@@ -293,7 +290,7 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
   const buildActorState = (org: string, uid: string, id: EdgeV2ActorId): EdgeV2ActorState => {
     const actorId = id.toString();
     const handle = openActorDb(org, uid, actorId, true)!;
-    const { db, path, authority } = handle;
+    const { db, path, guard } = handle;
     const socketKey = `${org}\0${uid}\0${actorId}`;
     const recordRead = (count = 1) => {
       options.meters?.record(org, uid, STORAGE_READS_METER, count, now());
@@ -304,6 +301,9 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
 
     const sql: EdgeV2ActorSql = {
       exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): EdgeV2SqlCursor<T> {
+        if (typeof query !== "string" || !query.isWellFormed()) {
+          throw new TypeError("SQL query must be a valid UTF-8 string");
+        }
         const before = Number(
           (db.prepare("SELECT total_changes() AS n").get() as { n: number | bigint }).n,
         );
@@ -455,20 +455,24 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
             rolledBack = true;
           },
         };
-        authority.exec(`SAVEPOINT ${sp}`);
+        guard.runHost(() => db.exec(`SAVEPOINT ${sp}`));
         try {
           const result = await closure(txn);
           if (rolledBack) {
-            authority.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-            authority.exec(`RELEASE SAVEPOINT ${sp}`);
+            guard.runHost(() => {
+              db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+              db.exec(`RELEASE SAVEPOINT ${sp}`);
+            });
           } else {
-            authority.exec(`RELEASE SAVEPOINT ${sp}`);
+            guard.runHost(() => db.exec(`RELEASE SAVEPOINT ${sp}`));
           }
           return result;
         } catch (err) {
           try {
-            authority.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-            authority.exec(`RELEASE SAVEPOINT ${sp}`);
+            guard.runHost(() => {
+              db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+              db.exec(`RELEASE SAVEPOINT ${sp}`);
+            });
           } catch {
             // Ignore rollback error
           }
@@ -478,15 +482,17 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       transactionSync<T>(closure: () => T): T {
         txnSeq += 1;
         const sp = `actor_txn_sync_${txnSeq}`;
-        authority.exec(`SAVEPOINT ${sp}`);
+        guard.runHost(() => db.exec(`SAVEPOINT ${sp}`));
         try {
           const result = closure();
-          authority.exec(`RELEASE SAVEPOINT ${sp}`);
+          guard.runHost(() => db.exec(`RELEASE SAVEPOINT ${sp}`));
           return result;
         } catch (err) {
           try {
-            authority.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-            authority.exec(`RELEASE SAVEPOINT ${sp}`);
+            guard.runHost(() => {
+              db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+              db.exec(`RELEASE SAVEPOINT ${sp}`);
+            });
           } catch {
             // Ignore
           }
@@ -843,8 +849,13 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
       const nsDir = join(root, nsHash(organization, resourceUid));
       const tempPath = join(nsDir, `.export-${randomUUID()}.sqlite`);
       try {
-        handle.authority.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        handle.authority.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
+        handle.guard.runHost(
+          () => {
+            handle.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+            handle.db.exec(`VACUUM INTO '${tempPath.replaceAll("'", "''")}'`);
+          },
+          { allowAttach: true },
+        );
         return {
           contentType: "application/vnd.sqlite3",
           body: new Uint8Array(readFileSync(tempPath)),
