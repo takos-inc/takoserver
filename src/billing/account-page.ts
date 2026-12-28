@@ -609,7 +609,7 @@ function validUsage(value: unknown): value is AccountUsage {
     )
   );
 }
-function validThresholdStatement(value: unknown): value is ThresholdStatement {
+export function validThresholdStatement(value: unknown): value is ThresholdStatement {
   if (!object(value) || !instant(value.start) || !instant(value.end)) return false;
   const hasAdjustment = Object.hasOwn(value, "cardAdjustment");
   if (
@@ -632,7 +632,7 @@ function validThresholdStatement(value: unknown): value is ThresholdStatement {
   const usage = usdUnits(value.managementAmount) + usdUnits(value.runtimeAmount);
   return validCardStatement(value, value.baseMicros, usage, usdUnits(value.total));
 }
-function validStatementPage(
+export function validStatementPage(
   value: unknown,
   statement: ThresholdStatement,
   after: number,
@@ -670,16 +670,19 @@ function validStatementPage(
     )
   )
     return false;
-  if (!statement.cardAdjustment) return true;
-  const minimum = BigInt(statement.cardAdjustment.minimumMicros) * 100n;
+  const minimum = statement.cardAdjustment
+    ? BigInt(statement.cardAdjustment.minimumMicros) * 100n
+    : null;
   let applied = 0n;
   for (const payment of payments) {
     const charge = usdUnits(payment.amount);
     const allocation = usdUnits(payment.appliedAmount);
-    if (charge < minimum || charge % 1_000_000n || allocation % 1_000_000n) return false;
+    if (minimum !== null && (charge < minimum || charge % 1_000_000n || allocation % 1_000_000n))
+      return false;
     applied += allocation;
   }
-  return after !== 0 || value.nextAfter !== null || applied === usdUnits(statement.total);
+  const total = usdUnits(statement.total);
+  return after === 0 && value.nextAfter === null ? applied === total : applied < total;
 }
 function validOrder(value: unknown): value is CheckoutStatus {
   if (

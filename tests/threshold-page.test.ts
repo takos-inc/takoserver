@@ -427,6 +427,10 @@ describe("threshold account page", () => {
     expect((await detail()).status).toBe(200);
     expect((await detail("allocation")).status).toBe(503);
     expect((await detail("floor")).status).toBe(503);
+    // Earlier contracts without a card minimum must reconcile to the same total.
+    const legacy = { enrolled: true, mobile: true, history: true };
+    expect((await fixture(legacy).get(url)).status).toBe(200);
+    expect((await fixture({ ...legacy, corrupt: "allocation" }).get(url)).status).toBe(503);
   });
   test("runtime rate precision and renewed allowance use the USD payment terms", async () => {
     const f = fixture({ runtime: true });
