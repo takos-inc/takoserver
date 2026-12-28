@@ -52,6 +52,7 @@ function fixture(
     history?: boolean;
     cardMinimum?: boolean;
     availableServices?: string[];
+    roundingExample?: boolean;
   } = {},
 ) {
   const session: AccountPageSession = options.mobile
@@ -181,14 +182,20 @@ function fixture(
         asOf: "2026-12-14T01:00:00.000Z",
         period: { start: "2026-12-14T00:00:00.000Z", end: "2027-01-14T00:00:00.000Z" },
         active: status.active,
-        usageMicros: 1,
-        usageSubmicros: 1,
-        reservedMicros: 0,
-        projectedMicros: 2_000_001,
-        projectedSubmicros: 1,
+        usageMicros: options.roundingExample ? 130_701 : 1,
+        usageSubmicros: options.roundingExample ? 13 : 1,
+        reservedMicros: options.roundingExample ? 43_579 : 0,
+        ...(options.roundingExample ? { reservedSubmicros: 99 } : {}),
+        projectedMicros: options.roundingExample ? 2_174_281 : 2_000_001,
+        projectedSubmicros: options.roundingExample ? 12 : 1,
         minimumAdjustmentMicros: 0,
         byService: {
-          management: { usageMicros: 1, usageSubmicros: 1, reservedMicros: 0 },
+          management: {
+            usageMicros: options.roundingExample ? 130_701 : 1,
+            usageSubmicros: options.roundingExample ? 13 : 1,
+            reservedMicros: options.roundingExample ? 43_579 : 0,
+            ...(options.roundingExample ? { reservedSubmicros: 99 } : {}),
+          },
           runtime: { usageMicros: 0, reservedMicros: 0 },
         },
         byApp: {},
@@ -431,12 +438,18 @@ describe("threshold account page", () => {
     expect(response.status).toBe(200);
     expect(html).toContain('Takoserver での実行 <span class="pill ">利用中</span>');
     expect(html).toContain('aria-labelledby="billing-summary-title"');
-    expect(html).toContain('<h3 id="billing-summary-title">請求見込み</h3>');
+    expect(html).toContain('<h3 id="billing-summary-title">今期のご利用額</h3>');
+    expect(html).toContain('<p class="amount">$2.00</p>');
+    expect(html).toContain(
+      "基本料と確定した利用分の合計です。予約中の料金は、使った分だけ加算されます。",
+    );
+    expect(html).toContain("<summary>金額の内訳</summary>");
     expect(html).toContain("<span>組織共通の月額基本料</span><span>$2.00 / 月</span>");
-    expect(html).toContain("<span>従量利用</span><span>$0.00000101</span>");
+    expect(html).toContain("<span>実測した従量利用</span><span>$0.00000101</span>");
     expect(html).toContain("<span>予約中</span><span>$0.00</span>");
     expect(html).toContain("<span>月間総額上限</span><span>$30.00</span>");
-    expect(html).toContain("<span>上限まで残り</span><span>$27.99999899</span>");
+    expect(html).toContain("<span>上限までの残り</span><span>$27.99</span>");
+    expect(html).toContain("<span>予約分を引いた残り</span><span>$27.99999899</span>");
     expect(html).toContain(
       "未精算分が $10.00 に達したとき、または請求期間の終了時に自動精算します。",
     );
@@ -458,6 +471,23 @@ describe("threshold account page", () => {
     expect(html).not.toContain('href="#cancel-management"');
     expect(html).not.toContain('href="/account/payment-method"');
     expect(html).not.toContain("<form");
+  });
+
+  test("threshold headline truncates base plus measured use to cents and keeps holds in exact details and cap headroom", async () => {
+    const f = fixture({ enrolled: true, roundingExample: true });
+    const response = await f.get();
+    const html = await response.text();
+    expect(response.status).toBe(200);
+    expect(html).toContain('<h3 id="billing-summary-title">今期のご利用額</h3>');
+    expect(html).toContain('<p class="amount">$2.13</p>');
+    expect(html).toContain("<span>上限までの残り</span><span>$27.82</span>");
+    expect(html.slice(0, html.indexOf("<summary>金額の内訳</summary>"))).not.toContain(
+      "$2.17428112",
+    );
+    expect(html).toContain("<span>実測した従量利用</span><span>$0.13070113</span>");
+    expect(html).toContain("<span>予約中</span><span>$0.04357999</span>");
+    expect(html).toContain("<span>上限計算用合計（予約分を含む）</span><span>$2.17428112</span>");
+    expect(html).toContain("<span>予約分を引いた残り</span><span>$27.82571888</span>");
   });
   test("active web subscription has one readable summary and direct payment and individual-cancel access", async () => {
     const html = await (await fixture({ enrolled: true }).get()).text();

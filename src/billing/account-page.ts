@@ -185,6 +185,12 @@ function exactDollars(micros: number, submicros = 0): string {
     .padEnd(2, "0");
   return `$${whole.toLocaleString("en-US")}.${fraction}`;
 }
+/** USD billing truncates only the period total. Never round the available
+ * budget up, or include unspent reservations in the displayed usage. */
+function wholeCents(micros: number): string {
+  if (!Number.isSafeInteger(micros) || micros < 0) throw new TypeError("Invalid money");
+  return exactDollars(micros - (micros % 10_000));
+}
 function remainingDollars(maximumMicros: number, usedMicros: number, usedSubmicros = 0): string {
   const remaining =
     BigInt(maximumMicros) * 100n - BigInt(usedMicros) * 100n - BigInt(usedSubmicros);
@@ -844,7 +850,7 @@ function usageCard(view: View, summaryInOverview = false): string {
   const maximum = status.consent?.maximumMicros ?? 0;
   const limit =
     maximum > 0
-      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="月間総額上限に対する請求見込み"></meter><p class="small muted">${threshold ? "上に表示した契約済み上限を超える新しい有料処理は停止します。" : `合意した月間上限 ${money(maximum, currency)}。超過する新しい有料処理は停止します。`}</p>${threshold ? `<div class="row"><span>今期の残り上限</span><span>${remainingDollars(maximum, usage.projectedMicros, usage.projectedSubmicros)}</span></div>` : ""}`
+      ? `<meter min="0" max="${maximum}" value="${Math.min(usage.projectedMicros, maximum)}" aria-label="${threshold ? "月間上限に対する利用額と予約" : "月間総額上限に対する請求見込み"}"></meter><p class="small muted">${threshold ? "上に表示した契約済み上限を超える新しい有料処理は停止します。" : `合意した月間上限 ${money(maximum, currency)}。超過する新しい有料処理は停止します。`}</p>${threshold ? `<div class="row"><span>上限まで残り（予約分を含む）</span><span>${remainingDollars(maximum, usage.projectedMicros, usage.projectedSubmicros)}</span></div>` : ""}`
       : '<p class="muted">有料契約はありません。</p>';
   const baseCharge =
     usage.baseChargeMicros === undefined ? "—" : money(usage.baseChargeMicros, currency);
@@ -1519,10 +1525,16 @@ function accountOverviewCard(
           } as const;
           const periodEnd = view.usage.period?.end;
           const nextCollection = `未精算分が ${money(thresholdTerms.thresholdMicros, "USD")} に達したとき、または請求期間の終了時に自動精算します。${periodEnd ? `次回更新 ${esc(periodEnd.slice(0, 16).replace("T", " "))} UTC` : ""}`;
+          const base = view.usage.baseChargeMicros ?? thresholdTerms.monthlyBaseMicros;
+          const used = wholeCents(base + view.usage.usageMicros);
+          const capDetails =
+            cap === undefined
+              ? ""
+              : `<div class="row"><span>予約分を引いた残り</span><span>${remainingDollars(cap, view.usage.projectedMicros, view.usage.projectedSubmicros)}</span></div>`;
           const capSummary =
             cap === undefined
               ? ""
-              : `<div class="row"><span>月間総額上限</span><span>${money(cap, "USD")}</span></div><div class="row"><span>上限まで残り</span><span>${remainingDollars(cap, view.usage.projectedMicros, view.usage.projectedSubmicros)}</span></div>`;
+              : `<div class="row"><span>月間総額上限</span><span>${money(cap, "USD")}</span></div><div class="row"><span>上限までの残り</span><span>${wholeCents(Math.max(0, cap - view.usage.projectedMicros - (view.usage.projectedSubmicros ? 1 : 0)))}</span></div>`;
           const paymentState = status.collection
             ? stateLabel[status.collection.state]
             : "利用状況を確認中";
@@ -1530,7 +1542,7 @@ function accountOverviewCard(
             status.collection && usdUnits(status.collection.pendingAmount) > 0n
               ? ` · 決済中 ${usdText(status.collection.pendingAmount)}`
               : "";
-          return `<section class="billing-summary" aria-labelledby="billing-summary-title"><p class="eyebrow">今期の請求</p><h3 id="billing-summary-title">請求見込み</h3><p class="amount">${exactDollars(view.usage.projectedMicros, view.usage.projectedSubmicros)}</p><div class="row"><span>組織共通の月額基本料</span><span>${money(view.usage.baseChargeMicros ?? thresholdTerms.monthlyBaseMicros, "USD")} / 月</span></div><div class="row"><span>従量利用</span><span>${exactDollars(view.usage.usageMicros, view.usage.usageSubmicros)}</span></div><div class="row"><span>予約中</span><span>${exactDollars(view.usage.reservedMicros, view.usage.reservedSubmicros)}</span></div>${capSummary}<div class="summary-status"><strong>${paymentState}${pending}</strong><p>${nextCollection}</p><p class="small muted">集計時点 ${esc(view.usage.asOf)} UTC</p></div></section>`;
+          return `<section class="billing-summary" aria-labelledby="billing-summary-title"><h3 id="billing-summary-title">今期のご利用額</h3><p class="amount">${used}</p><p class="small muted">基本料と確定した利用分の合計です。予約中の料金は、使った分だけ加算されます。</p>${capSummary}<details class="billing-terms"><summary>金額の内訳</summary><div class="row"><span>組織共通の月額基本料</span><span>${exactDollars(base)} / 月</span></div><div class="row"><span>実測した従量利用</span><span>${exactDollars(view.usage.usageMicros, view.usage.usageSubmicros)}</span></div><div class="row"><span>予約中</span><span>${exactDollars(view.usage.reservedMicros, view.usage.reservedSubmicros)}</span></div><div class="row"><span>上限計算用合計（予約分を含む）</span><span>${exactDollars(view.usage.projectedMicros, view.usage.projectedSubmicros)}</span></div>${capDetails}</details><div class="summary-status"><strong>${paymentState}${pending}</strong><p>${nextCollection}</p><p class="small muted">集計時点 ${esc(view.usage.asOf)} UTC</p></div></section>`;
         })()
       : "";
   const pending = view.order?.state;
