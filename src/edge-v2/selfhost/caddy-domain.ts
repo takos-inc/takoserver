@@ -1,5 +1,6 @@
 import type { Observation, Resource } from "../../core/model.ts";
 import { type DomainPort, EdgeV2PortError, type PortContext } from "../ports.ts";
+import { canonicalCustomDomainHostname } from "../network.ts";
 
 export interface DnsInstruction {
   readonly type: "CNAME" | "A" | "AAAA" | "TXT";
@@ -16,6 +17,7 @@ export interface CaddyDomainTargetInfo {
 export interface SelfHostDomainOptions {
   /** Edge CNAME target hostname advertised to customers (e.g. "edge.selfhost.example"). */
   readonly cnameTarget?: string;
+  readonly baseDomain?: string;
   readonly now?: () => number;
   /** Resolves a Worker or Container resourceUid to its upstream URL and exposure. */
   readonly resolveTarget: (
@@ -26,6 +28,24 @@ export interface SelfHostDomainOptions {
   readonly verifyDns?: (hostname: string, cnameTarget: string) => Promise<boolean> | boolean;
   /** Optional live TLS certificate check (e.g. Caddy ACME state) used during `?refresh=true`. */
   readonly verifyTls?: (hostname: string) => Promise<boolean> | boolean;
+}
+
+export function isSelfHostReservedDomain(
+  hostname: string,
+  baseDomain?: string,
+  cnameTarget?: string,
+): boolean {
+  const canonical = canonicalCustomDomainHostname(hostname);
+  if (!canonical) return false;
+  const bases = baseDomain
+    ? [baseDomain]
+    : ["workers.selfhost.invalid", "containers.selfhost.invalid"];
+  return (
+    bases.some((base) => {
+      const reserved = canonicalCustomDomainHostname(base);
+      return reserved !== null && (canonical === reserved || canonical.endsWith(`.${reserved}`));
+    }) || canonical === canonicalCustomDomainHostname(cnameTarget ?? "ingress.selfhost.invalid")
+  );
 }
 
 interface DomainRecord {
@@ -88,7 +108,9 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
     },
 
     generateCaddyConfig() {
-      const sorted = [...records.values()].sort((a, b) => a.hostname.localeCompare(b.hostname));
+      const sorted = [...records.values()]
+        .filter((rec) => rec.dnsVerified)
+        .sort((a, b) => a.hostname.localeCompare(b.hostname));
       return {
         apps: {
           http: {
@@ -128,7 +150,13 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
     },
 
     async provision(ctx: PortContext): Promise<Observation> {
-      const hostname = String(ctx.job.spec.hostname);
+      const hostname = canonicalCustomDomainHostname(String(ctx.job.spec.hostname));
+      if (!hostname) {
+        throw new EdgeV2PortError("domain_not_allowed", "Invalid domain", "none");
+      }
+      if (isSelfHostReservedDomain(hostname, options.baseDomain, cnameTarget)) {
+        throw new EdgeV2PortError("domain_not_allowed", "Platform domain is reserved", "none");
+      }
       const targetUid = (ctx.job.spec.target as { resourceUid: string }).resourceUid;
       const tlsMinVersion = (ctx.job.spec.tlsMinVersion as "1.2" | "1.3" | undefined) ?? "1.2";
 
@@ -145,6 +173,9 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
       }
 
       const k = key(ctx.job.organization, ctx.job.resourceUid);
+      if ([...records].some(([otherKey, rec]) => otherKey !== k && rec.hostname === hostname)) {
+        throw new EdgeV2PortError("domain_not_allowed", "Domain is already assigned", "none");
+      }
       const existing = records.get(k);
       const dnsVerified = options.verifyDns
         ? await options.verifyDns(hostname, cnameTarget)

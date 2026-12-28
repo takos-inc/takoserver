@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { Observation, Resource } from "../../core/model.ts";
 import {
@@ -20,6 +20,7 @@ import {
 } from "./sqlite-guard.ts";
 
 const HEX_64_RE = /^[0-9a-f]{64}$/;
+const actorIds = new WeakMap<object, string>();
 
 export interface EdgeV2ActorId {
   toString(): string;
@@ -130,15 +131,17 @@ function nsHash(org: string, uid: string): string {
 }
 
 function makeActorId(hex: string, name?: string): EdgeV2ActorId {
-  return {
+  const id: EdgeV2ActorId = Object.freeze({
     ...(name !== undefined ? { name } : {}),
     toString() {
       return hex;
     },
-    equals(other) {
-      return other.toString() === hex;
+    equals(other: EdgeV2ActorId) {
+      return typeof other === "object" && other !== null && actorIds.get(other) === hex;
     },
-  };
+  });
+  actorIds.set(id, hex);
+  return id;
 }
 
 function normalizeSqlBind(v: unknown): SQLInputValue {
@@ -219,11 +222,13 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
   };
 
   const openActorDb = (org: string, uid: string, actorId: string, createIfMissing: boolean) => {
+    if (!HEX_64_RE.test(actorId)) throw new TypeError("Invalid Actor ID");
     const cacheKey = `${org}\0${uid}\0${actorId}`;
     const existing = actorDbs.get(cacheKey);
     if (existing) return existing;
     const nsDir = join(root, nsHash(org, uid));
-    const path = join(nsDir, `${actorId}.sqlite`);
+    const path = resolve(nsDir, `${actorId}.sqlite`);
+    if (dirname(path) !== resolve(nsDir)) throw new TypeError("Invalid Actor path");
     if (!createIfMissing) {
       try {
         statSync(path);
@@ -287,8 +292,12 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
     }
   };
 
-  const buildActorState = (org: string, uid: string, id: EdgeV2ActorId): EdgeV2ActorState => {
-    const actorId = id.toString();
+  const buildActorState = (
+    org: string,
+    uid: string,
+    id: EdgeV2ActorId,
+    actorId: string,
+  ): EdgeV2ActorState => {
     const handle = openActorDb(org, uid, actorId, true)!;
     const { db, path, guard } = handle;
     const socketKey = `${org}\0${uid}\0${actorId}`;
@@ -636,8 +645,10 @@ export function createSelfHostActorPort(options: SelfHostActorOptions): SelfHost
         handler ?? registeredHandlers.get(nsKey(organization, resourceUid));
 
       const get = (id: EdgeV2ActorId): EdgeV2ActorStub => {
-        const lockKey = `${organization}\0${resourceUid}\0${id.toString()}`;
-        const state = buildActorState(organization, resourceUid, id);
+        const actorId = typeof id === "object" && id !== null ? actorIds.get(id) : undefined;
+        if (!actorId || !HEX_64_RE.test(actorId)) throw new TypeError("Invalid Actor ID");
+        const lockKey = `${organization}\0${resourceUid}\0${actorId}`;
+        const state = buildActorState(organization, resourceUid, id, actorId);
         return {
           id,
           state: () => state,

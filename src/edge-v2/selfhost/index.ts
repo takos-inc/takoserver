@@ -15,9 +15,17 @@ import {
   type EdgeV2ReceiptStore,
   EdgeV2PortError,
 } from "../ports.ts";
-import { createSelfHostActorPort, type SelfHostActorPort } from "./actor-workerd.ts";
+import {
+  createSelfHostActorPort,
+  type EdgeV2ActorNamespace,
+  type SelfHostActorPort,
+} from "./actor-workerd.ts";
 import { createSelfHostBucketPort, type SelfHostBucketPort } from "./bucket-fs.ts";
-import { createSelfHostDomainPort, type SelfHostDomainPort } from "./caddy-domain.ts";
+import {
+  createSelfHostDomainPort,
+  isSelfHostReservedDomain,
+  type SelfHostDomainPort,
+} from "./caddy-domain.ts";
 import {
   type ContainerHealthProbe,
   createSelfHostContainerPort,
@@ -29,6 +37,22 @@ import { createSelfHostKvPort, type SelfHostKvPort } from "./kv-sqlite.ts";
 import { createSelfHostQueuePort, type SelfHostQueuePort } from "./queue-sqlite.ts";
 import { createSelfHostSqlitePort, type SelfHostSqlitePort } from "./sqlite-d1.ts";
 import { createSelfHostWorkerPort, type SelfHostWorkerPort } from "./workerd-worker.ts";
+import { Problem } from "../../core/problem.ts";
+
+// Worker bindings expose only the Actor client surface, never the self-host port's state().
+function guestActorNamespace(namespace: EdgeV2ActorNamespace) {
+  const stub = (id: ReturnType<EdgeV2ActorNamespace["idFromString"]>) => {
+    const actor = namespace.get(id);
+    return Object.freeze({ id: actor.id, fetch: actor.fetch.bind(actor) });
+  };
+  return Object.freeze({
+    idFromName: namespace.idFromName,
+    idFromString: namespace.idFromString,
+    newUniqueId: namespace.newUniqueId,
+    get: stub,
+    getByName: (name: string) => stub(namespace.idFromName(name)),
+  });
+}
 
 export {
   type EdgeV2ActorHandler,
@@ -250,8 +274,12 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
       bindGroup("kv", (uid) => kv.binding(org, uid));
       bindGroup("buckets", (uid) => bucket.binding(org, uid));
       bindGroup("queues", (uid) => queue.binding(org, uid));
-      bindGroup("actors", (uid) => actor.namespace(org, uid, undefined, "owner"));
-      bindGroup("actorClients", (uid) => actor.namespace(org, uid, undefined, "client"));
+      bindGroup("actors", (uid) =>
+        guestActorNamespace(actor.namespace(org, uid, undefined, "owner")),
+      );
+      bindGroup("actorClients", (uid) =>
+        guestActorNamespace(actor.namespace(org, uid, undefined, "client")),
+      );
       bindGroup("services", (uid) =>
         container.inspect(org, uid) ? container.fetcher(org, uid) : worker.fetcher(org, uid),
       );
@@ -261,6 +289,7 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
   workerRef = worker;
   const domain = createSelfHostDomainPort({
     cnameTarget: options.cnameTarget,
+    baseDomain: options.baseDomain,
     now,
     verifyDns: options.verifyDns,
     verifyTls: options.verifyTls,
@@ -281,7 +310,22 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
   const target = createEdgeV2Target({ ports, artifacts, receipts: options.receipts, now });
 
   return {
-    forms: edgeV2Forms(),
+    forms: edgeV2Forms({
+      customDomainForm: {
+        *admit(resource) {
+          if (
+            isSelfHostReservedDomain(
+              String(resource.spec.hostname),
+              options.baseDomain,
+              options.cnameTarget,
+            )
+          ) {
+            throw new Problem(422, "domain_not_allowed");
+          }
+          yield* [];
+        },
+      },
+    }),
     target,
     meters,
     extensions: { [EDGE_V2_EXPORT_EXTENSION]: {} },

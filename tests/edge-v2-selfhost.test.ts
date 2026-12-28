@@ -1345,6 +1345,63 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     expect(init.output.dnsRecords).toEqual([
       { type: "CNAME", name: "app.example.net", value: "edge.selfhost.net", purpose: "routing" },
     ]);
+    expect(domain.generateCaddyConfig().apps.http.servers.edge.routes).toEqual([]);
+    expect(domain.generateCaddyConfig().apps.tls.automation.policies).toEqual([]);
+    await expect(
+      domain.provision({
+        job: makeJob({
+          organization: "org-other",
+          form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+          resourceUid: "res_other",
+          spec: { hostname: "APP.EXAMPLE.NET", target: { resourceUid: "res_w1" } },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "domain_not_allowed" });
+
+    const reserved = createSelfHostDomainPort({
+      baseDomain: "workers.selfhost.net",
+      cnameTarget: "edge.selfhost.net",
+      resolveTarget: () => ({ upstreamUrl: "http://127.0.0.1:8080", public: true }),
+      verifyDns: () => true,
+    });
+    for (const hostname of [
+      "workers.selfhost.net",
+      "w-sibling.workers.selfhost.net",
+      "edge.selfhost.net",
+    ]) {
+      await expect(
+        reserved.provision({
+          job: makeJob({
+            form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+            resourceUid: `res_${hostname.length}`,
+            spec: { hostname, target: { resourceUid: "res_w1" } },
+          }),
+          inputs: {},
+          artifacts: createArtifactFetcher(),
+          now: Date.now,
+        }),
+      ).rejects.toMatchObject({ code: "domain_not_allowed" });
+    }
+    const edge = createSelfHostEdgeV2({
+      rootDir: makeTempDir(),
+      baseDomain: "workers.selfhost.net",
+      cnameTarget: "edge.selfhost.net",
+    });
+    try {
+      const form = edge.forms.find((item) => item.form === EDGE_V2_CUSTOM_DOMAIN_FORM);
+      expect(form?.admit).toBeDefined();
+      expect(() =>
+        form!.admit!(
+          { spec: { hostname: "w-sibling.workers.selfhost.net" } } as unknown as Resource,
+          "create",
+        ).next(),
+      ).toThrow();
+    } finally {
+      edge.close();
+    }
 
     dnsOk = true;
     tlsOk = true;
@@ -1371,10 +1428,15 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     });
     expect(swapped.observed.tlsReady).toBe(true);
     const caddy = domain.generateCaddyConfig();
+    expect(caddy.apps.http.servers.edge.routes).toHaveLength(1);
     expect(caddy.apps.http.servers.edge.routes[0]?.handle[0]?.upstreams[0]?.dial).toBe(
       "res_w2.workers.selfhost.net:443",
     );
     expect(caddy.apps.tls.connection_policies[0]?.protocol_min).toBe("tls1.3");
+    dnsOk = false;
+    await domain.observe("org-selfhost", { uid: "res_dom1" } as Resource);
+    expect(domain.generateCaddyConfig().apps.http.servers.edge.routes).toEqual([]);
+    expect(domain.generateCaddyConfig().apps.tls.automation.policies).toEqual([]);
   });
 
   test("ActorNamespace supports getByName, storage.transaction rollback, storage.sql, WebSocket serializeAttachment, alarm, and .sqlite export", async () => {
@@ -1845,9 +1907,11 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     const probeUrls: string[] = [];
     const edge = createSelfHostEdgeV2({
       rootDir: dir,
+      allowTestHandlers: true,
       docker: {
         async run(args) {
           if (args[0] === "port") return { stdout: "127.0.0.1:43210\n", stderr: "", exitCode: 0 };
+          if (args[0] === "inspect") return { stdout: "172.18.0.2\n", stderr: "", exitCode: 0 };
           return { stdout: "ctr_probe_1\n", stderr: "", exitCode: 0 };
         },
       },
@@ -1883,6 +1947,52 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
       expect(r1.status).toBe(200);
       expect((await r1.json()) as { count: number }).toEqual({ count: 1 });
 
+      const code = await makeMockManifest(
+        [
+          {
+            path: "index.js",
+            body: "export class CounterActor {} export default { fetch() { return new Response('ok'); } };",
+          },
+        ],
+        "index.js",
+      );
+      edge.ports.worker.registerHandler("org-selfhost", "res_guest", async (_request, env) => {
+        const room = env.ROOM as {
+          getByName(name: string): { fetch: (url: string) => Promise<Response> };
+        };
+        const actorStub = room.getByName("room-a");
+        return Response.json({
+          hasState: "state" in actorStub,
+          status: (await actorStub.fetch("https://actor.internal/inc")).status,
+        });
+      });
+      await edge.ports.worker.deploy({
+        job: makeJob({
+          form: EDGE_V2_WORKER_FORM,
+          resourceUid: "res_guest",
+          spec: {
+            compatibilityDate: "2026-12-22",
+            compatibilityFlags: [],
+            code: { manifest: code.ref },
+            vars: {},
+            requiredSecrets: [],
+            bindings: { actors: { ROOM: { resourceUid: "res_act_reg" } } },
+          },
+        }),
+        inputs: {},
+        artifacts: code.fetcher,
+        now: Date.now,
+      });
+      const guest = await edge.ports.worker.handleRequest(
+        "org-selfhost",
+        "res_guest",
+        new Request("https://guest.example/"),
+      );
+      expect((await guest.json()) as { hasState: boolean; status: number }).toEqual({
+        hasState: false,
+        status: 200,
+      });
+
       // containerProbeFetch is wired into SelfHostContainerPort for both health check & fetcher()
       const image = `ghcr.io/takos/app@sha256:${"b".repeat(64)}`;
       await edge.ports.container.deploy({
@@ -1913,6 +2023,18 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
         .fetch("http://service.internal/ping");
       expect(svcResp.status).toBe(200);
       expect(probeUrls.some((u) => u.endsWith("/ping"))).toBe(true);
+      const priorFetches = probeUrls.length;
+      for (const url of [
+        "urn:@169.254.169.254/latest/meta-data/",
+        "urn:80/admin",
+        "data:@127.0.0.1:2019/config/",
+      ]) {
+        const denied = await edge.ports.container
+          .fetcher("org-selfhost", "res_cnt_probe")
+          .fetch(url);
+        expect(denied.status).toBe(400);
+      }
+      expect(probeUrls).toHaveLength(priorFetches);
     } finally {
       edge.close();
     }

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isIP } from "node:net";
 import type { Observation, Resource } from "../../core/model.ts";
 import { parseRegistryAuthSecret } from "../catalog.ts";
 import {
@@ -309,7 +310,20 @@ export function createSelfHostContainerPort(
           if (!existing) {
             return new Response("Container not found", { status: 404 });
           }
-          const req = input instanceof Request ? input : new Request(input, init);
+          let req: Request;
+          let parsed: URL;
+          try {
+            req = input instanceof Request ? input : new Request(input, init);
+            parsed = new URL(req.url);
+          } catch {
+            return new Response("Invalid request URL", { status: 400 });
+          }
+          if (
+            (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+            !parsed.pathname.startsWith("/")
+          ) {
+            return new Response("Invalid request URL", { status: 400 });
+          }
           const inspect = await docker.run([
             "inspect",
             "--format",
@@ -317,12 +331,19 @@ export function createSelfHostContainerPort(
             existing.containerName,
           ]);
           const ip = inspect.exitCode === 0 ? inspect.stdout.trim() : "";
-          if (!ip) {
+          const family = isIP(ip);
+          if (!family) {
             return new Response("Container unavailable", { status: 503 });
           }
-          const parsed = new URL(req.url);
-          const targetUrl = `http://${ip}:${existing.port}${parsed.pathname}${parsed.search}`;
-          return probeFetch(new Request(targetUrl, req), { redirect: "manual" });
+          const host = family === 6 ? `[${ip}]` : ip;
+          const base = new URL(`http://${host}:${existing.port}/`);
+          const target = new URL(base);
+          target.pathname = parsed.pathname;
+          target.search = parsed.search;
+          if (target.origin !== base.origin || target.username || target.password) {
+            return new Response("Invalid request URL", { status: 400 });
+          }
+          return probeFetch(new Request(target.href, req), { redirect: "manual" });
         },
       };
     },

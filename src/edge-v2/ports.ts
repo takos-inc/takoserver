@@ -9,6 +9,7 @@ import type {
   Uncertain,
 } from "../core/model.ts";
 import { get, put, type Store } from "../storage/transaction.ts";
+import type { IncomingMessage } from "node:http";
 import {
   EDGE_V2_ACTOR_NAMESPACE_FORM,
   EDGE_V2_CONTAINER_FORM,
@@ -28,6 +29,7 @@ import {
   validManifestRelativePath,
   validPublicDnsName,
 } from "./network.ts";
+import { pinnedArtifactRequestOptions } from "./artifact-pinning.ts";
 
 export const MAX_MANIFEST_BYTES = 1_048_576; // 1 MiB
 export const MAX_MANIFEST_FILES = 2_048;
@@ -72,8 +74,9 @@ export interface ArtifactFetcher {
 }
 
 export interface ArtifactFetcherOptions {
+  /** Explicit transport (including Workers fetch); caller owns its connection/DNS binding. */
   readonly fetch?: typeof fetch;
-  /** Optional SSRF DNS/IP verifier called with the URL hostname before every HTTP request. */
+  /** Additional host verifier; the Node default also resolves and pins a public IP. */
   readonly checkHost?: (hostname: string) => Promise<void>;
   /** Optional DNS lookup override used by the default SSRF host verifier. */
   readonly lookup?: (
@@ -136,7 +139,7 @@ async function readBoundedBytes(response: Response, maxBytes: number): Promise<U
 async function defaultCheckPublicHost(
   hostname: string,
   lookupOverride?: ArtifactFetcherOptions["lookup"],
-): Promise<void> {
+): Promise<readonly string[]> {
   const normalized = hostname.toLowerCase();
   if (!validPublicDnsName(normalized)) {
     throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
@@ -179,6 +182,43 @@ async function defaultCheckPublicHost(
       );
     }
   }
+  return records.map((record) => record.address);
+}
+
+async function fetchPinnedArtifact(url: URL, addresses: readonly string[]): Promise<Response> {
+  const requestOptions = pinnedArtifactRequestOptions(url, addresses);
+  // Node modules are loaded only by the self-host default transport. Browser Worker
+  // bundles keep their explicit fetch transport and do not load these modules.
+  const httpsModuleName = "node:https";
+  const streamModuleName = "node:stream";
+  const https = (await import(/* @vite-ignore */ httpsModuleName)) as typeof import("node:https");
+  const { Readable } = (await import(
+    /* @vite-ignore */ streamModuleName
+  )) as typeof import("node:stream");
+  return new Promise<Response>((resolve, reject) => {
+    const request = https.request(requestOptions, (incoming: IncomingMessage) => {
+      const status = incoming.statusCode ?? 502;
+      if (status !== 200) {
+        incoming.destroy();
+        resolve(new Response(null, { status: status >= 200 && status <= 599 ? status : 502 }));
+        return;
+      }
+      const headers = new Headers();
+      for (const name of ["content-length", "content-encoding"] as const) {
+        const value = incoming.headers[name];
+        if (typeof value === "string") headers.set(name, value);
+      }
+      resolve(
+        new Response(Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>, {
+          status,
+          headers,
+        }),
+      );
+    });
+    request.setTimeout(30_000, () => request.destroy(new Error("Artifact fetch timed out")));
+    request.once("error", reject);
+    request.end();
+  });
 }
 
 async function fetchExactArtifactBytes(
@@ -191,23 +231,26 @@ async function fetchExactArtifactBytes(
     throw new EdgeV2PortError("artifact_fetch_failed", "Disallowed artifact URL");
   }
   const parsed = new URL(url);
-  const checkHost =
-    options.checkHost ?? ((host: string) => defaultCheckPublicHost(host, options.lookup));
-  try {
-    await checkHost(parsed.hostname);
-  } catch (err) {
-    if (err instanceof EdgeV2PortError) throw err;
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
-  }
-  const fetcher = options.fetch ?? fetch;
   let response: Response;
   try {
-    response = await fetcher(url, {
-      method: "GET",
-      redirect: "manual",
-      headers: { "Accept-Encoding": "identity" },
-    });
-  } catch {
+    if (options.fetch) {
+      // A caller-supplied fetch owns its connection and DNS policy. Keep the
+      // existing verifier contract for explicit Worker or synthetic transports.
+      await (options.checkHost ?? ((host) => defaultCheckPublicHost(host, options.lookup)))(
+        parsed.hostname,
+      );
+      response = await options.fetch(url, {
+        method: "GET",
+        redirect: "manual",
+        headers: { "Accept-Encoding": "identity" },
+      });
+    } else {
+      if (options.checkHost) await options.checkHost(parsed.hostname);
+      const addresses = await defaultCheckPublicHost(parsed.hostname, options.lookup);
+      response = await fetchPinnedArtifact(parsed, addresses);
+    }
+  } catch (err) {
+    if (err instanceof EdgeV2PortError) throw err;
     throw new EdgeV2PortError("artifact_fetch_failed", "Artifact fetch failed");
   }
   if (

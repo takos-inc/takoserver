@@ -109,6 +109,14 @@ describe("Security regression: Actor SQL, SQLiteMigration, Queue isolation, and 
       });
 
       const stub = edge.ports.actor.namespace("org-attacker", "act_1").getByName("room-1");
+      const forged = {
+        toString: () =>
+          `../../../../queues/${createHash("sha256").update("org-victim\0q_victim").digest("hex")}`,
+        equals: () => false,
+      };
+      expect(() => edge.ports.actor.namespace("org-attacker", "act_1").get(forged)).toThrow(
+        TypeError,
+      );
       const sql = stub.state().storage.sql;
 
       const victimQueueHash = createHash("sha256").update("org-victim\0q_victim").digest("hex");
