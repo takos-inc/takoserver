@@ -46,8 +46,12 @@ funded base, collection state and the current period's posted and held amounts
 at eight-place precision in one organization transaction. A later lease may
 settle while the buyer reviews the amount. Apply reads current usage and
 refuses any limit below the latest total. A second review supersedes
-the first, and a successful apply consumes it. The bounded account record
-keeps the accepting actor and UTC time, without a session token.
+the first. Each review expires in five minutes and is consumed on success.
+The current limit and an append-only receipt commit in the same transaction.
+Each receipt records the organization-local account revision, review ID and
+digest, actor, times, period, original management order, price version,
+currency, and both limits. It contains no session or card identifier. A
+repeated or occupied revision cannot replace an earlier receipt.
 
 Only an active management agreement without an active runtime grant, or a
 fully stopped agreement with a still funded period, can use this path. The

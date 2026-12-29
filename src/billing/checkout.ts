@@ -105,6 +105,8 @@ const ORDER_SCOPE = "billing-checkout-order-scope";
 const CANCELLATION = "billing-checkout-cancellation";
 const ABANDONED = "billing-checkout-abandoned";
 const CAP_REVIEW = "billing-threshold-cap-review";
+const CAP_HISTORY = "billing-threshold-cap-history";
+const CAP_REVIEW_TTL_MS = 5 * 60_000;
 const SERVICES: Service[] = ["management", "runtime"];
 
 type RuntimeTerms = { method: string; asset: "USD" | "JPY"; maximumAmount: string };
@@ -598,6 +600,13 @@ function* thresholdPaymentReview(
     failedAttempt: failed,
   };
 }
+function* pendingCapReview(now: string) {
+  const pending = yield* get<{ issuedAt: string; encoded: string }>(CAP_REVIEW, "current");
+  if (!pending || !isInstant(pending.issuedAt) || typeof pending.encoded !== "string") return null;
+  const age = Date.parse(now) - Date.parse(pending.issuedAt);
+  return age >= 0 && age < CAP_REVIEW_TTL_MS ? pending : null;
+}
+
 function* thresholdCapReview(
   grant: Authorize,
   options: CheckoutOptions,
@@ -1284,8 +1293,9 @@ export class SubscriptionCheckout {
       options = this.options;
     return this.store.transact(organization, function* () {
       yield* authorize(grant, principal, organization, true);
-      const encoded = yield* get<string>(CAP_REVIEW, "current");
-      if (!encoded) return null;
+      const pending = yield* pendingCapReview(now);
+      if (!pending) return null;
+      const { encoded } = pending;
       let stored: ThresholdCapReview;
       try {
         stored = JSON.parse(encoded) as ThresholdCapReview;
@@ -1328,7 +1338,7 @@ export class SubscriptionCheckout {
         now,
         reviewId,
       );
-      if (review) yield* put(CAP_REVIEW, "current", canonical(review));
+      if (review) yield* put(CAP_REVIEW, "current", { issuedAt: now, encoded: canonical(review) });
       else yield* remove(CAP_REVIEW, "current");
       return review;
     });
@@ -1346,6 +1356,10 @@ export class SubscriptionCheckout {
     validMoney(expected.maximumMicros, true);
     validId(expected.reviewId);
     expected = structuredClone(expected);
+    const encoded = canonical(expected);
+    const bytes = new TextEncoder().encode("threshold-cap-review-v1." + encoded);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const reviewDigest = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
     const now = this.now();
     if (!isInstant(now)) invalid();
     const grant = this.grant,
@@ -1360,12 +1374,12 @@ export class SubscriptionCheckout {
         now,
         expected.reviewId,
       );
-      if (
-        !current ||
-        canonical(current) !== canonical(expected) ||
-        (yield* get<string>(CAP_REVIEW, "current")) !== canonical(expected)
-      )
+      const pending = yield* pendingCapReview(now);
+      if (!current || !pending || canonical(current) !== encoded || pending.encoded !== encoded)
         conflict();
+      const revision = current.revision + 1;
+      const historyKey = String(revision).padStart(16, "0");
+      if ((yield* get(CAP_HISTORY, historyKey)) !== null) conflict();
       const managementOrderId = current.activeOrders.management;
       const managementOrder = managementOrderId
         ? yield* get<CheckoutOrder>(ORDER, managementOrderId)
@@ -1386,6 +1400,22 @@ export class SubscriptionCheckout {
           : null,
         current.actor,
       );
+      // Retain one receipt per accepted change. The latest pointer alone
+      // cannot explain an older charge after the next limit adjustment.
+      yield* put(CAP_HISTORY, historyKey, {
+        revision,
+        actor: current.actor,
+        reviewId: current.reviewId,
+        reviewDigest,
+        issuedAt: pending.issuedAt,
+        acceptedAt: now,
+        period: current.period,
+        orderId: managementOrderId,
+        priceVersion: current.consent.priceVersion,
+        currency: current.consent.currency,
+        previousMaximumMicros: current.previousMaximumMicros,
+        maximumMicros: current.maximumMicros,
+      });
       yield* remove(CAP_REVIEW, "current");
     });
   }

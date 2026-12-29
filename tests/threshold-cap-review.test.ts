@@ -9,7 +9,7 @@ import { ORDER } from "../src/billing/approved-rates.ts";
 import type { CheckoutOrder } from "../src/billing/checkout.ts";
 import { activeOrderId, type Period } from "../src/billing/ledger.ts";
 import { BINDING, type Grant } from "../src/billing/runtime-renewal.ts";
-import { get, put } from "../src/storage/transaction.ts";
+import { get, put, scan } from "../src/storage/transaction.ts";
 import { agreement, fixture, first, next } from "./threshold-contract.ts";
 import { memoryStore } from "./memory.ts";
 
@@ -174,6 +174,77 @@ test("funded management cap amendment permits later runtime at the same cap with
   expect(f.payments).toHaveLength(2);
   expect((await f.checkout.approve(f.who, "org", agreement(runtime))).state).toBe("approved");
   expect((await f.current()).consent?.maximumMicros).toBe(15_000_000);
+});
+
+test("approved limit history survives later changes without recording a session or payment credential", async () => {
+  const f = rig();
+  const order = await f.quote(2_000_000);
+  await f.approve(order);
+  await f.advance(f.rail);
+  const person = { ...f.who, sessionId: "cap-session" };
+  const history = () =>
+    f.store.transact("org", () =>
+      scan<Record<string, unknown>>("billing-threshold-cap-history", "", null, 8),
+    );
+  let previousMaximumMicros = 2_000_000;
+  const accepted: Record<string, unknown>[] = [];
+  for (const maximumMicros of [12_000_000, 15_000_000, 5_000_000]) {
+    const review = await f.checkout.reviewThresholdCap(person, "org", maximumMicros);
+    if (!review) throw new Error("Missing limit review");
+    const issuedAt = f.clock.at;
+    f.clock.at = new Date(Date.parse(issuedAt) + 1000).toISOString();
+    await f.checkout.applyThresholdCap(person, "org", review);
+    await expect(f.checkout.applyThresholdCap(person, "org", review)).rejects.toMatchObject({
+      code: "billing-conflict",
+    });
+    accepted.push({
+      previousMaximumMicros,
+      maximumMicros,
+      revision: review.revision + 1,
+      actor: person.actor,
+      reviewId: review.reviewId,
+      issuedAt,
+      acceptedAt: f.clock.at,
+      period: { start: first, end: next },
+      orderId: order.id,
+      priceVersion: review.consent.priceVersion,
+      currency: "USD",
+      reviewDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    previousMaximumMicros = maximumMicros;
+    const rows = (await history()).map((row) => row.value);
+    expect(rows).toEqual(accepted);
+    expect(new Set(rows.map((r) => r.reviewDigest)).size).toBe(rows.length);
+    expect(JSON.stringify(rows)).not.toContain("cap-session");
+    expect(JSON.stringify(rows)).not.toContain("mock");
+  }
+  expect(f.payments.length).toBe(1);
+  expect((await f.current()).consent?.maximumMicros).toBe(5_000_000);
+});
+
+test("an expired limit review or an occupied revision leaves consent and audit evidence unchanged", async () => {
+  const f = rig();
+  await f.approve(await f.quote(5_000_000));
+  await f.advance(f.rail);
+  const review = await f.checkout.reviewThresholdCap(f.who, "org", 6_000_000);
+  if (!review) throw new Error("Missing expiring review");
+  f.clock.at = new Date(Date.parse(first) + 300_000).toISOString();
+  expect(await f.checkout.readThresholdCapReview(f.who, "org", 6_000_000)).toBeNull();
+  await expect(f.checkout.applyThresholdCap(f.who, "org", review)).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  const replacement = await f.checkout.reviewThresholdCap(f.who, "org", 6_000_000);
+  if (!replacement) throw new Error("Missing fresh review");
+  const key = String(replacement.revision + 1).padStart(16, "0");
+  const bucket = "billing-threshold-cap-history";
+  await f.store.transact("org", () => put(bucket, key, { previous: true }));
+  await expect(f.checkout.applyThresholdCap(f.who, "org", replacement)).rejects.toMatchObject({
+    code: "billing-conflict",
+  });
+  const prior = await f.store.transact("org", () => get<{ previous: boolean }>(bucket, key));
+  expect(prior).toEqual({ previous: true });
+  expect((await f.current()).consent?.maximumMicros).toBe(5_000_000);
+  expect(f.payments.length).toBe(1);
 });
 
 test("cap review fences forgery, identity, changing authority, and exact held submicros", async () => {
