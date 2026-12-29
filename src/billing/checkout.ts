@@ -11,6 +11,7 @@ import {
   runtimeRate,
   validCheckoutAgreement,
   validCheckoutTerms,
+  wholeCents,
   type CheckoutCatalog,
   type CheckoutTerms,
   type CheckoutRates,
@@ -31,12 +32,19 @@ import {
   replaceThresholdPaymentMethod,
   resetAbandonedActivation,
   activeOrderId,
+  amendThresholdCap,
   renewActiveWallet,
   purchaseRevision,
   runtimeAvailable,
   cancelCheckout,
   checkoutState,
   periodBounds,
+  blocked,
+  thresholdCapAmendment,
+  thresholdCapClockCurrent,
+  thresholdCapPriorPeriodSettled,
+  thresholdPeriod,
+  type ThresholdCapAmendment,
   type Consent,
   type Service,
 } from "./ledger.ts";
@@ -62,6 +70,8 @@ import {
   collectionSummary,
   collectionSummaryFromHistory,
   collectionBlocked,
+  periodHeld,
+  periodUsage,
   retryDeclined,
   type ThresholdSummary,
   type CollectionHead,
@@ -94,6 +104,7 @@ const PENDING = "billing-checkout-pending";
 const ORDER_SCOPE = "billing-checkout-order-scope";
 const CANCELLATION = "billing-checkout-cancellation";
 const ABANDONED = "billing-checkout-abandoned";
+const CAP_REVIEW = "billing-threshold-cap-review";
 const SERVICES: Service[] = ["management", "runtime"];
 
 type RuntimeTerms = { method: string; asset: "USD" | "JPY"; maximumAmount: string };
@@ -173,6 +184,25 @@ export type ThresholdPaymentReview = Readonly<{
   binding: Readonly<Grant> | null;
   head: Readonly<CollectionHead>;
   failedAttempt: Readonly<Attempt> | null;
+}>;
+// Private Account review. This is an exact authority snapshot, but deliberately
+// excludes mutable usage and leases. Apply rechecks current exposure under the
+// organization transaction before changing the ceiling.
+export type ThresholdCapReview = Readonly<{
+  reviewId: string;
+  organization: string;
+  actor: string;
+  sessionId: string | null;
+  previousMaximumMicros: number;
+  maximumMicros: number;
+  period: Readonly<{ start: string; end: string }>;
+  active: Readonly<Record<Service, boolean>>;
+  revision: number;
+  consent: Readonly<Consent>;
+  anchor: string;
+  activeOrders: Readonly<Record<Service, string | null>>;
+  amendment: Readonly<ThresholdCapAmendment> | null;
+  head: Readonly<CollectionHead>;
 }>;
 export type CheckoutOptions = {
   // These callbacks are trusted, synchronous/local inputs. They must not perform I/O.
@@ -568,6 +598,73 @@ function* thresholdPaymentReview(
     failedAttempt: failed,
   };
 }
+function* thresholdCapReview(
+  grant: Authorize,
+  options: CheckoutOptions,
+  principal: Principal,
+  organization: string,
+  maximumMicros: number,
+  now: string,
+  reviewId: string,
+): Transaction<ThresholdCapReview | null> {
+  yield* authorize(grant, principal, organization, true);
+  if (!identifier(principal.actor) || principal.actor === "anonymous")
+    throw new Problem(403, "forbidden");
+  if (!options.collection || !wholeCents(maximumMicros)) return null;
+  const { consent, active, revision, anchor } = yield* checkoutState(now);
+  if (
+    !consent ||
+    !isThreshold(consent) ||
+    !anchor ||
+    active.runtime ||
+    maximumMicros === consent.maximumMicros ||
+    maximumMicros < consent.monthlyBaseMicros ||
+    (yield* hasWallet()) ||
+    (yield* get<Grant>(BINDING, "current")) ||
+    (yield* blocked()) ||
+    !(yield* thresholdCapClockCurrent(now)) ||
+    !(yield* options.paymentMethodUsable(principal, organization, consent.paymentMethodId))
+  )
+    return null;
+  const period = periodBounds(anchor, now);
+  if (!(yield* thresholdCapPriorPeriodSettled(anchor, period.start))) return null;
+  const head = yield* collectionHead();
+  if (
+    !head ||
+    head.organization !== organization ||
+    head.currentStart !== period.start ||
+    head.outstanding !== null ||
+    head.enrollment !== null ||
+    head.due
+  )
+    return null;
+  const row = yield* thresholdPeriod(period.start);
+  if (
+    row.start !== period.start ||
+    row.end !== period.end ||
+    periodUsage(row) + periodHeld(row) + atoms(consent.monthlyBaseMicros) > atoms(maximumMicros)
+  )
+    return null;
+  const managementOrderId = active.management ? yield* activeOrderId("management") : null;
+  if (active.management && !managementOrderId) return null;
+  if (active.management) yield* recurringOrder(organization, consent, active, now, options.runtime);
+  return {
+    reviewId,
+    organization,
+    actor: principal.actor,
+    sessionId: principal.sessionId,
+    previousMaximumMicros: consent.maximumMicros,
+    maximumMicros,
+    period,
+    active,
+    revision,
+    consent,
+    anchor,
+    activeOrders: { management: managementOrderId, runtime: null },
+    amendment: yield* thresholdCapAmendment(),
+    head,
+  };
+}
 function resumeKey(principal: Principal, scope: string | undefined): string | null {
   if (scope === undefined) return null;
   if (typeof scope !== "string" || !/^[a-zA-Z0-9_.:-]{1,1032}$/.test(scope)) invalid();
@@ -658,6 +755,7 @@ function* recurringOrder(
   runtime: CheckoutOptions["runtime"],
 ): Transaction<CheckoutOrder | undefined> {
   let recurring: CheckoutOrder | undefined;
+  const amendment = isThreshold(consent) ? yield* thresholdCapAmendment() : null;
   for (const service of SERVICES) {
     if (!active[service]) continue;
     const id = yield* activeOrderId(service);
@@ -672,8 +770,21 @@ function* recurringOrder(
       !isInstant(order.approvedAt) ||
       order.approvedAt > now ||
       (isThreshold(consent)
-        ? canonical({ ...order.consent, paymentMethodId: consent.paymentMethodId }) !==
-          canonical(consent)
+        ? canonical({
+            ...order.consent,
+            paymentMethodId: consent.paymentMethodId,
+            ...(service === "management" &&
+            amendment?.orderId === id &&
+            amendment.originalMaximumMicros === order.consent.maximumMicros &&
+            amendment.maximumMicros === consent.maximumMicros &&
+            wholeCents(amendment.previousMaximumMicros) &&
+            identifier(amendment.acceptedBy) &&
+            amendment.acceptedBy !== "anonymous" &&
+            isInstant(amendment.acceptedAt) &&
+            amendment.acceptedAt <= now
+              ? { maximumMicros: consent.maximumMicros }
+              : {}),
+          }) !== canonical(consent)
         : canonical(order.consent) !== canonical(consent)) ||
       !validCheckoutAgreement(order.terms, order.consent, order.services) ||
       order.approval !==
@@ -1128,6 +1239,154 @@ export class SubscriptionCheckout {
           current.paymentMethodId,
           current.active.management || current.active.runtime,
         );
+    });
+  }
+
+  /** Private Account flow for a revised USD monthly ceiling. No charge or
+   * service change occurs during review or apply. Active runtime grants are
+   * excluded because their immutable approved ceiling cannot be rewritten. */
+  async inspectThresholdCap(
+    principal: Principal,
+    organization: string,
+    maximumMicros: number,
+  ): Promise<boolean> {
+    validMoney(maximumMicros, true);
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const grant = this.grant,
+      options = this.options;
+    return this.store.transact(organization, function* () {
+      return (
+        (yield* thresholdCapReview(
+          grant,
+          options,
+          principal,
+          organization,
+          maximumMicros,
+          now,
+          "inspection",
+        )) !== null
+      );
+    });
+  }
+
+  /** Read the sole already issued review without generating a new nonce or
+   * changing the accepted snapshot. Used immediately before private apply. */
+  async readThresholdCapReview(
+    principal: Principal,
+    organization: string,
+    maximumMicros: number,
+  ): Promise<ThresholdCapReview | null> {
+    validMoney(maximumMicros, true);
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const grant = this.grant,
+      options = this.options;
+    return this.store.transact(organization, function* () {
+      yield* authorize(grant, principal, organization, true);
+      const encoded = yield* get<string>(CAP_REVIEW, "current");
+      if (!encoded) return null;
+      let stored: ThresholdCapReview;
+      try {
+        stored = JSON.parse(encoded) as ThresholdCapReview;
+      } catch {
+        conflict();
+      }
+      if (!stored || !identifier(stored.reviewId) || stored.maximumMicros !== maximumMicros)
+        return null;
+      const current = yield* thresholdCapReview(
+        grant,
+        options,
+        principal,
+        organization,
+        maximumMicros,
+        now,
+        stored.reviewId,
+      );
+      return current && canonical(current) === encoded ? current : null;
+    });
+  }
+
+  async reviewThresholdCap(
+    principal: Principal,
+    organization: string,
+    maximumMicros: number,
+  ): Promise<ThresholdCapReview | null> {
+    validMoney(maximumMicros, true);
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const reviewId = crypto.randomUUID();
+    const grant = this.grant,
+      options = this.options;
+    return this.store.transact(organization, function* () {
+      const review = yield* thresholdCapReview(
+        grant,
+        options,
+        principal,
+        organization,
+        maximumMicros,
+        now,
+        reviewId,
+      );
+      if (review) yield* put(CAP_REVIEW, "current", canonical(review));
+      else yield* remove(CAP_REVIEW, "current");
+      return review;
+    });
+  }
+
+  /** Apply an exact private review under the current organization authority.
+   * Usage and holds are re-read atomically so a stale affordable review can
+   * never authorize a ceiling below already incurred exposure. */
+  async applyThresholdCap(
+    principal: Principal,
+    organization: string,
+    expected: ThresholdCapReview,
+  ): Promise<void> {
+    if (!expected || typeof expected !== "object") invalid();
+    validMoney(expected.maximumMicros, true);
+    validId(expected.reviewId);
+    expected = structuredClone(expected);
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const grant = this.grant,
+      options = this.options;
+    await this.store.transact(organization, function* () {
+      const current = yield* thresholdCapReview(
+        grant,
+        options,
+        principal,
+        organization,
+        expected.maximumMicros,
+        now,
+        expected.reviewId,
+      );
+      if (
+        !current ||
+        canonical(current) !== canonical(expected) ||
+        (yield* get<string>(CAP_REVIEW, "current")) !== canonical(expected)
+      )
+        conflict();
+      const managementOrderId = current.activeOrders.management;
+      const managementOrder = managementOrderId
+        ? yield* get<CheckoutOrder>(ORDER, managementOrderId)
+        : null;
+      if (
+        managementOrderId !== null &&
+        (!managementOrder ||
+          managementOrder.organization !== organization ||
+          managementOrder.status !== "approved")
+      )
+        conflict();
+      yield* amendThresholdCap(
+        now,
+        current.revision,
+        current.maximumMicros,
+        managementOrder
+          ? { id: managementOrder.id, originalMaximumMicros: managementOrder.consent.maximumMicros }
+          : null,
+        current.actor,
+      );
+      yield* remove(CAP_REVIEW, "current");
     });
   }
 

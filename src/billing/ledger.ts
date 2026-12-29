@@ -66,6 +66,18 @@ type Account = {
   anchor: string | null;
   intervals: Record<Service, Interval[]>;
   latestReservation: Record<Service, string | null>;
+  // One current, explicitly approved cap amendment. Original orders and
+  // collection attempts remain immutable; this only links an active
+  // management order to the account's revised ceiling.
+  capAmendment?: ThresholdCapAmendment;
+};
+export type ThresholdCapAmendment = {
+  orderId: string | null;
+  originalMaximumMicros: number;
+  previousMaximumMicros: number;
+  maximumMicros: number;
+  acceptedBy: string;
+  acceptedAt: string;
 };
 export type Period = {
   collectionMode?: "threshold-v1";
@@ -508,6 +520,109 @@ export function* activeOrderId(service: Service): Transaction<string | null> {
   const interval = a.intervals[service].at(-1);
   if (!interval || interval.stop !== null || interval.orderId === undefined) conflict();
   return interval.orderId;
+}
+
+export function* thresholdCapAmendment(): Transaction<ThresholdCapAmendment | null> {
+  return (yield* get<Account>(ACCOUNT, "current"))?.capAmendment ?? null;
+}
+
+export function* thresholdCapClockCurrent(at: string): Transaction<boolean> {
+  instant(at);
+  const a = yield* get<Account>(ACCOUNT, "current");
+  return (
+    !!a &&
+    (a.capAmendment === undefined ||
+      (typeof a.capAmendment.acceptedAt === "string" &&
+        Number.isFinite(Date.parse(a.capAmendment.acceptedAt)) &&
+        new Date(a.capAmendment.acceptedAt).toISOString() === a.capAmendment.acceptedAt &&
+        at >= a.capAmendment.acceptedAt)) &&
+    Object.values(a.intervals).every((intervals) => {
+      const last = intervals.at(-1);
+      return !last || (last.start <= at && (last.stop === null || last.stop <= at));
+    }) &&
+    Object.values(a.latestReservation).every((last) => last === null || last <= at)
+  );
+}
+
+export function* thresholdCapPriorPeriodSettled(
+  anchor: string,
+  start: string,
+): Transaction<boolean> {
+  if (start === anchor) return true;
+  const previous = periodBounds(anchor, new Date(Date.parse(start) - 1).toISOString());
+  const p = yield* get<Period>(PERIOD, previous.start);
+  // A skipped empty month need not have a row. Any existing previous row must
+  // have been fully closed before a new funded period is amended.
+  return p === null || (p.closed && periodHeld(p) === 0n);
+}
+
+// The operator's private review/apply flow calls this in the same
+// organization transaction as its current-permission and order checks.
+// Usage is deliberately re-read here instead of being frozen into a review:
+// leases may settle between review and apply.
+export function* amendThresholdCap(
+  at: string,
+  expectedRevision: number,
+  maximumMicros: number,
+  managementOrder: { id: string; originalMaximumMicros: number } | null,
+  acceptedBy: string,
+): Transaction<void> {
+  instant(at);
+  const a = yield* account();
+  if (
+    !isThreshold(a.consent) ||
+    !a.anchor ||
+    at < a.anchor ||
+    a.revision !== expectedRevision ||
+    !wholeCents(maximumMicros) ||
+    maximumMicros < a.consent.monthlyBaseMicros ||
+    maximumMicros === a.consent.maximumMicros ||
+    !identifier(acceptedBy) ||
+    acceptedBy === "anonymous" ||
+    !(yield* thresholdCapClockCurrent(at)) ||
+    activeAt(a.intervals.runtime, at) ||
+    (yield* blocked())
+  )
+    conflict();
+  const activeManagement = activeAt(a.intervals.management, at);
+  const lastManagement = a.intervals.management.at(-1);
+  if (
+    activeManagement !== (managementOrder !== null) ||
+    (activeManagement &&
+      (!managementOrder ||
+        !lastManagement ||
+        lastManagement.stop !== null ||
+        lastManagement.orderId !== managementOrder.id ||
+        !identifier(managementOrder.id) ||
+        (a.capAmendment?.orderId === managementOrder.id
+          ? a.capAmendment.originalMaximumMicros !== managementOrder.originalMaximumMicros ||
+            a.capAmendment.maximumMicros !== a.consent.maximumMicros
+          : managementOrder.originalMaximumMicros !== a.consent.maximumMicros)))
+  )
+    conflict();
+  const bounds = periodBounds(a.anchor, at);
+  if (!(yield* thresholdCapPriorPeriodSettled(a.anchor, bounds.start))) conflict();
+  const h = yield* requiredHead();
+  if (h.currentStart !== bounds.start || h.outstanding !== null || h.enrollment !== null || h.due)
+    conflict();
+  const p = yield* loadPeriod(a, at);
+  if (p.closed || !(yield* periodFunded(a, p, at))) conflict();
+  if (periodUsage(p) + periodHeld(p) + atoms(a.consent.monthlyBaseMicros) > atoms(maximumMicros))
+    throw new Problem(409, "billing-limit");
+  const next = expectedRevision + 1;
+  if (!Number.isSafeInteger(next)) conflict();
+  const previousMaximumMicros = a.consent.maximumMicros;
+  a.consent = { ...a.consent, maximumMicros };
+  a.revision = next;
+  a.capAmendment = {
+    orderId: managementOrder?.id ?? null,
+    originalMaximumMicros: managementOrder?.originalMaximumMicros ?? previousMaximumMicros,
+    previousMaximumMicros,
+    maximumMicros,
+    acceptedBy,
+    acceptedAt: at,
+  };
+  yield* put(ACCOUNT, "current", a);
 }
 
 // Quotes and approvals must agree on which terms may change. Check interval

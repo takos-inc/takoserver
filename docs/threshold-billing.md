@@ -31,6 +31,38 @@ read the account status. The initial period begins when the paid service can
 be activated. A second approval of an already funded service period can
 complete locally. Keep the service-specific cancellation controls separate.
 
+### Changing the monthly maximum
+
+The private Account application may offer an explicit change to the shared
+`maximumMicros` during a funded period. It first calls
+`inspectThresholdCap(principal, organization, maximumMicros)` for a read-only
+eligibility check, then `reviewThresholdCap` for the exact amount the buyer
+accepts. The latter stores one organization-local, one-use review. Keep the
+review and its nonce on the server. Immediately before apply, use
+`readThresholdCapReview` to retrieve that same review without replacing it.
+Then call `applyThresholdCap` with the exact object. Apply rechecks current
+billing and write authority, actor and session, the current payment method,
+funded base, collection state and the current period's posted and held amounts
+at eight-place precision in one organization transaction. A later lease may
+settle while the buyer reviews the amount. Apply reads current usage and
+refuses any limit below the latest total. A second review supersedes
+the first, and a successful apply consumes it. The bounded account record
+keeps the accepting actor and UTC time, without a session token.
+
+Only an active management agreement without an active runtime grant, or a
+fully stopped agreement with a still funded period, can use this path. The
+new maximum must cover the current base, posted usage and held work. An
+outstanding or due collection, missing card, delinquency, unresolved previous
+period or backwards clock prevents amendment. It does not charge a card,
+replace a payment method, change a price or period anchor, or resume a
+service. Immutable orders, attempts and receipts retain their original
+amounts. An active runtime grant keeps its original approved ceiling and
+cannot be amended through this path. The buyer may cancel that runtime grant,
+review a new maximum while management remains active, and explicitly rejoin
+runtime through a new order at that maximum. A management-only buyer can also
+add runtime at the newly reviewed maximum in the same period without paying
+the shared base again. The public Account API has no cap-amendment route.
+
 ### Monthly card settlement
 
 For a new USD card agreement, the operator supplies `cardMinimumMicros`
