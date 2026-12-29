@@ -343,6 +343,11 @@ export function createAccountApi(
       const auth = await options.authenticate(request);
       if (!auth || !identifier(auth.principal?.organization) || !identifier(auth.principal?.actor))
         return fail(401, "unauthenticated");
+      const expectedOrderId = request.headers.get("x-takoserver-expected-order");
+      if (expectedOrderId !== null || request.headers.has("x-takoserver-expected-order")) {
+        if (auth.audience !== "service" || route !== "cancel") return fail(403, "forbidden");
+        if (!identifier(expectedOrderId)) return fail(400, "invalid-request");
+      }
       if (auth.audience === "web") {
         if (
           auth.credential !== "cookie" ||
@@ -505,6 +510,7 @@ export function createAccountApi(
         await options.checkout.cancel(principal, organization, {
           operationId: key(request),
           service: cancellationBody(value),
+          ...(expectedOrderId === null ? {} : { expectedOrderId }),
         }),
         origin,
         allowed,

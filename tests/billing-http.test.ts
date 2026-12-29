@@ -287,6 +287,76 @@ describe("public account checkout HTTP", () => {
     ).toBe(409);
   });
 
+  test("only the service audience can guard a cancellation by its active order", async () => {
+    const f = await prepared();
+    const quoteRequest = { ...quote, services: ["management"] };
+    const order = await body<{
+      id: string;
+      services: string[];
+      terms: CheckoutTerms;
+      consent: unknown;
+    }>(
+      await f.request("/quotes", "POST", quoteRequest, {
+        "Idempotency-Key": "guarded-quote-first-01",
+      }),
+    );
+    const approve = (value: typeof order) =>
+      f.request(`/orders/${value.id}/approve`, "POST", {
+        orderId: value.id,
+        accepted: true,
+        services: value.services,
+        terms: value.terms,
+        consent: value.consent,
+      });
+    expect((await approve(order)).status).toBe(200);
+    f.setTime("2026-12-12T10:01:00.000Z");
+    const cancel = (key: string, expectedOrder: string, extra: Record<string, string> = {}) =>
+      f.request(
+        "/cancellations",
+        "POST",
+        { service: "management" },
+        {
+          "Idempotency-Key": key,
+          "x-takoserver-expected-order": expectedOrder,
+          ...extra,
+        },
+      );
+    expect((await cancel("guarded-cancel-web-01", order.id)).status).toBe(403);
+    f.set({ principal: owner, audience: "mobile-read", credential: "bearer" });
+    const auth = { Cookie: "", Authorization: bearer };
+    expect((await cancel("guarded-cancel-mobile-01", order.id, auth)).status).toBe(403);
+    f.set({ principal: owner, audience: "service", credential: "bearer" });
+    expect((await cancel("guarded-cancel-empty-01", "", auth)).status).toBe(400);
+    expect((await cancel("guarded-cancel-wrong-01", "other-order", auth)).status).toBe(409);
+    const first = await cancel("guarded-cancel-first-01", order.id, auth);
+    expect(first.status).toBe(200);
+    const stopped = await body<{ service: string; stoppedAt: string }>(first);
+    expect(stopped).toEqual({ service: "management", stoppedAt: "2026-12-12T10:01:00.000Z" });
+    f.set({ principal: owner, audience: "web", credential: "cookie", csrfToken: csrf });
+    f.setTime("2026-12-12T10:02:00.000Z");
+    const replacement = await body<typeof order>(
+      await f.request("/quotes", "POST", quoteRequest, {
+        "Idempotency-Key": "guarded-quote-second-01",
+      }),
+    );
+    expect((await approve(replacement)).status).toBe(200);
+    f.set({ principal: owner, audience: "service", credential: "bearer" });
+    expect(
+      await body<{ service: string; stoppedAt: string }>(
+        await cancel("guarded-cancel-first-01", order.id, auth),
+      ),
+    ).toEqual(stopped);
+    expect((await cancel("guarded-cancel-stale-01", order.id, auth)).status).toBe(409);
+    expect((await cancel("guarded-cancel-first-01", replacement.id, auth)).status).toBe(409);
+    expect(
+      (
+        await body<{ active: Record<string, boolean> }>(
+          await f.request("/status", "GET", undefined, auth),
+        )
+      ).active.management,
+    ).toBe(true);
+  });
+
   test("usage includes total and product/app breakdown without processor controls", async () => {
     const f = await prepared();
     const order = await body<{

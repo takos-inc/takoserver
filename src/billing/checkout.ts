@@ -1218,10 +1218,11 @@ export class SubscriptionCheckout {
   async cancel(
     principal: Principal,
     organization: string,
-    request: { operationId: string; service: Service },
+    request: { operationId: string; service: Service; expectedOrderId?: string },
   ): Promise<{ service: Service; stoppedAt: string }> {
     request = structuredClone(request);
     validId(request.operationId);
+    if (request.expectedOrderId !== undefined) validId(request.expectedOrderId);
     const closeKey = crypto.randomUUID(),
       config = this.options.runtime;
     selected([request.service]);
@@ -1230,14 +1231,21 @@ export class SubscriptionCheckout {
     if (!isInstant(now)) invalid();
     return this.store.transact(organization, function* () {
       yield* authorize(grant, principal, organization, true);
-      const prior = yield* get<{ service: Service; stoppedAt: string }>(
-        CANCELLATION,
-        request.operationId,
-      );
+      const prior = yield* get<{
+        service: Service;
+        stoppedAt: string;
+        expectedOrderId?: string;
+      }>(CANCELLATION, request.operationId);
       if (prior) {
-        if (prior.service !== request.service) conflict();
-        return prior;
+        if (prior.service !== request.service || prior.expectedOrderId !== request.expectedOrderId)
+          conflict();
+        return { service: prior.service, stoppedAt: prior.stoppedAt };
       }
+      if (
+        request.expectedOrderId !== undefined &&
+        (yield* activeOrderId(request.service)) !== request.expectedOrderId
+      )
+        conflict();
       yield* cancelCheckout(request.service, now);
       if (request.service === "runtime") {
         const binding = yield* get<Grant>(BINDING, "current");
@@ -1257,7 +1265,12 @@ export class SubscriptionCheckout {
         }
       }
       const result = { service: request.service, stoppedAt: now };
-      yield* put(CANCELLATION, request.operationId, result);
+      yield* put(CANCELLATION, request.operationId, {
+        ...result,
+        ...(request.expectedOrderId === undefined
+          ? {}
+          : { expectedOrderId: request.expectedOrderId }),
+      });
       return result;
     });
   }

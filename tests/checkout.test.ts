@@ -352,6 +352,63 @@ test("one-sided cancellation preserves the other service and an existing contrac
   );
 });
 
+test("guarded cancellation cannot stop a replacement order and replays only the original intent", async () => {
+  const f = fixture();
+  await allow(f);
+  const request = {
+    services: ["management" as const],
+    maximumMicros: 10_000_000,
+    paymentMethodId: "pm-a",
+  };
+  const first = await f.checkout.quote(owner, "org", request);
+  await f.checkout.approve(owner, "org", approval(first));
+  f.setTime("2026-01-31T12:30:01.000Z");
+  await expect(
+    f.checkout.cancel(owner, "org", {
+      operationId: "wrong-order",
+      service: "management",
+      expectedOrderId: "unknown-order",
+    }),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  expect((await f.checkout.current(owner, "org")).active.management).toBe(true);
+  const original = await f.checkout.cancel(owner, "org", {
+    operationId: "cancel-first",
+    service: "management",
+    expectedOrderId: first.id,
+  });
+  expect(original).toEqual({ service: "management", stoppedAt: "2026-01-31T12:30:01.000Z" });
+  f.setTime("2026-01-31T12:30:02.000Z");
+  const second = await f.checkout.quote(owner, "org", request);
+  await f.checkout.approve(owner, "org", approval(second));
+  expect(
+    await f.checkout.cancel(owner, "org", {
+      operationId: "cancel-first",
+      service: "management",
+      expectedOrderId: first.id,
+    }),
+  ).toEqual(original);
+  for (const attempt of [
+    { operationId: "stale-confirmation", expectedOrderId: first.id },
+    { operationId: "cancel-first", expectedOrderId: second.id },
+    { operationId: "cancel-first" },
+  ]) {
+    await expect(
+      f.checkout.cancel(owner, "org", { service: "management", ...attempt }),
+    ).rejects.toMatchObject({ code: "billing-conflict" });
+  }
+  expect((await f.checkout.current(owner, "org")).active.management).toBe(true);
+  await f.store.transact("org", function* () {
+    yield* put("test-rights", "owner", { write: false, billing: true });
+  });
+  await expect(
+    f.checkout.cancel(owner, "org", {
+      operationId: "cancel-first",
+      service: "management",
+      expectedOrderId: first.id,
+    }),
+  ).rejects.toMatchObject({ code: "forbidden" });
+});
+
 test("a pending order for the other service cannot approve after cancellation", async () => {
   const f = fixture();
   await allow(f);
