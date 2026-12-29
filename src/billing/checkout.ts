@@ -23,6 +23,7 @@ export type {
   RuntimeRate,
 } from "./rates.ts";
 import { amount, decimal } from "../settlement/money.ts";
+import { atoms } from "./fraction.ts";
 import { get, put, remove, type Store, type Transaction } from "../storage/transaction.ts";
 import {
   activateCheckout,
@@ -57,11 +58,14 @@ import {
   abandonFailedActivationAttempt,
   collectionEnrollment,
   collectionHead,
+  currentAttempt,
   collectionSummary,
   collectionSummaryFromHistory,
   collectionBlocked,
   retryDeclined,
   type ThresholdSummary,
+  type CollectionHead,
+  type Attempt,
   type CollectionRail,
 } from "./collection.ts";
 import { advanceThreshold, thresholdDueInMs } from "./collection-cycle.ts";
@@ -146,6 +150,30 @@ export type CheckoutContext = {
   paymentMethodUnavailable: boolean;
   pendingOrderId: string | null;
 };
+// Internal Account review. Every field is an immutable snapshot of the
+// organization-local authority and failed charge; no provider event supplies
+// a replacement payment method. Apply recomputes this entire value atomically.
+export type ThresholdPaymentReview = Readonly<{
+  kind: "replace" | "retry";
+  organization: string;
+  actor: string;
+  sessionId: string | null;
+  paymentMethodId: string;
+  priorPaymentMethodId: string;
+  charge: {
+    kind: "activation" | "threshold" | "renewal" | "final";
+    amount: string;
+  } | null;
+  consent: Readonly<Consent>;
+  active: Readonly<Record<Service, boolean>>;
+  revision: number;
+  anchor: string;
+  period: Readonly<{ start: string; end: string }>;
+  activeOrders: Readonly<Record<Service, string | null>>;
+  binding: Readonly<Grant> | null;
+  head: Readonly<CollectionHead>;
+  failedAttempt: Readonly<Attempt> | null;
+}>;
 export type CheckoutOptions = {
   // These callbacks are trusted, synchronous/local inputs. They must not perform I/O.
   terms: (organization: string) => CheckoutCatalog;
@@ -413,6 +441,132 @@ function* authorize(
     throw new Problem(403, "forbidden");
   const rights = yield* grant(principal);
   if (!rights.billing || (write && !rights.write)) throw new Problem(403, "forbidden");
+}
+
+function* thresholdPaymentReview(
+  grant: Authorize,
+  options: CheckoutOptions,
+  principal: Principal,
+  organization: string,
+  requestedMethod: string | null,
+  now: string,
+): Transaction<ThresholdPaymentReview | null> {
+  yield* authorize(grant, principal, organization, true);
+  if (!options.collection) return null;
+  const { consent, active, revision, anchor } = yield* checkoutState(now);
+  if (!consent || !isThreshold(consent) || !anchor || (yield* hasWallet())) return null;
+  const head = yield* collectionHead();
+  if (!head || head.organization !== organization) return null;
+  const failedAttempt = yield* currentAttempt(head);
+  const failed =
+    failedAttempt?.item.status === "failed" &&
+    failedAttempt.item.settledAt !== null &&
+    now >= failedAttempt.item.settledAt
+      ? failedAttempt
+      : null;
+  let charge: ThresholdPaymentReview["charge"] = null;
+  if (failed) {
+    if (
+      canonical({ ...consent, priceVersion: failed.consent.priceVersion }) !==
+      canonical(failed.consent)
+    )
+      return null;
+    if (failed.item.kind === "renewal" && !active.management && !active.runtime) {
+      const tail = amount(failed.item.usageAmount);
+      // A waived tail is not a retry and must not invite another charge.
+      if (
+        tail === 0n ||
+        (consent.cardMinimumMicros !== undefined && tail < atoms(consent.cardMinimumMicros))
+      )
+        return null;
+      charge = { kind: "final", amount: failed.item.usageAmount };
+    } else {
+      charge = { kind: failed.item.kind, amount: failed.item.amount };
+    }
+  } else if (
+    requestedMethod === null ||
+    requestedMethod === consent.paymentMethodId ||
+    (!active.management && !active.runtime) ||
+    head.outstanding !== null ||
+    head.enrollment !== null ||
+    head.currentStart === null ||
+    head.due
+  ) {
+    return null;
+  }
+  const paymentMethodId = requestedMethod ?? consent.paymentMethodId;
+  if (!(yield* options.paymentMethodUsable(principal, organization, paymentMethodId))) return null;
+  const activeOrders: Record<Service, string | null> = {
+    management: active.management ? yield* activeOrderId("management") : null,
+    runtime: active.runtime ? yield* activeOrderId("runtime") : null,
+  };
+  if ((active.management && !activeOrders.management) || (active.runtime && !activeOrders.runtime))
+    return null;
+  const binding = yield* get<Grant>(BINDING, "current");
+  if (head.enrollment) {
+    const order = yield* get<CheckoutOrder>(ORDER, head.enrollment.orderId);
+    if (
+      !order ||
+      order.organization !== organization ||
+      order.status !== "pending" ||
+      order.approval !== null ||
+      order.approvedAt !== null ||
+      (yield* get(ABANDONED, order.id)) !== null ||
+      head.enrollment.approval !==
+        canonical({
+          orderId: order.id,
+          accepted: true,
+          services: order.services,
+          terms: order.terms,
+          consent: order.consent,
+        })
+    )
+      return null;
+    if (order.terms.runtimeAllowance) {
+      const runtime = options.runtime;
+      if (
+        !runtime?.backingConfirmed ||
+        !(yield* runtime.backingConfirmed(organization, structuredClone(order), paymentMethodId))
+      )
+        return null;
+    }
+  }
+  if (active.runtime) {
+    const runtime = options.runtime;
+    const order = activeOrders.runtime
+      ? yield* get<CheckoutOrder>(ORDER, activeOrders.runtime)
+      : null;
+    if (
+      !runtime ||
+      !order ||
+      order.organization !== organization ||
+      order.status !== "approved" ||
+      !binding ||
+      binding.orderId !== order.id ||
+      !(yield* runtime.backingConfirmed(organization, structuredClone(order), paymentMethodId))
+    )
+      return null;
+  } else if (binding) {
+    return null;
+  }
+  return {
+    kind: failed ? "retry" : "replace",
+    organization,
+    actor: principal.actor,
+    sessionId: principal.sessionId,
+    paymentMethodId,
+    priorPaymentMethodId: consent.paymentMethodId,
+    charge,
+    consent,
+    active,
+    revision,
+    anchor,
+    period: periodBounds(anchor, now),
+    activeOrders,
+    binding,
+    head,
+    failedAttempt: failed,
+  };
 }
 function resumeKey(principal: Principal, scope: string | undefined): string | null {
   if (scope === undefined) return null;
@@ -908,7 +1062,72 @@ export class SubscriptionCheckout {
         paymentMethodId,
       );
       if (enqueued && paymentMethodId !== undefined)
-        yield* replaceThresholdPaymentMethod(paymentMethodId);
+        yield* replaceThresholdPaymentMethod(paymentMethodId, active.management || active.runtime);
+    });
+  }
+
+  /** Private Account flow: review a verified card or the existing failed mandate. */
+  async reviewThresholdPayment(
+    principal: Principal,
+    organization: string,
+    paymentMethodId: string | null,
+  ): Promise<ThresholdPaymentReview | null> {
+    if (paymentMethodId !== null) validId(paymentMethodId);
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const grant = this.grant,
+      options = this.options;
+    return this.store.transact(organization, () =>
+      thresholdPaymentReview(grant, options, principal, organization, paymentMethodId, now),
+    );
+  }
+
+  /** Apply only the exact Account-reviewed state; this never contacts the rail. */
+  async applyThresholdPayment(
+    principal: Principal,
+    organization: string,
+    expected: ThresholdPaymentReview,
+  ): Promise<void> {
+    if (!expected || typeof expected !== "object" || !identifier(expected.paymentMethodId))
+      invalid();
+    expected = structuredClone(expected);
+    const now = this.now();
+    if (!isInstant(now)) invalid();
+    const grant = this.grant,
+      options = this.options;
+    await this.store.transact(organization, function* () {
+      const current = yield* thresholdPaymentReview(
+        grant,
+        options,
+        principal,
+        organization,
+        expected.paymentMethodId,
+        now,
+      );
+      if (!current || canonical(current) !== canonical(expected)) conflict();
+      if (current.kind === "replace") {
+        if (current.charge !== null || current.failedAttempt !== null) conflict();
+        yield* replaceThresholdPaymentMethod(current.paymentMethodId, true);
+        return;
+      }
+      const attempt = current.failedAttempt;
+      if (!attempt || !current.charge || !options.collection) conflict();
+      const enqueued = yield* retryDeclined(
+        organization,
+        attempt.item.sequence,
+        now,
+        current.active.management || current.active.runtime,
+        current.consent,
+        current.paymentMethodId === current.priorPaymentMethodId
+          ? undefined
+          : current.paymentMethodId,
+      );
+      if (!enqueued) conflict();
+      if (current.paymentMethodId !== current.priorPaymentMethodId)
+        yield* replaceThresholdPaymentMethod(
+          current.paymentMethodId,
+          current.active.management || current.active.runtime,
+        );
     });
   }
 

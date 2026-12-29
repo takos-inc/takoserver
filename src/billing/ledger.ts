@@ -585,7 +585,10 @@ export function* prepareThresholdPurchase(
   return true;
 }
 
-export function* replaceThresholdPaymentMethod(paymentMethodId: string): Transaction<void> {
+export function* replaceThresholdPaymentMethod(
+  paymentMethodId: string,
+  invalidatePendingQuotes = false,
+): Transaction<void> {
   requiredId(paymentMethodId);
   const a = yield* account();
   if (!isThreshold(a.consent)) conflict();
@@ -593,6 +596,13 @@ export function* replaceThresholdPaymentMethod(paymentMethodId: string): Transac
   validateConsent(updated);
   if (a.consent.paymentMethodId === paymentMethodId) return;
   a.consent = updated;
+  // Active mandate changes fence quotes prepared against the prior card.
+  // An initial activation retry retains its approved order's revision.
+  if (invalidatePendingQuotes) {
+    const next = (a.revision ?? 0) + 1;
+    if (!Number.isSafeInteger(next)) conflict();
+    a.revision = next;
+  }
   yield* put(ACCOUNT, "current", a);
 }
 

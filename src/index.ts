@@ -43,6 +43,7 @@ export {
   type RuntimeAuthorization,
   type CheckoutOptions,
   type CheckoutApproval,
+  type ThresholdPaymentReview,
 } from "./billing/checkout.ts";
 export { RuntimeMeterAllocator } from "./billing/allocation.ts";
 export {
