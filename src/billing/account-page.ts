@@ -1426,9 +1426,28 @@ function orderCard(
       : typeof notice === "string"
         ? `<p class="notice${state === "approved" || state === "collecting" ? "" : " error"}">${esc(notice)}</p>`
         : `<div class="notice"><strong>基本料の支払いに必要な入金額は ${money(notice.depositMicros, "JPY")} です</strong><p class="small">この契約はまだ有効化されていません。入金だけでは契約は始まりません。入金後にこの見積もりを確認し、承認してください。</p>${session.fundingPath ? `<a class="fund" href="${esc(session.fundingPath)}">入金額を選ぶ</a>` : ""}</div>`;
+  const collection = view.status.collection;
+  const period = view.usage.period;
+  // A second service can start under the same paid period. Do not present
+  // its approval as a second base payment. Never carry this promise across
+  // the next renewal or rely on an earlier period's closing statement.
+  const paidThisPeriod =
+    threshold &&
+    collection?.state === "current" &&
+    !collection.closingPeriod &&
+    collection.basePaidMicros === terms.monthlyBaseMicros &&
+    view.usage.baseChargeMicros === terms.monthlyBaseMicros &&
+    period != null &&
+    Date.parse(period.start) <= Date.parse(order.createdAt) &&
+    Date.parse(order.expiresAt) <= Date.parse(period.end);
+  const confirmationLabel = paidThisPeriod
+    ? "この条件で申し込む"
+    : threshold
+      ? "基本料の支払いに進む"
+      : "選んだサービスを有効にする";
   const confirmation =
     notice === null
-      ? `<form method="post" action="${esc(view.postUrl)}">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件${cardMinimum === undefined ? "" : "、カード決済の最低額と月次端数処理"}を確認して申し込みます。</label><button type="submit">${threshold ? "基本料の支払いに進む" : "選んだサービスを有効にする"}</button>`)}</form>`
+      ? `<form method="post" action="${esc(view.postUrl)}">${formFields("approve", session.csrfToken, `<input type="hidden" name="orderId" value="${esc(order.id)}"><label><input type="checkbox" name="confirm" value="yes" required>対象サービス、価格、${terms.currency === "JPY" || threshold ? "基本料と請求条件" : "最低月額"}、上限と更新条件${cardMinimum === undefined ? "" : "、カード決済の最低額と月次端数処理"}を確認して申し込みます。</label><button type="submit">${confirmationLabel}</button>`)}</form>`
       : "";
   const meteredLimit =
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
@@ -1442,7 +1461,7 @@ function orderCard(
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
       ? `<div class="row"><span>組織共通の月額基本料</span><span>${money(terms.monthlyBaseMicros, terms.currency)} / 月</span></div>`
       : `<div class="row"><span>最低月額</span><span>${money(terms.minimumMicros, terms.currency)}</span></div>`;
-  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime} UTC</p>${contractContext}<div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${cardTerms}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? "初回は基本料の支払いが成功してから利用を開始します。継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
+  return `<section class="card" aria-labelledby="order-title"><p class="eyebrow">見積もりと承認</p><h2 id="order-title">${esc(labels)}</h2>${message}<p class="small muted">料金のバージョン ${esc(terms.priceVersion)} · ${orderTime}</p>${contractContext}<div class="row"><span>請求通貨・税</span><span>${terms.currency} / 税込み</span></div>${baseRow}<div class="row"><span>同意する月間総額上限</span><span>${money(order.consent.maximumMicros, terms.currency)}</span></div>${meteredLimit}${threshold ? `<div class="row"><span>従量料金の自動精算</span><span>未精算 ${money(terms.thresholdMicros, "USD")} ごと</span></div>` : ""}${cardTerms}${prices}${runtimeCap}<p class="small">支払い方法　${esc(session.paymentMethod?.id === order.consent.paymentMethodId ? session.paymentMethod.label : "登録時の支払い方法（現在の表示なし）")}</p><p class="small muted">${terms.currency === "JPY" ? "最初の契約時と、有料サービスを一つでも継続する毎月の更新時に、基本料を組織の残高から一度だけ引き落とします。実行がない月もかかります。残高不足で更新できない場合は新しい有料処理を停止し、入金後に更新を再試行します。カードからの自動入金はありません。" : threshold ? (paidThisPeriod ? "今期の基本料は支払い済みです。この申込みで基本料は追加されません。" : "初回は基本料の支払いが成功してから利用を開始します。") + "継続中は組織共通の基本料を毎月一度支払い、使った分を加えます。支払い済みの利用分は月次の支払いから差し引きます。支払い失敗や追加確認が必要な場合は新しい有料処理を停止します。" : "管理と稼働の最低月額は組織で共通です。"}上限を超える新しい利用は受け付けません。</p>${confirmation}</section>`;
 }
 function cancelCards(
   view: View,

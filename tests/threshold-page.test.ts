@@ -49,6 +49,8 @@ function fixture(
     orderState?: string;
     corrupt?: string;
     runtime?: boolean;
+    addRuntime?: boolean;
+    expiresAt?: string;
     history?: boolean;
     cardMinimum?: boolean;
     availableServices?: string[];
@@ -69,38 +71,39 @@ function fixture(
       };
   const cardMinimum = options.cardMinimum ? 500_000 : undefined;
   const cardTerms = cardMinimum === undefined ? {} : { cardMinimumMicros: cardMinimum };
-  const quotedTerms = options.runtime
-    ? {
-        ...terms,
-        ...cardTerms,
-        rates: {
-          ...terms.rates,
-          runtime: [
-            {
-              id: "runtime-offer",
-              revision: "rev-1",
-              form: "form-1",
-              billingPrecision: 8,
-              components: [
-                {
-                  id: "request",
-                  kind: "metered",
-                  meter: "request",
-                  unitQuantity: "1",
-                  unitPrice: "0.00000001",
-                },
-              ],
-            },
-          ],
-        },
-        runtimeAllowance: {
-          method: "https://method.example/postpaid",
-          asset: "USD",
-          maximumAmount: "28",
-          renewal: "monthly-usage-v1",
-        },
-      }
-    : { ...terms, ...cardTerms };
+  const quotedTerms =
+    options.runtime || options.addRuntime
+      ? {
+          ...terms,
+          ...cardTerms,
+          rates: {
+            ...(options.addRuntime ? {} : terms.rates),
+            runtime: [
+              {
+                id: "runtime-offer",
+                revision: "rev-1",
+                form: "form-1",
+                billingPrecision: 8,
+                components: [
+                  {
+                    id: "request",
+                    kind: "metered",
+                    meter: "request",
+                    unitQuantity: "1",
+                    unitPrice: "0.00000001",
+                  },
+                ],
+              },
+            ],
+          },
+          runtimeAllowance: {
+            method: "https://method.example/postpaid",
+            asset: "USD",
+            maximumAmount: "28",
+            renewal: "monthly-usage-v1",
+          },
+        }
+      : { ...terms, ...cardTerms };
   const catalogRuntimeRate = {
     id: "catalog-offer",
     revision: "catalog-rev-1",
@@ -123,11 +126,15 @@ function fixture(
   const order = {
     id: "quote-1",
     organization: "acme",
-    services: options.runtime ? ["management", "runtime"] : ["management"],
+    services: options.addRuntime
+      ? ["runtime"]
+      : options.runtime
+        ? ["management", "runtime"]
+        : ["management"],
     terms: quotedTerms,
     consent: quotedConsent,
     createdAt: "2026-12-14T00:00:00.000Z",
-    expiresAt: "2026-12-14T00:15:00.000Z",
+    expiresAt: options.expiresAt ?? "2026-12-14T00:15:00.000Z",
     accountRevision: 0,
     status: "pending",
     approvedAt: null,
@@ -392,6 +399,26 @@ describe("threshold account page", () => {
     ).text();
     expect(collecting).toContain("決済を処理中");
     expect(collecting).not.toContain('name="action" value="approve"');
+  });
+  test("adding runtime after paying the shared base does not ask for another base payment", async () => {
+    const link = `${pageUrl}?order=quote-1`;
+    const paid = await (
+      await fixture({ enrolled: true, addRuntime: true, cardMinimum: true }).get(link)
+    ).text();
+    expect(paid).toContain("今期の基本料は支払い済みです。この申込みで基本料は追加されません。");
+    expect(paid).toContain("この条件で申し込む");
+    expect(paid).toContain('name="action" value="approve"');
+    expect(paid).toContain('name="confirm" value="yes" required');
+    expect(paid).not.toContain("基本料の支払いに進む");
+    expect(paid).not.toContain("UTC UTC");
+    const renewal = await (
+      await fixture({
+        enrolled: true,
+        addRuntime: true,
+        expiresAt: "2027-01-14T00:05:00.000Z",
+      }).get(link)
+    ).text();
+    expect(renewal).not.toContain("この申込みで基本料は追加されません");
   });
   test("card minimum and monthly adjustment terms are fixed in the quote and approval", async () => {
     const f = fixture({ cardMinimum: true });
