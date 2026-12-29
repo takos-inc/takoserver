@@ -165,10 +165,23 @@ test("a confirmed renewal decline and cancellation preserve the previous usage f
     f.setOutcome("failed");
     await f.advance();
     await f.cancel();
-    await f.advance();
     expect((await f.usage()).thresholdStatements).toHaveLength(0);
     expect((await f.current()).collection?.state).toBe("failed");
-    await f.checkout.retryCollection("org", 2);
+    await Promise.all([f.advance(), f.advance()]);
+    if (micros === 499_999) {
+      expect((await f.usage()).thresholdStatements).toHaveLength(1);
+      expect((await f.statement()).statement).toMatchObject({
+        total: "2",
+        cardAdjustment: { final: true, subcent: "0.00999999", belowMinimum: "0.49" },
+      });
+      await expect(f.checkout.retryCollection("org", 2)).rejects.toMatchObject({
+        code: "billing-conflict",
+      });
+    } else {
+      expect((await f.usage()).thresholdStatements).toHaveLength(0);
+      expect((await f.current()).collection?.state).toBe("failed");
+      await f.checkout.retryCollection("org", 2);
+    }
     f.setOutcome("paid");
     await f.advance();
     await f.advance();

@@ -31,12 +31,98 @@ function rig() {
     ...f,
     methods,
     rail,
+    receipts,
     debits,
     setOutcome(value: typeof outcome) {
       outcome = value;
     },
   };
 }
+
+test("scheduler releases only a confirmed waived renewal after cancellation and closes once", async () => {
+  for (const { usage, withFloor, declineAfterCancellation } of [
+    { usage: 0, withFloor: false, declineAfterCancellation: false },
+    { usage: 500_000, withFloor: true, declineAfterCancellation: true },
+    { usage: 999_999, withFloor: true, declineAfterCancellation: false },
+    { usage: 5_001, withFloor: true, declineAfterCancellation: true },
+  ]) {
+    const f = rig();
+    if (withFloor) {
+      f.options.terms = () => ({
+        currency: "USD",
+        collectionMode: "threshold-v1",
+        taxMode: "inclusive",
+        minimumMicros: 0,
+        monthlyBaseMicros: 2_000_000,
+        thresholdMicros: 10_000_000,
+        cardMinimumMicros: 1_000_000,
+        priceVersion: "new-usd",
+        billingPeriod: "utc-monthly-anniversary",
+      });
+    }
+    const order = await f.quote();
+    await f.approve(order);
+    await f.advance(f.rail);
+    if (usage) {
+      f.clock.at = "2026-01-31T12:01:00.000Z";
+      await f.reserve("waived-tail", usage);
+      await f.settle("waived-tail", usage);
+    }
+    f.clock.at = next;
+    f.setOutcome(declineAfterCancellation ? "pending" : "failed");
+    await f.advance(f.rail);
+    if (!declineAfterCancellation) {
+      expect(await f.checkout.collectionDueInMs("org")).toBeNull();
+      await f.advance(f.rail);
+      expect(f.debits).toHaveLength(2);
+    }
+    await f.cancel();
+    if (declineAfterCancellation) {
+      expect(await f.checkout.collectionDueInMs("org")).toBeGreaterThan(0);
+      const pending = f.debits.at(-1);
+      if (!pending) throw new Error("Missing renewal attempt");
+      f.receipts.set(pending.externalKey, {
+        ...pending,
+        eventId: "definitive-decline",
+        outcome: "failed",
+      });
+      await f.advance(f.rail);
+    }
+    const head = await f.store.transact("org", () => collectionHead());
+    expect(head).toMatchObject({ sequence: 2, outstanding: 2 });
+    expect((await f.current()).collection?.recent[0]).toMatchObject({
+      kind: "renewal",
+      status: "failed",
+    });
+    expect(await f.checkout.collectionDueInMs("org")).toBe(0);
+    expect(await f.store.transact("org", () => collectionHead())).toEqual(head);
+    await expect(f.quote()).rejects.toMatchObject({ code: "billing-conflict" });
+    expect(f.debits).toHaveLength(2);
+    await f.advance(f.rail);
+    expect(await f.checkout.collectionDueInMs("org")).toBeNull();
+    expect((await f.store.transact("org", () => collectionHead()))?.outstanding).toBeNull();
+    expect((await f.current()).collection?.recent[0]).toMatchObject({
+      kind: "renewal",
+      status: "failed",
+    });
+    const invoice = await f.ledger.invoice(f.who, "org", "2026-01-31T12:00:00.000Z");
+    expect(invoice.totalMicros).toBe(2_000_000);
+    expect(invoice.payment).toBe("paid");
+    await f.advance(f.rail);
+    expect(f.debits).toHaveLength(2);
+    expect((await f.quote()).id).toBeString();
+  }
+
+  const activation = rig();
+  activation.setOutcome("failed");
+  const order = await activation.quote();
+  await activation.approve(order);
+  await activation.advance(activation.rail);
+  expect(await activation.checkout.collectionDueInMs("org")).toBeNull();
+  await activation.advance(activation.rail);
+  await expect(activation.quote()).rejects.toMatchObject({ code: "billing-conflict" });
+  expect(activation.debits).toHaveLength(1);
+});
 
 test("active card review is charge-free, authorized, and fences stale quotes and ABA", async () => {
   const f = rig();

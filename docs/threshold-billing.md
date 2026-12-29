@@ -146,8 +146,20 @@ application grant.
    USD currency and amount with a unique immutable event ID and outcome.
    Never round a request. Unknown results keep the same attempt. Reconcile
    a challenge through the same key. A terminal decline stops automatic
-   collection. Only a trusted operator can call
-   `retryCollection(organization, sequence)` for that exact failed attempt.
+   collection. If the failed attempt was a renewal, both services are
+   cancelled, and its remaining usage is zero or waived by the approved card
+   minimum, the scheduler closes the old period without a new charge. A read
+   or preview does not release the failed attempt. For other declines a
+   trusted operator can call `retryCollection(organization, sequence)` for
+   that exact failed attempt. The authenticated Account application can also
+   use `reviewThresholdPayment` followed by `applyThresholdPayment` after
+   the buyer approves the exact amount and card. Keep the review on the
+   server. It contains confidential ledger information. These methods check
+   billing and write authority, active subscriptions, the purchase revision,
+   payment eligibility and the original attempt in the organization store.
+   Registering a new card by itself cannot change an existing agreement.
+   Replacing the card on an active agreement without a pending payment
+   invalidates older quotes and never submits a charge.
 5. A verified payment is committed before service activation or renewal.
    Retry the local effect without a second capture. Keep invoice reporting
    separate from charging. The legacy invoice collector cannot collect

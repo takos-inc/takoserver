@@ -1,5 +1,6 @@
 import { canonical } from "../core/json.ts";
 import { Problem, invalid } from "../core/problem.ts";
+import { amount } from "../settlement/money.ts";
 import { get, type Store, type Transaction } from "../storage/transaction.ts";
 import type { CheckoutOptions, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
 import { ORDER } from "./approved-rates.ts";
@@ -36,6 +37,7 @@ import {
   outstandingUsage,
   periodHeld,
   resolveAttempt,
+  retryDeclined,
 } from "./collection.ts";
 
 type Ports = {
@@ -68,6 +70,7 @@ type InspectPorts = Pick<Ports, "recurring" | "runtime">;
 type Plan =
   | { work: "resume"; attempt: Attempt }
   | { work: "close"; start: string }
+  | { work: "release-waived-renewal"; sequence: number; start: string; consent: Consent }
   | {
       work: "replenish";
       order: CheckoutOrder;
@@ -97,7 +100,44 @@ function* inspect(
   if (!head) return null;
   if (head.organization !== organization) conflict();
   const prior = yield* currentAttempt(head);
-  if (prior) return prior.item.status === "failed" ? null : { work: "resume", attempt: prior };
+  if (prior) {
+    if (prior.item.status !== "failed") return { work: "resume", attempt: prior };
+    if (
+      prior.item.kind !== "renewal" ||
+      !prior.item.settledAt ||
+      now < prior.item.settledAt ||
+      !head.currentStart ||
+      head.due ||
+      head.enrollment
+    )
+      return null;
+    const { consent, active } = yield* checkoutState(now);
+    if (
+      !isThreshold(consent) ||
+      canonical(consent) !== canonical(prior.consent) ||
+      active.management ||
+      active.runtime
+    )
+      return null;
+    const period = yield* thresholdPeriod(head.currentStart);
+    const due = yield* outstandingUsage(period, consent);
+    if (
+      now < period.end ||
+      periodHeld(period) !== 0n ||
+      prior.item.usagePeriodStart !== period.start ||
+      // A renewal carried the whole-cent tail. The raw ledger can include
+      // a sub-cent remainder that only the invoice is allowed to write off.
+      cardUsageDue(due, consent, false) !== amount(prior.item.usageAmount) ||
+      cardUsageDue(due, consent, true) !== 0n
+    )
+      return null;
+    return {
+      work: "release-waived-renewal",
+      sequence: prior.item.sequence,
+      start: head.currentStart,
+      consent,
+    };
+  }
   const start = head.currentStart;
   if (!start) {
     if (head.enrollment || head.due) conflict();
@@ -192,6 +232,15 @@ function* prepare(
   if (plan === null || typeof plan === "number") return plan;
   if (plan.work === "resume") return plan.attempt;
   if (plan.work === "close") {
+    yield* closePeriod(organization, plan.start, now, undefined, "final");
+    yield* clearCollectionPeriod(organization, plan.start);
+    return null;
+  }
+  if (plan.work === "release-waived-renewal") {
+    // Only a confirmed decline with no collectible cancelled tail can be
+    // released automatically. Preserve the failed attempt and close its
+    // period in the same transaction; no rail submission or new key exists.
+    if (yield* retryDeclined(organization, plan.sequence, now, false, plan.consent)) conflict();
     yield* closePeriod(organization, plan.start, now, undefined, "final");
     yield* clearCollectionPeriod(organization, plan.start);
     return null;
