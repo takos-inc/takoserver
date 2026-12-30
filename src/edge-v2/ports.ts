@@ -424,6 +424,8 @@ export interface SqlitePort {
   remove(ctx: PortContext): Promise<void>;
   observe(organization: string, resource: Resource): Promise<Observation>;
   migrate(ctx: PortContext): Promise<Observation>;
+  /** Read-only proof of this exact already-applied migration; null is not proof of absence. */
+  reconcileMigration?(ctx: PortContext): Promise<Observation | null>;
   removeMigration?(ctx: PortContext): Promise<void>;
   observeMigration(organization: string, resource: Resource): Promise<Observation>;
   exportSnapshot(
@@ -531,6 +533,15 @@ export interface EdgeV2ReceiptStore {
   ): Promise<Evidence>;
   readFence(organization: string, resourceUid: string): Promise<number>;
   advanceFence(organization: string, resourceUid: string, generation: number): Promise<number>;
+  /** Atomically store a successful receipt and advance its generation fence. */
+  recordSuccess?(
+    organization: string,
+    operationId: string,
+    resourceUid: string,
+    generation: number,
+    evidence: Extract<Evidence, { status: "succeeded" }>,
+    rejectNewerFence?: boolean,
+  ): Promise<Evidence>;
 }
 
 export function createMemoryReceiptStore(): EdgeV2ReceiptStore {
@@ -555,6 +566,24 @@ export function createMemoryReceiptStore(): EdgeV2ReceiptStore {
       const next = Math.max(fences.get(key) ?? 0, generation);
       fences.set(key, next);
       return next;
+    },
+    async recordSuccess(
+      organization,
+      operationId,
+      resourceUid,
+      generation,
+      evidence,
+      rejectNewerFence,
+    ) {
+      const receiptKey = `${organization}\0${operationId}`;
+      const existing = receipts.get(receiptKey);
+      if (existing) return existing;
+      const fenceKey = `${organization}\0${resourceUid}`;
+      const current = fences.get(fenceKey) ?? 0;
+      if (rejectNewerFence && current > generation) return { status: "unknown" };
+      fences.set(fenceKey, Math.max(current, generation));
+      receipts.set(receiptKey, evidence);
+      return evidence;
     },
   };
 }
@@ -590,6 +619,24 @@ export function createStoreReceiptStore(
         const next = Math.max(current, generation);
         if (next !== current) yield* put(fenceBucket, resourceUid, next);
         return next;
+      });
+    },
+    async recordSuccess(
+      organization,
+      operationId,
+      resourceUid,
+      generation,
+      evidence,
+      rejectNewerFence,
+    ) {
+      return store.transact(organization, function* () {
+        const existing = yield* get<Evidence>(receiptBucket, operationId);
+        if (existing) return existing;
+        const current = (yield* get<number>(fenceBucket, resourceUid)) ?? 0;
+        if (rejectNewerFence && current > generation) return { status: "unknown" };
+        if (generation > current) yield* put(fenceBucket, resourceUid, generation);
+        yield* put(receiptBucket, operationId, evidence);
+        return evidence;
       });
     },
   };
@@ -761,6 +808,76 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
   const receipts = options.receipts ?? createMemoryReceiptStore();
   const now = options.now ?? Date.now;
 
+  async function recordSuccess(job: Job, observation: Observation): Promise<Evidence> {
+    const evidence: Extract<Evidence, { status: "succeeded" }> = {
+      status: "succeeded",
+      observation,
+    };
+    if (receipts.recordSuccess) {
+      return receipts.recordSuccess(
+        job.organization,
+        job.operationId,
+        job.resourceUid,
+        job.generation,
+        evidence,
+        isMigration(job),
+      );
+    }
+    // Keep existing third-party receipt stores usable. Built-in stores commit both
+    // values atomically; a legacy store can recover a migration from physical proof.
+    if (
+      isMigration(job) &&
+      (await receipts.readFence(job.organization, job.resourceUid)) > job.generation
+    ) {
+      return { status: "unknown" };
+    }
+    await receipts.advanceFence(job.organization, job.resourceUid, job.generation);
+    return receipts.writeReceiptIfAbsent(job.organization, job.operationId, evidence);
+  }
+
+  function isMigration(job: Job): boolean {
+    return job.form === EDGE_V2_SQLITE_MIGRATION_FORM && job.action !== "delete";
+  }
+
+  async function reconcileMigration(job: Job): Promise<Evidence> {
+    const existing = await receipts.readReceipt(job.organization, job.operationId);
+    if (existing) return existing;
+    if ((await receipts.readFence(job.organization, job.resourceUid)) > job.generation) {
+      return { status: "unknown" };
+    }
+    const port = options.ports.sqlite;
+    if (!port?.reconcileMigration) return { status: "unknown" };
+    let observation: Observation | null;
+    try {
+      observation = await port.reconcileMigration({ job, inputs: {}, artifacts, now });
+    } catch {
+      return { status: "unknown" };
+    }
+    const manifest = job.spec.manifest;
+    const database = job.spec.database;
+    const ledgerTable = job.spec.ledgerTable ?? "_takoform_migrations";
+    if (
+      observation?.observed?.exists !== true ||
+      typeof manifest !== "object" ||
+      manifest === null ||
+      typeof (manifest as Document).sha256 !== "string" ||
+      !DIGEST_RE.test((manifest as Document).sha256 as string) ||
+      observation.observed.manifestSha256 !== (manifest as Document).sha256 ||
+      typeof database !== "object" ||
+      database === null ||
+      typeof (database as Document).resourceUid !== "string" ||
+      typeof ledgerTable !== "string" ||
+      observation.output?.databaseResourceUid !== (database as Document).resourceUid ||
+      observation.output.ledgerTable !== ledgerTable ||
+      !Number.isSafeInteger(observation.observed.appliedCount) ||
+      !(Number(observation.observed.appliedCount) > 0) ||
+      observation.output.appliedCount !== observation.observed.appliedCount
+    ) {
+      return { status: "unknown" };
+    }
+    return recordSuccess(job, observation);
+  }
+
   return {
     async execute(job, inputs) {
       const existing = await receipts.readReceipt(job.organization, job.operationId);
@@ -768,6 +885,7 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
 
       const fencedGeneration = await receipts.readFence(job.organization, job.resourceUid);
       if (fencedGeneration >= job.generation) {
+        if (isMigration(job)) return reconcileMigration(job);
         return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
           status: "failed",
           effect: "none",
@@ -776,15 +894,12 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
         });
       }
 
+      let observation: Observation;
       try {
-        const observation = await runPort(options.ports, { job, inputs, artifacts, now });
-        await receipts.advanceFence(job.organization, job.resourceUid, job.generation);
-        return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
-          status: "succeeded",
-          observation,
-        });
+        observation = await runPort(options.ports, { job, inputs, artifacts, now });
       } catch (error) {
         if (error instanceof EdgeV2PortError) {
+          if (isMigration(job) && error.effect === "unknown") return reconcileMigration(job);
           return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
             status: "failed",
             effect: error.effect,
@@ -792,13 +907,16 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
             code: error.code,
           });
         }
+        if (isMigration(job)) return reconcileMigration(job);
         return { status: "unknown" };
       }
+      return recordSuccess(job, observation);
     },
 
     async reconcile(job) {
       const existing = await receipts.readReceipt(job.organization, job.operationId);
       if (existing) return existing;
+      if (isMigration(job)) return reconcileMigration(job);
       const fencedGeneration = await receipts.readFence(job.organization, job.resourceUid);
       if (fencedGeneration >= job.generation) {
         return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
@@ -814,6 +932,7 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
     async fence(job) {
       const existing = await receipts.readReceipt(job.organization, job.operationId);
       if (existing) return existing;
+      if (isMigration(job)) return reconcileMigration(job);
       await receipts.advanceFence(job.organization, job.resourceUid, job.generation);
       return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
         status: "failed",
