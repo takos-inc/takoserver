@@ -384,6 +384,295 @@ export class RuntimeMeterAllocator {
     };
   }
 
+  /** Trusted read-only replay of the two original grants in an organization transaction.
+   * Authentication and ownership belong to the caller. */
+  *readPairedAllocationTransaction(
+    id: string,
+    first: RuntimeGrantRequest,
+    second: RuntimeGrantRequest,
+    windowMs: MeterWindowMs = 60_000,
+  ): Transaction<{
+    reservation: Reservation;
+    appId: string;
+    first: { meter: string; unitPrice: string; unitQuantity: string };
+    second: { meter: string; unitPrice: string; unitQuantity: string };
+    precision: number;
+    priceVersion: string;
+    periodEnd: string;
+    heldComponents: readonly [string, string];
+    heldAmount: string;
+  }> {
+    if (!identifier(id)) invalid();
+    if (!validMeterWindowMs(windowMs)) invalidSpec();
+    const pair = yield* get<RuntimePair>(PAIR, id);
+    if (!pair) notFound();
+    if (pair.status === "rejected" || pair.status === "waived")
+      throw new Problem(409, "idempotency-conflict");
+    if (canonical(pair.first) !== canonical(first) || canonical(pair.second) !== canonical(second))
+      throw new Problem(409, "idempotency-conflict");
+    const reservation = yield* get<Reservation>("billing-reservation", pair.reservationId);
+    const a = yield* get<StoredMeteredHold>("settlement_meter_hold", first.id);
+    const b = yield* get<StoredMeteredHold>("settlement_meter_hold", second.id);
+    if ((a && (a.windowMs ?? 60_000) !== windowMs) || (b && (b.windowMs ?? 60_000) !== windowMs))
+      throw new Problem(409, "idempotency-conflict");
+    const attribution = yield* get<Attribution>(ATTRIBUTION, pair.reservationId);
+    const period = reservation && (yield* get<Period>("billing-period", reservation.periodStart));
+    if (
+      !reservation ||
+      !a ||
+      !b ||
+      !attribution ||
+      !period ||
+      pair.id !== id ||
+      pair.reservationId !== `meter_pair_${id}` ||
+      first.id === second.id ||
+      first.resourceUid !== second.resourceUid ||
+      first.allowanceId !== second.allowanceId ||
+      canonical(first.offering) !== canonical(second.offering) ||
+      first.componentId === second.componentId ||
+      first.periodStart !== second.periodStart ||
+      first.periodEnd !== second.periodEnd ||
+      first.reservedAt !== second.reservedAt ||
+      ((pair.funding ?? "full") !== "full" && pair.funding !== "available") ||
+      (pair.funding === "available" && !pair.heldComponents) ||
+      (pair.funding === "available" &&
+        (pair.precision !== 8 || reservation.collectionMode !== "threshold-v1")) ||
+      (pair.precision !== 6 && pair.precision !== 8) ||
+      pair.rates.length !== 2 ||
+      (pair.heldComponents && pair.heldComponents.length !== 2) ||
+      reservation.id !== pair.reservationId ||
+      reservation.service !== "runtime" ||
+      reservation.meter !== "resource" ||
+      reservation.appId !== pair.appId ||
+      reservation.priceVersion !== pair.priceVersion ||
+      reservation.reservedAt !== first.periodStart ||
+      reservation.periodStart !== period.start ||
+      atoms(reservation.reservedMicros, reservation.reservedSubmicros) !==
+        amount(pair.heldAmount) ||
+      attribution.uid !== first.resourceUid ||
+      attribution.allowanceId !== first.allowanceId ||
+      pair.rejection ||
+      pair.waiver ||
+      first.periodStart < period.start ||
+      first.periodEnd > period.end ||
+      !(
+        (pair.status === "held" &&
+          reservation.status === "reserved" &&
+          a.status === "held" &&
+          b.status === "held") ||
+        (pair.status === "settled" &&
+          reservation.status === "settled" &&
+          a.status === "settled" &&
+          b.status === "settled")
+      )
+    )
+      throw new Error("Incomplete paired allocation");
+    const originalAmounts: readonly [string, string] = pair.heldComponents ?? [
+      decimal(
+        ceilCharge(
+          first.maxQuantity,
+          pair.rates[0].unitPrice,
+          pair.rates[0].unitQuantity,
+          pair.precision,
+        ),
+      ),
+      decimal(
+        ceilCharge(
+          second.maxQuantity,
+          pair.rates[1].unitPrice,
+          pair.rates[1].unitQuantity,
+          pair.precision,
+        ),
+      ),
+    ];
+    const requests = [first, second] as const;
+    const holds = [a, b] as const;
+    for (const index of [0, 1] as const) {
+      const request = requests[index];
+      const hold = holds[index];
+      const rate = pair.rates[index];
+      if (
+        !hold ||
+        !rate ||
+        !hold.heldRate ||
+        hold.id !== request.id ||
+        hold.resourceUid !== request.resourceUid ||
+        hold.allowanceId !== request.allowanceId ||
+        hold.componentId !== request.componentId ||
+        canonical(hold.offering) !== canonical(request.offering) ||
+        hold.periodStart !== request.periodStart ||
+        hold.periodEnd !== request.periodEnd ||
+        hold.reservedAt !== request.reservedAt ||
+        (hold.windowMs ?? 60_000) !== windowMs ||
+        hold.amount !== originalAmounts[index] ||
+        !hold.heldRate.meter ||
+        canonical(hold.heldRate) !==
+          canonical({
+            componentId: request.componentId,
+            meter: hold.heldRate.meter,
+            unitPrice: rate.unitPrice,
+            unitQuantity: rate.unitQuantity,
+            billingPrecision: pair.precision,
+          }) ||
+        hold.rejectionEvidenceId ||
+        hold.waiverEvidenceId ||
+        hold.releasedAt
+      )
+        throw new Error("Incomplete paired allocation");
+    }
+    if (
+      amount(originalAmounts[0]) + amount(originalAmounts[1]) !== amount(pair.heldAmount) ||
+      originalAmounts.some((value, index) => {
+        const request = requests[index];
+        const rate = pair.rates[index];
+        return (
+          !request ||
+          !rate ||
+          amount(value) < ceilCharge("1", rate.unitPrice, rate.unitQuantity, pair.precision) ||
+          amount(value) >
+            ceilCharge(request.maxQuantity, rate.unitPrice, rate.unitQuantity, pair.precision)
+        );
+      }) ||
+      ((pair.funding ?? "full") === "full" &&
+        [0, 1].some((index) => {
+          const rate = pair.rates[index];
+          const request = requests[index];
+          return (
+            !rate ||
+            !request ||
+            originalAmounts[index] !==
+              decimal(
+                ceilCharge(request.maxQuantity, rate.unitPrice, rate.unitQuantity, pair.precision),
+              )
+          );
+        }))
+    )
+      throw new Error("Incomplete paired allocation");
+    let periodEnd = first.periodEnd;
+    if (pair.status === "held") {
+      if (
+        pair.readings ||
+        pair.result ||
+        a.reading !== null ||
+        b.reading !== null ||
+        a.record !== null ||
+        b.record !== null
+      )
+        throw new Error("Incomplete paired allocation");
+    } else {
+      const readings = pair.readings;
+      const result = pair.result;
+      if (
+        !readings ||
+        !result ||
+        !a.reading ||
+        !b.reading ||
+        !a.record ||
+        !b.record ||
+        canonical(readings[0]) !== canonical(a.reading) ||
+        canonical(readings[1]) !== canonical(b.reading) ||
+        canonical(result.first) !== canonical(a.record) ||
+        canonical(result.second) !== canonical(b.record) ||
+        canonical(result.reservation) !== canonical(reservation)
+      )
+        throw new Error("Incomplete paired allocation");
+      periodEnd = readings[0].periodEnd;
+      if (
+        periodEnd < first.periodStart ||
+        periodEnd > first.periodEnd ||
+        readings[1].periodEnd !== periodEnd ||
+        readings[0].recordedAt !== readings[1].recordedAt ||
+        readings[0].recordedAt < periodEnd ||
+        readings[0].measurementId === readings[1].measurementId
+      )
+        throw new Error("Incomplete paired allocation");
+      let total = 0n;
+      for (const index of [0, 1] as const) {
+        const request = requests[index];
+        const hold = holds[index];
+        const reading = readings[index];
+        const record = index === 0 ? result.first : result.second;
+        const measurement = yield* get<{ kind: string; reading: MeterReading; recordId: string }>(
+          "settlement_measurement",
+          reading.measurementId,
+        );
+        const usage = yield* get<UsageRecord>(
+          "usage",
+          `${record.allowanceId}:${record.recordedAt}:${record.id}`,
+        );
+        if (
+          reading.resourceUid !== request.resourceUid ||
+          reading.componentId !== request.componentId ||
+          reading.periodStart !== request.periodStart ||
+          record.resourceUid !== request.resourceUid ||
+          record.allowanceId !== request.allowanceId ||
+          canonical(record.offering) !== canonical(request.offering) ||
+          record.componentId !== request.componentId ||
+          record.kind !== "metered" ||
+          record.operationId !== null ||
+          record.meter !== hold.heldRate?.meter ||
+          record.quantity !== reading.quantity ||
+          record.periodStart !== request.periodStart ||
+          record.periodEnd !== periodEnd ||
+          record.recordedAt !== reading.recordedAt ||
+          record.asset !== (reservation.currency ?? "USD") ||
+          !measurement ||
+          measurement.kind !== "single" ||
+          measurement.recordId !== record.id ||
+          canonical(measurement.reading) !== canonical(reading) ||
+          !usage ||
+          canonical(usage) !== canonical(record)
+        )
+          throw new Error("Incomplete paired allocation");
+        total += amount(record.amount);
+      }
+      const actualFirst = ceilCharge(
+        readings[0].quantity,
+        pair.rates[0].unitPrice,
+        pair.rates[0].unitQuantity,
+        pair.precision,
+      );
+      const actualSecond = ceilCharge(
+        readings[1].quantity,
+        pair.rates[1].unitPrice,
+        pair.rates[1].unitQuantity,
+        pair.precision,
+      );
+      const settled = atoms(reservation.settledMicros, reservation.settledSubmicros);
+      const firstCharge = actualFirst < settled ? actualFirst : settled;
+      if (
+        total !== settled ||
+        amount(result.first.amount) !== firstCharge ||
+        amount(result.second.amount) !== settled - firstCharge ||
+        amount(result.absorbedFirst) !== actualFirst - amount(result.first.amount) ||
+        amount(result.absorbedSecond) !== actualSecond - amount(result.second.amount) ||
+        amount(result.absorbedAmount) !== actualFirst + actualSecond - settled ||
+        amount(result.absorbedAmount) !==
+          atoms(reservation.absorbedMicros, reservation.absorbedSubmicros)
+      )
+        throw new Error("Incomplete paired allocation");
+    }
+    for (const request of requests) {
+      const range = yield* get<RuntimeGrantRequest>(RANGE, rangeKey(request));
+      if (!range || canonical(range) !== canonical({ ...request, periodEnd }))
+        throw new Error("Incomplete paired allocation");
+    }
+    const firstRate = a.heldRate;
+    const secondRate = b.heldRate;
+    if (!firstRate || !secondRate) throw new Error("Incomplete paired allocation");
+    return {
+      reservation,
+      appId: pair.appId,
+      first: { meter: firstRate.meter, ...pair.rates[0] },
+      second: { meter: secondRate.meter, ...pair.rates[1] },
+      precision: pair.precision,
+      priceVersion: pair.priceVersion,
+      periodEnd,
+      heldComponents: [originalAmounts[0], originalAmounts[1]],
+      heldAmount: pair.heldAmount,
+    };
+  }
+
   *reserveTransaction(
     principal: Principal,
     organization: string,

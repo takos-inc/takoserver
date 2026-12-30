@@ -34,6 +34,11 @@ test("an opted paired hold uses remaining monthly budget at exact submicro preci
   );
   expect(reservation.reservedMicros).toBe(2);
   expect(
+    await f.store.transact(org, () =>
+      f.allocator.readPairedAllocationTransaction("adaptive_pair", a, b),
+    ),
+  ).toMatchObject({ reservation, heldAmount: "0.000002", periodEnd: end });
+  expect(
     (await f.store.transact(org, () => f.settlement.allowance(true, f.grant.allowanceId)))
       .heldAmount,
   ).toBe("0.000002");
@@ -74,6 +79,11 @@ test("an opted paired hold uses remaining monthly budget at exact submicro preci
   );
   expect(settled.absorbedAmount).toBe("0");
   expect(settled.second.amount).toBe("0.00000003");
+  expect(
+    await f.store.transact(org, () =>
+      f.allocator.readPairedAllocationTransaction("adaptive_pair", a, b),
+    ),
+  ).toMatchObject({ reservation: settled.reservation, heldAmount: "0.000002", periodEnd: cutoff });
   const followingEnd = "2026-01-14T00:00:30.000Z";
   const nextA = {
     ...f.request("next_reads", "requests"),

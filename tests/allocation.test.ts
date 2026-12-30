@@ -1000,6 +1000,209 @@ const pairedReadings = (reads: string, writes: string) =>
     reading("paired_write_result", writes, { componentId: "writes" }),
   ] as const;
 
+test("paired allocation readback preserves both original holds and rates without writes", async () => {
+  const f = await fixture("0.006", 6000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  const reserved = await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "paired_readback", a, b),
+  );
+  const reopened = new RuntimeMeterAllocator(
+    f.store,
+    f.ledger,
+    new Settlement({
+      offerings: [],
+      active: [],
+      methods: [payment],
+      taxMode: "inclusive",
+      reconcileLimitSeconds: 60,
+      usageDelayLimitSeconds: 60,
+    }),
+    "later_price",
+    () => {
+      throw new Error("readback resolved current app");
+    },
+  );
+  const read = (first = a, second = b, windowMs: MeterWindowMs = 60_000) =>
+    f.store.transact("org", function* () {
+      const tx = reopened.readPairedAllocationTransaction(
+        "paired_readback",
+        first,
+        second,
+        windowMs,
+      );
+      let step = tx.next();
+      while (!step.done) {
+        if (step.value.op !== "get" && step.value.op !== "scan")
+          throw new Error(`readback mutated ${step.value.bucket}`);
+        step = tx.next(yield step.value);
+      }
+      return step.value;
+    });
+  const expected = {
+    reservation: reserved,
+    appId: "app_1",
+    first: { meter, unitPrice: "0.000001", unitQuantity: "1" },
+    second: { meter: "https://example.test/write/1.0.0", unitPrice: "0.000002", unitQuantity: "1" },
+    precision: 6,
+    priceVersion: "mock_1",
+    periodEnd: end,
+    heldComponents: ["0.001", "0.002"] as const,
+    heldAmount: "0.003",
+  };
+  expect(await read()).toEqual(expected);
+  expect(await read()).toEqual(expected);
+  await expect(read({ ...a, maxQuantity: "999" })).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  await expect(read(a, b, 900_000)).rejects.toMatchObject({ code: "idempotency-conflict" });
+
+  for (const [bucket, key] of [
+    ["billing-meter-pair", "paired_readback"],
+    ["billing-reservation", reserved.id],
+    ["billing-runtime-link", reserved.id],
+    ["settlement_meter_hold", a.id],
+    ["settlement_meter_hold", b.id],
+    ["billing-meter-range", `${a.resourceUid}:${a.componentId}:${start}:${start}:${a.id}`],
+    ["billing-meter-range", `${b.resourceUid}:${b.componentId}:${start}:${start}:${b.id}`],
+  ] as const) {
+    const original = await f.store.transact("org", () => get(bucket, key));
+    if (!original) throw Error(`missing ${bucket}`);
+    await f.store.transact("org", () => remove(bucket, key));
+    await expect(read()).rejects.toThrow();
+    await f.store.transact("org", () => put(bucket, key, original));
+  }
+  for (const [bucket, key, change] of [
+    ["billing-meter-pair", "paired_readback", { heldAmount: "0.000001" }],
+    ["billing-reservation", reserved.id, { appId: "other" }],
+    ["billing-runtime-link", reserved.id, { uid: "other" }],
+    ["settlement_meter_hold", a.id, { amount: "0.000001" }],
+    ["settlement_meter_hold", b.id, { amount: "0.000001" }],
+  ] as const) {
+    const original = await f.store.transact("org", () => get<Record<string, unknown>>(bucket, key));
+    if (!original) throw Error(`missing ${bucket}`);
+    await f.store.transact("org", () => put(bucket, key, { ...original, ...change }));
+    await expect(read()).rejects.toThrow();
+    await f.store.transact("org", () => put(bucket, key, original));
+  }
+  for (const grant of [a, b]) {
+    const original = await f.store.transact("org", () =>
+      get<{ heldRate: { unitPrice: string } }>("settlement_meter_hold", grant.id),
+    );
+    if (!original) throw Error("missing held rate");
+    await f.store.transact("org", () =>
+      put("settlement_meter_hold", grant.id, {
+        ...original,
+        heldRate: { ...original.heldRate, unitPrice: "0.1" },
+      }),
+    );
+    await expect(read()).rejects.toThrow("Incomplete paired allocation");
+    await f.store.transact("org", () => put("settlement_meter_hold", grant.id, original));
+  }
+  expect(await read()).toEqual(expected);
+  expect((await f.balance()).heldAmount).toBe("0.003");
+});
+
+test("settled paired readback checks both clipped ranges, measurements and usage", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "paired_settled_read", a, b),
+  );
+  const cutoff = "2026-01-31T12:31:23.000Z";
+  await f.store.transact("org", () => f.settlement.cutoff("res_1", cutoff));
+  const [baseA, baseB] = pairedReadings("1", "1");
+  const ra = { ...baseA, periodEnd: cutoff },
+    rb = { ...baseB, periodEnd: cutoff };
+  await f.store.transact("org", () =>
+    f.allocator.recordPairedTransaction("paired_settled_read", ra, rb, ra.recordedAt),
+  );
+  const read = () =>
+    f.store.transact("org", function* () {
+      const tx = f.allocator.readPairedAllocationTransaction("paired_settled_read", a, b);
+      let step = tx.next();
+      while (!step.done) {
+        if (step.value.op !== "get" && step.value.op !== "scan")
+          throw Error(`settled readback mutated ${step.value.bucket}`);
+        step = tx.next(yield step.value);
+      }
+      return step.value;
+    });
+  expect(await read()).toMatchObject({ reservation: { status: "settled" }, periodEnd: cutoff });
+  for (const grant of [a, b]) {
+    const key = `${grant.resourceUid}:${grant.componentId}:${start}:${start}:${grant.id}`;
+    const range = await f.store.transact("org", () =>
+      get<RuntimeGrantRequest>("billing-meter-range", key),
+    );
+    await f.store.transact("org", () => put("billing-meter-range", key, grant));
+    await expect(read()).rejects.toThrow("Incomplete paired allocation");
+    await f.store.transact("org", () => put("billing-meter-range", key, range));
+  }
+  for (const r of [ra, rb]) {
+    const measurement = await f.store.transact("org", () =>
+      get<{ recordId: string }>("settlement_measurement", r.measurementId),
+    );
+    if (!measurement) throw Error("missing measurement");
+    const key = `${a.allowanceId}:${r.recordedAt}:${measurement.recordId}`;
+    const usage = await f.store.transact("org", () => get("usage", key));
+    await f.store.transact("org", () => remove("settlement_measurement", r.measurementId));
+    await expect(read()).rejects.toThrow("Incomplete paired allocation");
+    await f.store.transact("org", () =>
+      put("settlement_measurement", r.measurementId, measurement),
+    );
+    await f.store.transact("org", () =>
+      put("settlement_measurement", r.measurementId, { ...measurement, recordId: "other" }),
+    );
+    await expect(read()).rejects.toThrow("Incomplete paired allocation");
+    await f.store.transact("org", () =>
+      put("settlement_measurement", r.measurementId, measurement),
+    );
+    await f.store.transact("org", () => remove("usage", key));
+    await expect(read()).rejects.toThrow("Incomplete paired allocation");
+    await f.store.transact("org", () => put("usage", key, usage));
+    const record = usage as UsageRecord;
+    await f.store.transact("org", () => put("usage", key, { ...record, quantity: "99" }));
+    await expect(read()).rejects.toThrow("Incomplete paired allocation");
+    await f.store.transact("org", () => put("usage", key, usage));
+  }
+  expect(await read()).toMatchObject({ periodEnd: cutoff });
+});
+
+test("paired readback accepts a legitimately adjacent reservation", async () => {
+  const f = await fixture("0.006", 6000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "adjacent_first", a, b),
+  );
+  const nextEnd = "2026-01-31T12:33:00.000Z";
+  const nextA = {
+    ...a,
+    id: "adjacent_reads",
+    periodStart: end,
+    periodEnd: nextEnd,
+    reservedAt: end,
+  };
+  const nextB = {
+    ...b,
+    id: "adjacent_writes",
+    periodStart: end,
+    periodEnd: nextEnd,
+    reservedAt: end,
+  };
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "adjacent_second", nextA, nextB),
+  );
+  expect(
+    await f.store.transact("org", () =>
+      f.allocator.readPairedAllocationTransaction("adjacent_first", a, b),
+    ),
+  ).toMatchObject({ periodEnd: end });
+  expect(
+    await f.store.transact("org", () =>
+      f.allocator.readPairedAllocationTransaction("adjacent_second", nextA, nextB),
+    ),
+  ).toMatchObject({ periodEnd: nextEnd });
+});
+
 test("paired holds use the full authorized amount for a different final meter mix", async () => {
   const f = await fixture("0.003", 3000, authorize, pairedOffering);
   const [a, b] = pairedGrants();
