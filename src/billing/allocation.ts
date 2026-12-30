@@ -302,6 +302,88 @@ export class RuntimeMeterAllocator {
     );
   }
 
+  /** Trusted readback of one original, pinned meter grant in the caller's
+   * organization transaction. The caller owns authentication and ownership. */
+  *readAllocationTransaction(
+    request: RuntimeGrantRequest,
+    windowMs: MeterWindowMs = 60_000,
+  ): Transaction<{
+    reservation: Reservation;
+    appId: string;
+    meter: string;
+    unitPrice: string;
+    unitQuantity: string;
+    precision: number;
+    priceVersion: string;
+    periodEnd: string;
+  }> {
+    if (!identifier(request.id)) invalid();
+    if (!validMeterWindowMs(windowMs)) invalidSpec();
+    const grant = yield* get<RuntimeGrant>(ALLOCATION, request.id);
+    if (!grant) notFound();
+    if (canonical(grant.request) !== canonical(request))
+      throw new Problem(409, "idempotency-conflict");
+    const { reservation, hold, range } = yield* verifiedAllocation(grant, windowMs);
+    let expectedRange = request;
+    if (hold.status === "settled") {
+      const { reading, record } = hold;
+      if (
+        !reading ||
+        !record ||
+        reading.resourceUid !== request.resourceUid ||
+        reading.componentId !== request.componentId ||
+        reading.periodStart !== request.periodStart ||
+        reading.periodEnd < request.periodStart ||
+        reading.periodEnd > request.periodEnd ||
+        record.resourceUid !== request.resourceUid ||
+        record.allowanceId !== request.allowanceId ||
+        canonical(record.offering) !== canonical(request.offering) ||
+        record.componentId !== request.componentId ||
+        record.kind !== "metered" ||
+        record.operationId !== null ||
+        record.meter !== grant.meter ||
+        record.quantity !== reading.quantity ||
+        record.periodStart !== request.periodStart ||
+        record.periodEnd !== reading.periodEnd ||
+        record.recordedAt !== reading.recordedAt ||
+        record.asset !== (reservation.currency ?? "USD") ||
+        amount(record.amount) !== atoms(reservation.settledMicros, reservation.settledSubmicros)
+      )
+        throw new Error("Incomplete metered allocation");
+      const measurement = yield* get<{
+        kind: string;
+        reading: MeterReading;
+        recordId: string;
+      }>("settlement_measurement", reading.measurementId);
+      const usage = yield* get<UsageRecord>(
+        "usage",
+        `${record.allowanceId}:${record.recordedAt}:${record.id}`,
+      );
+      if (
+        !measurement ||
+        measurement.kind !== "single" ||
+        measurement.recordId !== record.id ||
+        canonical(measurement.reading) !== canonical(reading) ||
+        !usage ||
+        canonical(usage) !== canonical(record)
+      )
+        throw new Error("Incomplete metered allocation");
+      expectedRange = { ...request, periodEnd: reading.periodEnd };
+    }
+    if (canonical(range) !== canonical(expectedRange))
+      throw new Error("Incomplete metered allocation");
+    return {
+      reservation,
+      appId: grant.appId,
+      meter: grant.meter,
+      unitPrice: grant.unitPrice,
+      unitQuantity: grant.unitQuantity,
+      precision: grant.precision,
+      priceVersion: grant.priceVersion,
+      periodEnd: range.periodEnd,
+    };
+  }
+
   *reserveTransaction(
     principal: Principal,
     organization: string,

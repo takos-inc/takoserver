@@ -5,8 +5,8 @@ import type { Authorize, Principal } from "../src/core/access.ts";
 import { STORAGE_BYTE_SECONDS_METER } from "../src/edge-v2/meters.ts";
 import { Host, HostKeys } from "../src/index.ts";
 import { type MeterReading, Settlement } from "../src/settlement/domain.ts";
-import { type Binding, retiredMeterForm } from "../src/settlement/interval.ts";
-import type { Offering, PaymentMethod } from "../src/settlement/model.ts";
+import { type Binding, type MeterWindowMs, retiredMeterForm } from "../src/settlement/interval.ts";
+import type { Offering, PaymentMethod, UsageRecord } from "../src/settlement/model.ts";
 import { get, put, remove, scan } from "../src/storage/transaction.ts";
 import { key, operation, form as recordForm, target } from "./host-contract.ts";
 import { memoryStore } from "./memory.ts";
@@ -775,6 +775,149 @@ test("a lost allocation response replays the same funded window after withdrawal
     expect((await f.balance()).heldAmount).toBe("0.000003");
     expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(3);
   }
+});
+
+test("internal allocation readback preserves the original held rate after restart without writes", async () => {
+  const f = await fixture();
+  const input = request("readback", { maxQuantity: "3" });
+  const reserved = await f.allocator.reserve(principal, "org", input);
+  const changed = {
+    ...offering,
+    components: [
+      { id: "cpu", kind: "metered" as const, meter, unitQuantity: "1", unitPrice: "0.1" },
+    ],
+  };
+  const reopened = new RuntimeMeterAllocator(
+    f.store,
+    f.ledger,
+    new Settlement({
+      offerings: [changed],
+      active: [ref],
+      methods: [payment],
+      taxMode: "inclusive",
+      reconcileLimitSeconds: 60,
+      usageDelayLimitSeconds: 60,
+    }),
+    "later",
+    () => {
+      throw new Error("readback resolved current app");
+    },
+  );
+  const read = (value: RuntimeGrantRequest, windowMs: MeterWindowMs = 60_000) =>
+    f.store.transact("org", function* () {
+      const tx = reopened.readAllocationTransaction(value, windowMs);
+      let step = tx.next();
+      while (!step.done) {
+        if (step.value.op !== "get" && step.value.op !== "scan")
+          throw new Error(`readback mutated ${step.value.bucket}`);
+        step = tx.next(yield step.value);
+      }
+      return step.value;
+    });
+  const expected = {
+    reservation: reserved,
+    appId: "app_1",
+    meter,
+    unitPrice: "0.000001",
+    unitQuantity: "1",
+    precision: 6,
+    priceVersion: "mock_1",
+    periodEnd: end,
+  };
+  expect(await read(input)).toEqual(expected);
+  expect(await read(input)).toEqual(expected);
+  await expect(read({ ...input, maxQuantity: "4" })).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  await expect(read(input, 900_000)).rejects.toMatchObject({ code: "idempotency-conflict" });
+  for (const [bucket, key, alter] of [
+    ["billing-meter-allocation", input.id, { unitPrice: "0.1" }],
+    ["billing-runtime-link", reserved.id, { uid: "other" }],
+    ["billing-reservation", reserved.id, { appId: "other" }],
+  ] as const) {
+    const original = await f.store.transact("org", () => get<Record<string, unknown>>(bucket, key));
+    if (!original) throw new Error(`missing ${bucket}`);
+    await f.store.transact("org", () => put(bucket, key, { ...original, ...alter }));
+    await expect(read(input)).rejects.toThrow();
+    await f.store.transact("org", () => put(bucket, key, original));
+  }
+  expect(await read(input)).toEqual(expected);
+});
+
+test("internal allocation readback follows a settled cutoff and rejects missing or released evidence", async () => {
+  const f = await fixture();
+  const input = request("readback_cutoff");
+  await f.allocator.reserve(principal, "org", input);
+  const cutoff = "2026-01-31T12:31:23.000Z";
+  await f.store.transact("org", () => f.settlement.cutoff("res_1", cutoff));
+  await f.allocator.record(
+    "org",
+    input.id,
+    reading("readback_cutoff_measurement", "1", { periodEnd: cutoff }),
+    reading().recordedAt,
+  );
+  const read = () => f.store.transact("org", () => f.allocator.readAllocationTransaction(input));
+  expect(await read()).toMatchObject({ reservation: { status: "settled" }, periodEnd: cutoff });
+  expect(await read()).toMatchObject({ reservation: { status: "settled" }, periodEnd: cutoff });
+  const rangeKey = `${input.resourceUid}:${input.componentId}:${start}:${start}:${input.id}`;
+  const originalRange = await f.store.transact("org", () =>
+    get<RuntimeGrantRequest>("billing-meter-range", rangeKey),
+  );
+  await f.store.transact("org", () => remove("billing-meter-range", rangeKey));
+  await expect(read()).rejects.toThrow("Incomplete metered allocation");
+  await f.store.transact("org", () => put("billing-meter-range", rangeKey, originalRange));
+  await f.store.transact("org", () => put("billing-meter-range", rangeKey, input));
+  await expect(read()).rejects.toThrow("Incomplete metered allocation");
+  await f.store.transact("org", () => put("billing-meter-range", rangeKey, originalRange));
+  const hold = await f.store.transact("org", () => get("settlement_meter_hold", input.id));
+  await f.store.transact("org", () => remove("settlement_meter_hold", input.id));
+  await expect(read()).rejects.toThrow("Incomplete metered allocation");
+  await f.store.transact("org", () => put("settlement_meter_hold", input.id, hold));
+  expect(await read()).toMatchObject({ periodEnd: cutoff });
+
+  // A restored settlement needs the matching measurement and visible usage row.
+  const measurementId = "readback_cutoff_measurement";
+  const measurement = await f.store.transact("org", () =>
+    get<{ recordId: string }>("settlement_measurement", measurementId),
+  );
+  if (!measurement) throw new Error("Expected recorded measurement");
+  const usageKey = `${input.allowanceId}:${reading().recordedAt}:${measurement.recordId}`;
+  const usage = await f.store.transact("org", () => get<UsageRecord>("usage", usageKey));
+  if (!usage) throw new Error("Expected recorded usage");
+  await f.store.transact("org", () => remove("settlement_measurement", measurementId));
+  await expect(read()).rejects.toThrow("Incomplete metered allocation");
+  await f.store.transact("org", () => put("settlement_measurement", measurementId, measurement));
+  await f.store.transact("org", () => put("usage", usageKey, { ...usage, quantity: "2" }));
+  await expect(read()).rejects.toThrow("Incomplete metered allocation");
+  await f.store.transact("org", () => put("usage", usageKey, usage));
+  expect(await read()).toMatchObject({ periodEnd: cutoff });
+
+  const releasedFixture = await fixture();
+  const future = request("readback_released", {
+    periodStart: "2026-02-28T12:30:00.000Z",
+    periodEnd: "2026-02-28T12:31:00.000Z",
+    reservedAt: "2026-02-28T12:29:00.000Z",
+  });
+  await releasedFixture.allocator.reserve(principal, "org", future);
+  const stopAt = "2026-02-28T12:29:30.000Z";
+  await releasedFixture.store.transact("org", function* () {
+    yield* cancelCheckout("runtime", stopAt);
+    yield* releasedFixture.settlement.close(
+      true,
+      "readback_cancel_123456",
+      "digest",
+      "alw_1",
+      stopAt,
+    );
+  });
+  await releasedFixture.store.transact("org", () =>
+    releasedFixture.allocator.releaseUnstartedTransaction(future.id, stopAt),
+  );
+  await expect(
+    releasedFixture.store.transact("org", () =>
+      releasedFixture.allocator.readAllocationTransaction(future),
+    ),
+  ).rejects.toMatchObject({ code: "idempotency-conflict" });
 });
 
 test("a replay with a missing original hold does not create a new charge", async () => {
