@@ -57,8 +57,9 @@ describe("takoserver.com landing & legal pages", () => {
     expect(en).toContain("~&gt; 2.0");
     expect(en).toContain('resource "edge_worker" "app"');
     expect(en).toContain('resource "edge_sqlite_database" "db"');
-    expect(en).toContain("Containers");
-    expect(ja).toContain("コンテナ");
+    // Takoserver Cloud offers neither of these yet. See /limits.
+    for (const early of ["Containers", "custom domains"]) expect(en).not.toContain(early);
+    for (const early of ["コンテナ", "ドメイン"]) expect(ja).not.toContain(early);
     expect(ja).toContain("アカウントを開く");
     expect(terms).toContain("taxMode: &quot;inclusive&quot;");
     expect(terms).toContain("https://payments.takoserver.com/card");

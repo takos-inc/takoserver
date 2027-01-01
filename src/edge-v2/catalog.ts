@@ -118,8 +118,8 @@ export const EDGE_V2_PAUSABLE_FORMS: readonly string[] = [
   EDGE_V2_CUSTOM_DOMAIN_FORM,
 ];
 
-const MAX_SECRET_VALUE_BYTES = 32_768;
-const MAX_VAR_VALUE_BYTES = 5_120;
+export const MAX_SECRET_VALUE_BYTES = 32_768;
+export const MAX_VAR_VALUE_BYTES = 5_120;
 const utf8 = new TextEncoder();
 
 const SHARED_FAILURE_CODES: readonly TargetFailureCode[] = [

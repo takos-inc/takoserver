@@ -4,7 +4,8 @@
  * so the page must answer on its own: what happened, what to do, and whether
  * data is kept.
  */
-import { type StaticDocumentOptions, staticDocumentShell } from "./landing.ts";
+import { CLOUD_LIMITS } from "./cloud-limits.ts";
+import { preferJapanese, type StaticDocumentOptions, staticDocumentShell } from "./landing.ts";
 
 type Locale = "en" | "ja";
 type Copy = {
@@ -15,6 +16,10 @@ type Copy = {
   readonly data: readonly string[];
 };
 type Page = Readonly<Record<Locale, Copy>>;
+
+const { account, database, queue, store } = CLOUD_LIMITS;
+const n = (value: number): string => value.toLocaleString("en-US");
+const mib = (bytes: number): string => `${n(bytes / 1_024 ** 2)} MiB`;
 
 // Trusted HTML. `{account}` is the account page.
 const ACCOUNT = '<a href="{account}">Takoserver account</a>';
@@ -62,7 +67,7 @@ const PAGES = {
       lede: "Your account already has as many resources as it can hold.",
       happened: [
         "An app is made of resources, such as Workers, databases and schedules. Takoserver refused to create one more.",
-        "On Takoserver Cloud, one account can hold 192 resources in total. Within that, it can hold 32 Workers, 80 data stores (databases, KV namespaces, buckets and queues) and 16 schedules. The operator of a self-hosted server sets its own limits.",
+        `On Takoserver Cloud, one account can hold ${account.resources} resources in total. Within that, it can hold ${account.workers} Workers, ${account.dataStores} data stores (databases, KV namespaces, buckets and queues) and ${account.schedules} schedules. The operator of a self-hosted server sets its own limits.`,
         "Resources that failed or were not finished count until they are deleted.",
       ],
       action: [
@@ -79,7 +84,7 @@ const PAGES = {
       lede: "アカウントで作成できるリソースの数が上限に達しています。",
       happened: [
         "アプリは、Worker、データベース、定期実行などのリソースで構成されています。Takoserverは、これ以上の作成を断りました。",
-        "Takoserver Cloudでは、1つのアカウントで合計192個まで作成できます。このうちWorkerは32個、データの保存先(データベース、KV、バケット、キュー)は80個、定期実行は16個までです。自分で運用するサーバーの上限は、運用者が決めます。",
+        `Takoserver Cloudでは、1つのアカウントで合計${account.resources}個まで作成できます。このうちWorkerは${account.workers}個、データの保存先(データベース、KV、バケット、キュー)は${account.dataStores}個、定期実行は${account.schedules}個までです。自分で運用するサーバーの上限は、運用者が決めます。`,
         "作成に失敗したものや途中のものも、削除するまで数に含まれます。",
       ],
       action: [
@@ -120,34 +125,164 @@ const PAGES = {
       data: [GRACE_JA],
     },
   },
-  "offering-changed": {
+  "payment-failed": {
     en: {
-      title: "Prices or terms have changed",
-      lede: "The version you agreed to is no longer open to new resources.",
+      title: "The payment did not go through",
+      lede: "We could not collect or confirm a payment of your account.",
       happened: [
-        "Takoserver has published a newer version of its prices. It never moves you to a new version without your agreement, so it refuses to create new resources under the old one.",
-        "Resources you already have keep the prices you agreed to.",
+        "Your bank or card company declined the card, or the payment still needs your confirmation.",
+        `A new agreement does not start until the payment is complete. Apps that already run go on for now. They stop when unpaid usage reaches $${account.unpaidUsd}, or when the billing period ends and the payment is still open.`,
       ],
       action: [
-        "If you only reviewed a change before the new version was published, review it again.",
-        `To add apps under the new version, open your ${ACCOUNT} and check the current prices. An active agreement is not changed in place: you end it and make a new one.`,
-        "Ending the agreement stops your apps. Export important data first, and resume your apps promptly under the new agreement. If you do not need new apps now, you can keep the agreement you have.",
+        `Open your ${ACCOUNT}. It shows the open payment and what is missing.`,
+        "Confirm the payment, or register another card and pay again. Your card company can tell you why it declined a card.",
+        "Then apply your change again.",
       ],
       data: [GRACE],
     },
     ja: {
-      title: "料金または条件が変わりました",
-      lede: "同意済みの版では、新しいリソースを作成できなくなりました。",
+      title: "支払いができませんでした",
+      lede: "アカウントの支払いを受け取れなかったか、確認できませんでした。",
       happened: [
-        "Takoserverが新しい版の料金を公開しました。同意なしに新しい版へ移すことはないため、以前の版での新規作成を断っています。",
-        "すでにあるリソースには、同意済みの料金が引き続き適用されます。",
+        "カードが断られたか、支払いに本人の確認が必要な状態です。",
+        `支払いが済むまで、新しい契約は始まりません。すでに動いているアプリは、しばらくそのまま動きます。まだ支払われていない利用額が${account.unpaidUsd}ドルに達するか、支払いが済まないまま請求期間が終わると止まります。`,
       ],
       action: [
-        "新しい版が公開される前に確認した変更を適用した場合は、変更内容をもう一度確認してください。",
-        `新しい版でアプリを追加するには、${ACCOUNT_JA}で現在の料金を確認してください。有効な契約の内容は途中で変えられないため、いまの契約を終えてから新しく契約します。`,
-        "契約を終えるとアプリは止まります。先に大切なデータを書き出し、新しい契約のあとで早めにアプリを再開してください。いま新しいアプリが必要なければ、契約はそのままで構いません。",
+        `${ACCOUNT_JA}を開くと、終わっていない支払いと、必要な操作が表示されます。`,
+        "支払いを確認するか、別のカードを登録して支払ってください。カードが断られた理由は、カード会社に問い合わせると分かります。",
+        "そのあと、もう一度変更を適用してください。",
       ],
       data: [GRACE_JA],
+    },
+  },
+  "offering-changed": {
+    en: {
+      title: "Prices or terms have changed",
+      lede: "The prices you agreed to are no longer open to new resources.",
+      happened: [
+        "Takoserver has published newer prices. Your prices never change without your agreement, so it refuses to create new resources under the earlier ones.",
+        "Your apps keep running at the prices you agreed to.",
+      ],
+      action: [
+        `To create new resources, open your ${ACCOUNT}. The part <span lang="ja">「新しい料金」</span> (new prices) lists the old and the new prices. Read them and press <span lang="ja">「新しい料金を受け入れる」</span> (accept the new prices).`,
+        "You do not have to end your agreement. Your apps, the monthly base fee and the monthly limit stay as they are, and nothing stops. Then apply your change again.",
+        "From that moment, all resources of the agreement have the new prices. Usage that is being measured at that moment, at most one hour, is still charged at the earlier prices.",
+        "If you do not need new resources now, you do not have to do anything. If you only reviewed a change before the new prices were published, review it again.",
+      ],
+      data: [
+        "Your apps and data are not changed by this refusal, and not by accepting new prices.",
+      ],
+    },
+    ja: {
+      title: "料金または条件が変わりました",
+      lede: "同意済みの料金では、新しいリソースを作成できなくなりました。",
+      happened: [
+        "Takoserverが新しい料金を公開しました。同意なしに料金を変えることはないため、以前の料金での新規作成を断っています。",
+        "いまのアプリは、同意済みの料金でそのまま動きます。",
+      ],
+      action: [
+        `新しいリソースを作成するには、${ACCOUNT_JA}を開いてください。「新しい料金」の欄に、いまの料金と新しい料金が並んでいます。内容を確認し、「新しい料金を受け入れる」を押してください。`,
+        "契約を終える必要はありません。アプリ、月額の基本料、月間上限は変わらず、アプリも止まりません。そのあと、もう一度変更を適用してください。",
+        "受け入れた時から、その契約のすべてのリソースが新しい料金になります。その時に計測中だった利用(最長1時間)は、以前の料金で計算します。",
+        "いま新しいリソースが必要なければ、何もしなくて構いません。新しい料金が公開される前に変更を確認していた場合は、その変更をもう一度確認してください。",
+      ],
+      data: [
+        "断られたことや、新しい料金を受け入れることで、アプリやデータが変わることはありません。",
+      ],
+    },
+  },
+  "organization-suspended": {
+    en: {
+      title: "Your account is stopped",
+      lede: "We have stopped this account. Its apps do not run, and changes are refused.",
+      happened: [
+        "We stop an account because of phishing, malware, abuse of other services, a legal order or a security problem, or while we restore data. The refusal and your account page name the reason and the time.",
+        "Visitors of your apps get an error. Schedules, queues, Actors and builds do not start. Work that had already started can end normally.",
+        "This is separate from payment. A payment does not end it.",
+      ],
+      action: [
+        `Open your ${ACCOUNT} and read the reason.`,
+        'Write to <a href="mailto:support@takos.jp">support@takos.jp</a>. Say what you found and what you have changed.',
+        "When we end the stop, your apps start again by themselves. You do not need to install or update anything.",
+        "Until then you can still sign in, read and export your data, delete resources and end your agreement.",
+      ],
+      data: [
+        'This stop deletes nothing. Messages in a queue still expire after their retention period. In rare cases the law requires something else, as section 6 of the <a href="/terms#fair-use">terms</a> says.',
+        "The monthly base fee and the price of your stored data continue until you end the agreement.",
+      ],
+    },
+    ja: {
+      title: "アカウントを停止しています",
+      lede: "Takoserverがこのアカウントを停止しました。アプリは動かず、変更も断られます。",
+      happened: [
+        "フィッシング、マルウェア、ほかのサービスへの迷惑行為、法的な命令、セキュリティ上の問題があるときや、データの復旧作業をするときに、アカウントを停止します。理由と停止した時刻は、断られたときの応答と、アカウントの画面に表示されます。",
+        "アプリにアクセスした人には、エラーが返ります。定期実行、キュー、Actor、ビルドも始まりません。すでに始まっていた処理は、最後まで動くことがあります。",
+        "支払いとは別の停止です。支払いをしても解除されません。",
+      ],
+      action: [
+        `${ACCOUNT_JA}を開き、理由を確認してください。`,
+        '<a href="mailto:support@takos.jp">support@takos.jp</a>へ、確認したことと直したことをご連絡ください。',
+        "停止が解除されると、アプリは自動で再開します。インストールや更新をやり直す必要はありません。",
+        "停止中も、ログイン、データの閲覧と書き出し、リソースの削除、契約の終了はできます。",
+      ],
+      data: [
+        'この停止でデータは削除されません。ただし、キューのメッセージは保持期間が過ぎると消えます。法令により別の対応が必要な場合は、<a href="/terms#fair-use">利用規約の第6条</a>(英語)に従います。',
+        "契約を終えるまで、月額の基本料と、保存しているデータの料金は引き続きかかります。",
+      ],
+    },
+  },
+  "resource-busy": {
+    en: {
+      title: "An earlier change is still running",
+      lede: "Takoserver is still working on the same resource.",
+      happened: [
+        "Each resource takes one change at a time. An earlier install, update or deletion of this resource has not ended yet.",
+        "New prices can be refused in the same way while another change of your agreement is being completed.",
+      ],
+      action: [
+        "Wait until the earlier change has ended. Then apply your change again.",
+        "The refusal can contain an <code>operationId</code>. It names the change that is still running.",
+        'If it has not ended after an hour, write to <a href="mailto:support@takos.jp">support@takos.jp</a> and include the <code>operationId</code>.',
+      ],
+      data: ["The refused change did nothing. The earlier change goes on, and your data is kept."],
+    },
+    ja: {
+      title: "前の変更を処理しています",
+      lede: "同じリソースへの処理が、まだ終わっていません。",
+      happened: [
+        "1つのリソースに同時に行える変更は1つです。このリソースへの前のインストール、更新、または削除が、まだ終わっていません。",
+        "契約への別の変更を処理している間は、新しい料金の受け入れも同じように断られることがあります。",
+      ],
+      action: [
+        "前の変更が終わるのを待ってから、もう一度変更を適用してください。",
+        "応答に<code>operationId</code>があれば、それが処理中の変更の番号です。",
+        '1時間たっても終わらない場合は、<code>operationId</code>を添えて<a href="mailto:support@takos.jp">support@takos.jp</a>へご連絡ください。',
+      ],
+      data: ["断られた変更は何も行っていません。前の変更はそのまま続き、データは保持されます。"],
+    },
+  },
+  "temporarily-unavailable": {
+    en: {
+      title: "Takoserver cannot do this right now",
+      lede: "The cause is our service, not your app or your account.",
+      happened: [
+        "A part of the service did not answer in time, so Takoserver could not complete the request.",
+      ],
+      action: [
+        "Try again after a minute. Tools such as OpenTofu first check what is already there, so you can repeat the same command.",
+        'If it happens for more than an hour, write to <a href="mailto:support@takos.jp">support@takos.jp</a>.',
+      ],
+      data: ["Your data is kept. A failed change of a resource costs nothing."],
+    },
+    ja: {
+      title: "いまは処理できません",
+      lede: "原因はTakoserver側にあります。アプリやアカウントの問題ではありません。",
+      happened: ["サービスの一部が時間内に応答しなかったため、リクエストを完了できませんでした。"],
+      action: [
+        "1分ほど待って、もう一度お試しください。OpenTofuなどのツールは、はじめに現在の状態を確認するため、同じコマンドをそのまま実行できます。",
+        '1時間以上続く場合は、<a href="mailto:support@takos.jp">support@takos.jp</a>へご連絡ください。',
+      ],
+      data: ["データは保持されます。失敗したリソースの変更に料金はかかりません。"],
     },
   },
   "rate-limited": {
@@ -176,17 +311,89 @@ const PAGES = {
       data: ["データは保持されます。"],
     },
   },
+  "storage-busy": {
+    en: {
+      title: "Too many calls at the same time",
+      lede: "One database, KV store, bucket or queue got more calls than it can run at once.",
+      happened: [
+        `A KV store, a bucket or a queue runs ${n(store.parallel)} calls at the same time. ${n(store.waiting)} more can wait for up to ${store.waitSeconds} seconds. A call that gets no place is refused. Your app receives the code <code>storage_busy</code> with status 429.`,
+        `A database runs ${n(database.parallel)} calls at the same time, and ${n(database.waiting)} more can wait for up to ${database.waitSeconds} seconds. Its code is <code>capacity_unavailable</code>.`,
+        "Each store is counted alone. Apps of other customers do not count.",
+      ],
+      action: [
+        "Let your app try again after a short time, and wait a little longer after each refusal.",
+        "If it happens often, make fewer calls at once. Read several rows with one SQL statement, or write several changes in one batch.",
+        "Look for slow calls, such as SQL that reads many rows, or very large files. They hold a place until they end.",
+        "If you get this answer when you delete a KV store or a bucket, its last writes are still ending. Wait a minute and delete it again.",
+      ],
+      data: [
+        "Nothing is deleted. A refused call did not run and is free, so your app can repeat it safely.",
+      ],
+    },
+    ja: {
+      title: "同時の操作が多すぎます",
+      lede: "1つのデータベース、KV、バケット、またはキューに、同時に処理できる数を超える操作が届きました。",
+      happened: [
+        `1つのKV、バケット、キューが同時に処理できる操作は${n(store.parallel)}件です。さらに${n(store.waiting)}件が、最長${store.waitSeconds}秒まで順番を待ちます。順番が来なかった操作は断られ、アプリにはコード<code>storage_busy</code>とステータス429が返ります。`,
+        `1つのデータベースでは、同時に${n(database.parallel)}件を処理し、さらに${n(database.waiting)}件が最長${database.waitSeconds}秒待ちます。コードは<code>capacity_unavailable</code>です。`,
+        "数は保存先ごとに別々に数えます。ほかのお客様のアプリは関係しません。",
+      ],
+      action: [
+        "アプリで、少し待ってからやり直してください。断られるたびに、待つ時間を少しずつ長くします。",
+        "何度も起きる場合は、同時に行う操作を減らしてください。1件のSQLで何行かまとめて読む、いくつかの変更を1回のバッチで書く、といった方法があります。",
+        "時間のかかる操作も確認してください。多くの行を読むSQLやとても大きなファイルは、終わるまで順番を空けません。",
+        "KVやバケットを削除するときにこの応答が返った場合は、最後の書き込みがまだ終わっていません。1分ほど待って、もう一度削除してください。",
+      ],
+      data: [
+        "データは削除されません。断られた操作は実行されておらず、料金もかかりません。アプリからそのままやり直せます。",
+      ],
+    },
+  },
+  "storage-capacity-exceeded": {
+    en: {
+      title: "A KV store or bucket is full",
+      lede: "There is no room for the new data.",
+      happened: [
+        "Each KV store and each bucket has a fixed size. A write that does not fit is refused. Your app receives the code <code>storage_limit_exceeded</code> with status 413.",
+        `An upload without a known size needs room for ${mib(store.objectUnknownBytes)} until it ends, or for ${mib(store.objectConditionalBytes)} if it has a condition.`,
+      ],
+      action: [
+        "Delete values or files that you no longer need. Reading and deleting still work. Then write again.",
+        "Or create a second KV store or bucket and keep new data there.",
+        'If you need more room in one store, write to <a href="mailto:support@takos.jp">support@takos.jp</a>.',
+      ],
+      data: [
+        "Nothing is deleted. The refused data was not stored, so your app has to write it again.",
+      ],
+    },
+    ja: {
+      title: "KVまたはバケットがいっぱいです",
+      lede: "新しいデータを保存する空きがありません。",
+      happened: [
+        "KVとバケットには、それぞれ決まった容量があります。入りきらない書き込みは断られ、アプリにはコード<code>storage_limit_exceeded</code>とステータス413が返ります。",
+        `大きさを指定しない書き込みには、終わるまで${mib(store.objectUnknownBytes)}の空きが必要です。条件付きの書き込みでは${mib(store.objectConditionalBytes)}です。`,
+      ],
+      action: [
+        "不要な値やファイルを削除してから、もう一度書き込んでください。読み取りと削除は、いっぱいのときもできます。",
+        "KVやバケットをもう1つ作成し、新しいデータをそちらに保存する方法もあります。",
+        '1つの保存先でもっと容量が必要な場合は、<a href="mailto:support@takos.jp">support@takos.jp</a>へご連絡ください。',
+      ],
+      data: [
+        "データは削除されません。断られたデータは保存されていないため、アプリから書き直す必要があります。",
+      ],
+    },
+  },
   "queue-backlog-limit": {
     en: {
       title: "A queue is full",
       lede: "Too many messages are waiting in one queue, so new messages are refused.",
       happened: [
-        "One queue on Takoserver Cloud can hold about 250,000 waiting messages or 2 GB. Your app receives the code <code>queue_backlog_limit_exceeded</code> with status 429 when it sends to a full queue.",
+        `One queue on Takoserver Cloud can hold about ${n(queue.waiting)} waiting messages or ${queue.waitingGb} GB. Your app receives the code <code>queue_backlog_limit_exceeded</code> with status 429 when it sends to a full queue.`,
         "This usually means that the consumer of the queue fails, or is slower than the sender.",
       ],
       action: [
         "Check the errors of the consumer and fix it, or let your app send fewer messages.",
-        "Sending works again after the number of waiting messages has gone down. Takoserver checks a full queue about every two minutes while your app sends.",
+        `Sending works again after the number of waiting messages has gone down. Takoserver checks a full queue about every ${queue.checkMinutes} minutes while your app sends.`,
       ],
       data: [
         "Waiting messages are not deleted by this limit. They still expire after the retention period set for the queue. A refused message was not stored, so your app has to send it again.",
@@ -196,12 +403,12 @@ const PAGES = {
       title: "キューがいっぱいです",
       lede: "1つのキューで待っているメッセージが多すぎるため、新しいメッセージを断っています。",
       happened: [
-        "Takoserver Cloudでは、1つのキューにおよそ25万件または2GBまでのメッセージを待たせられます。いっぱいのキューに送ると、アプリにはコード<code>queue_backlog_limit_exceeded</code>とステータス429が返ります。",
+        `Takoserver Cloudでは、1つのキューにおよそ${n(queue.waiting)}件または${queue.waitingGb}GBまでのメッセージを待たせられます。いっぱいのキューに送ると、アプリにはコード<code>queue_backlog_limit_exceeded</code>とステータス429が返ります。`,
         "多くの場合、キューを受け取る側の処理が失敗しているか、送る側より遅いことが原因です。",
       ],
       action: [
         "受け取る側のエラーを確認して直すか、アプリが送る数を減らしてください。",
-        "待っているメッセージが減ると、また送れるようになります。いっぱいのキューは、アプリが送信している間、約2分ごとに確認します。",
+        `待っているメッセージが減ると、また送れるようになります。いっぱいのキューは、アプリが送信している間、約${queue.checkMinutes}分ごとに確認します。`,
       ],
       data: [
         "この上限によって、待っているメッセージが削除されることはありません。ただし、キューに設定した保持期間が過ぎると期限切れになります。断られたメッセージは保存されていないため、アプリから送り直す必要があります。",
@@ -303,12 +510,35 @@ const PAGES = {
 export type ProblemCode = keyof typeof PAGES;
 export const PROBLEM_CODES = Object.keys(PAGES) as ProblemCode[];
 
+/** The part of `/limits` that lists the limit behind a refusal. */
+export const LIMIT_SECTIONS: Partial<Readonly<Record<ProblemCode, string>>> = {
+  "resource-limit-reached": "account",
+  "billing-limit": "account",
+  "allowance-exhausted": "account",
+  "payment-failed": "account",
+  "offering-changed": "charges",
+  "rate-limited": "account",
+  "storage-busy": "storage",
+  "storage-capacity-exceeded": "storage",
+  "queue-backlog-limit": "queues",
+  "failed-statement-limit": "databases",
+  "unproven-run-limit": "account",
+  "actor-app-stopped": "actors",
+};
+
 const HEADINGS = {
-  en: { happened: "What happened", action: "What to do", data: "Your data", other: "日本語" },
+  en: {
+    happened: "What happened",
+    action: "What to do",
+    data: "Your data",
+    limits: "All limits",
+    other: "日本語",
+  },
   ja: {
     happened: "何が起きたか",
     action: "対処方法",
     data: "データについて",
+    limits: "上限の一覧",
     other: "English",
   },
 } as const;
@@ -322,8 +552,9 @@ export function problemHtml(
   const copy: Copy = PAGES[code][locale];
   const text = HEADINGS[locale];
   const other = locale === "ja" ? "en" : "ja";
-  const account = `${options.accountOrigin ?? "https://account.takoserver.com"}/account`;
-  const fill = (html: string) => html.replaceAll("{account}", account);
+  const accountPage = `${options.accountOrigin ?? "https://account.takoserver.com"}/account`;
+  const fill = (html: string) => html.replaceAll("{account}", accountPage);
+  const limits = LIMIT_SECTIONS[code];
   const paragraphs = (lines: readonly string[]) =>
     lines.map((line) => `<p>${fill(line)}</p>`).join("\n");
   return staticDocumentShell({
@@ -333,9 +564,7 @@ export function problemHtml(
     canonicalPath: `/${locale}/problems/${code}`,
     heading: copy.title,
     lede: copy.lede,
-    head: options.typeUrl
-      ? `<script>if((navigator.languages??[navigator.language]).map(l=>String(l).toLowerCase().split("-")[0]).find(l=>l==="ja"||l==="en")==="ja")location.replace("/ja/problems/${code}")</script>`
-      : "",
+    head: options.typeUrl ? preferJapanese(`/ja/problems/${code}`) : "",
     body: `
 <section class="doc-section" id="happened">
 <h2>${text.happened}</h2>
@@ -351,7 +580,7 @@ ${copy.action.map((line) => `<li>${fill(line)}</li>`).join("\n")}
 <h2>${text.data}</h2>
 ${paragraphs(copy.data)}
 <p><code>${code}</code></p>
-<p class="more"><a href="/${other}/problems/${code}" hreflang="${other}" lang="${other}">${text.other}</a></p>
+<p class="more">${limits ? `<a href="/${locale}/limits#${limits}">${text.limits}</a>` : ""}<a href="/${other}/problems/${code}" hreflang="${other}" lang="${other}">${text.other}</a></p>
 </section>`,
     options,
   });
