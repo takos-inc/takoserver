@@ -120,7 +120,13 @@ export function resolveWorkerCode(manifest: ResolvedArtifactManifest): {
 }
 
 export interface ArtifactFetcher {
-  fetchManifest(ref: ArtifactManifestRef): Promise<ResolvedArtifactManifest>;
+  /** With `take`, each verified file is handed over as soon as it is complete
+   * and its bytes are not kept: in the result they are empty. One file at a
+   * time is then in memory, not up to MAX_ARTIFACT_TOTAL_BYTES. */
+  fetchManifest(
+    ref: ArtifactManifestRef,
+    take?: (file: ResolvedArtifactFile) => Promise<void>,
+  ): Promise<ResolvedArtifactManifest>;
 }
 
 export interface ArtifactFetcherOptions {
@@ -330,7 +336,7 @@ async function fetchExactArtifactBytes(
 
 export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): ArtifactFetcher {
   return {
-    async fetchManifest(ref) {
+    async fetchManifest(ref, take) {
       const manifestBytes = await fetchExactArtifactBytes(
         ref.url,
         ref.sha256,
@@ -402,7 +408,7 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         const fileLimit = Math.min(MAX_ARTIFACT_FILE_BYTES, remaining);
         const bytes = await fetchExactArtifactBytes(url, sha256, fileLimit, options);
         totalBytes += bytes.byteLength;
-        files.push({
+        const file: ResolvedArtifactFile = {
           path,
           sha256,
           bytes,
@@ -410,7 +416,9 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
           ...(record.mediaType !== undefined ? { mediaType: record.mediaType } : {}),
           ...(record.contentType !== undefined ? { contentType: record.contentType } : {}),
           ...(record.transactional !== undefined ? { transactional: record.transactional } : {}),
-        });
+        };
+        await take?.(file);
+        files.push(take ? { ...file, bytes: new Uint8Array() } : file);
       }
 
       if (entrypoint !== undefined && !seenPaths.has(entrypoint)) {

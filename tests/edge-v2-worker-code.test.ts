@@ -56,6 +56,26 @@ const code = async (files: readonly File[], entrypoint?: unknown) => {
 };
 const main = { path: "index.js", body: "export default {}" };
 
+test("an artifact can be taken file by file without keeping its bytes", async () => {
+  const { ref, artifacts } = await published([
+    { path: "index.html", body: "home" },
+    { path: "app.css", body: "style" },
+  ]);
+  const taken: string[] = [];
+  const manifest = await artifacts.fetchManifest(ref, async (file) => {
+    taken.push(`${file.path}=${new TextDecoder().decode(file.bytes)}`);
+  });
+  expect(taken).toEqual(["index.html=home", "app.css=style"]);
+  expect(manifest.files.map((file) => [file.path, file.bytes.byteLength])).toEqual([
+    ["index.html", 0],
+    ["app.css", 0],
+  ]);
+  const refused = artifacts.fetchManifest(ref, async () => {
+    throw new Error("storage is full");
+  });
+  await expect(refused).rejects.toThrow("storage is full");
+});
+
 describe("Worker code manifest", () => {
   test("keeps each declared module type and infers only the specified extensions", async () => {
     const { entrypoint, modules } = await code(
