@@ -15,6 +15,8 @@ import { openHardenedSqlite } from "./sqlite-guard.ts";
 const MAX_KEY_BYTES = 512;
 const MAX_METADATA_BYTES = 1024;
 const MAX_VALUE_BYTES = 25 * 1024 * 1024;
+/** An export page ends before its values are longer than this together. */
+const EXPORT_PAGE_BYTES = 8 * 1024 * 1024;
 const MIN_TTL_SECONDS = 60;
 const utf8 = new TextEncoder();
 const decodeUtf8 = new TextDecoder("utf-8", { fatal: true });
@@ -421,21 +423,27 @@ export function createSelfHostKvPort(options: SelfHostKvOptions): SelfHostKvPort
         after !== null
           ? db
               .prepare(
-                "SELECT k, v, metadata, expiration FROM kv_entries WHERE k > ? AND (expiration IS NULL OR expiration > ?) ORDER BY k ASC LIMIT ?",
+                "SELECT k, length(v) AS size, metadata, expiration FROM kv_entries WHERE k > ? AND (expiration IS NULL OR expiration > ?) ORDER BY k ASC LIMIT ?",
               )
               .all(after, ts, limit + 1)
           : db
               .prepare(
-                "SELECT k, v, metadata, expiration FROM kv_entries WHERE (expiration IS NULL OR expiration > ?) ORDER BY k ASC LIMIT ?",
+                "SELECT k, length(v) AS size, metadata, expiration FROM kv_entries WHERE (expiration IS NULL OR expiration > ?) ORDER BY k ASC LIMIT ?",
               )
               .all(ts, limit + 1)
-      ) as Array<{ k: string; v: Uint8Array; metadata: string | null; expiration: number | null }>;
+      ) as Array<{ k: string; size: number; metadata: string | null; expiration: number | null }>;
 
-      const hasMore = rows.length > limit;
-      const slice = rows.slice(0, limit);
+      let count = 0;
+      for (let held = 0; count < Math.min(rows.length, limit); count += 1) {
+        held += rows[count]!.size;
+        if (count > 0 && held > EXPORT_PAGE_BYTES) break;
+      }
+      const hasMore = rows.length > count;
+      const slice = rows.slice(0, count);
+      const value = db.prepare("SELECT v FROM kv_entries WHERE k = ?");
       const entries: KvExportEntry[] = slice.map((row) => ({
         key: row.k,
-        valueBase64: Buffer.from(row.v).toString("base64"),
+        valueBase64: Buffer.from((value.get(row.k) as { v: Uint8Array }).v).toString("base64"),
         metadata: row.metadata !== null ? JSON.parse(row.metadata) : null,
         expiration: row.expiration,
       }));

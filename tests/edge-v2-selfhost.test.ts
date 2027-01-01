@@ -800,6 +800,24 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       expect(await ns.get("app:b")).toBeNull();
       const exp = await kv.exportPage("org-selfhost", "res_kv1", null, 10);
       expect(exp?.entries.map((e) => e.key)).toEqual(["app:a", "app:c"]);
+
+      // A page holds at most 8 MiB of values, or one longer value.
+      const MiB = 1024 * 1024;
+      for (const [key, size] of [
+        ["big:1", 5],
+        ["big:2", 5],
+        ["big:3", 20],
+        ["big:4", 1],
+      ] as const)
+        await ns.put(key, new Uint8Array(size * MiB));
+      const pages: string[][] = [];
+      let cursor: string | null = null;
+      do {
+        const page = await kv.exportPage("org-selfhost", "res_kv1", cursor, 1000);
+        pages.push(page?.entries.map((e) => e.key) ?? []);
+        cursor = page?.nextCursor ?? null;
+      } while (cursor !== null);
+      expect(pages).toEqual([["app:a", "app:c", "big:1"], ["big:2"], ["big:3"], ["big:4"]]);
     } finally {
       kv.close();
     }

@@ -13,6 +13,7 @@ import {
   type ActorPort,
   type BucketPort,
   EdgeV2PortError,
+  type KvExportEntry,
   type KvPort,
   type SqlitePort,
 } from "./ports.ts";
@@ -60,6 +61,60 @@ async function runExportCall<T>(
     }
     throw err;
   }
+}
+
+/** Divisible by three, so that only the last piece of a value has padding. */
+const BASE64_BYTES = 0x6000;
+
+async function* base64(value: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = value.getReader();
+  const held = new Uint8Array(BASE64_BYTES);
+  let used = 0;
+  try {
+    for (;;) {
+      const { done, value: bytes } = await reader.read();
+      if (done) break;
+      for (let at = 0; at < bytes.byteLength; ) {
+        const part = bytes.subarray(at, at + BASE64_BYTES - used);
+        held.set(part, used);
+        used += part.byteLength;
+        at += part.byteLength;
+        if (used < BASE64_BYTES) break;
+        yield btoa(String.fromCharCode(...held));
+        used = 0;
+      }
+    }
+    if (used > 0) yield btoa(String.fromCharCode(...held.subarray(0, used)));
+  } finally {
+    // Ends the source when the reader of the export went away.
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+async function* lines(entries: readonly KvExportEntry[]): AsyncGenerator<string> {
+  for (const { key, valueBase64, metadata, expiration } of entries) {
+    yield `{"key":${JSON.stringify(key)},"valueBase64":"`;
+    if (typeof valueBase64 === "string") yield valueBase64;
+    else yield* base64(valueBase64);
+    yield `","metadata":${JSON.stringify(metadata ?? null)},"expiration":${JSON.stringify(expiration)}}\n`;
+  }
+}
+
+function ndjson(entries: readonly KvExportEntry[]): string | ReadableStream<Uint8Array> {
+  if (entries.every(({ valueBase64 }) => typeof valueBase64 === "string"))
+    return entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+  const text = lines(entries);
+  const utf8 = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await text.next();
+      if (done) controller.close();
+      else controller.enqueue(utf8.encode(value));
+    },
+    async cancel() {
+      await text.return(undefined);
+    },
+  });
 }
 
 function parseExportLimit(raw: string | undefined): number {
@@ -133,15 +188,12 @@ export function createEdgeV2ExportRoutes(host: Host, ports: EdgeV2ExportPorts): 
               validateCursor: true,
             });
             if (!page) notFound();
-            const ndjson =
-              page.entries.map((entry) => JSON.stringify(entry)).join("\n") +
-              (page.entries.length > 0 ? "\n" : "");
             const headers: Record<string, string> = {
               "Content-Type": "application/x-ndjson; charset=utf-8",
               "Cache-Control": "no-store",
             };
             if (page.nextCursor !== null) headers["X-Next-Cursor"] = page.nextCursor;
-            return { status: 200, rawBody: ndjson, headers };
+            return { status: 200, rawBody: ndjson(page.entries), headers };
           }
 
           case EDGE_V2_OBJECT_BUCKET_FORM: {

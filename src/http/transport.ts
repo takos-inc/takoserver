@@ -526,6 +526,8 @@ export function transport(options: {
         resultHeaders["Retry-After"] = "1";
       }
       const responseHeadersForRoute = responseHeaders(route, origin, origins, resultHeaders);
+      if (head && result.rawBody instanceof ReadableStream)
+        await result.rawBody.cancel().catch(() => undefined);
       if (result.rawBody !== undefined)
         return new Response(head ? null : (result.rawBody as BodyInit | null), {
           status: result.status,
