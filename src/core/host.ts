@@ -3,6 +3,7 @@ import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import { put, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import { accept, validateMutation } from "./accept.ts";
+import { customerMessage, logAttempt, withCause } from "./attempt.ts";
 import {
   acceptFailedCreateRecovery,
   checkFailedCreateRecoveryFunding,
@@ -92,6 +93,23 @@ export type HostOptions = {
   dispatchLeaseMs?: number;
   clock?: () => number;
 };
+const untouched = (
+  code: NonNullable<Extract<Evidence, { status: "failed" }>["code"]>,
+  message: string,
+) => ({ status: "failed", effect: "none", fenced: true, code, message }) as const;
+const NOT_SENT: Evidence = { status: "failed", effect: "none", fenced: true };
+const CREDENTIAL_REVOKED = untouched(
+  "execution_failed",
+  "The credential that requested this operation is no longer valid. Nothing was changed. Request it again with a valid credential.",
+);
+const PRIVATE_INPUTS_EXPIRED = untouched(
+  "private_inputs_expired",
+  "The private inputs expired before they were used. Nothing was changed. Send them again.",
+);
+const PRIVATE_INPUTS_UNREADABLE = untouched(
+  "secret_unavailable",
+  "The stored private inputs cannot be read. Nothing was changed. Send them again with the next update.",
+);
 function recoveryReceiptMatches(
   receipt: unknown,
   job: Job,
@@ -537,13 +555,17 @@ export class Host {
     if (!intent) return;
     const { job, secrets, reconcile, attemptToken } = intent;
     let leaseReleased = false;
+    let step: Parameters<typeof logAttempt>[1] = "execute";
     try {
       let evidence: Evidence;
+      let inputs: Record<string, string> | undefined;
+      let sent = false;
       try {
         if (intent.failedCreateRecovery) {
           // An expired lease or lost response must repeat only the private
           // proof path. Never fall through to ordinary execute/reconcile/fence.
           const recovery = intent.failedCreateRecovery;
+          step = "recover";
           if (
             recovery.principal.organization !== organization ||
             !this.options.authorizeFailedCreateRecovery ||
@@ -552,14 +574,14 @@ export class Host {
               recovery.request,
             ))
           )
-            return;
-          if (!target.recoverFailedCreate) return;
+            throw new Error("Recovery is not authorized");
+          if (!target.recoverFailedCreate) throw new Error("Recovery is not supported");
           evidence = await target.recoverFailedCreate(job, recovery.origin);
           if (
             evidence.status === "succeeded" &&
             !recoveryReceiptMatches(evidence.receipt, job, recovery.origin)
           )
-            return;
+            throw new Error("Recovery receipt does not match");
         } else if (
           !reconcile &&
           intent.managementCredentialId &&
@@ -571,31 +593,26 @@ export class Host {
               intent.managementCredentialId,
             )))
         ) {
-          evidence = {
-            status: "failed",
-            effect: "none",
-            fenced: true,
-            code: "execution_failed",
-          };
+          evidence = CREDENTIAL_REVOKED;
         } else if (
           !reconcile &&
           secrets?.expiresAt !== undefined &&
           secrets.expiresAt <= this.time()
         ) {
-          evidence = {
-            status: "failed",
-            effect: "none",
-            fenced: true,
-            code: "private_inputs_expired",
-          };
+          evidence = PRIVATE_INPUTS_EXPIRED;
         } else if (timeout !== undefined && this.time() >= intent.accepted + timeout * 1000) {
+          step = "fence";
           evidence = target.fence ? await target.fence(job) : await target.reconcile(job);
+          // No attempt was ever claimed, so nothing can have changed.
+          if (!reconcile && evidence.status === "failed" && evidence.effect !== "none")
+            evidence = { ...evidence, effect: "none" };
         } else if (reconcile) {
+          step = "reconcile";
           evidence = await target.reconcile(job);
         } else {
           // This attempt alone may execute. A failed local open precedes all
           // target I/O. A thrown execute is still uncertain and must reconcile.
-          let inputs: Record<string, string> | undefined;
+          let unopened: unknown;
           try {
             if (intent.privateSource && !secrets) throw new Error("Missing private inputs");
             const values = secrets ? await keys.open(organization, job.resourceUid, secrets) : {};
@@ -609,8 +626,8 @@ export class Host {
             )
               throw new Error("Private input mismatch");
             inputs = values;
-          } catch {
-            inputs = undefined;
+          } catch (error) {
+            unopened = error;
           }
           if (
             inputs &&
@@ -623,28 +640,32 @@ export class Host {
                 intent.managementCredentialId,
               )))
           ) {
-            evidence = {
-              status: "failed",
-              effect: "none",
-              fenced: true,
-              code: "execution_failed",
-            };
+            evidence = CREDENTIAL_REVOKED;
+          } else if (inputs) {
+            sent = true;
+            evidence = await target.execute(job, inputs);
           } else
-            evidence = inputs
-              ? await target.execute(job, inputs)
-              : {
-                  status: "failed",
-                  effect: "none",
-                  fenced: true,
-                  code:
-                    intent.privateSource === "retained"
-                      ? "secret_unavailable"
-                      : "private_inputs_expired",
-                };
+            evidence = withCause(
+              intent.privateSource === "retained"
+                ? PRIVATE_INPUTS_UNREADABLE
+                : PRIVATE_INPUTS_EXPIRED,
+              unopened,
+            );
         }
-      } catch {
-        // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.
-        return;
+      } catch (error) {
+        if (sent || step !== "execute") {
+          // No definitive receipt. Keep the request pending and reconcile by this exact operation ID.
+          logAttempt(job, step, { status: "unknown" }, error, inputs);
+          return;
+        }
+        // The target was not asked, and only this attempt could have asked it.
+        evidence = withCause(NOT_SENT, error);
+      }
+      if (evidence.status !== "succeeded") logAttempt(job, step, evidence, undefined, inputs);
+      if (evidence.status === "failed" && evidence.message !== undefined) {
+        const { message, ...rest } = evidence;
+        const shown = customerMessage(message, inputs);
+        evidence = shown ? { ...rest, message: shown } : rest;
       }
       if (evidence.status === "unknown") {
         const pending = await store.transact(organization, function* () {
@@ -661,11 +682,14 @@ export class Host {
         if (
           !this.options.authorizeFailedCreateRecovery ||
           !(await this.options.authorizeFailedCreateRecovery(recovery.principal, recovery.request))
-        )
+        ) {
+          logAttempt(job, step, { status: "unknown" }, new Error("Recovery is not authorized"));
           return;
+        }
       }
       const profile = this.options.profile;
       const form = this.forms.get(job.form);
+      step = "settle";
       const settlementTime = new Date(this.time()).toISOString();
       const { authorize, accounting, capacity } = this.options;
       const result = await store.transact(organization, function* () {
@@ -732,6 +756,9 @@ export class Host {
         if (release) await this.finishDomainRelease(organization, release);
       }
       return result.settled;
+    } catch (error) {
+      logAttempt(job, step, { status: "unknown" }, error);
+      throw error;
     } finally {
       if (!leaseReleased) {
         await store

@@ -2,6 +2,7 @@ import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import { retainMeterRetirement } from "../settlement/interval.ts";
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
+import { failureMessage } from "./attempt.ts";
 import { object } from "./json.ts";
 import type { Sealed } from "./keys.ts";
 import { retain } from "./maintenance.ts";
@@ -194,16 +195,19 @@ export function* settle(
     }
     op.status = "failed";
     op.effect = result.effect;
-    op.error =
-      result.code === "private_inputs_expired"
-        ? { code: "private_inputs_expired", message: "Private inputs expired" }
-        : {
-            code:
-              result.code && form?.failureCodes?.includes(result.code)
-                ? result.code
-                : "execution_failed",
-            message: "Execution failed",
-          };
+    op.error = {
+      code:
+        result.code === "private_inputs_expired" ||
+        (result.code && form?.failureCodes?.includes(result.code))
+          ? result.code
+          : "execution_failed",
+      message:
+        result.message ??
+        failureMessage(op.action, result.effect, {
+          confirmed: r.confirmed !== null,
+          update: form?.update ?? true,
+        }),
+    };
     r.lastError = { ...op.error, action: op.action, effect: result.effect, at: now };
     r.phase = "error";
     if (result.code === "secret_unavailable" && r.confirmed && form?.privateInputFailure) {

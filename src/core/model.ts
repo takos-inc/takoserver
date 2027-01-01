@@ -204,6 +204,10 @@ export type Evidence =
       effect: Uncertain;
       fenced: true;
       code?: "private_inputs_expired" | TargetFailureCode;
+      /** Becomes `Operation.error.message`. Only text that the target wrote for
+       * its customer, never a secret and never what a backend answered. Without
+       * it the Host says what the effect means. */
+      message?: string;
       observation?: Observation;
     }
   | { status: "unknown" };

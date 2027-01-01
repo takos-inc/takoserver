@@ -78,7 +78,7 @@ export async function faultContract(store: Store, organization: string) {
   check(
     failure.phase === "error" &&
       failure.lastError?.code === "execution_failed" &&
-      failure.lastError.message === "Execution failed" &&
+      failure.lastError.message === "Nothing was changed. Try the update again." &&
       failure.lastError.action === "update" &&
       failure.lastError.effect === "none" &&
       failure.lastError.at === new Date(now).toISOString() &&
