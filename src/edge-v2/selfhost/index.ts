@@ -177,6 +177,8 @@ export interface SelfHostEdgeV2Options {
   readonly artifacts?: ArtifactFetcher;
   readonly receipts?: EdgeV2ReceiptStore;
   readonly docker?: DockerCommandRunner;
+  /** Registries that Containers may use. Without this list no image is pulled. */
+  readonly containerRegistries?: readonly string[];
   readonly containerHealthProbe?: ContainerHealthProbe;
   readonly containerProbeFetch?: typeof fetch;
   readonly verifyDns?: (hostname: string, cnameTarget: string) => Promise<boolean> | boolean;
@@ -246,6 +248,7 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
   });
   const container = createSelfHostContainerPort({
     docker: options.docker,
+    registries: options.containerRegistries,
     healthProbe: options.containerHealthProbe,
     probeFetch: options.containerProbeFetch,
     baseDomain: options.baseDomain,

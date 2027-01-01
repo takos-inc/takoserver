@@ -1649,6 +1649,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     const containerMeters = new EdgeV2MeterCollector();
     const container = createSelfHostContainerPort({
       docker: mockDocker,
+      registries: ["ghcr.io"],
       meters: containerMeters,
       healthPollIntervalMs: 5,
       probeFetch: (async (input: string | URL | Request, init?: RequestInit) => {
@@ -1902,12 +1903,62 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     }
   });
 
+  test("Docker contacts only the registries that the operator names", async () => {
+    const calls: string[][] = [];
+    const docker: DockerCommandRunner = {
+      async run(args) {
+        calls.push([...args]);
+        return { stdout: "", stderr: "", exitCode: 1 };
+      },
+    };
+    const deploy = (registries: readonly string[] | undefined, registry: string) =>
+      createSelfHostContainerPort({ docker, registries }).deploy({
+        job: makeJob({
+          form: EDGE_V2_CONTAINER_FORM,
+          resourceUid: "res_cnt_registry",
+          generation: 1,
+          spec: {
+            image: `${registry}/takos/app@sha256:${"b".repeat(64)}`,
+            exposure: "private",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 256,
+            healthCheck: { path: "/", timeoutSeconds: 1, startupTimeoutSeconds: 1 },
+            egress: "none",
+            registryAuthSecret: "REGISTRY_AUTH",
+          },
+        }),
+        inputs: { REGISTRY_AUTH: JSON.stringify({ username: "u", password: "p" }) },
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+    for (const [registries, registry] of [
+      [undefined, "ghcr.io"],
+      [["ghcr.io"], "registry.example.com"],
+      [["ghcr.io"], "ghcr.io:5000"],
+      [["ghcr.io"], "sub.ghcr.io"],
+    ] as const)
+      await expect(deploy(registries, registry)).rejects.toMatchObject({
+        code: "image_pull_failed",
+        effect: "none",
+        message: `The operator of this host does not allow the registry ${registry}`,
+      });
+    expect(calls).toEqual([]);
+    await expect(
+      deploy(["registry.example.com:5000"], "registry.example.com:5000"),
+    ).rejects.toThrow("Registry authentication failed");
+    expect(calls.map(([command, target]) => [command, target])).toEqual([
+      ["login", "registry.example.com:5000"],
+    ]);
+  });
+
   test("createSelfHostEdgeV2 resolves registered actor handlers and forwards containerProbeFetch", async () => {
     const dir = makeTempDir();
     const probeUrls: string[] = [];
     const edge = createSelfHostEdgeV2({
       rootDir: dir,
       allowTestHandlers: true,
+      containerRegistries: ["ghcr.io"],
       docker: {
         async run(args) {
           if (args[0] === "port") return { stdout: "127.0.0.1:43210\n", stderr: "", exitCode: 0 };

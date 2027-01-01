@@ -985,6 +985,18 @@ const SECTIONS: readonly Section[] = [
           },
           {
             en: [
+              "Time until a new Actor is in the list for an export",
+              "Usually 3 to 7 minutes",
+              "Before that, the list does not show the Actor. An export by its ID works at once.",
+            ],
+            ja: [
+              "新しいActorが書き出しの一覧に出るまでの時間",
+              "ふつう3〜7分",
+              "それまで一覧には出ません。IDを指定すれば、すぐに書き出せます。",
+            ],
+          },
+          {
+            en: [
               "Alarms of one Actor",
               "1",
               "A new alarm replaces the earlier one. An alarm that became due while the app was stopped rings when the app runs again.",
@@ -1166,6 +1178,13 @@ const SECTIONS: readonly Section[] = [
         {
           en: `The specification sets no limit. Here it is ${size(actor.exportBytes)} for one Actor.`,
           ja: `仕様に上限はありません。ここでは1つのActorにつき${size(actor.exportBytes)}までです。`,
+        },
+      ],
+      [
+        { en: "List of stored Actors", ja: "保存しているActorの一覧" },
+        {
+          en: "The specification asks for every Actor with stored data. Here a new Actor is in the list only after some minutes.",
+          ja: "仕様は、データを保存しているActorをすべて返すことを求めています。ここでは、新しいActorが一覧に出るまで数分かかります。",
         },
       ],
       [
