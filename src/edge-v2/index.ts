@@ -107,6 +107,8 @@ export {
   createEdgeV2Target,
   createMemoryReceiptStore,
   createStoreReceiptStore,
+  CustomerText,
+  customerText,
   type DomainPort,
   EdgeV2PortError,
   type EdgeV2ReceiptStore,

@@ -65,7 +65,10 @@ export async function fixture(
   organization: string,
   capacity = 4,
   options: Partial<
-    Pick<HostOptions, "clock" | "temporaryInputSeconds" | "operationTimeoutSeconds">
+    Pick<
+      HostOptions,
+      "authorizeDispatchCredential" | "clock" | "operationTimeoutSeconds" | "temporaryInputSeconds"
+    >
   > = {},
 ) {
   const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(2), new Uint8Array(32).fill(3));

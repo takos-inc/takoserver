@@ -1,5 +1,5 @@
 import type { Observation, Resource } from "../../core/model.ts";
-import { type DomainPort, EdgeV2PortError, type PortContext } from "../ports.ts";
+import { customerText, type DomainPort, EdgeV2PortError, type PortContext } from "../ports.ts";
 import { canonicalCustomDomainHostname } from "../network.ts";
 
 export interface DnsInstruction {
@@ -152,29 +152,45 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
     async provision(ctx: PortContext): Promise<Observation> {
       const hostname = canonicalCustomDomainHostname(String(ctx.job.spec.hostname));
       if (!hostname) {
-        throw new EdgeV2PortError("domain_not_allowed", "Invalid domain", "none");
+        throw new EdgeV2PortError(
+          "domain_not_allowed",
+          customerText`The hostname is not valid`,
+          "none",
+        );
       }
       if (isSelfHostReservedDomain(hostname, options.baseDomain, cnameTarget)) {
-        throw new EdgeV2PortError("domain_not_allowed", "Platform domain is reserved", "none");
+        throw new EdgeV2PortError(
+          "domain_not_allowed",
+          customerText`This host reserves the hostname for itself`,
+          "none",
+        );
       }
       const targetUid = (ctx.job.spec.target as { resourceUid: string }).resourceUid;
       const tlsMinVersion = (ctx.job.spec.tlsMinVersion as "1.2" | "1.3" | undefined) ?? "1.2";
 
       const targetInfo = await options.resolveTarget(ctx.job.organization, targetUid);
       if (!targetInfo) {
-        throw new EdgeV2PortError("target_unavailable", `Target ${targetUid} not found`, "none");
+        throw new EdgeV2PortError(
+          "target_unavailable",
+          customerText`Target ${targetUid} was not found`,
+          "none",
+        );
       }
       if (!targetInfo.public) {
         throw new EdgeV2PortError(
           "target_not_public",
-          `Target ${targetUid} does not expose a public HTTP origin`,
+          customerText`Target ${targetUid} does not expose a public HTTP origin`,
           "none",
         );
       }
 
       const k = key(ctx.job.organization, ctx.job.resourceUid);
       if ([...records].some(([otherKey, rec]) => otherKey !== k && rec.hostname === hostname)) {
-        throw new EdgeV2PortError("domain_not_allowed", "Domain is already assigned", "none");
+        throw new EdgeV2PortError(
+          "domain_not_allowed",
+          customerText`The hostname is already in use`,
+          "none",
+        );
       }
       const existing = records.get(k);
       const dnsVerified = options.verifyDns

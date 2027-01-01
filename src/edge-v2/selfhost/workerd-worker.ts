@@ -5,6 +5,7 @@ import type { Observation, Resource } from "../../core/model.ts";
 import { EDGE_V2_BASELINE_COMPATIBILITY_FLAGS } from "../catalog.ts";
 import { EDGE_REQUESTS_METER, EGRESS_BYTES_METER, type EdgeV2MeterCollector } from "../meters.ts";
 import {
+  customerText,
   EdgeV2PortError,
   type PortContext,
   resolveWorkerCode,
@@ -172,7 +173,7 @@ function verifyExportedClasses(
     if (!classDecl.test(combinedSource) && !namedExport.test(combinedSource)) {
       throw new EdgeV2PortError(
         "actor_class_not_exported",
-        `Worker bundle does not export actor class ${className}`,
+        customerText`Worker bundle does not export actor class ${className}`,
         "none",
       );
     }
@@ -510,7 +511,10 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
       const requiredSecrets = (spec.requiredSecrets as string[] | undefined) ?? [];
       for (const secretName of requiredSecrets) {
         if (!Object.hasOwn(ctx.inputs, secretName)) {
-          throw new EdgeV2PortError("secret_missing", `Missing required secret ${secretName}`);
+          throw new EdgeV2PortError(
+            "secret_missing",
+            customerText`Missing required secret ${secretName}`,
+          );
         }
       }
 
@@ -523,7 +527,7 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
         if (owner && owner !== ctx.job.resourceUid) {
           throw new EdgeV2PortError(
             "binding_conflict",
-            `ActorNamespace ${actorUid} is already owned by Worker ${owner}`,
+            customerText`ActorNamespace ${actorUid} is already owned by Worker ${owner}`,
             "none",
           );
         }

@@ -9,7 +9,7 @@ import {
   STORAGE_READS_METER,
   STORAGE_WRITES_METER,
 } from "../meters.ts";
-import { EdgeV2PortError, type PortContext, type SqlitePort } from "../ports.ts";
+import { customerText, EdgeV2PortError, type PortContext, type SqlitePort } from "../ports.ts";
 import {
   hasTrailingSql,
   installTenantSqliteAuthorizer,
@@ -73,6 +73,15 @@ function versionAtLeast(
 
 function storageHashKey(organization: string, resourceUid: string): string {
   return createHash("sha256").update(`${organization}\0${resourceUid}`).digest("hex");
+}
+
+/** SQLite quotes the SQL of the customer in its message. The text of its result
+ * code is a constant. Without a code, a rule of this port refused the SQL. */
+function sqlRefusal(error: unknown): { readonly reason: string; readonly cause: Error } {
+  const { errcode, errstr } = error as { errcode?: unknown; errstr?: unknown };
+  return typeof errcode === "number" && typeof errstr === "string"
+    ? { reason: errstr, cause: new Error(`SQLite result code ${errcode}`) }
+    : { reason: "not allowed here", cause: new Error("A rule of the host refused the SQL") };
 }
 
 function quoteIdent(name: string): string {
@@ -672,7 +681,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         if (!currentPath.endsWith(".sql")) {
           throw new EdgeV2PortError(
             "migration_order_invalid",
-            `Migration path ${currentPath} must end with .sql`,
+            customerText`Migration path ${currentPath} must end with .sql`,
             "none",
           );
         }
@@ -683,7 +692,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           ) {
             throw new EdgeV2PortError(
               "migration_order_invalid",
-              `Migration paths must be strictly ascending (${prevPath} >= ${currentPath})`,
+              customerText`Migration paths must be strictly ascending (${prevPath} >= ${currentPath})`,
               "none",
             );
           }
@@ -693,7 +702,10 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
       return withDbLock(ctx.job.organization, dbRef.resourceUid, () => {
         const handle = openHandle(ctx.job.organization, dbRef.resourceUid, false);
         if (!handle) {
-          throw new EdgeV2PortError("target_unavailable", "Target SQLiteDatabase does not exist");
+          throw new EdgeV2PortError(
+            "target_unavailable",
+            customerText`The database of this migration does not exist`,
+          );
         }
 
         const { db } = handle;
@@ -706,7 +718,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
         if (manifest.files.length < applied.length) {
           throw new EdgeV2PortError(
             "migration_history_mismatch",
-            "Migration manifest omits previously applied migrations",
+            customerText`The migration manifest omits migrations that were already applied`,
             "none",
           );
         }
@@ -716,7 +728,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           if (prev.path !== entry.path || prev.sha256 !== entry.sha256) {
             throw new EdgeV2PortError(
               "migration_history_mismatch",
-              `Applied migration #${i + 1} (${prev.path}) does not match manifest`,
+              customerText`Applied migration ${i + 1} (${prev.path}) does not match the manifest`,
               "none",
             );
           }
@@ -728,7 +740,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           if (file.transactional === false) {
             throw new EdgeV2PortError(
               "unsupported_non_transactional_migration",
-              `Non-transactional migration ${file.path} is unsupported on this target`,
+              customerText`Migration ${file.path} asks to run without a transaction, which is not supported`,
               "none",
             );
           }
@@ -743,7 +755,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           } catch {
             throw new EdgeV2PortError(
               "migration_sql_failed",
-              `Migration ${file.path} is not valid UTF-8`,
+              customerText`Migration ${file.path} is not valid UTF-8`,
               offset === 0 ? "none" : "partial",
             );
           }
@@ -753,15 +765,17 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
           } catch {
             throw new EdgeV2PortError(
               "migration_sql_failed",
-              `Failed to parse SQL in migration ${file.path}`,
+              customerText`The SQL of migration ${file.path} cannot be split into statements`,
               offset === 0 ? "none" : "partial",
             );
           }
 
           handle.guard.runHost(() => db.exec("BEGIN IMMEDIATE"));
+          let statement = 0;
           try {
             let deferredForeignKeys = false;
             for (const [index, stmt] of statements.entries()) {
+              statement = index + 1;
               const kw = leadingSqlKeyword(stmt);
               if (
                 DISALLOWED_FIRST_TOKENS.has(kw) ||
@@ -807,7 +821,7 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
               Math.max(1, statements.length),
               ctx.now(),
             );
-          } catch {
+          } catch (error) {
             try {
               if (db.isTransaction) {
                 handle.guard.runHost(() => db.exec("ROLLBACK"));
@@ -815,10 +829,12 @@ export function createSelfHostSqlitePort(options: SelfHostSqliteOptions): SelfHo
             } catch {
               // Ignore rollback error
             }
+            const { reason, cause } = sqlRefusal(error);
             throw new EdgeV2PortError(
               "migration_sql_failed",
-              `SQL migration ${file.path} failed`,
+              customerText`Migration ${file.path} failed at statement ${statement} of ${statements.length} (${reason}) and was rolled back`,
               offset === 0 ? "none" : "partial",
+              { cause },
             );
           }
         }
