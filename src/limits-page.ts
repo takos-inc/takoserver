@@ -1059,8 +1059,8 @@ const SECTIONS: readonly Section[] = [
             ja: "データベースでは、完了したSQLが読み書きした行を数えます。1回の操作ごとに小さな最低量があります。表の構成の変更も含みます。",
           },
           {
-            en: `KV stores and buckets: each call. A KV value counts once for each started ${size(store.kvStepBytes)}. Listing the keys of a KV store counts as writing.`,
-            ja: `KVとバケットでは、操作の回数を数えます。KVの値は${size(store.kvStepBytes)}ごとに1回と数えます。KVのキーの一覧は、書き込みとして数えます。`,
+            en: `KV stores and buckets: each call. A KV value counts once for each started ${size(store.kvStepBytes)}. For a write, the key and the metadata count as part of the value. Listing the keys of a KV store counts as writing.`,
+            ja: `KVとバケットでは、操作の回数を数えます。KVの値は${size(store.kvStepBytes)}ごとに1回と数えます。書き込みでは、キーと付加情報の大きさも値に含めます。KVのキーの一覧は、書き込みとして数えます。`,
           },
           {
             en: "Stored data, for as long as it is stored, also while your apps are stopped.",
