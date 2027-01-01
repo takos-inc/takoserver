@@ -124,6 +124,13 @@ export function* collectionBlocked(): Transaction<boolean> {
   const h = yield* collectionHead();
   return !!h && (h.outstanding !== null || h.due || h.enrollment !== null);
 }
+/** A charge that is not settled yet, or was refused, stops no work that the
+ * month already pays for: its amount stays part of the open exposure, so
+ * `limitMicros` ends unpaid use. A first payment opens nothing before it is paid. */
+export function* collectionStopsWork(): Transaction<boolean> {
+  const h = yield* collectionHead();
+  return !!h && h.enrollment !== null;
+}
 function utc(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -318,11 +325,18 @@ export function* outstandingUsage(p: Period, consent: Consent): Transaction<bigi
 }
 // The full monthly cap and permitted open exposure are independent. The latter
 // may be smaller than the cap and includes in-flight work as well as usage.
+// Usage inside an unpaid charge is uncollected until the charge is confirmed.
 export function* checkExposure(p: Period, consent: Consent, extra: bigint): Transaction<void> {
   const h = yield* requiredHead();
-  if (h.currentStart !== p.start || h.outstanding !== null || h.due || h.enrollment) conflict();
-  const due = yield* outstandingUsage(p, consent);
-  if (due + periodHeld(p) + extra > atoms(h.limitMicros)) throw new Problem(409, "billing-limit");
+  if (h.currentStart !== p.start || h.enrollment) conflict();
+  if (extra > (yield* remainingExposure(h, p, consent))) throw new Problem(409, "billing-limit");
+}
+export function* remainingExposure(
+  h: CollectionHead,
+  p: Period,
+  consent: Consent,
+): Transaction<bigint> {
+  return atoms(h.limitMicros) - (yield* outstandingUsage(p, consent)) - periodHeld(p);
 }
 export function* updateCollectionDue(p: Period, consent: Consent): Transaction<void> {
   const h = yield* requiredHead();

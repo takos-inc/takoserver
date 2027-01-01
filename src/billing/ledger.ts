@@ -6,10 +6,12 @@ import { type CardAdjustment, cardClosing } from "./card-settlement.ts";
 import {
   checkExposure,
   collectionBlocked,
+  collectionStopsWork,
   collectionHead,
   enrollCollection,
   fundingFor,
   outstandingUsage,
+  remainingExposure,
   periodHeld,
   periodUsage,
   requiredHead,
@@ -316,7 +318,7 @@ function* periodFunded(a: Account, p: Period, at: string): Transaction<boolean> 
       p.collectionMode !== "threshold-v1" ||
       at < p.start ||
       at >= p.end ||
-      (yield* collectionBlocked()) ||
+      (yield* collectionStopsWork()) ||
       (yield* requiredHead()).currentStart !== p.start
     )
       return false;
@@ -435,6 +437,11 @@ const DELINQUENT = "billing-delinquent",
 export function* blocked(): Transaction<boolean> {
   return (yield* scan(DELINQUENT, "", null, 1)).length > 0 || (yield* collectionBlocked());
 }
+/** Whether money owed stops the work of an approved service. `blocked()` also
+ * covers an unsettled charge and refuses new agreements and changed terms. */
+export function* workBlocked(): Transaction<boolean> {
+  return (yield* scan(DELINQUENT, "", null, 1)).length > 0 || (yield* collectionStopsWork());
+}
 function lineKey(start: string, position: number) {
   return start + ":" + String(position).padStart(16, "0");
 }
@@ -499,7 +506,7 @@ export function* runtimeAvailable(at: string, version: string): Transaction<bool
     !a?.anchor ||
     a.consent.priceVersion !== version ||
     !activeAt(a.intervals.runtime, at) ||
-    (yield* blocked())
+    (yield* workBlocked())
   )
     return false;
   const period = yield* loadPeriod(a, at);
@@ -1139,7 +1146,12 @@ export class BillingLedger {
     ensureService(service);
     instant(at);
     const a = yield* get<Account>(ACCOUNT, "current");
-    if (!a?.anchor || at < a.anchor || !activeAt(a.intervals[service], at) || (yield* blocked()))
+    if (
+      !a?.anchor ||
+      at < a.anchor ||
+      !activeAt(a.intervals[service], at) ||
+      (yield* workBlocked())
+    )
       return false;
     const p = yield* loadPeriod(a, at);
     return !p.closed && (yield* periodFunded(a, p, at));
@@ -1195,7 +1207,7 @@ export class BillingLedger {
     if (!isThreshold(a.consent) || priceVersion !== a.consent.priceVersion) conflict();
     const interval = a.intervals.runtime.at(-1);
     if (!interval || interval.stop !== null || fundedAt < interval.start) conflict();
-    if (yield* blocked()) throw new Problem(409, "payment-delinquent");
+    if (yield* workBlocked()) throw new Problem(409, "payment-delinquent");
     const p = yield* loadPeriod(a, at);
     if (p.closed || !(yield* periodFunded(a, p, fundedAt)))
       throw new Problem(409, "payment-required");
@@ -1205,8 +1217,8 @@ export class BillingLedger {
       periodUsage(p) -
       periodHeld(p);
     const h = yield* requiredHead(organization);
-    if (h.currentStart !== p.start || h.outstanding !== null || h.due || h.enrollment) conflict();
-    const exposure = atoms(h.limitMicros) - (yield* outstandingUsage(p, a.consent)) - periodHeld(p);
+    if (h.currentStart !== p.start) conflict();
+    const exposure = yield* remainingExposure(h, p, a.consent);
     const remaining = monthly < exposure ? monthly : exposure;
     return remaining > 0n ? remaining : 0n;
   }
@@ -1245,7 +1257,7 @@ export class BillingLedger {
       admittedAt < currentInterval.start
     )
       conflict();
-    if (yield* blocked()) throw new Problem(409, "payment-delinquent");
+    if (yield* workBlocked()) throw new Problem(409, "payment-delinquent");
     const p = yield* loadPeriod(a, input.at);
     if (p.closed) conflict();
     if (isThreshold(a.consent)) {

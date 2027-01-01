@@ -228,7 +228,6 @@ test("an authentication challenge never gets a replacement attempt or duplicate 
     uncollectedUsage: "10.1",
   });
   await expect(f.checkout.retryCollection("org", 2)).rejects.toThrow();
-  await expect(f.reserve("new", 1)).rejects.toThrow();
   const challenge = Array.from(f.results.values())[1];
   if (!challenge) throw new Error("Missing challenge");
   f.results.delete(challenge.externalKey);
@@ -240,6 +239,51 @@ test("an authentication challenge never gets a replacement attempt or duplicate 
     state: "current",
     uncollectedUsage: "0.1",
   });
+});
+test("an unsettled charge keeps its whole exposure, and only the open-exposure limit stops work", async () => {
+  for (const outcome of ["pending", "action-required", "failed"] as const) {
+    const f = rig(25_000_000);
+    await f.activate();
+    await f.reserve("running", 11_000_000);
+    await f.settle("running", 10_500_000);
+    f.setOutcome(outcome);
+    await f.advance(f.rail);
+    expect((await f.current()).collection).toMatchObject({
+      state: outcome,
+      uncollectedUsage: "10.5",
+    });
+    expect((await f.usage()).blocked).toBe(true);
+    expect(await f.funded()).toBe(true);
+    // No new agreement and no changed terms meanwhile.
+    await expect(f.quote()).rejects.toMatchObject({ code: "billing-conflict" });
+    await f.reserve("more", 14_500_000);
+    await expect(f.reserve("beyond", 0, 1)).rejects.toMatchObject({ code: "billing-limit" });
+    await f.settle("more", 14_000_000);
+    await f.reserve("last", 500_000);
+    await expect(f.reserve("beyond", 0, 1)).rejects.toMatchObject({ code: "billing-limit" });
+    await f.settle("last", 0);
+    expect(f.debits.map((d) => d.amount)).toEqual(["2", "10"]);
+    // The next month needs its own base, and the old charge comes first.
+    f.clock.at = next;
+    await f.advance(f.rail);
+    expect(await f.funded()).toBe(false);
+    await expect(f.reserve("next-month", 1)).rejects.toMatchObject({ code: "payment-required" });
+    expect(f.debits).toHaveLength(2);
+    // After the payment everything is charged once, and the service returns.
+    f.setOutcome("paid");
+    if (outcome === "failed") await f.checkout.retryCollection("org", 2);
+    else {
+      const open = Array.from(f.results.values())[1];
+      if (!open) throw new Error("Missing charge");
+      f.results.set(open.externalKey, { ...open, eventId: "settled", outcome: "paid" });
+    }
+    for (let i = 0; i < 4; i += 1) await f.advance(f.rail);
+    expect(f.debits.map((d) => d.amount)).toEqual(
+      outcome === "failed" ? ["2", "10", "10", "10", "6.5"] : ["2", "10", "10", "6.5"],
+    );
+    expect(await f.funded()).toBe(true);
+    expect((await f.ledger.invoice(f.who, "org", first)).totalMicros).toBe(26_500_000);
+  }
 });
 test("late holds keep the prior period open; the next base collects only the exact residual once", async () => {
   const f = rig();
