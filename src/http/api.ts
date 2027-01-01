@@ -35,7 +35,9 @@ export type ApiOptions = Omit<HostOptions, "profile"> & {
   notify?: (organization: string, operationId: string) => Promise<void>;
 };
 const maxPageSize = 50;
-const maxRequestBytes = 65536;
+/** The largest valid Worker carries 128 vars of 5,120 bytes and 64 secrets of
+ * 32,768 bytes: 2.6 MiB. The rest is for names, references and JSON escapes. */
+const maxRequestBytes = 4_194_304;
 const pageFields = ["cursor", "limit"];
 function principal(ctx: Context) {
   if (!ctx.principal) throw new Problem(401, "unauthenticated");

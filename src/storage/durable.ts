@@ -1,6 +1,9 @@
+import { Problem } from "../core/problem.ts";
 import type { Query, Row, Store, Transaction } from "./transaction.ts";
 
 const MAX_SCAN_LIMIT = 500;
+/** A Durable Object row holds at most 2 MB, with its key and its bucket. */
+const MAX_VALUE_BYTES = 1_990_000;
 
 /** A Store backed by the SQLite database owned by one named Durable Object. */
 export function durableStore(ctx: DurableObjectState): Store {
@@ -48,6 +51,11 @@ function applyQuery(ctx: DurableObjectState, query: Query): Row[] {
         )
         .toArray();
     case "put":
+      if (
+        query.value.length * 3 > MAX_VALUE_BYTES &&
+        new TextEncoder().encode(query.value).byteLength > MAX_VALUE_BYTES
+      )
+        throw new Problem(413, "content-too-large");
       ctx.storage.sql.exec(
         `INSERT INTO host_store (bucket, key, value) VALUES (?, ?, ?)
          ON CONFLICT(bucket, key) DO UPDATE SET value = excluded.value`,

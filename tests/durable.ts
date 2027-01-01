@@ -76,6 +76,25 @@ try {
     "a thrown transaction rolls back earlier SQL writes",
   );
 
+  const oversized = await request(mf, {
+    organization: org,
+    method: "run",
+    commands: [
+      { op: "put", bucket: "data", key: "beside", value: "value" },
+      { op: "put", bucket: "data", key: "oversized", value: "x".repeat(2_000_000) },
+    ],
+  });
+  assert.match(oversized.payload.error ?? "", /content-too-large/);
+  const largest = await request(mf, {
+    organization: org,
+    method: "run",
+    commands: [
+      { op: "get", bucket: "data", key: "beside" },
+      { op: "put", bucket: "data", key: "largest", value: "x".repeat(1_990_000) },
+    ],
+  });
+  assert.deepEqual(largest.payload.result, [[], []], "only the whole oversized write is refused");
+
   const mismatch = await request(
     mf,
     { organization: "another-org", method: "run", commands: [] },
