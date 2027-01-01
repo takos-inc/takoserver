@@ -1,9 +1,9 @@
 import { CUSTOM_DOMAIN_FORM } from "../core/domain-admission.ts";
 import { canonical, type Document, identifier, object } from "../core/json.ts";
-import type { Form, Reference, TargetFailureCode } from "../core/model.ts";
-import { invalidSpec, Problem } from "../core/problem.ts";
+import type { Form, Reference, Resource, TargetFailureCode } from "../core/model.ts";
+import { dependencyConflict, invalidSpec, Problem } from "../core/problem.ts";
 import type { RecordState } from "../core/records.ts";
-import { get, scan } from "../storage/transaction.ts";
+import { get, scan, type Transaction } from "../storage/transaction.ts";
 import { isValidEdgeCron } from "./cron.ts";
 import {
   canonicalCustomDomainHostname,
@@ -618,6 +618,38 @@ function ownedActorUids(spec: Document): string[] {
   return uids;
 }
 
+/** Whether another resource of this Form refers to `uid` in the given way. */
+function* otherReferrer(
+  uid: string,
+  self: string,
+  form: string,
+  holds: (resource: Resource) => boolean,
+): Transaction<boolean> {
+  const prefix = `${uid}:`;
+  let cursor: string | null = null;
+  for (;;) {
+    const page: Array<{ key: string; value: boolean }> = yield* scan<boolean>(
+      "reference",
+      prefix,
+      cursor,
+      100,
+    );
+    for (const entry of page) {
+      const refUid = entry.key.slice(prefix.length);
+      if (refUid === self) continue;
+      const other = yield* get<RecordState>("resource", refUid);
+      if (other && other.resource.form === form && holds(other.resource)) return true;
+    }
+    if (page.length < 100) return false;
+    cursor = page.at(-1)?.key ?? null;
+  }
+}
+
+/** Events are delivered to code. */
+const requireCode = (worker: Resource) => {
+  if (worker.spec.code === undefined) invalidSpec();
+};
+
 export interface EdgeV2CatalogOptions {
   readonly listed?: boolean;
   /** Additional Host-supported workerd compatibility flags beyond the baseline 4. */
@@ -648,33 +680,16 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
     *admit(resource, action) {
       if (action === "delete") return;
       for (const actorUid of ownedActorUids(resource.spec)) {
-        const prefix = `${actorUid}:`;
-        let cursor: string | null = null;
-        for (;;) {
-          const page: Array<{ key: string; value: boolean }> = yield* scan<boolean>(
-            "reference",
-            prefix,
-            cursor,
-            100,
-          );
-          for (const entry of page) {
-            const refUid = entry.key.slice(prefix.length);
-            if (refUid === resource.uid) continue;
-            const other = yield* get<RecordState>("resource", refUid);
-            if (
-              other &&
-              other.resource.form === EDGE_V2_WORKER_FORM &&
-              other.resource.phase !== "deleting" &&
-              (ownedActorUids(other.resource.spec).includes(actorUid) ||
-                (other.resource.confirmed !== null &&
-                  ownedActorUids(other.resource.confirmed.spec).includes(actorUid)))
-            ) {
-              throw new Problem(422, "binding_conflict");
-            }
-          }
-          if (page.length < 100) break;
-          cursor = page.at(-1)?.key ?? null;
-        }
+        const owner = yield* otherReferrer(
+          actorUid,
+          resource.uid,
+          EDGE_V2_WORKER_FORM,
+          ({ phase, spec, confirmed }) =>
+            phase !== "deleting" &&
+            (ownedActorUids(spec).includes(actorUid) ||
+              (confirmed !== null && ownedActorUids(confirmed.spec).includes(actorUid))),
+        );
+        if (owner) dependencyConflict();
       }
     },
     validate(spec, privateNames, _prior, privateInputsPresent = false) {
@@ -835,11 +850,22 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
     privateInputs: false,
     interfaces: [],
     listed,
-    failureCodes: [
-      ...SHARED_FAILURE_CODES,
-      "worker_missing_queue_handler",
-      "consumer_already_attached",
-    ],
+    failureCodes: [...SHARED_FAILURE_CODES, "worker_missing_queue_handler"],
+    *admit(resource, action) {
+      if (action === "delete") return;
+      const uidOf = (spec: Document) => (spec.queue as { resourceUid: string }).resourceUid;
+      const queueUid = uidOf(resource.spec);
+      // A create that failed for certain attached nothing. One that is being
+      // deleted still holds the Queue.
+      const attached = yield* otherReferrer(
+        queueUid,
+        resource.uid,
+        EDGE_V2_QUEUE_CONSUMER_FORM,
+        ({ phase, spec, confirmed }) =>
+          uidOf(spec) === queueUid && !(phase === "error" && confirmed === null),
+      );
+      if (attached) dependencyConflict();
+    },
     validate(spec, _privateNames, prior) {
       onlyKeys(spec, [
         "queue",
@@ -856,7 +882,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
       const next: Document = { queue, worker };
       const references: Reference[] = [
         { uid: queue.resourceUid, forms: [EDGE_V2_QUEUE_FORM] },
-        { uid: worker.resourceUid, forms: [EDGE_V2_WORKER_FORM] },
+        { uid: worker.resourceUid, forms: [EDGE_V2_WORKER_FORM], check: requireCode },
       ];
       if (rejectIfNullPresent(spec, "deadLetterQueue")) {
         const dlq = expectResourceRef(spec.deadLetterQueue);
@@ -905,7 +931,7 @@ export function edgeV2Forms(options: EdgeV2CatalogOptions = {}): Form[] {
       assertImmutable(prior, next, ["worker"]);
       return {
         spec: next,
-        references: [{ uid: worker.resourceUid, forms: [EDGE_V2_WORKER_FORM] }],
+        references: [{ uid: worker.resourceUid, forms: [EDGE_V2_WORKER_FORM], check: requireCode }],
       };
     },
   };

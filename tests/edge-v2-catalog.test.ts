@@ -22,6 +22,7 @@ import {
   isPublicUnicastIp,
   isValidEdgeCron,
   matchesEdgeCron,
+  parseEdgeCron,
   normalizeContainerSpec,
   normalizeWorkerSpec,
 } from "../src/edge-v2/index.ts";
@@ -633,7 +634,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
       }),
     ).rejects.toMatchObject({ status: 422, code: "target_not_public" });
 
-    // Single-owner Worker bindings.actors exclusivity (422 binding_conflict), while actorClients is allowed
+    // Single-owner Worker bindings.actors exclusivity (409 dependency-conflict), while actorClients is allowed
     const actorUid = await createConfirmed(
       "edge-v2-cat-actor-0001",
       EDGE_V2_ACTOR_NAMESPACE_FORM,
@@ -658,7 +659,7 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
           },
         },
       }),
-    ).rejects.toMatchObject({ status: 422, code: "binding_conflict" });
+    ).rejects.toMatchObject({ status: 409, code: "dependency-conflict" });
 
     const clientUid = await createConfirmed(
       "edge-v2-cat-wrk-client-1",
@@ -671,6 +672,104 @@ describe("Edge Forms 2.0.0 catalog and URLs", () => {
       },
     );
     expect(clientUid).toBeTruthy();
+
+    // A Queue has one consumer, and a Worker needs code to receive events.
+    const queueUid = await createConfirmed(
+      "edge-v2-cat-queue-0001",
+      EDGE_V2_QUEUE_FORM,
+      "jobs",
+      {},
+    );
+    const spareUid = await createConfirmed("edge-v2-cat-queue-0002", EDGE_V2_QUEUE_FORM, "dlq", {});
+    const emptyUid = await createConfirmed(
+      "edge-v2-cat-wrk-empty-1",
+      EDGE_V2_WORKER_FORM,
+      "empty",
+      {
+        compatibilityDate: "2026-12-22",
+        assets: { manifest: MANIFEST },
+      },
+    );
+    let attempts = 0;
+    const create = (form: string, spec: Record<string, unknown>) => {
+      attempts += 1;
+      return host.mutate(principal, `edge-v2-cat-attempt-${attempts}`, {
+        action: "create",
+        body: { form, name: `attempt-${attempts}`, spec },
+      });
+    };
+    const queue = { resourceUid: queueUid };
+    const noCode = { status: 422, code: "invalid-spec" };
+    await expect(
+      create(EDGE_V2_QUEUE_CONSUMER_FORM, { queue, worker: { resourceUid: emptyUid } }),
+    ).rejects.toMatchObject(noCode);
+    await expect(
+      create(EDGE_V2_CRON_TRIGGER_FORM, { worker: { resourceUid: emptyUid }, cron: "* * * * *" }),
+    ).rejects.toMatchObject(noCode);
+
+    const worker = { resourceUid: clientUid };
+    const consumerUid = await createConfirmed(
+      "edge-v2-cat-consumer-1",
+      EDGE_V2_QUEUE_CONSUMER_FORM,
+      "consumer",
+      { queue, worker, deadLetterQueue: { resourceUid: spareUid } },
+    );
+    await expect(create(EDGE_V2_QUEUE_CONSUMER_FORM, { queue, worker })).rejects.toMatchObject({
+      status: 409,
+      code: "dependency-conflict",
+    });
+    // A dead letter queue is not consumed by the consumer that names it.
+    await create(EDGE_V2_QUEUE_CONSUMER_FORM, { queue: { resourceUid: spareUid }, worker });
+    // The consumer itself can change.
+    const { generation } = await host.read(principal, consumerUid);
+    await host.mutate(principal, "edge-v2-cat-consumer-2", {
+      action: "update",
+      uid: consumerUid,
+      generation,
+      body: { spec: { queue, worker, maxRetries: 9 } },
+    });
+  });
+
+  test("accepts every Cron expression of the specification table and nothing beyond it", () => {
+    const minutes = (field: string) => {
+      const parsed = parseEdgeCron(`${field} * * * *`);
+      return parsed?.fields[0].flatMap((on, minute) => (on ? [minute] : [])) ?? null;
+    };
+    expect(minutes("1,1,0-2")).toEqual([0, 1, 2]);
+    expect(minutes("05,007")).toEqual([5, 7]);
+    expect(minutes("*/05")).toEqual(minutes("*/5"));
+    expect(minutes("5/10")).toEqual([5, 15, 25, 35, 45, 55]);
+    const every = Array.from({ length: 60 }, (_, minute) => minute);
+    expect(minutes(every.join(","))).toEqual(every);
+    expect(parseEdgeCron("0 0 * jan-Mar mon,FRI")?.fields).toEqual(
+      parseEdgeCron("0 0 * 1-3 1,5")!.fields,
+    );
+    // The Worker reads the expression as it was written.
+    expect(parseEdgeCron("05 0 * jan *")?.expression).toBe("05 0 * jan *");
+    for (const refused of [
+      "60 * * * *",
+      "* 24 * * *",
+      "* * 0 * *",
+      "* * * 13 *",
+      "* * * * 7",
+      "* * * * 07",
+      "*/0 * * * *",
+      "*/61 * * * *",
+      "5-1 * * * *",
+      "1, * * * *",
+      "1-2-3 * * * *",
+      "1/2/3 * * * *",
+      "-5 * * * *",
+      "JAN * * * *",
+      "* * * MON *",
+      "* * LW * *",
+      "* * * * 1#2",
+      "* *  * * *",
+      "* * * *",
+      "0 * * * * *",
+      "@daily",
+    ])
+      expect(parseEdgeCron(refused), refused).toBeNull();
   });
 
   test("SSRF default IP blocklist rejects 0.0.0.0/8, ::/128, and ::ffff:0:0/96 across network & artifact fetcher", async () => {
