@@ -743,6 +743,7 @@ export function termsHtml(options: StaticDocumentOptions = {}): string {
 <ul>
 <li>Billing, payment methods, spending limits, invoices, and usage history are managed directly in your Takoserver account at <a href="${accountHref}"><code>${accountHref}</code></a>.</li>
 <li>Unit prices and billing precision are pinned per immutable Offering revision before you bind a Resource.</li>
+<li>A run that ends because of your code is charged for the requests and CPU time it used. This includes errors, exceeded CPU or memory limits, and requests that the visitor cancelled. A run that fails because of the platform is free.</li>
 </ul>
 </section>
 
