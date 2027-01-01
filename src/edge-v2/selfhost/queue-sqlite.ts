@@ -10,7 +10,7 @@ import {
   STORAGE_READS_METER,
   STORAGE_WRITES_METER,
 } from "../meters.ts";
-import { EdgeV2PortError, type PortContext, type QueuePort } from "../ports.ts";
+import { customerText, EdgeV2PortError, type PortContext, type QueuePort } from "../ports.ts";
 import { openHardenedSqlite } from "./sqlite-guard.ts";
 
 const MAX_MESSAGE_BYTES = 128 * 1024;
@@ -700,7 +700,7 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
         if (!ok) {
           throw new EdgeV2PortError(
             "worker_missing_queue_handler",
-            `Worker ${workerUid} does not export a queue handler`,
+            customerText`Worker ${workerUid} does not export a queue handler`,
             "none",
           );
         }
@@ -717,7 +717,7 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
         if (existingForQueue && existingForQueue.consumer_uid !== ctx.job.resourceUid) {
           throw new EdgeV2PortError(
             "dependency_conflict",
-            `Queue ${queueUid} already has an attached QueueConsumer`,
+            customerText`Queue ${queueUid} already has an attached QueueConsumer`,
             "none",
           );
         }

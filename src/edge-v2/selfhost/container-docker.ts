@@ -16,7 +16,7 @@ import {
   STORAGE_BYTE_SECONDS_METER,
   storageByteSeconds,
 } from "../meters.ts";
-import { type ContainerPort, EdgeV2PortError, type PortContext } from "../ports.ts";
+import { type ContainerPort, customerText, EdgeV2PortError, type PortContext } from "../ports.ts";
 import type { EdgeV2Fetcher } from "./workerd-worker.ts";
 
 export interface DockerCommandResult {
@@ -386,7 +386,7 @@ export function createSelfHostContainerPort(
       if (ephemeralInstance) {
         throw new EdgeV2PortError(
           "unsupported_ephemeral_instance",
-          "Ephemeral non-reusable instances are unsupported on this self-host Docker target",
+          customerText`This host does not support ephemeralInstance`,
           "none",
         );
       }
@@ -394,13 +394,16 @@ export function createSelfHostContainerPort(
       // Verify every declared secret is present in privateInputs
       for (const secretName of requiredSecrets) {
         if (!Object.hasOwn(ctx.inputs, secretName)) {
-          throw new EdgeV2PortError("secret_missing", `Missing required secret ${secretName}`);
+          throw new EdgeV2PortError(
+            "secret_missing",
+            customerText`Missing required secret ${secretName}`,
+          );
         }
       }
       if (registryAuthSecret && !Object.hasOwn(ctx.inputs, registryAuthSecret)) {
         throw new EdgeV2PortError(
           "secret_missing",
-          `Missing registry auth secret ${registryAuthSecret}`,
+          customerText`Missing registry auth secret ${registryAuthSecret}`,
         );
       }
 
@@ -418,7 +421,7 @@ export function createSelfHostContainerPort(
           if (isHostSensitiveCliEnvKey(k)) {
             throw new EdgeV2PortError(
               "container_startup_failed",
-              `Multiline value is not permitted for host-reserved environment key ${k}`,
+              customerText`The environment variable ${k} cannot have a value of several lines on this host`,
               "none",
             );
           }
@@ -438,7 +441,7 @@ export function createSelfHostContainerPort(
       if (!registries.has(registry.toLowerCase())) {
         throw new EdgeV2PortError(
           "image_pull_failed",
-          `The operator of this host does not allow the registry ${registry}`,
+          customerText`The operator of this host does not allow the registry ${registry}`,
         );
       }
 
@@ -452,7 +455,10 @@ export function createSelfHostContainerPort(
         if (registryAuthSecret) {
           const parsedAuth = parseRegistryAuthSecret(ctx.inputs[registryAuthSecret] ?? "");
           if (!parsedAuth) {
-            throw new EdgeV2PortError("image_pull_failed", "Invalid registry auth JSON credential");
+            throw new EdgeV2PortError(
+              "image_pull_failed",
+              customerText`The registry credential is not valid JSON of the expected form`,
+            );
           }
           const dockerCfgDir = join(opDir, "docker-config");
           mkdirSync(dockerCfgDir, { mode: 0o700 });
@@ -465,7 +471,10 @@ export function createSelfHostContainerPort(
             { stdin: secret, env: dockerConfigEnv },
           );
           if (login.exitCode !== 0) {
-            throw new EdgeV2PortError("image_pull_failed", "Registry authentication failed");
+            throw new EdgeV2PortError(
+              "image_pull_failed",
+              customerText`Registry authentication failed`,
+            );
           }
         }
 
@@ -474,7 +483,10 @@ export function createSelfHostContainerPort(
           dockerConfigEnv ? { env: dockerConfigEnv } : undefined,
         );
         if (pull.exitCode !== 0) {
-          throw new EdgeV2PortError("image_pull_failed", "Failed to pull digest-pinned OCI image");
+          throw new EdgeV2PortError(
+            "image_pull_failed",
+            customerText`The image could not be pulled`,
+          );
         }
 
         const runArgs = [
@@ -522,7 +534,10 @@ export function createSelfHostContainerPort(
         );
         if (started.exitCode !== 0) {
           await docker.run(["rm", "-f", candidateName]);
-          throw new EdgeV2PortError("container_startup_failed", "Container failed to start");
+          throw new EdgeV2PortError(
+            "container_startup_failed",
+            customerText`The container did not start`,
+          );
         }
       } finally {
         rmSync(opDir, { recursive: true, force: true });
@@ -540,7 +555,7 @@ export function createSelfHostContainerPort(
         await stopAndRemove(candidateName, shutdownGraceSeconds);
         throw new EdgeV2PortError(
           "health_check_failed",
-          "Container candidate failed health check; previous revision retained",
+          customerText`The new container failed its health check and was removed. A version that already ran keeps running.`,
           "none",
         );
       }

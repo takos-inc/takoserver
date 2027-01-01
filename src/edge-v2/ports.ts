@@ -1,3 +1,4 @@
+import { customerMessage, withCause } from "../core/attempt.ts";
 import type { Document } from "../core/json.ts";
 import type {
   Evidence,
@@ -38,14 +39,51 @@ export const MAX_ARTIFACT_TOTAL_BYTES = 134_217_728; // 128 MiB
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
+/** Text written for the customer. The inserted strings belong to the customer,
+ * so a log keeps only our own words and numbers. */
+export class CustomerText {
+  constructor(
+    readonly text: string,
+    readonly logText: string,
+  ) {}
+}
+
+export function customerText(
+  words: TemplateStringsArray,
+  ...values: readonly (string | number | CustomerText)[]
+): CustomerText {
+  let text = words[0] ?? "";
+  let logText = text;
+  values.forEach((value, index) => {
+    const word = words[index + 1] ?? "";
+    const own = value instanceof CustomerText ? value.logText : value;
+    text += `${value instanceof CustomerText ? value.text : String(value).slice(0, 200)}${word}`;
+    logText += `${typeof value === "string" ? "<value>" : own}${word}`;
+  });
+  return new CustomerText(text, logText);
+}
+
+/** A failure whose effect is known. Only a `CustomerText` reaches the customer:
+ * the message itself, or `customer` beside a message for the operator, which
+ * may name internals. Neither may hold a secret or what a backend answered;
+ * give the original error as `cause`. */
 export class EdgeV2PortError extends Error {
+  readonly customer: CustomerText | null;
+  /** What a log may show instead of the message. */
+  readonly logText?: string;
   constructor(
     public readonly code: TargetFailureCode,
-    message: string,
+    message: string | CustomerText,
     public readonly effect: Uncertain = "none",
+    options: { readonly cause?: unknown; readonly customer?: CustomerText } = {},
   ) {
-    super(message);
+    super(
+      typeof message === "string" ? message : message.text,
+      "cause" in options ? { cause: options.cause } : undefined,
+    );
     this.name = "EdgeV2PortError";
+    this.customer = options.customer ?? (typeof message === "string" ? null : message);
+    if (typeof message !== "string") this.logText = message.logText;
   }
 }
 
@@ -103,19 +141,25 @@ export function resolveWorkerCode(manifest: ResolvedArtifactManifest): {
       throw new EdgeV2PortError(
         "invalid_bundle",
         declared === undefined
-          ? `Worker module ${file.path} needs a moduleType`
-          : `Worker module ${file.path} has an unsupported moduleType`,
+          ? customerText`Worker module ${file.path} needs a moduleType`
+          : customerText`Worker module ${file.path} has an unsupported moduleType`,
       );
     return { ...file, moduleType };
   });
   const entrypoint = manifest.entrypoint;
   if (entrypoint === undefined)
-    throw new EdgeV2PortError("invalid_bundle", "Worker code manifest has no entrypoint");
+    throw new EdgeV2PortError(
+      "invalid_bundle",
+      customerText`Worker code manifest has no entrypoint`,
+    );
   if (
     !/\.m?js$/.test(entrypoint) ||
     modules.find((module) => module.path === entrypoint)?.moduleType !== "esm"
   )
-    throw new EdgeV2PortError("invalid_bundle", "Worker entrypoint is not an ES module");
+    throw new EdgeV2PortError(
+      "invalid_bundle",
+      customerText`Worker entrypoint ${entrypoint} is not an ES module`,
+    );
   return { entrypoint, modules };
 }
 
@@ -153,16 +197,28 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return out;
 }
 
-async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+async function readBoundedBytes(
+  response: Response,
+  maxBytes: number,
+  name: CustomerText,
+): Promise<Uint8Array> {
+  const tooLarge = () =>
+    new EdgeV2PortError(
+      "artifact_integrity_failed",
+      customerText`The size of ${name} is over the ${maxBytes} bytes allowed for it`,
+    );
   const declared = response.headers.get("content-length");
   if (declared !== null) {
     if (!/^(?:0|[1-9][0-9]*)$/.test(declared.trim())) {
       await response.body?.cancel().catch(() => undefined);
-      throw new EdgeV2PortError("artifact_integrity_failed", "Invalid Content-Length header");
+      throw new EdgeV2PortError(
+        "artifact_integrity_failed",
+        customerText`The host sent ${name} with an invalid Content-Length header`,
+      );
     }
     if (Number(declared) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
-      throw new EdgeV2PortError("artifact_integrity_failed", "Artifact exceeds byte limit");
+      throw tooLarge();
     }
   }
   if (!response.body) return new Uint8Array();
@@ -176,7 +232,7 @@ async function readBoundedBytes(response: Response, maxBytes: number): Promise<U
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => undefined);
-        throw new EdgeV2PortError("artifact_integrity_failed", "Artifact exceeds byte limit");
+        throw tooLarge();
       }
       chunks.push(value);
     }
@@ -198,7 +254,10 @@ async function defaultCheckPublicHost(
 ): Promise<readonly string[]> {
   const normalized = hostname.toLowerCase();
   if (!validPublicDnsName(normalized)) {
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host blocked by SSRF policy");
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The artifact host is not a public DNS name`,
+    );
   }
   let lookupFn = lookupOverride ?? null;
   if (!lookupFn) {
@@ -224,17 +283,25 @@ async function defaultCheckPublicHost(
   let records: Array<{ address: string }>;
   try {
     records = await lookupFn(normalized, { all: true, verbatim: true });
-  } catch {
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host DNS lookup failed");
+  } catch (error) {
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The name of the artifact host could not be resolved`,
+      "none",
+      { cause: error },
+    );
   }
   if (records.length === 0) {
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host resolved no addresses");
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The artifact host has no address`,
+    );
   }
   for (const record of records) {
     if (!isPublicUnicastIp(record.address)) {
       throw new EdgeV2PortError(
         "artifact_fetch_failed",
-        "Artifact host resolved to non-public address",
+        customerText`The artifact host has an address that is not public`,
       );
     }
   }
@@ -282,10 +349,24 @@ async function fetchExactArtifactBytes(
   expectedSha256: string,
   maxBytes: number,
   options: ArtifactFetcherOptions,
+  name: CustomerText,
 ): Promise<Uint8Array> {
   if (!validArtifactUrl(url)) {
-    throw new EdgeV2PortError("artifact_fetch_failed", "Disallowed artifact URL");
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The URL of ${name} is not an allowed public HTTPS URL`,
+    );
   }
+  // The transport answers for the host of the customer. Nothing has changed yet.
+  const failed = (error: unknown) =>
+    error instanceof EdgeV2PortError
+      ? error
+      : new EdgeV2PortError(
+          "artifact_fetch_failed",
+          customerText`Fetching ${name} failed`,
+          "none",
+          { cause: error },
+        );
   const parsed = new URL(url);
   let response: Response;
   try {
@@ -306,8 +387,7 @@ async function fetchExactArtifactBytes(
       response = await fetchPinnedArtifact(parsed, addresses);
     }
   } catch (err) {
-    if (err instanceof EdgeV2PortError) throw err;
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact fetch failed");
+    throw failed(err);
   }
   if (
     response.redirected ||
@@ -315,21 +395,35 @@ async function fetchExactArtifactBytes(
     (response.status >= 300 && response.status < 400)
   ) {
     await response.body?.cancel().catch(() => undefined);
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact redirects are disallowed");
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The host answered ${name} with a redirect, which is not followed`,
+    );
   }
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined);
-    throw new EdgeV2PortError("artifact_fetch_failed", `Artifact returned HTTP ${response.status}`);
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The host answered ${name} with HTTP ${response.status}`,
+    );
   }
   const encoding = response.headers.get("content-encoding");
   if (encoding !== null && encoding.trim().toLowerCase() !== "identity") {
     await response.body?.cancel().catch(() => undefined);
-    throw new EdgeV2PortError("artifact_integrity_failed", "Disallowed Content-Encoding");
+    throw new EdgeV2PortError(
+      "artifact_integrity_failed",
+      customerText`The host sent ${name} with a Content-Encoding, which is not allowed`,
+    );
   }
-  const bytes = await readBoundedBytes(response, maxBytes);
+  const bytes = await readBoundedBytes(response, maxBytes, name).catch((error) => {
+    throw failed(error);
+  });
   const actual = await sha256Hex(bytes);
   if (actual !== expectedSha256) {
-    throw new EdgeV2PortError("artifact_integrity_failed", "Artifact SHA-256 digest mismatch");
+    throw new EdgeV2PortError(
+      "artifact_integrity_failed",
+      customerText`The content of ${name} does not match its SHA-256 digest`,
+    );
   }
   return bytes;
 }
@@ -342,15 +436,22 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         ref.sha256,
         MAX_MANIFEST_BYTES,
         options,
+        customerText`the artifact manifest`,
       );
       let parsed: unknown;
       try {
         parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
       } catch {
-        throw new EdgeV2PortError("artifact_integrity_failed", "Malformed manifest JSON");
+        throw new EdgeV2PortError(
+          "artifact_integrity_failed",
+          customerText`The artifact manifest is not valid UTF-8 JSON`,
+        );
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new EdgeV2PortError("artifact_integrity_failed", "Manifest must be a JSON object");
+        throw new EdgeV2PortError(
+          "artifact_integrity_failed",
+          customerText`The artifact manifest is not a JSON object`,
+        );
       }
       const doc = parsed as Record<string, unknown>;
       const rawFiles = doc.files;
@@ -359,23 +460,34 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         rawFiles.length === 0 ||
         rawFiles.length > MAX_MANIFEST_FILES
       ) {
-        throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest files list");
+        throw new EdgeV2PortError(
+          "artifact_integrity_failed",
+          customerText`The artifact manifest must list 1 to ${MAX_MANIFEST_FILES} files`,
+        );
       }
       const entrypoint =
         typeof doc.entrypoint === "string" && validManifestRelativePath(doc.entrypoint)
           ? doc.entrypoint
           : undefined;
       if (doc.entrypoint !== undefined && entrypoint === undefined) {
-        throw new EdgeV2PortError("invalid_bundle", "Invalid manifest entrypoint");
+        throw new EdgeV2PortError(
+          "invalid_bundle",
+          customerText`The entrypoint of the artifact manifest is not a valid relative path`,
+        );
       }
 
       const seenPaths = new Set<string>();
       const files: ResolvedArtifactFile[] = [];
       let totalBytes = 0;
 
-      for (const entry of rawFiles) {
+      for (const [index, entry] of rawFiles.entries()) {
+        const invalid = (field: CustomerText) =>
+          customerText`File ${index + 1} of the artifact manifest has ${field}`;
         if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest file entry");
+          throw new EdgeV2PortError(
+            "artifact_integrity_failed",
+            invalid(customerText`an invalid entry`),
+          );
         }
         const record = entry as Record<string, unknown>;
         const path = record.path;
@@ -389,24 +501,42 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
           typeof sha256 !== "string" ||
           !DIGEST_RE.test(sha256)
         ) {
-          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest file entry");
+          throw new EdgeV2PortError(
+            "artifact_integrity_failed",
+            invalid(customerText`an invalid or repeated path, URL or SHA-256 digest`),
+          );
         }
         if (record.moduleType !== undefined && typeof record.moduleType !== "string") {
-          throw new EdgeV2PortError("invalid_bundle", "Invalid file moduleType");
+          throw new EdgeV2PortError("invalid_bundle", invalid(customerText`an invalid moduleType`));
         }
         if (record.mediaType !== undefined && typeof record.mediaType !== "string") {
-          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file mediaType");
+          throw new EdgeV2PortError(
+            "artifact_integrity_failed",
+            invalid(customerText`an invalid mediaType`),
+          );
         }
         if (record.contentType !== undefined && typeof record.contentType !== "string") {
-          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file contentType");
+          throw new EdgeV2PortError(
+            "artifact_integrity_failed",
+            invalid(customerText`an invalid contentType`),
+          );
         }
         if (record.transactional !== undefined && typeof record.transactional !== "boolean") {
-          throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file transactional flag");
+          throw new EdgeV2PortError(
+            "artifact_integrity_failed",
+            invalid(customerText`an invalid transactional flag`),
+          );
         }
         seenPaths.add(path);
         const remaining = MAX_ARTIFACT_TOTAL_BYTES - totalBytes;
         const fileLimit = Math.min(MAX_ARTIFACT_FILE_BYTES, remaining);
-        const bytes = await fetchExactArtifactBytes(url, sha256, fileLimit, options);
+        const bytes = await fetchExactArtifactBytes(
+          url,
+          sha256,
+          fileLimit,
+          options,
+          customerText`artifact file ${path}`,
+        );
         totalBytes += bytes.byteLength;
         const file: ResolvedArtifactFile = {
           path,
@@ -422,7 +552,10 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
       }
 
       if (entrypoint !== undefined && !seenPaths.has(entrypoint)) {
-        throw new EdgeV2PortError("invalid_bundle", "Manifest entrypoint not in files");
+        throw new EdgeV2PortError(
+          "invalid_bundle",
+          customerText`The artifact manifest does not list its entrypoint ${entrypoint}`,
+        );
       }
 
       return { sha256: ref.sha256, ...(entrypoint ? { entrypoint } : {}), files };
@@ -901,19 +1034,22 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
     return job.form === EDGE_V2_SQLITE_MIGRATION_FORM && job.action !== "delete";
   }
 
-  async function reconcileMigration(job: Job): Promise<Evidence> {
+  /** `attempt` is the error of the attempt that this lookup follows. */
+  async function reconcileMigration(job: Job, attempt?: unknown): Promise<Evidence> {
     const existing = await receipts.readReceipt(job.organization, job.operationId);
     if (existing) return existing;
+    const unproven = (cause: unknown): Evidence =>
+      cause === undefined ? { status: "unknown" } : withCause({ status: "unknown" }, cause);
     if ((await receipts.readFence(job.organization, job.resourceUid)) > job.generation) {
-      return { status: "unknown" };
+      return unproven(attempt);
     }
     const port = options.ports.sqlite;
-    if (!port?.reconcileMigration) return { status: "unknown" };
+    if (!port?.reconcileMigration) return unproven(attempt);
     let observation: Observation | null;
     try {
       observation = await port.reconcileMigration({ job, inputs: {}, artifacts, now });
-    } catch {
-      return { status: "unknown" };
+    } catch (error) {
+      return unproven(attempt ?? error);
     }
     const manifest = job.spec.manifest;
     const database = job.spec.database;
@@ -935,9 +1071,25 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
       !(Number(observation.observed.appliedCount) > 0) ||
       observation.output.appliedCount !== observation.observed.appliedCount
     ) {
-      return { status: "unknown" };
+      return unproven(attempt);
     }
     return recordSuccess(job, observation);
+  }
+
+  /** Keep the failure, and leave its cause with the Host for the log. */
+  async function recordFailure(
+    job: Job,
+    failure: Omit<Extract<Evidence, { status: "failed" }>, "status" | "fenced">,
+    cause: unknown,
+  ): Promise<Evidence> {
+    return withCause(
+      await receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
+        status: "failed",
+        fenced: true,
+        ...failure,
+      }),
+      cause,
+    );
   }
 
   return {
@@ -948,12 +1100,11 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
       const fencedGeneration = await receipts.readFence(job.organization, job.resourceUid);
       if (fencedGeneration >= job.generation) {
         if (isMigration(job)) return reconcileMigration(job);
-        return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
-          status: "failed",
-          effect: "none",
-          fenced: true,
-          code: "target_unavailable",
-        });
+        return recordFailure(
+          job,
+          { effect: "none", code: "target_unavailable" },
+          new Error("This generation is already fenced"),
+        );
       }
 
       let observation: Observation;
@@ -961,16 +1112,16 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
         observation = await runPort(options.ports, { job, inputs, artifacts, now });
       } catch (error) {
         if (error instanceof EdgeV2PortError) {
-          if (isMigration(job) && error.effect === "unknown") return reconcileMigration(job);
-          return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
-            status: "failed",
-            effect: error.effect,
-            fenced: true,
-            code: error.code,
-          });
+          if (isMigration(job) && error.effect === "unknown") return reconcileMigration(job, error);
+          const message = customerMessage(error.customer?.text, inputs);
+          return recordFailure(
+            job,
+            { effect: error.effect, code: error.code, ...(message ? { message } : {}) },
+            error,
+          );
         }
-        if (isMigration(job)) return reconcileMigration(job);
-        return { status: "unknown" };
+        if (isMigration(job)) return reconcileMigration(job, error);
+        return withCause({ status: "unknown" }, error);
       }
       return recordSuccess(job, observation);
     },
@@ -981,12 +1132,11 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
       if (isMigration(job)) return reconcileMigration(job);
       const fencedGeneration = await receipts.readFence(job.organization, job.resourceUid);
       if (fencedGeneration >= job.generation) {
-        return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
-          status: "failed",
-          effect: "none",
-          fenced: true,
-          code: "target_unavailable",
-        });
+        return recordFailure(
+          job,
+          { effect: "unknown", code: "target_unavailable" },
+          new Error("A lost attempt was replaced by a newer generation"),
+        );
       }
       return { status: "unknown" };
     },
@@ -996,12 +1146,12 @@ export function createEdgeV2Target(options: EdgeV2TargetOptions): Target {
       if (existing) return existing;
       if (isMigration(job)) return reconcileMigration(job);
       await receipts.advanceFence(job.organization, job.resourceUid, job.generation);
-      return receipts.writeReceiptIfAbsent(job.organization, job.operationId, {
-        status: "failed",
-        effect: "none",
-        fenced: true,
-        code: "target_unavailable",
-      });
+      // An attempt without a receipt may have changed anything before it was lost.
+      return recordFailure(
+        job,
+        { effect: "unknown", code: "target_unavailable" },
+        new Error("No result before the operation timeout"),
+      );
     },
 
     async observe(organization, resource) {

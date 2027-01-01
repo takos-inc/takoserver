@@ -13,6 +13,7 @@ import {
   createArtifactFetcher,
   createEdgeV2Target,
   type EdgeV2ReceiptStore,
+  customerText,
   EdgeV2PortError,
 } from "../ports.ts";
 import {
@@ -156,13 +157,16 @@ export {
 export async function checkPublicDnsHost(hostname: string): Promise<void> {
   const results = await lookup(hostname, { all: true, verbatim: true });
   if (results.length === 0) {
-    throw new EdgeV2PortError("artifact_fetch_failed", "Artifact host resolved no addresses");
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The artifact host has no address`,
+    );
   }
   for (const record of results) {
     if (!isPublicUnicastIp(record.address)) {
       throw new EdgeV2PortError(
         "artifact_fetch_failed",
-        "Artifact host resolved to non-public address",
+        customerText`The artifact host has an address that is not public`,
       );
     }
   }

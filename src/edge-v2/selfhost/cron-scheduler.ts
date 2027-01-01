@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Observation, Resource } from "../../core/model.ts";
 import { matchesEdgeCron, type ParsedEdgeCron, parseEdgeCron } from "../cron.ts";
 import { EDGE_REQUESTS_METER, type EdgeV2MeterCollector } from "../meters.ts";
-import { type CronPort, EdgeV2PortError, type PortContext } from "../ports.ts";
+import { type CronPort, customerText, EdgeV2PortError, type PortContext } from "../ports.ts";
 
 export interface EdgeV2ScheduledController {
   readonly scheduledTime: number;
@@ -144,14 +144,17 @@ export function createSelfHostCronPort(options: SelfHostCronOptions = {}): SelfH
       const cronExpr = String(ctx.job.spec.cron ?? "");
       const parsed = parseEdgeCron(cronExpr);
       if (!parsed) {
-        throw new EdgeV2PortError("invalid_cron_expression", "Invalid 5-field UTC cron expression");
+        throw new EdgeV2PortError(
+          "invalid_cron_expression",
+          customerText`The cron expression is not a valid 5-field UTC expression`,
+        );
       }
       if (options.hasScheduledHandler) {
         const ok = await options.hasScheduledHandler(ctx.job.organization, workerUid);
         if (!ok) {
           throw new EdgeV2PortError(
             "worker_missing_scheduled_handler",
-            `Worker ${workerUid} does not export a scheduled handler`,
+            customerText`Worker ${workerUid} does not export a scheduled handler`,
           );
         }
       }

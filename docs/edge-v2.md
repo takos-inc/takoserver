@@ -20,6 +20,24 @@ Takoserver implements all 11 Takoform Edge Forms 2.0.0 and all 9 Edge Meters 2.0
   - `actor-workerd.ts`: `DurableObjectNamespace` (`idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`), per-actor SQLite storage (`storage.transaction`, `storage.sql`, `alarm`), WebSocket Hibernation `serializeAttachment`, and `.sqlite` export.
   - `container-docker.ts`: rootless Docker `ContainerPort` (digest-pinned `@sha256:`, only from the registries in `containerRegistries`, which is empty by default, `egress` `none`/`internet`/`allowlist`, `registryAuthSecret` isolated from container env, health-gated rollout, `SIGTERM` drain <= 30s).
 
+## Why an operation failed
+
+**For the operator.** The Host writes one line of JSON to `console.error` for each attempt that failed or had no result. The line has `event: "operation_attempt_failed"`, the operation ID, resource UID, Form, action, `step` (`execute`, `reconcile`, `fence`, `recover` or `settle`), `status`, `effect`, `code` and `error`. `error` has the class, code and status of the error, its message (300 characters at most), the first frame of its stack and up to three causes. A lookup that finds no result yet writes nothing.
+
+The line never holds the spec. Private input values and URLs in a message are replaced. The message of a `SyntaxError` is withheld, because a parser quotes its input. An error can set `logText` to name the text that a log may show instead of its message. A target must do so for an error that repeats what a backend or a customer sent.
+
+**For the customer.** `Operation.error.message` is the `message` of the failed evidence. Without one, the Host says what the effect means and what to do next. `createEdgeV2Target` passes on only text that a port wrote for the customer:
+
+```ts
+throw new EdgeV2PortError("binding_conflict", customerText`Duplicate binding name ${name}`);
+// For the operator only. The customer sees the fixed sentence.
+throw new EdgeV2PortError("target_unavailable", "Worker list failed", "none", { cause: error });
+```
+
+The strings inserted in a `customerText` are left out of the log. Never insert a secret or the answer of a backend. When the log needs other words than the customer, keep the message for the operator and add the option `customer: customerText`...``.
+
+**The effect.** A port reports `none` only for an error that it can prove happened before any change. An ordinary error from a port leaves the operation pending, and the Host looks it up again until `operationTimeoutSeconds`. A lost attempt then ends with the effect `unknown`.
+
 ## Failed first Create with an existing physical object
 
 The internal `Host.resumeFailedCreate` capability is available only when a trusted operator adapter installs `authorizeFailedCreateRecovery`. It is not an HTTP Host API operation. It accepts only the four Edge v2 storage Forms `SQLiteDatabase`, `KVNamespace`, `ObjectBucket`, and `Queue`, and only when the original generation-one Create is the latest operation, failed with `partial` effect and `target_unavailable`, and the Resource has never been confirmed. Organization, UID, name, Form, client reference, normalized spec, current write and billing grants, active Offering and Allowance, runtime approval, capacity, and the absence of secrets and references are checked before a new operation is accepted. The original failed operation and its replay stay unchanged.
