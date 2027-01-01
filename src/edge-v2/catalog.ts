@@ -108,6 +108,16 @@ const WORKER_BINDING_CATEGORIES = [
   { field: "services", forms: [EDGE_V2_WORKER_FORM, EDGE_V2_CONTAINER_FORM] },
 ] as const;
 
+/** Forms that Edge Forms 2.0.0 lets a Host pause while payment is stopped. */
+export const EDGE_V2_PAUSABLE_FORMS: readonly string[] = [
+  EDGE_V2_WORKER_FORM,
+  EDGE_V2_CONTAINER_FORM,
+  EDGE_V2_QUEUE_FORM,
+  EDGE_V2_QUEUE_CONSUMER_FORM,
+  EDGE_V2_CRON_TRIGGER_FORM,
+  EDGE_V2_CUSTOM_DOMAIN_FORM,
+];
+
 const MAX_SECRET_VALUE_BYTES = 32_768;
 const MAX_VAR_VALUE_BYTES = 5_120;
 const utf8 = new TextEncoder();

@@ -114,5 +114,8 @@ export type SettlementConfig = {
   publicOfferings?: boolean;
   reconcileLimitSeconds: number;
   usageDelayLimitSeconds: number;
+  /** Forms whose compute the Host stops while their Allowance is stopped. Their
+   * Resources then report `paused: true`. */
+  pausedForms?: readonly string[];
   includedEligible?: (organization: string, offering: OfferingRef) => boolean;
 };

@@ -69,6 +69,7 @@ export async function exitContract(store: Store, organization: string): Promise<
     taxMode: "exclusive",
     reconcileLimitSeconds: 10,
     usageDelayLimitSeconds: 10,
+    pausedForms: [form.form],
   });
   const keys = await HostKeys.fromBytes(new Uint8Array(32).fill(4), new Uint8Array(32).fill(5));
   const target: Target = {
@@ -157,12 +158,10 @@ export async function exitContract(store: Store, organization: string): Promise<
     );
   }
   async function paused(uid: string) {
-    await store.transact(organization, function* () {
-      const binding = yield* get<{ current: { paused: boolean } }>("settlement_binding", uid);
-      if (!binding) throw new Error("missing fixture binding");
-      binding.current.paused = true;
-      yield* put("settlement_binding", uid, binding);
-    });
+    check(
+      (await host.read(p, uid)).settlement?.paused === true,
+      "a stopped Allowance pauses the compute of its confirmed Resources",
+    );
   }
 
   await open("exit-main");
@@ -291,6 +290,10 @@ export async function exitContract(store: Store, organization: string): Promise<
   now = iso("2026-12-12T00:03:00.000Z");
   await close("exit-pending");
   check(
+    (await host.read(p, pending.resourceUid)).settlement?.paused === false,
+    "an unconfirmed Resource has no compute to pause",
+  );
+  check(
     (await host.read(p, pending.resourceUid)).settlement?.exitDeadline === null,
     "unconfirmed Resource gets no exit deadline while create is pending",
   );
@@ -301,6 +304,8 @@ export async function exitContract(store: Store, organization: string): Promise<
       "2026-12-12T00:04:05.000Z",
     "create accepted before stop receives full grace when confirmed afterward",
   );
+
+  await paused(pending.resourceUid);
 
   await open("exit-block");
   const blocked = await create("exit-blocked", "exit-block", true);
