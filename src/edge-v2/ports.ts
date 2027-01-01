@@ -576,7 +576,8 @@ export interface PortContext {
 
 export interface KvExportEntry {
   readonly key: string;
-  readonly valueBase64: string;
+  /** The bytes themselves for a value that is too long to hold in memory. */
+  readonly valueBase64: string | ReadableStream<Uint8Array>;
   readonly metadata: unknown | null;
   readonly expiration: number | null;
 }

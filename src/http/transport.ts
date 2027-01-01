@@ -148,7 +148,7 @@ function errorResponse(
     : (hostType ?? "about:blank");
   const body: Record<string, unknown> = { type, title: problemTitle(status, code), status };
   if (operationId) body.operationId = operationId;
-  if (hostType && error instanceof Problem && error.publicDetail) body.detail = error.publicDetail;
+  if (error instanceof Problem && error.publicDetail) body.detail = error.publicDetail;
   if (status === 402 && code === "payment-failed")
     body.detail =
       error instanceof Problem && error.publicDetail
@@ -526,6 +526,8 @@ export function transport(options: {
         resultHeaders["Retry-After"] = "1";
       }
       const responseHeadersForRoute = responseHeaders(route, origin, origins, resultHeaders);
+      if (head && result.rawBody instanceof ReadableStream)
+        await result.rawBody.cancel().catch(() => undefined);
       if (result.rawBody !== undefined)
         return new Response(head ? null : (result.rawBody as BodyInit | null), {
           status: result.status,
