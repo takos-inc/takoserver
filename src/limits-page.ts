@@ -386,12 +386,12 @@ const SECTIONS: readonly Section[] = [
             en: [
               "CPU time of one request",
               `At most ${request.cpuSeconds} seconds`,
-              `The request ends with an error and is charged. Your Worker shows its exact value as ${code("observed.capabilities.cpuLimitMs")}.`,
+              `The request ends with an error and is charged. It can end a little after the limit. You pay for the time that was measured, at most ${request.chargedCpuSeconds} seconds for one run. Your Worker shows its exact limit as ${code("observed.capabilities.cpuLimitMs")}.`,
             ],
             ja: [
               "1回のCPU時間",
               `最大${request.cpuSeconds}秒`,
-              `リクエストはエラーで終わり、料金がかかります。正確な値は、Workerの${code("observed.capabilities.cpuLimitMs")}で確認できます。`,
+              `リクエストはエラーで終わり、料金がかかります。上限を少し過ぎてから終わることもあります。料金は測った時間で計算し、1回につき最大${request.chargedCpuSeconds}秒分です。正確な上限は、Workerの${code("observed.capabilities.cpuLimitMs")}で確認できます。`,
             ],
           },
           {
@@ -658,6 +658,18 @@ const SECTIONS: readonly Section[] = [
               "1つの値",
               size(store.kvValueBytes),
               `${notStored.ja}大きな値にはバケットを使ってください。料金は${size(store.kvStepBytes)}ごとに数えます。`,
+            ],
+          },
+          {
+            en: [
+              "Large values of one KV store at the same time",
+              `${size(store.kvHeldBytes)} together`,
+              "Further calls wait, as in the table above. A value counts until your app has received it, so a slow reader makes others wait. If it stops reading, its value can end early. The read then fails, and your app can repeat it.",
+            ],
+            ja: [
+              "1つのKVで同時に扱える大きな値",
+              `合計${size(store.kvHeldBytes)}`,
+              "それを超える操作は、上の表と同じように順番を待ちます。アプリが受け取り終わるまでが1件なので、受け取りが遅いとほかの操作も待ちます。受け取りが止まった値は、途中で終わることがあります。その読み取りは失敗するので、やり直してください。",
             ],
           },
           {

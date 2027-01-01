@@ -73,6 +73,8 @@ export const CLOUD_LIMITS = {
     /** src/edge-v2/hosted/production-control-plane.ts: the most that
      * PRODUCTION_WFP_CPU_LIMIT_MS and PRODUCTION_WFP_SUBREQUEST_LIMIT may say. */
     cpuSeconds: 30,
+    /** src/dynamic-cpu-receipts.ts MAX_RUN_CPU_MS. */
+    chargedCpuSeconds: 30,
     subrequests: 10_000,
     /** docs/native-storage-usage.md. The supplier enforces it. */
     memoryMb: 128,
@@ -130,6 +132,8 @@ export const CLOUD_LIMITS = {
     waiting: 1_000,
     waitSeconds: 30,
     waitingBytes: 32 * MIB,
+    /** src/storage-gate.ts MAX_HELD_BYTES. */
+    kvHeldBytes: 64 * MIB,
     /** src/storage-operation-funding.ts MAX_REJECTED_PER_WINDOW, OPEN_MS and
      * PARALLEL_AFTER_REJECTIONS. */
     invalidCalls: 16,

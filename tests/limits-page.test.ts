@@ -153,6 +153,7 @@ test("both pages state every limit in its section", () => {
     ],
     request: [
       request.cpuSeconds,
+      request.chargedCpuSeconds,
       request.subrequests,
       request.memoryMb,
       request.staticPerHour,
@@ -194,6 +195,7 @@ test("both pages state every limit in its section", () => {
       ...[
         store.waitingBytes,
         store.kvValueBytes,
+        store.kvHeldBytes,
         store.objectTestedBytes,
         store.objectUnknownBytes,
         store.objectConditionalBytes,
