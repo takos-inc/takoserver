@@ -3,6 +3,7 @@ import { type ResourceLimit, resourceLimitReached } from "../src/core/capacity.t
 import { Host } from "../src/core/host.ts";
 import { HostKeys } from "../src/core/keys.ts";
 import type { Form, Operation } from "../src/core/model.ts";
+import { Problem } from "../src/core/problem.ts";
 import { createApi } from "../src/http/api.ts";
 import { get, type Query } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
@@ -13,12 +14,12 @@ const principal = { organization, actor: "member", sessionId: null };
 const worker: Form = { ...form, form: "https://example.com/forms/worker/1/" };
 const limits: ResourceLimit[] = [{ label: "Workers", forms: [worker.form], limit: 1 }];
 
-async function fixture(capacity: number, resourceLimits?: ResourceLimit[]) {
+async function fixture(capacity: number, resourceLimits?: ResourceLimit[], forms = [form, worker]) {
   const store = memoryStore();
   const options = {
     store,
     keys: await HostKeys.fromBytes(new Uint8Array(32).fill(2), new Uint8Array(32).fill(3)),
-    forms: [form, worker],
+    forms,
     capacity,
     resourceLimits,
     authorize: function* () {
@@ -95,6 +96,25 @@ test("a full account is refused once, truthfully and without any effect", async 
   );
   await host.dispatch(organization, removal.id, target);
   expect((await post("second", "second")).status).toBe(202);
+});
+
+test("a spec that this Host does not support is refused with the reason", async () => {
+  const picky: Form = {
+    ...form,
+    *admit() {
+      yield* get("test", "admit");
+      throw new Problem(422, "invalid-spec", undefined, 'mode "b" is not supported here.');
+    },
+  };
+  const { post } = await fixture(1, undefined, [picky, worker]);
+  const refused = await post("first", "first");
+  expect(refused.status).toBe(422);
+  expect((await refused.json()) as unknown).toEqual({
+    type: "https://takoform.com/v1/problems/invalid-spec",
+    title: "Invalid content",
+    status: 422,
+    detail: 'mode "b" is not supported here.',
+  });
 });
 
 test("a kind with its own limit is refused while other kinds still fit", async () => {
