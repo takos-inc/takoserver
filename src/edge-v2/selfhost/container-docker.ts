@@ -140,6 +140,11 @@ interface ActiveContainer {
 
 export interface SelfHostContainerOptions {
   readonly docker?: DockerCommandRunner;
+  /** Registries that Docker may contact, as written in an image reference, for
+   * example `ghcr.io` or `registry.example.com:5000`. Docker resolves names and
+   * follows redirects itself, so the operator names the registries to trust.
+   * Without this list no image is pulled. */
+  readonly registries?: readonly string[];
   readonly healthProbe?: ContainerHealthProbe;
   readonly probeFetch?: typeof fetch;
   readonly healthPollIntervalMs?: number;
@@ -192,6 +197,7 @@ export function createSelfHostContainerPort(
   const internetNetwork = options.internetNetwork ?? "takoserver-egress-internet";
   const allowlistNetwork = options.allowlistNetwork ?? "takoserver-egress-allowlist";
   const now = options.now ?? Date.now;
+  const registries = new Set(options.registries?.map((registry) => registry.toLowerCase()));
   const active = new Map<string, ActiveContainer>();
   const key = (org: string, uid: string) => `${org}\0${uid}`;
 
@@ -428,6 +434,14 @@ export function createSelfHostContainerPort(
       const networkArg =
         egress === "none" ? "none" : egress === "internet" ? internetNetwork : allowlistNetwork;
 
+      const registry = registryOfImage(image);
+      if (!registries.has(registry.toLowerCase())) {
+        throw new EdgeV2PortError(
+          "image_pull_failed",
+          `The operator of this host does not allow the registry ${registry}`,
+        );
+      }
+
       // Ephemeral 0700 working directory isolates per-operation DOCKER_CONFIG and 0600 --env-file.
       const opDir = mkdtempSync(join(tmpdir(), "takoserver-ctr-"));
       chmodSync(opDir, 0o700);
@@ -447,7 +461,7 @@ export function createSelfHostContainerPort(
           const username = parsedAuth.kind === "basic" ? parsedAuth.username : "oauth2";
           const secret = parsedAuth.kind === "basic" ? parsedAuth.password : parsedAuth.bearer;
           const login = await docker.run(
-            ["login", registryOfImage(image), "--username", username, "--password-stdin"],
+            ["login", registry, "--username", username, "--password-stdin"],
             { stdin: secret, env: dockerConfigEnv },
           );
           if (login.exitCode !== 0) {

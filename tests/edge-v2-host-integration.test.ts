@@ -100,6 +100,7 @@ describe("Edge Forms 2.0.0 full Host + HTTP API integration (all 11 Forms + Exit
       rootDir: dir,
       artifacts,
       allowTestHandlers: true,
+      containerRegistries: ["ghcr.io"],
       docker: {
         async run() {
           return { stdout: "ok\n", stderr: "", exitCode: 0 };

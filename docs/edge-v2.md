@@ -18,7 +18,7 @@ Takoserver implements all 11 Takoform Edge Forms 2.0.0 and all 9 Edge Meters 2.0
   - `queue-sqlite.ts`: SQLite-backed `Queue` and `QueueConsumer` (`MessageBatch` `ack`/`retry`/`ackAll`/`retryAll`, DLQ transfer, immutable unique `queueName`).
   - `cron-scheduler.ts`: 5-field UTC Vixie cron scheduler with non-optional `noRetry()`, `ctx.waitUntil`, and no missed-tick replay after pause.
   - `actor-workerd.ts`: `DurableObjectNamespace` (`idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`), per-actor SQLite storage (`storage.transaction`, `storage.sql`, `alarm`), WebSocket Hibernation `serializeAttachment`, and `.sqlite` export.
-  - `container-docker.ts`: rootless Docker `ContainerPort` (digest-pinned `@sha256:`, `egress` `none`/`internet`/`allowlist`, `registryAuthSecret` isolated from container env, health-gated rollout, `SIGTERM` drain <= 30s).
+  - `container-docker.ts`: rootless Docker `ContainerPort` (digest-pinned `@sha256:`, only from the registries in `containerRegistries`, which is empty by default, `egress` `none`/`internet`/`allowlist`, `registryAuthSecret` isolated from container env, health-gated rollout, `SIGTERM` drain <= 30s).
 
 ## Failed first Create with an existing physical object
 
