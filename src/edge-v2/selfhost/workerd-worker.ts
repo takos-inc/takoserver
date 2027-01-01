@@ -7,7 +7,9 @@ import { EDGE_REQUESTS_METER, EGRESS_BYTES_METER, type EdgeV2MeterCollector } fr
 import {
   EdgeV2PortError,
   type PortContext,
-  type ResolvedArtifactFile,
+  resolveWorkerCode,
+  type WorkerModule,
+  type WorkerModuleType,
   type WorkerPort,
 } from "../ports.ts";
 
@@ -103,17 +105,28 @@ function deriveWorkerAddress(
   return { hostname, url: `https://${hostname}` };
 }
 
+const WORKERD_MODULE_FIELDS: Readonly<Record<WorkerModuleType, string>> = {
+  esm: "esModule",
+  wasm: "wasm",
+  json: "json",
+  text: "text",
+  data: "data",
+};
+
 function renderWorkerdCapnp(params: {
   serviceName: string;
   compatibilityDate: string;
   compatibilityFlags: readonly string[];
   entrypoint?: string;
-  modulePaths: readonly string[];
+  modules: readonly { readonly path: string; readonly moduleType: WorkerModuleType }[];
   varNames: readonly string[];
 }): string {
   const flags = params.compatibilityFlags.map((f) => JSON.stringify(f)).join(", ");
-  const modules = params.modulePaths
-    .map((p) => `    (name = ${JSON.stringify(p)}, esModule = embed ${JSON.stringify(p)}),`)
+  const modules = params.modules
+    .map(({ path, moduleType }) => {
+      const name = JSON.stringify(path);
+      return `    (name = ${name}, ${WORKERD_MODULE_FIELDS[moduleType]} = embed ${name}),`;
+    })
     .join("\n");
   const bindings = params.varNames
     .map((name) => `    (name = ${JSON.stringify(name)}, text = ""),`)
@@ -139,15 +152,22 @@ function renderWorkerdCapnp(params: {
   ].join("\n");
 }
 
+/** Nothing here runs the code, so this only refuses a name that no module can
+ * export. Code of an unusual form is accepted. */
 function verifyExportedClasses(
-  files: readonly ResolvedArtifactFile[],
+  modules: readonly WorkerModule[],
   classNames: readonly string[],
 ): void {
   if (classNames.length === 0) return;
   const decoder = new TextDecoder("utf-8");
-  const combinedSource = files.map((f) => decoder.decode(f.bytes)).join("\n");
+  const combinedSource = modules
+    .filter((module) => module.moduleType === "esm")
+    .map((module) => decoder.decode(module.bytes))
+    .join("\n");
   for (const className of classNames) {
-    const classDecl = new RegExp(`export\\s+(?:declare\\s+)?class\\s+${className}\\b`);
+    const classDecl = new RegExp(
+      `export\\s+(?:class|function|(?:const|let|var)\\b[^;]*?)\\s*\\b${className}\\b`,
+    );
     const namedExport = new RegExp(`export\\s*\\{[^}]*\\b${className}\\b[^}]*\\}`);
     if (!classDecl.test(combinedSource) && !namedExport.test(combinedSource)) {
       throw new EdgeV2PortError(
@@ -510,15 +530,15 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
       }
 
       const codeFiles = new Map<string, Uint8Array>();
+      let codeModules: readonly WorkerModule[] = [];
       let entrypoint: string | undefined;
       let codeSha256: string | undefined;
       if (codeSpec) {
         const manifest = await ctx.artifacts.fetchManifest(codeSpec.manifest);
         codeSha256 = manifest.sha256;
-        entrypoint = manifest.entrypoint ?? manifest.files[0]?.path;
-        if (!entrypoint) {
-          throw new EdgeV2PortError("invalid_bundle", "Code manifest has no entrypoint");
-        }
+        const code = resolveWorkerCode(manifest);
+        entrypoint = code.entrypoint;
+        codeModules = code.modules;
         const actorRefs = bindings.actors ?? {};
         if (options.resolveActorClass && Object.keys(actorRefs).length > 0) {
           const classes: string[] = [];
@@ -526,7 +546,7 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
             const cls = options.resolveActorClass(ctx.job.organization, ref.resourceUid);
             if (cls) classes.push(cls);
           }
-          verifyExportedClasses(manifest.files, classes);
+          verifyExportedClasses(codeModules, classes);
         }
         for (const file of manifest.files) {
           codeFiles.set(file.path, file.bytes);
@@ -572,7 +592,7 @@ export function createSelfHostWorkerPort(options: SelfHostWorkerOptions): SelfHo
         compatibilityDate,
         compatibilityFlags,
         entrypoint,
-        modulePaths: [...codeFiles.keys()].sort(),
+        modules: [...codeModules].sort((a, b) => (a.path < b.path ? -1 : 1)),
         varNames: [...Object.keys(vars)].sort(),
       });
       writeFileSync(join(stageDir, "config.capnp"), capnpConfig);

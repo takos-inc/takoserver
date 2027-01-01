@@ -54,10 +54,15 @@ export interface ArtifactManifestRef {
   readonly sha256: string;
 }
 
+export const WORKER_MODULE_TYPES = ["esm", "wasm", "json", "text", "data"] as const;
+export type WorkerModuleType = (typeof WORKER_MODULE_TYPES)[number];
+
 export interface ResolvedArtifactFile {
   readonly path: string;
   readonly sha256: string;
   readonly bytes: Uint8Array;
+  /** As declared. Only `resolveWorkerCode` decides whether it is supported. */
+  readonly moduleType?: string;
   readonly mediaType?: string;
   readonly contentType?: string;
   readonly transactional?: boolean;
@@ -69,8 +74,59 @@ export interface ResolvedArtifactManifest {
   readonly files: readonly ResolvedArtifactFile[];
 }
 
+export interface WorkerModule extends ResolvedArtifactFile {
+  readonly moduleType: WorkerModuleType;
+}
+
+const MODULE_TYPE_BY_EXTENSION: Readonly<Record<string, WorkerModuleType>> = {
+  js: "esm",
+  mjs: "esm",
+  wasm: "wasm",
+  json: "json",
+};
+
+/** The modules and the entrypoint of a Worker `code.manifest`. Nothing is
+ * guessed: a module of an unknown type and a missing entrypoint are refused. */
+export function resolveWorkerCode(manifest: ResolvedArtifactManifest): {
+  readonly entrypoint: string;
+  readonly modules: readonly WorkerModule[];
+} {
+  const modules = manifest.files.map((file): WorkerModule => {
+    const extension = /\.([^./]+)$/.exec(file.path)?.[1] ?? "";
+    const declared =
+      file.moduleType ??
+      (Object.hasOwn(MODULE_TYPE_BY_EXTENSION, extension)
+        ? MODULE_TYPE_BY_EXTENSION[extension]
+        : undefined);
+    const moduleType = WORKER_MODULE_TYPES.find((type) => type === declared);
+    if (!moduleType)
+      throw new EdgeV2PortError(
+        "invalid_bundle",
+        declared === undefined
+          ? `Worker module ${file.path} needs a moduleType`
+          : `Worker module ${file.path} has an unsupported moduleType`,
+      );
+    return { ...file, moduleType };
+  });
+  const entrypoint = manifest.entrypoint;
+  if (entrypoint === undefined)
+    throw new EdgeV2PortError("invalid_bundle", "Worker code manifest has no entrypoint");
+  if (
+    !/\.m?js$/.test(entrypoint) ||
+    modules.find((module) => module.path === entrypoint)?.moduleType !== "esm"
+  )
+    throw new EdgeV2PortError("invalid_bundle", "Worker entrypoint is not an ES module");
+  return { entrypoint, modules };
+}
+
 export interface ArtifactFetcher {
-  fetchManifest(ref: ArtifactManifestRef): Promise<ResolvedArtifactManifest>;
+  /** With `take`, each verified file is handed over as soon as it is complete
+   * and its bytes are not kept: in the result they are empty. One file at a
+   * time is then in memory, not up to MAX_ARTIFACT_TOTAL_BYTES. */
+  fetchManifest(
+    ref: ArtifactManifestRef,
+    take?: (file: ResolvedArtifactFile) => Promise<void>,
+  ): Promise<ResolvedArtifactManifest>;
 }
 
 export interface ArtifactFetcherOptions {
@@ -280,7 +336,7 @@ async function fetchExactArtifactBytes(
 
 export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): ArtifactFetcher {
   return {
-    async fetchManifest(ref) {
+    async fetchManifest(ref, take) {
       const manifestBytes = await fetchExactArtifactBytes(
         ref.url,
         ref.sha256,
@@ -310,7 +366,7 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
           ? doc.entrypoint
           : undefined;
       if (doc.entrypoint !== undefined && entrypoint === undefined) {
-        throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest entrypoint");
+        throw new EdgeV2PortError("invalid_bundle", "Invalid manifest entrypoint");
       }
 
       const seenPaths = new Set<string>();
@@ -335,6 +391,9 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         ) {
           throw new EdgeV2PortError("artifact_integrity_failed", "Invalid manifest file entry");
         }
+        if (record.moduleType !== undefined && typeof record.moduleType !== "string") {
+          throw new EdgeV2PortError("invalid_bundle", "Invalid file moduleType");
+        }
         if (record.mediaType !== undefined && typeof record.mediaType !== "string") {
           throw new EdgeV2PortError("artifact_integrity_failed", "Invalid file mediaType");
         }
@@ -349,18 +408,21 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         const fileLimit = Math.min(MAX_ARTIFACT_FILE_BYTES, remaining);
         const bytes = await fetchExactArtifactBytes(url, sha256, fileLimit, options);
         totalBytes += bytes.byteLength;
-        files.push({
+        const file: ResolvedArtifactFile = {
           path,
           sha256,
           bytes,
+          ...(record.moduleType !== undefined ? { moduleType: record.moduleType } : {}),
           ...(record.mediaType !== undefined ? { mediaType: record.mediaType } : {}),
           ...(record.contentType !== undefined ? { contentType: record.contentType } : {}),
           ...(record.transactional !== undefined ? { transactional: record.transactional } : {}),
-        });
+        };
+        await take?.(file);
+        files.push(take ? { ...file, bytes: new Uint8Array() } : file);
       }
 
       if (entrypoint !== undefined && !seenPaths.has(entrypoint)) {
-        throw new EdgeV2PortError("artifact_integrity_failed", "Manifest entrypoint not in files");
+        throw new EdgeV2PortError("invalid_bundle", "Manifest entrypoint not in files");
       }
 
       return { sha256: ref.sha256, ...(entrypoint ? { entrypoint } : {}), files };

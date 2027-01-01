@@ -1147,6 +1147,9 @@ export class Settlement {
       b ? addSeconds(unblockedAt, b.current.exitGraceSeconds) : unblockedAt,
     );
   }
+  private pauses(form: string): boolean {
+    return this.config.pausedForms?.includes(form) ?? false;
+  }
   private *markStopped(a: Allowance, at: string): Transaction<void> {
     let after: string | null = null;
     while (true) {
@@ -1163,8 +1166,11 @@ export class Settlement {
         if (!state?.resource.confirmed) continue;
         const start = b.firstConfirmedAt && b.firstConfirmedAt > at ? b.firstConfirmedAt : at;
         const deadline = addSeconds(start, b.current.exitGraceSeconds);
-        if (!b.current.exitDeadline || b.current.exitDeadline < deadline) {
-          b.current.exitDeadline = deadline;
+        const paused = this.pauses(state.resource.form);
+        const later = !b.current.exitDeadline || b.current.exitDeadline < deadline;
+        if (later) b.current.exitDeadline = deadline;
+        if (later || b.current.paused !== paused) {
+          b.current.paused = paused;
           yield* put("settlement_binding", row.key, b);
         }
       }
@@ -1202,6 +1208,8 @@ export class Settlement {
         const deadline = addSeconds(start, b.current.exitGraceSeconds);
         if (!b.current.exitDeadline || b.current.exitDeadline < deadline)
           b.current.exitDeadline = deadline;
+        const state = yield* get<RecordState>("resource", uid);
+        b.current.paused = state !== null && this.pauses(state.resource.form);
       }
     }
     yield* put("settlement_binding", uid, b);
