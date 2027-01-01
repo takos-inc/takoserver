@@ -15,6 +15,7 @@ bun run test:postgres
 ## Architecture
 
 - `src/core/`: Takoform v1 Resource, Operation, idempotency, DAG reference validation, global custom domain admission (`CustomDomain/2.0.0`), and outbox delivery.
+- `src/core/capacity.ts`: the most live resources one organization may hold (`capacity`), and optional lower limits for some Forms (`resourceLimits`). A create over a limit has no effect and answers `409` with the type `https://takoserver.com/problems/resource-limit-reached` and a sentence with the limit and the current count. Clients must not retry it. `429` is only for refusals that end with time.
 - `src/http/`: Takoform v1 HTTP transport (`createApi`) with origin checks, discovery, and pluggable extension routes (`extraRoutes` / `extensions`).
 - `src/identity/`, `src/settlement/`, `src/billing/`: Direct Login, Settlement allowances/meters (1m/15m/1h UTC windows), billing ledgers, checkout, and account API/page.
 - `src/storage/`: PostgreSQL 17 (`./postgres`) and SQLite Durable Object (`./durable`) transactional stores.

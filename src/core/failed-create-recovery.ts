@@ -6,6 +6,7 @@ import type { Grants, Principal } from "./access.ts";
 import { canonical, identifier, object, type Document } from "./json.ts";
 import type { Form, Operation, Resource, Result } from "./model.ts";
 import { invalid, invalidSpec, Problem } from "./problem.ts";
+import { resourceLimitReached } from "./capacity.ts";
 import { count, operation, operationOrder, resource, type Receipt } from "./records.ts";
 
 /** Exact first-Create identity supplied by a trusted operator adapter. */
@@ -44,7 +45,9 @@ export function* checkFailedCreateRecoveryFunding(
   accounting?: RuntimeAccounting,
 ): Transaction<void> {
   if (!grants.write) throw new Problem(403, "forbidden");
-  if ((yield* count()) > capacity) throw new Problem(429, "rate-limited");
+  // The resource already counts, so only the limit for all resources applies.
+  const live = yield* count();
+  if (live > capacity) throw resourceLimitReached("resources", live, capacity);
   if (profile) {
     const current = yield* profile.readBinding(r.uid);
     if (

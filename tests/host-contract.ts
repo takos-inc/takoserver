@@ -102,7 +102,7 @@ export async function hostContract(store: Store, organization: string) {
   const uid = op.resourceUid;
   await rejectCode(host.mutate(p, key("a"), create("second")), "idempotency-conflict");
   await rejectCode(host.mutate(p, key("b"), create("first")), "name-conflict");
-  await rejectCode(host.mutate(p, key("b"), create("second")), "rate-limited");
+  await rejectCode(host.mutate(p, key("b"), create("second")), "resource-limit-reached");
   await rejectCode(
     host.mutate(p, key("c"), { action: "delete", uid, generation: 1 }),
     "resource-busy",
@@ -146,7 +146,9 @@ export async function hostContract(store: Store, organization: string) {
   assert(
     race.some(
       (r) =>
-        r.status === "rejected" && r.reason instanceof Problem && r.reason.code === "rate-limited",
+        r.status === "rejected" &&
+        r.reason instanceof Problem &&
+        r.reason.code === "resource-limit-reached",
     ),
     "loser refused",
   );
