@@ -29,6 +29,13 @@ interface CronRecord {
   lastFiredMinuteMs: number | null;
 }
 
+const observedOf = (active: boolean, cron: string) => ({
+  exists: true,
+  active,
+  cron,
+  capabilities: { automaticRetryOnError: false, vixieDomDowUnion: true },
+});
+
 export interface SelfHostCronOptions {
   readonly meters?: EdgeV2MeterCollector;
   readonly now?: () => number;
@@ -158,7 +165,7 @@ export function createSelfHostCronPort(options: SelfHostCronOptions = {}): SelfH
         lastFiredMinuteMs: existing?.lastFiredMinuteMs ?? null,
       });
       return {
-        observed: { exists: true, active: !(existing?.paused ?? false), cron: cronExpr },
+        observed: observedOf(!(existing?.paused ?? false), cronExpr),
         output: {
           triggerId: triggerIdFor(ctx.job.organization, ctx.job.resourceUid),
           cron: cronExpr,
@@ -181,7 +188,7 @@ export function createSelfHostCronPort(options: SelfHostCronOptions = {}): SelfH
         };
       }
       return {
-        observed: { exists: true, active: !record.paused, cron: record.parsed.expression },
+        observed: observedOf(!record.paused, record.parsed.expression),
         output: {
           triggerId: triggerIdFor(organization, resource.uid),
           cron: record.parsed.expression,

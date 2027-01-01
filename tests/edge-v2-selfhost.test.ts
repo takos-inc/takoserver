@@ -948,7 +948,7 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
       });
       expect(typeof qcObs.output.consumerId).toBe("string");
 
-      // Second consumer on same queue fails closed with consumer_already_attached
+      // Second consumer on same queue fails closed with dependency_conflict
       await expect(
         queue.attachConsumer({
           job: makeJob({
@@ -967,7 +967,7 @@ describe("SelfHost KVNamespace, ObjectBucket, Queue/QueueConsumer, CronTrigger",
           artifacts: createArtifactFetcher(),
           now: () => clockMs,
         }),
-      ).rejects.toMatchObject({ code: "consumer_already_attached" });
+      ).rejects.toMatchObject({ code: "dependency_conflict" });
 
       const producer = queue.binding("org-selfhost", "res_q1");
       await producer.sendBatch([{ body: { id: "ok" }, contentType: "json" }, { body: "fail-me" }], {

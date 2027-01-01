@@ -716,7 +716,7 @@ export function createSelfHostQueuePort(options: SelfHostQueueOptions): SelfHost
           .get() as { consumer_uid: string } | undefined;
         if (existingForQueue && existingForQueue.consumer_uid !== ctx.job.resourceUid) {
           throw new EdgeV2PortError(
-            "consumer_already_attached",
+            "dependency_conflict",
             `Queue ${queueUid} already has an attached QueueConsumer`,
             "none",
           );

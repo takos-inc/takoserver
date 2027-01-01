@@ -1,5 +1,6 @@
-const CRON_STEP_RE = /^[1-9][0-9]*$/;
-const CRON_NUM_RE = /^(?:0|[1-9][0-9]*)$/;
+const CRON_NUM_RE = /^[0-9]+$/;
+/** Longer than an expression that lists every value of every field. */
+const MAX_CRON_LENGTH = 512;
 
 const CRON_RANGES: readonly {
   readonly min: number;
@@ -58,7 +59,8 @@ export interface ParsedEdgeCron {
 function parseCronAtom(token: string, fieldIndex: number): number | null {
   const spec = CRON_RANGES[fieldIndex];
   if (!spec) return null;
-  if (spec.names && Object.hasOwn(spec.names, token)) return spec.names[token] ?? null;
+  const name = token.toUpperCase();
+  if (spec.names && Object.hasOwn(spec.names, name)) return spec.names[name] ?? null;
   if (!CRON_NUM_RE.test(token)) return null;
   const value = Number(token);
   if (!Number.isSafeInteger(value) || value < spec.min || value > spec.max) return null;
@@ -69,10 +71,12 @@ function parseCronAtom(token: string, fieldIndex: number): number | null {
  * Parse a 5-field UTC Vixie cron expression for CronTrigger/2.0.0:
  * minute (0-59), hour (0-23), day-of-month (1-31), month (1-12 or JAN-DEC),
  * day-of-week (0-6 or SUN-SAT), separated by single ASCII spaces.
- * Rejects @ aliases, L, W, #, ?, 7 for Sunday, duplicates, and leading zeros.
+ * As in Vixie cron, names have no case, values may repeat or have leading zeros,
+ * and `5/10` means from 5 to the end of the field in steps of 10.
+ * Rejects @ aliases, L, W, #, ? and 7 for Sunday.
  */
 export function parseEdgeCron(expression: string): ParsedEdgeCron | null {
-  if (expression.length === 0 || expression.length > 64) return null;
+  if (expression.length === 0 || expression.length > MAX_CRON_LENGTH) return null;
   const parts = expression.split(" ");
   if (parts.length !== 5) return null;
 
@@ -89,8 +93,7 @@ export function parseEdgeCron(expression: string): ParsedEdgeCron | null {
       const hasStep = slashIdx !== -1;
       const base = hasStep ? term.slice(0, slashIdx) : term;
       const stepStr = hasStep ? term.slice(slashIdx + 1) : "";
-      if (hasStep && (!stepStr || stepStr.includes("/") || !CRON_STEP_RE.test(stepStr)))
-        return null;
+      if (hasStep && !CRON_NUM_RE.test(stepStr)) return null;
       const step = hasStep ? Number(stepStr) : 1;
       if (!Number.isSafeInteger(step) || step < 1 || step > spec.max - spec.min + 1) return null;
 
@@ -111,18 +114,14 @@ export function parseEdgeCron(expression: string): ParsedEdgeCron | null {
           lo = parsedLeft;
           hi = parsedRight;
         } else {
-          if (hasStep) return null;
           const parsed = parseCronAtom(base, i);
           if (parsed === null) return null;
           lo = parsed;
-          hi = parsed;
+          hi = hasStep ? spec.max : parsed;
         }
       }
 
-      for (let n = lo; n <= hi; n += step) {
-        if (selected[n]) return null;
-        selected[n] = true;
-      }
+      for (let n = lo; n <= hi; n += step) selected[n] = true;
     }
     fields.push(selected);
   }
