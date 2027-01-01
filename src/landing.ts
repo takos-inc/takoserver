@@ -631,7 +631,7 @@ ${siteAssets ? "" : 'for(const node of document.querySelectorAll("[data-origin]"
 `;
 }
 
-const staticDocumentShell = (input: {
+export const staticDocumentShell = (input: {
   readonly title: string;
   readonly description: string;
   readonly canonicalPath: string;
@@ -639,7 +639,14 @@ const staticDocumentShell = (input: {
   readonly lede: string;
   readonly body: string;
   readonly options?: StaticDocumentOptions;
+  /** Language of the page and of the links around it. Defaults to English. */
+  readonly locale?: "en" | "ja";
+  /** Trusted markup for the document head. */
+  readonly head?: string;
 }): string => {
+  const locale = input.locale ?? "en";
+  const copy = landingMessages[locale];
+  const home = locale === "ja" ? "/ja/" : "/";
   const options = input.options ?? {};
   const siteAssets =
     options.siteAssets ?? (options.apiOrigin !== null && options.hostOrigin === undefined);
@@ -655,7 +662,7 @@ const staticDocumentShell = (input: {
   const pageUrl = safeHostOrigin ? `${safeHostOrigin}${input.canonicalPath}` : canonicalUrl;
 
   return `<!doctype html>
-<html lang="en">
+<html lang="${locale}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -668,6 +675,7 @@ const staticDocumentShell = (input: {
 <meta property="og:url" content="${pageUrl}">
 ${siteAssets ? `<link rel="canonical" href="${canonicalUrl}">` : '<meta name="robots" content="noindex">'}
 <meta name="color-scheme" content="light dark">
+${input.head ?? ""}
 <link rel="icon" href="${FAVICON_HREF}">
 ${siteAssets ? '<link rel="preload" href="/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>' : ""}
 <style>${pageStyles}
@@ -675,12 +683,12 @@ ${siteAssets ? '@font-face { font-family: "Bricolage Grotesque"; font-style: nor
 </style>
 </head>
 <body>
-<a class="skip" href="#main">Skip to content</a>
+<a class="skip" href="#main">${escapeHtml(copy.skip)}</a>
 <div class="shell">
 <header class="top">
-<a class="brand" href="/" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
-<nav class="top-nav" aria-label="Primary">
-<a class="top-link" href="${accountHref}">Account</a>
+<a class="brand" href="${home}" aria-label="Takoserver">${takoMark(26)}<span>takoserver</span></a>
+<nav class="top-nav" aria-label="${escapeHtml(copy.navPrimary)}">
+<a class="top-link" href="${accountHref}">${escapeHtml(copy.navAccount)}</a>
 <a class="top-link" href="${REPOSITORY}">GitHub</a>
 </nav>
 </header>
@@ -693,11 +701,11 @@ ${input.body}
 </main>
 <footer>
 <span class="footer-brand">takoserver</span>
-<nav class="footer-links" aria-label="Links">
-<a href="/">Home</a>
-<a href="/terms">Terms</a>
-<a href="/privacy">Privacy</a>
-<a href="${accountHref}">Account</a>
+<nav class="footer-links" aria-label="${escapeHtml(copy.navFooter)}">
+<a href="${home}">${locale === "ja" ? "ホーム" : "Home"}</a>
+<a href="/terms">${escapeHtml(copy.footerTerms)}</a>
+<a href="/privacy">${escapeHtml(copy.footerPrivacy)}</a>
+<a href="${accountHref}">${escapeHtml(copy.navAccount)}</a>
 <a href="${REPOSITORY}">GitHub</a>
 </nav>
 </footer>

@@ -1,6 +1,7 @@
 import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { landingHtml, notFoundHtml, privacyHtml, termsHtml } from "../src/landing.ts";
+import { PROBLEM_CODES, problemHtml } from "../src/problem-pages.ts";
 
 /**
  * Builds the static site served at the apex (`takoserver.com`).
@@ -53,6 +54,18 @@ const privacy = privacyHtml(documentOptions);
 await Bun.write(join(outDir, "privacy.html"), privacy);
 mkdirSync(join(outDir, "privacy"), { recursive: true });
 await Bun.write(join(outDir, "privacy", "index.html"), privacy);
+
+for (const code of PROBLEM_CODES) {
+  const pages = {
+    problems: problemHtml(code, "en", { ...documentOptions, typeUrl: true }),
+    "en/problems": problemHtml(code, "en", documentOptions),
+    "ja/problems": problemHtml(code, "ja", documentOptions),
+  };
+  for (const [directory, page] of Object.entries(pages)) {
+    await Bun.write(join(outDir, directory, `${code}.html`), page);
+    await Bun.write(join(outDir, directory, code, "index.html"), page);
+  }
+}
 
 await Bun.write(join(outDir, "404.html"), notFoundHtml());
 
