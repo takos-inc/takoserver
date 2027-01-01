@@ -52,6 +52,7 @@ const CORE_PROBLEMS = new Set([
  * are an open set, and clients treat an unknown one by its HTTP status. */
 const HOST_PROBLEMS = new Map([
   ["resource-limit-reached", "https://takoserver.com/problems/resource-limit-reached"],
+  ["billing-limit", "https://takoserver.com/problems/billing-limit"],
 ]);
 
 function addVary(headers: Headers, ...fields: string[]): void {
@@ -78,6 +79,7 @@ function problemTitle(status: number, code: string): string {
   if (code === "idempotency-conflict") return "Idempotency conflict";
   if (code === "generation-mismatch") return "Generation changed";
   if (code === "resource-limit-reached") return "Resource limit reached";
+  if (code === "billing-limit") return "Usage limit reached";
   if (code === "offering-changed") return "Offering revision changed";
   if (code === "allowance-exhausted") return "Allowance exhausted";
   if (code === "allowance-state-conflict") return "Allowance status does not permit this";
