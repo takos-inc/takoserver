@@ -89,16 +89,15 @@ const landingMessages = {
       "Everything your app needs (compute, data, and background execution) declared in one place and run natively.",
     workersTitle: "Workers and HTTPS",
     workersBody:
-      "Deploy web apps and APIs behind HTTPS with manifest-addressed bundles, atomic cutovers, custom domains, and cron triggers.",
+      "Deploy web apps and APIs behind HTTPS with manifest-addressed bundles, atomic cutovers, and cron triggers.",
     dataTitle: "Databases and storage",
     dataBody:
       "Built-in SQLite databases with schema migrations, edge KV namespaces, and object storage buckets bound directly to your Workers.",
-    asyncTitle: "Queues, Actors, and Containers",
-    asyncBody:
-      "At-least-once queues and consumers, stateful Actors with SQLite storage, and Linux Containers for long-running or native workloads.",
+    asyncTitle: "Queues and Actors",
+    asyncBody: "At-least-once queues and consumers, and stateful Actors with SQLite storage.",
     nativeTitle: "Takoform-native",
     nativeBody:
-      "No proprietary YAML or dashboard lock-in. All 11 Edge Forms 2.0.0 follow the open Takoform standard and deploy directly with OpenTofu.",
+      "No proprietary YAML or dashboard lock-in. Everything follows the open Takoform Edge Forms 2.0.0 and deploys directly with OpenTofu.",
     deployTitle: "Deploy with OpenTofu",
     deployBody:
       "No proprietary deploy CLI to learn. Write standard OpenTofu definitions and ship updates with the workflow you already use.",
@@ -148,16 +147,16 @@ const landingMessages = {
       "Web アプリからバックグラウンド処理まで、必要な実行基盤をひとつの定義にまとめられます。",
     workersTitle: "Worker と HTTPS 公開",
     workersBody:
-      "Web アプリや API をマニフェスト単位でデプロイし、カスタム HTTPS ドメインや定期実行（Cron）と合わせてすぐ公開できます。",
+      "Web アプリや API をマニフェスト単位でデプロイし、定期実行（Cron）と合わせてすぐ HTTPS で公開できます。",
     dataTitle: "データベースとストレージ",
     dataBody:
       "Worker からそのまま使える SQLite データベース、マイグレーション適用、エッジ KV、オブジェクトストレージを用意しています。",
-    asyncTitle: "キュー・Actor・コンテナ",
+    asyncTitle: "キューと Actor",
     asyncBody:
-      "非同期処理のキューとコンシューマー、SQLite を持つステートフルな Actor、長時間処理やネイティブ実行向けの Linux コンテナを動かせます。",
+      "非同期処理のキューとコンシューマー、SQLite を持つステートフルな Actor を動かせます。",
     nativeTitle: "Takoform ネイティブ",
     nativeBody:
-      "ベンダー独自の管理画面や設定ファイルに閉じ込めません。全 11 種の Edge Forms 2.0.0 をオープンな Takoform 仕様と OpenTofu でそのまま扱えます。",
+      "ベンダー独自の管理画面や設定ファイルに閉じ込めません。オープンな仕様の Takoform Edge Forms 2.0.0 に沿っているので、OpenTofu でそのまま扱えます。",
     deployTitle: "OpenTofu でそのままデプロイ",
     deployBody:
       "専用の CLI を覚え直す必要はありません。OpenTofu の定義を書くだけで、計画から適用、更新まで普段どおりの手順で完結します。",

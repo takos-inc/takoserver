@@ -53,6 +53,10 @@ const CORE_PROBLEMS = new Set([
 const HOST_PROBLEMS = new Map([
   ["resource-limit-reached", "https://takoserver.com/problems/resource-limit-reached"],
   ["billing-limit", "https://takoserver.com/problems/billing-limit"],
+  ["organization-suspended", "https://takoserver.com/problems/organization-suspended"],
+  ["queue-backlog-limit", "https://takoserver.com/problems/queue-backlog-limit"],
+  ["storage-busy", "https://takoserver.com/problems/storage-busy"],
+  ["storage-capacity-exceeded", "https://takoserver.com/problems/storage-capacity-exceeded"],
 ]);
 
 function addVary(headers: Headers, ...fields: string[]): void {
@@ -80,6 +84,10 @@ function problemTitle(status: number, code: string): string {
   if (code === "generation-mismatch") return "Generation changed";
   if (code === "resource-limit-reached") return "Resource limit reached";
   if (code === "billing-limit") return "Usage limit reached";
+  if (code === "organization-suspended") return "Account stopped";
+  if (code === "queue-backlog-limit") return "Queue full";
+  if (code === "storage-busy") return "Storage busy";
+  if (code === "storage-capacity-exceeded") return "Storage full";
   if (code === "offering-changed") return "Offering revision changed";
   if (code === "allowance-exhausted") return "Allowance exhausted";
   if (code === "allowance-state-conflict") return "Allowance status does not permit this";
