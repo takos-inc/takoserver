@@ -317,7 +317,7 @@ const PAGES = {
       lede: "One database, KV store, bucket or queue got more calls than it can run at once.",
       happened: [
         `A KV store, a bucket or a queue runs ${n(store.parallel)} calls at the same time. ${n(store.waiting)} more can wait for up to ${store.waitSeconds} seconds. A call that gets no place is refused. Your app receives the code <code>storage_busy</code> with status 429.`,
-        `A database runs ${n(database.parallel)} calls at the same time, and ${n(database.waiting)} more can wait for up to ${database.waitSeconds} seconds. Its code is <code>capacity_unavailable</code>.`,
+        `A database runs ${n(database.parallel)} calls at the same time, and ${n(database.waiting)} more can wait for up to ${database.waitSeconds} seconds. While an update of your app changes the tables, all calls wait. The code is <code>capacity_unavailable</code>.`,
         "Each store is counted alone. Apps of other customers do not count.",
       ],
       action: [
@@ -335,7 +335,7 @@ const PAGES = {
       lede: "1つのデータベース、KV、バケット、またはキューに、同時に処理できる数を超える操作が届きました。",
       happened: [
         `1つのKV、バケット、キューが同時に処理できる操作は${n(store.parallel)}件です。さらに${n(store.waiting)}件が、最長${store.waitSeconds}秒まで順番を待ちます。順番が来なかった操作は断られ、アプリにはコード<code>storage_busy</code>とステータス429が返ります。`,
-        `1つのデータベースでは、同時に${n(database.parallel)}件を処理し、さらに${n(database.waiting)}件が最長${database.waitSeconds}秒待ちます。コードは<code>capacity_unavailable</code>です。`,
+        `1つのデータベースでは、同時に${n(database.parallel)}件を処理し、さらに${n(database.waiting)}件が最長${database.waitSeconds}秒待ちます。アプリの更新で表の構成を変えている間は、すべての操作が順番を待ちます。コードは<code>capacity_unavailable</code>です。`,
         "数は保存先ごとに別々に数えます。ほかのお客様のアプリは関係しません。",
       ],
       action: [

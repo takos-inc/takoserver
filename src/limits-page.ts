@@ -548,12 +548,12 @@ const SECTIONS: readonly Section[] = [
             en: [
               "Calls to one database at the same time",
               `${n(database.parallel)}, and ${n(database.waiting)} more wait for up to ${database.waitSeconds} seconds`,
-              `More are refused with ${code("capacity_unavailable")} and status 429. They did not run. Try again shortly. ${busy.en}`,
+              `More are refused with ${code("capacity_unavailable")} and status 429. They did not run. Try again shortly. While an update changes the tables, all calls wait. ${busy.en}`,
             ],
             ja: [
               "1つのデータベースへの同時の操作",
               `${n(database.parallel)}件。さらに${n(database.waiting)}件が最長${database.waitSeconds}秒待ちます`,
-              `それを超えると${code("capacity_unavailable")}とステータス429で断られます。実行はされていません。少し待ってからやり直してください。${busy.ja}`,
+              `それを超えると${code("capacity_unavailable")}とステータス429で断られます。実行はされていません。少し待ってからやり直してください。アプリの更新で表の構成を変えている間は、すべての操作が順番を待ちます。${busy.ja}`,
             ],
           },
           {
