@@ -932,9 +932,9 @@ function collectionCard(summary: ThresholdSummary): string {
     .join("");
   const warning =
     summary.state === "failed"
-      ? "支払いに失敗しました。支払い方法を確認してください。新しい有料処理は停止しています。"
+      ? "支払いに失敗しました。支払い方法を確認してください。支払いが終わらないと、稼働中のアプリも停止することがあります。"
       : summary.state === "action-required"
-        ? "支払いに追加確認が必要です。確認が終わるまで新しい有料処理は停止しています。"
+        ? "支払いに追加確認が必要です。確認が終わらないと、稼働中のアプリも停止することがあります。"
         : summary.state === "pending"
           ? "決済を処理中です。完了まで同じ料金を再度支払わないでください。"
           : "";
@@ -1031,7 +1031,7 @@ function paymentLink(
   const state = view.status.collection?.state;
   if (!path || !state || state === "pending" || state === "due") return "";
   if (state === "failed" || state === "action-required")
-    return `<section id="payment-action" class="card"><h2>お支払い</h2><p>手続き後、この画面で支払い状況をご確認ください。結果が確定するまで、新しい有料処理は停止します。</p><a class="fund" href="${esc(path)}">支払いを確認する</a></section>`;
+    return `<section id="payment-action" class="card"><h2>お支払い</h2><p>手続き後、この画面で支払い状況をご確認ください。結果が確定するまで、新しい申込みと上限の変更はできません。</p><a class="fund" href="${esc(path)}">支払いを確認する</a></section>`;
   if (
     !view.status.consent &&
     (!session.paymentMethod ||
@@ -1556,7 +1556,7 @@ function accountOverviewCard(
                   ? '<a class="fund" href="#payment-action">支払いを確認する</a>'
                   : '<p class="small muted">支払い状況を確認し、アカウント管理者に連絡してください。</p>'
                 : status.collection?.state === "pending" || status.collection?.state === "due"
-                  ? `<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい有料処理を停止します。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
+                  ? `<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい申込みは受け付けません。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
                   : status.wallet?.suspended || view.usage.blocked
                     ? '<p class="notice error">支払いの確認が必要です。新しい有料処理は停止しています。</p>'
                     : signup && (status.quoteUnavailable || status.availableServices?.length === 0)
@@ -1629,7 +1629,7 @@ function render(
     (view.order?.state === "collecting" || view.status.collection?.state === "pending");
   const blocked = view.usage.blocked
     ? processing
-      ? '<div class="notice" role="status">決済結果を確認中です。確認が終わるまで新しい有料処理は開始しません。</div>'
+      ? '<div class="notice" role="status">決済結果を確認中です。確認が終わるまで新しい申込みは受け付けません。</div>'
       : '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
   const overview = accountOverviewCard(view, session, web, signup);

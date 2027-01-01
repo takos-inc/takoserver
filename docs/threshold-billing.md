@@ -101,6 +101,10 @@ fractional digits. They describe usage in the period being settled and the
 amount awaiting confirmation. Pending usage is part of uncollected usage.
 A paid attempt may still be applying locally with a zero pending amount.
 Do not add the attempt history to usage or infer authority from a receipt.
+A charge for usage that is `due`, `pending`, `action-required` or `failed` does
+not stop a service inside a month whose base is paid. Its amount stays in the
+open exposure, so `maximumUncollectedMicros` ends unpaid use. New agreements and
+changed terms wait for the result, and so does the next month.
 
 | State | Meaning |
 | --- | --- |

@@ -44,7 +44,7 @@ The service authenticator may attach an opaque `checkoutScope` from a verified s
 summary, eligible new services in `availableServices`, pending and failed
 approval states, and the optional remainders
 on usage amounts. The price review shows both the monthly base and the
-repeating collection threshold. A processing payment cannot authorize work.
+repeating collection threshold. A first payment that is still processing cannot authorize work.
 A USD agreement without this discriminator retains its inclusive minimum.
 
 ### Reviewing the monthly cap and deposit

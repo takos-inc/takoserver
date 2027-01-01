@@ -146,8 +146,8 @@ export async function thresholdContract(
     await f.advance(rail);
     const pending = (await f.current()).collection;
     check(
-      pending?.pendingAmount === "10" && pending.uncollectedUsage === "23.4" && !(await f.funded()),
-      "Unknown payment must keep its entire exposure",
+      pending?.pendingAmount === "10" && pending.uncollectedUsage === "23.4" && (await f.funded()),
+      "Unknown payment must keep its entire exposure, inside the paid month",
     );
     return;
   }
