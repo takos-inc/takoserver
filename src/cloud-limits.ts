@@ -70,9 +70,8 @@ export const CLOUD_LIMITS = {
     buildMinutes: 10,
   },
   request: {
-    /** src/edge-v2/hosted/production-control-plane.ts: the most that
-     * PRODUCTION_WFP_CPU_LIMIT_MS and PRODUCTION_WFP_SUBREQUEST_LIMIT may say. */
-    cpuSeconds: 30,
+    /** src/limit-values.ts MAX_GUEST_CPU_MS and MAX_GUEST_SUBREQUESTS. */
+    cpuSeconds: 10,
     /** src/dynamic-cpu-receipts.ts MAX_RUN_CPU_MS. */
     chargedCpuSeconds: 30,
     subrequests: 10_000,
