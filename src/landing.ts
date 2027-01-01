@@ -110,6 +110,7 @@ const landingMessages = {
     cloudBody:
       "Ship apps immediately with no servers to maintain and no cloud credentials to hand over. Usage-based USD billing across Edge Forms 2.0.0 is managed directly in your Takoserver account.",
     cloudAccount: "Open account",
+    cloudLimits: "Limits",
     cloudTerms: "Terms",
     cloudPrivacy: "Privacy",
     selfHostTitle: "Open-source self-host",
@@ -118,6 +119,7 @@ const landingMessages = {
     selfHostGuide: "Edge v2 runtime",
     selfHostAccount: "Self-host account",
     selfHostSource: "Source code",
+    footerLimits: "Limits",
     footerTerms: "Terms",
     footerPrivacy: "Privacy",
   },
@@ -167,6 +169,7 @@ const landingMessages = {
     cloudBody:
       "サーバーの構築や保守も、クラウド認証情報の引き渡しも不要です。Edge Forms 2.0.0 の従量課金（USD）を Takoserver アカウントでそのまま管理できます。",
     cloudAccount: "アカウントを開く",
+    cloudLimits: "上限",
     cloudTerms: "利用規約",
     cloudPrivacy: "プライバシーポリシー",
     selfHostTitle: "オープンソースでセルフホスト",
@@ -175,6 +178,7 @@ const landingMessages = {
     selfHostGuide: "Edge v2 ランタイム",
     selfHostAccount: "セルフホスト構成",
     selfHostSource: "ソースコード",
+    footerLimits: "上限",
     footerTerms: "利用規約",
     footerPrivacy: "プライバシーポリシー",
   },
@@ -590,6 +594,7 @@ ${text("cloudTitle", "h3")}
 ${text("cloudBody", "p")}
 <p class="more">
 <a href="${accountHref}" data-i18n="cloudAccount">${escapeHtml(copy.cloudAccount)}</a>
+<a href="/${locale}/limits" data-locale-href-en="/en/limits" data-locale-href-ja="/ja/limits" data-i18n="cloudLimits">${escapeHtml(copy.cloudLimits)}</a>
 <a href="/terms" data-i18n="cloudTerms">${escapeHtml(copy.cloudTerms)}</a>
 <a href="/privacy" data-i18n="cloudPrivacy">${escapeHtml(copy.cloudPrivacy)}</a>
 </p>
@@ -612,6 +617,7 @@ ${text("selfHostBody", "p")}
 <nav class="footer-links" aria-label="${escapeHtml(copy.navFooter)}" data-i18n-aria-label="navFooter">
 <a href="${TAKOFORM}">Takoform</a>
 <a href="${EDGE_FORMS_SPEC}">Edge Forms 2.0</a>
+<a href="/${locale}/limits" data-locale-href-en="/en/limits" data-locale-href-ja="/ja/limits" data-i18n="footerLimits">${escapeHtml(copy.footerLimits)}</a>
 <a href="/terms" data-i18n="footerTerms">${escapeHtml(copy.footerTerms)}</a>
 <a href="/privacy" data-i18n="footerPrivacy">${escapeHtml(copy.footerPrivacy)}</a>
 <a href="${REPOSITORY}">GitHub</a>
@@ -630,6 +636,10 @@ ${siteAssets ? "" : 'for(const node of document.querySelectorAll("[data-origin]"
 </html>
 `;
 }
+
+/** Sends a browser that prefers Japanese from an address without a language. */
+export const preferJapanese = (path: string): string =>
+  `<script>if((navigator.languages??[navigator.language]).map(l=>String(l).toLowerCase().split("-")[0]).find(l=>l==="ja"||l==="en")==="ja")location.replace("${path}"+location.hash)</script>`;
 
 export const staticDocumentShell = (input: {
   readonly title: string;
@@ -703,6 +713,7 @@ ${input.body}
 <span class="footer-brand">takoserver</span>
 <nav class="footer-links" aria-label="${escapeHtml(copy.navFooter)}">
 <a href="${home}">${locale === "ja" ? "ホーム" : "Home"}</a>
+<a href="/${locale}/limits">${escapeHtml(copy.footerLimits)}</a>
 <a href="/terms">${escapeHtml(copy.footerTerms)}</a>
 <a href="/privacy">${escapeHtml(copy.footerPrivacy)}</a>
 <a href="${accountHref}">${escapeHtml(copy.navAccount)}</a>

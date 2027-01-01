@@ -1,6 +1,7 @@
 import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { landingHtml, notFoundHtml, privacyHtml, termsHtml } from "../src/landing.ts";
+import { limitsHtml } from "../src/limits-page.ts";
 import { PROBLEM_CODES, problemHtml } from "../src/problem-pages.ts";
 
 /**
@@ -55,17 +56,24 @@ await Bun.write(join(outDir, "privacy.html"), privacy);
 mkdirSync(join(outDir, "privacy"), { recursive: true });
 await Bun.write(join(outDir, "privacy", "index.html"), privacy);
 
-for (const code of PROBLEM_CODES) {
-  const pages = {
-    problems: problemHtml(code, "en", { ...documentOptions, typeUrl: true }),
-    "en/problems": problemHtml(code, "en", documentOptions),
-    "ja/problems": problemHtml(code, "ja", documentOptions),
-  };
-  for (const [directory, page] of Object.entries(pages)) {
-    await Bun.write(join(outDir, directory, `${code}.html`), page);
-    await Bun.write(join(outDir, directory, code, "index.html"), page);
+/** One page in both languages, and at the address without a language. */
+const writeLocalized = async (path: string, pages: Record<"" | "en" | "ja", string>) => {
+  for (const [locale, page] of Object.entries(pages)) {
+    await Bun.write(join(outDir, locale, `${path}.html`), page);
+    await Bun.write(join(outDir, locale, path, "index.html"), page);
   }
-}
+};
+await writeLocalized("limits", {
+  "": limitsHtml("en", { ...documentOptions, followBrowser: true }),
+  en: limitsHtml("en", documentOptions),
+  ja: limitsHtml("ja", documentOptions),
+});
+for (const code of PROBLEM_CODES)
+  await writeLocalized(`problems/${code}`, {
+    "": problemHtml(code, "en", { ...documentOptions, typeUrl: true }),
+    en: problemHtml(code, "en", documentOptions),
+    ja: problemHtml(code, "ja", documentOptions),
+  });
 
 await Bun.write(join(outDir, "404.html"), notFoundHtml());
 
