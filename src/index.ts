@@ -1,4 +1,5 @@
 export { Host, type HostOptions } from "./core/host.ts";
+export type { ResourceLimit } from "./core/capacity.ts";
 export { HostKeys } from "./core/keys.ts";
 export { Problem } from "./core/problem.ts";
 export { createApi, type ApiOptions } from "./http/api.ts";

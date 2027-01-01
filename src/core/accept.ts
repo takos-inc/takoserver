@@ -5,6 +5,7 @@ import type { Settlement } from "../settlement/domain.ts";
 import { bindAction } from "./binding.ts";
 import { get, put, type Transaction } from "../storage/transaction.ts";
 import type { Grants } from "./access.ts";
+import { admitResource, type ResourceLimit } from "./capacity.ts";
 import { canonical, identifier, object } from "./json.ts";
 import { retainInputs, type Sealed } from "./keys.ts";
 import type { Form, Mutation, Operation, Result } from "./model.ts";
@@ -18,7 +19,6 @@ import {
 import { busy, invalid, invalidSpec, notFound, Problem } from "./problem.ts";
 import {
   checkDelete,
-  count,
   operation,
   operationOrder,
   refs,
@@ -34,6 +34,7 @@ export interface Admission {
   accounting?: RuntimeAccounting;
   forms: Map<string, Form>;
   capacity: number;
+  resourceLimits?: readonly ResourceLimit[];
   grants: Grants;
   mutation: Mutation;
   key: string;
@@ -96,8 +97,7 @@ export function* accept(a: Admission): Transaction<Result> {
     const { name, form, clientReference } = m.body;
     if (!forms.get(form)?.listed) invalidSpec();
     if (yield* get("name", name)) throw new Problem(409, "name-conflict");
-    const live = yield* count();
-    if (live >= capacity) throw new Problem(429, "rate-limited");
+    const live = yield* admitResource(form, capacity, a.resourceLimits ?? []);
     if (yield* get("uid", uid)) throw new Error("Resource identifier collision");
     state = {
       resource: {

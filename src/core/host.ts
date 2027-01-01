@@ -10,6 +10,7 @@ import {
 } from "./failed-create-recovery.ts";
 import type { Authorize, Grants, Principal } from "./access.ts";
 import { currentResource, switchResource } from "./binding.ts";
+import { type ResourceLimit, validCapacity } from "./capacity.ts";
 import {
   claim,
   DEFAULT_DISPATCH_LEASE_MS,
@@ -70,7 +71,10 @@ export type HostOptions = {
   domainReservations?: DomainReservations;
   keys: HostKeys;
   forms: readonly Form[];
+  /** The most live resources of one organization. */
   capacity: number;
+  /** Lower limits for Forms whose cost grows with each resource. */
+  resourceLimits?: readonly ResourceLimit[];
   authorize: Authorize;
   /** Read-only owner check at acceptance and every dispatch, installed only by a trusted adapter. */
   authorizeFailedCreateRecovery?: (
@@ -161,8 +165,7 @@ export class Host {
       throw new Error("CustomDomain requires global domain reservations");
     if (
       this.forms.size !== options.forms.length ||
-      !Number.isSafeInteger(options.capacity) ||
-      options.capacity < 1
+      !validCapacity(options.capacity, options.resourceLimits ?? [])
     )
       throw new Error("Invalid Host configuration");
   }
@@ -195,7 +198,7 @@ export class Host {
     validateMutation(key, mutation);
     let uid = mutation.action === "create" ? `res_${crypto.randomUUID()}` : mutation.uid;
     let id = `op_${crypto.randomUUID()}`;
-    const { keys, capacity } = this.options;
+    const { keys, capacity, resourceLimits } = this.options;
     const digest = await keys.digest("mutation", [principal.organization, mutation]);
     const now = new Date(this.time()).toISOString();
     const reservations = this.options.domainReservations;
@@ -221,6 +224,7 @@ export class Host {
           profile: this.options.profile,
           forms: this.forms,
           capacity,
+          resourceLimits,
           mutation,
           grants,
           key,
@@ -264,6 +268,7 @@ export class Host {
         crypto.randomUUID(),
         capacity,
         this.time(),
+        resourceLimits,
       ),
     );
     if (plan?.kind === "cleanup") {
@@ -285,6 +290,7 @@ export class Host {
           crypto.randomUUID(),
           capacity,
           this.time(),
+          resourceLimits,
         ),
       );
     }

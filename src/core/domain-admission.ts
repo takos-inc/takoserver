@@ -1,9 +1,10 @@
 import { get, put, remove, scan, type Transaction } from "../storage/transaction.ts";
 import type { Grants } from "./access.ts";
+import { admitResource, type ResourceLimit } from "./capacity.ts";
 import { canonical } from "./json.ts";
 import type { Form, Mutation } from "./model.ts";
 import { invalidSpec, notFound, Problem } from "./problem.ts";
-import { count, type Receipt, type RecordState, verifyReferences } from "./records.ts";
+import { type Receipt, type RecordState, verifyReferences } from "./records.ts";
 
 export const WORKER_CUSTOM_DOMAIN_FORM =
   "https://edge.forms.takoform.com/forms/WorkerCustomDomain/1.0.0/";
@@ -51,6 +52,7 @@ export function* planDomainAdmission(
   token: string,
   capacity: number,
   now: number,
+  resourceLimits: readonly ResourceLimit[] = [],
 ): Transaction<DomainAdmissionPlan | null> {
   const prior =
     mutation.action === "create" ? null : yield* get<RecordState>("resource", mutation.uid);
@@ -90,7 +92,7 @@ export function* planDomainAdmission(
   yield* verifyReferences(forms, priorIntent?.resourceUid ?? resourceUid, next.references);
   if (mutation.action === "create") {
     if (yield* get("name", mutation.body.name)) throw new Problem(409, "name-conflict");
-    if ((yield* count()) >= capacity) throw new Problem(429, "rate-limited");
+    yield* admitResource(formUrl, capacity, resourceLimits);
   } else {
     if (!existing) return null;
     if (existing.generation !== mutation.generation) throw new Problem(412, "generation-mismatch");
