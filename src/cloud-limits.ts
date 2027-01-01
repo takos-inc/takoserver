@@ -96,8 +96,8 @@ export const CLOUD_LIMITS = {
     earlierBatchSqlBytes: 100 * KIB,
     /** src/d1-service.ts MAX_RUNNING, MAX_WAITERS, QUEUE_TTL. */
     parallel: 6,
-    waiting: 32,
-    waitSeconds: 5,
+    waiting: 1_000,
+    waitSeconds: 10,
     /** src/limit-values.ts UNMEASURED_D1_MS_PER_DAY. */
     failedSeconds: 600,
     /** docs/native-storage-usage.md, "Migrations always end". */
