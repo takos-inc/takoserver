@@ -50,7 +50,7 @@ const authorize: Authorize = function* (p) {
   return rights;
 };
 
-async function fixture(runnerOnly = false, paymentSandbox = false) {
+async function fixture(runnerOnly = false, paymentSandbox = false, dataKeptDays?: number) {
   const store = memoryStore();
   await store.transact("acme", function* () {
     yield* put("test-grants", "owner", { write: true, billing: true });
@@ -123,6 +123,7 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
     apiBaseUrl,
     authenticate: async () => session,
     rateDescription: (offer, component) => rateDescription?.(offer, component),
+    ...(dataKeptDays ? { dataKeptDays } : {}),
     apiFetch: async (apiRequest) => {
       const headers = new Headers(apiRequest.headers);
       if (session?.audience === "web") headers.set("Cookie", "session=trusted");
@@ -844,6 +845,7 @@ describe("server-rendered account page", () => {
 
     const activePage = await (await f.get()).text();
     expect(activePage).toContain("稼働契約を終了するとアプリの配信も停止します");
+    expect(activePage).toContain("データの取り出しや削除は別の操作です");
 
     f.setNow("2026-12-12T10:00:01.000Z");
     await f.checkout.cancel(principal, "acme", {
@@ -854,6 +856,16 @@ describe("server-rendered account page", () => {
     expect(restartPage).toContain("再契約しても、以前のアプリは自動では再開しません");
     expect(restartPage).toContain("再開するアプリを選んでください");
     expect(restartPage).toContain("Takosumi の管理");
+  });
+
+  test("the end of a runtime agreement states when its data is deleted", async () => {
+    const f = await fixture(false, false, 45);
+    expect((await approve(f, (await quote(f)).url)).response.status).toBe(303);
+    const [, management, runtime] = (await (await f.get()).text()).split('<h3 id="cancel-');
+    expect(runtime).toContain("終了から少なくとも45日間残します。その後は削除し、元に戻せません");
+    expect(runtime).not.toContain("データ削除は行いません");
+    expect(management).toContain("接続解除やデータ削除は行いません");
+    expect(management).not.toContain("45日間");
   });
 
   test("runtime allowance cap and method appear inside the total before approval", async () => {

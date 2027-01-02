@@ -58,6 +58,9 @@ export type AccountPageOptions = {
   rateDescription?: RateDescription;
   /** Optional. Without it the page does not mention a change of the limit. */
   limitRaise?: LimitRaise;
+  /** Optional. Days that the Host keeps the data of apps after their agreement
+   * ends, before it deletes the data. Without it the page promises no time. */
+  dataKeptDays?: number;
   // The host authenticates the incoming browser request and decides audience.
   authenticate: (request: Request) => Promise<AccountPageSession | null>;
   // Local composition with createAccountApi. The host forwards verified auth
@@ -150,6 +153,7 @@ type View = {
   rateDescription?: RateDescription;
   postUrl: string;
   sandbox: boolean;
+  dataKeptDays?: number;
   status: Status;
   usage: AccountUsage;
   order: CheckoutStatus | null;
@@ -1450,13 +1454,21 @@ function cancelCards(
               ? "Takoserver での実行を終了します。配備済みのアプリは停止しません。Takosumi のアプリ管理は無料で続けられます。別の実行先を利用する場合は、その提供元の契約と料金が適用されます。"
               : "Takoserver での実行サービスを終了します。Takosumi のアプリ管理は無料で続けられます。Takoserver 上のアプリとデータは残ります。"
             : "Takosumi の管理機能を終了します。Takoserver 上のアプリとデータは残ります。"
-          : "稼働契約を終了するとアプリの配信も停止します。データの取り出しや削除は別の操作です。";
+          : `稼働契約を終了するとアプリの配信も停止します。契約し直せば、残っているアプリを再開できます。${
+              view.dataKeptDays
+                ? `保存したデータは、終了から少なくとも${view.dataKeptDays}日間残します。その後は削除し、元に戻せません。必要なデータは先に取り出してください。`
+                : "データの取り出しや削除は別の操作です。"
+            }`;
+      const kept =
+        name === "runtime" && view.dataKeptDays
+          ? "接続は解除しません。"
+          : "接続解除やデータ削除は行いません。";
       const remaining = view.status.active[other]
         ? `終了後も ${activeServiceName(view.status, other)} は利用中です。`
         : view.status.wallet || view.status.consent?.collectionMode === "threshold-v1"
           ? "両方の有料サービスが終了すると、次の期間から月額基本料はかかりません。"
           : "両方の有料サービスが終了すると、その後の期間の最低額は発生しません。";
-      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${activeServiceName(view.status, name)}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">接続解除やデータ削除は行いません。停止までの利用は後から確定する場合があります。</p></div><form method="post" action="${esc(view.postUrl)}">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${activeServiceName(view.status, name)}を終了する</button>`)}</form></section>`;
+      return `<section class="card" aria-labelledby="cancel-${name}"><h3 id="cancel-${name}">${activeServiceName(view.status, name)}を終了</h3><div class="warning"><p>${impact}</p><p><strong>${remaining}</strong></p><p class="small">${kept}停止までの利用は後から確定する場合があります。</p></div><form method="post" action="${esc(view.postUrl)}">${formFields("cancel", session.csrfToken, `<input type="hidden" name="service" value="${name}"><input type="hidden" name="requestId" value="${randomKey()}"><label><input type="checkbox" name="confirm" value="yes" required>このサービスだけを終了することを確認しました。</label><button class="danger" type="submit">${activeServiceName(view.status, name)}を終了する</button>`)}</form></section>`;
     })
     .join("");
 }
@@ -1925,6 +1937,7 @@ export function createAccountPage(
       sandbox: options.paymentSandbox === true,
       usageLabel: options.usageLabel,
       rateDescription: options.rateDescription,
+      dataKeptDays: options.dataKeptDays,
       status,
       usage,
       order,
