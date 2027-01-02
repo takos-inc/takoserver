@@ -46,6 +46,8 @@ export function* issueStanding(
       const charge = chargeAtoms(row.value);
       total += charge;
       const a = yield* get<Allowance>("allowance", id);
+      // Nothing was left to bill, so this agreement could close before its month.
+      if (a?.status === "closed" && charge === 0n) continue;
       if (a?.billingModel !== "postpaid" || a.asset !== currency || a.status === "closed")
         throw new Error("Allowance unavailable for invoicing");
       const next = amount(a.billedAmount) + charge;

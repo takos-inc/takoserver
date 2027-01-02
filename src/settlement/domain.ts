@@ -21,6 +21,8 @@ import type {
 import { amount, ceilCharge, cumulativeCharge, decimal, MAX_CAP } from "./money.ts";
 
 const EXPIRY_INDEX = "settlement_expiry";
+/** Allowances that ended but have no final settlement yet, and why they ended. */
+const CLOSE = "settlement_close";
 function expiryIndexKey(windowExpiresAt: string, id: string): string {
   return `${windowExpiresAt}:${id}`;
 }
@@ -99,7 +101,7 @@ type StorageProof = {
 const STORAGE_CURSOR = "settlement_storage_cursor";
 const STORAGE_PROOF = "settlement_storage_proof";
 const STORAGE_ANCHOR = "settlement_storage_anchor";
-function storageIntegral(value: string): bigint {
+export function storageIntegral(value: string): bigint {
   if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,28})$/.test(value)) invalid();
   return BigInt(value);
 }
@@ -598,6 +600,33 @@ export class Settlement {
       ...hold,
       status: "released",
       releasedAt: stoppedAt,
+    } satisfies StoredMeteredHold);
+  }
+
+  /** @internal Give up a measurement that never arrived. The caller decides how
+   * long it waits after the window. This does not assert that nothing was used. */
+  *waiveMeteredHold(id: string, evidenceId: string, recordedAt: string): Transaction<void> {
+    if (!identifier(id) || !identifier(evidenceId)) invalid();
+    recordedAt = normalizeTimestamp(recordedAt);
+    const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
+    if (!hold) notFound();
+    if (
+      hold.status !== "held" ||
+      hold.reading !== null ||
+      hold.record !== null ||
+      recordedAt < hold.periodEnd
+    )
+      problem(409, "allowance-state-conflict");
+    const a = fromRow(yield* get<Allowance>("allowance", hold.allowanceId));
+    if (amount(a.heldAmount) < amount(hold.amount)) throw new Error("Metered hold invariant");
+    a.heldAmount = decimal(amount(a.heldAmount) - amount(hold.amount));
+    updateBalance(a);
+    yield* put("allowance", a.id, a);
+    yield* put("settlement_meter_hold", id, {
+      ...hold,
+      status: "released",
+      releasedAt: recordedAt,
+      waiverEvidenceId: evidenceId,
     } satisfies StoredMeteredHold);
   }
 
@@ -1907,8 +1936,7 @@ export class Settlement {
     a.status = "closing";
     yield* put("allowance", id, a);
     yield* syncAllowanceExpiry(id, previousExpiresAt, a);
-    if (!(yield* get("settlement_close", id)))
-      yield* put("settlement_close", id, { reason: "client_requested", at: now });
+    if (!(yield* get(CLOSE, id))) yield* put(CLOSE, id, { reason: "client_requested", at: now });
     yield* put("replay", key, {
       digest,
       profile: "settlement",
@@ -1961,7 +1989,7 @@ export class Settlement {
         }
         a.status = "closing";
         yield* put("allowance", a.id, a);
-        yield* put("settlement_close", a.id, { reason: "expired", at: a.windowExpiresAt });
+        yield* put(CLOSE, a.id, { reason: "expired", at: a.windowExpiresAt });
         count++;
       }
       if (rows.length < batch) break;
@@ -1975,6 +2003,52 @@ export class Settlement {
     const deadline = Date.parse(row.key.slice(0, 24));
     if (!Number.isSafeInteger(deadline)) throw new Error("Invalid allowance expiry deadline");
     return deadline;
+  }
+  /** When nothing is held or left to bill, an ended Allowance closes once the
+   * published delay for late usage is over. Null while money is still open: the
+   * transaction that settles it decides the next deadline. */
+  private closesAt(a: Allowance | null): number | null {
+    if (
+      a?.status !== "closing" ||
+      !a.stoppedAt ||
+      amount(a.heldAmount) !== 0n ||
+      amount(a.billedAmount) !== amount(a.chargedAmount)
+    )
+      return null;
+    return timestamp(a.stoppedAt) + this.config.usageDelayLimitSeconds * 1000;
+  }
+  /** Issue the final settlement of every ended Allowance whose money is settled. */
+  *finishClosing(now: string, limit = Infinity): Transaction<number> {
+    now = normalizeTimestamp(now);
+    let count = 0;
+    let after: string | null = null;
+    while (count < limit) {
+      const rows: { key: string; value: unknown }[] = yield* scan(CLOSE, "", after, 256);
+      for (const { key } of rows) {
+        const a: Allowance | null = yield* get<Allowance>("allowance", key);
+        const at = this.closesAt(a);
+        if (!a || at === null || at > timestamp(now)) continue;
+        yield* this.confirmClose(key, now, true, true, a.billedAmount, "0", a.receiptUrl);
+        if (++count >= limit) break;
+      }
+      if (rows.length < 256) break;
+      after = rows.at(-1)?.key ?? null;
+    }
+    return count;
+  }
+  /** The time of the next close that needs nothing but time. */
+  *nextClose(): Transaction<number | null> {
+    let next: number | null = null;
+    let after: string | null = null;
+    while (true) {
+      const rows: { key: string; value: unknown }[] = yield* scan(CLOSE, "", after, 256);
+      for (const { key } of rows) {
+        const at = this.closesAt(yield* get<Allowance>("allowance", key));
+        if (at !== null && (next === null || at < next)) next = at;
+      }
+      if (rows.length < 256) return next;
+      after = rows.at(-1)?.key ?? null;
+    }
   }
   /** Operator-owned billing calls only after metering drain and real rail/credit settlement evidence. */
   *confirmClose(
@@ -2002,7 +2076,7 @@ export class Settlement {
     const newlyBilled = amount(billedAmount) - amount(a.billedAmount);
     if (newlyBilled < 0n) invalidSpec();
     const intent = yield* get<{ reason: "client_requested" | "expired" | "host_terminated" }>(
-      "settlement_close",
+      CLOSE,
       id,
     );
     a.billedAmount = billedAmount;
@@ -2025,6 +2099,7 @@ export class Settlement {
         amount: decimal(newlyBilled),
       });
     yield* put("allowance", id, a);
+    yield* remove(CLOSE, id);
     yield* syncAllowanceExpiry(id, a.windowExpiresAt, a);
     return a;
   }

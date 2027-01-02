@@ -5,11 +5,12 @@ import { invalid, invalidSpec, notFound, Problem } from "../core/problem.ts";
 import type { RecordState } from "../core/records.ts";
 import { parseTimestamp } from "../core/time.ts";
 import { STORAGE_BYTE_SECONDS_METER } from "../edge-v2/meters.ts";
-import type {
-  MeterReading,
-  Settlement,
-  StorageMeterReading,
-  StoredMeteredHold,
+import {
+  type MeterReading,
+  type Settlement,
+  type StorageMeterReading,
+  type StoredMeteredHold,
+  storageIntegral,
 } from "../settlement/domain.ts";
 import {
   MAX_METER_WINDOW_MS,
@@ -62,6 +63,9 @@ export type RuntimeMeterResult = {
   usage: UsageRecord;
   reservation: Reservation;
   absorbedAmount: string;
+  /** The reading came after the reservation was given up. Nothing was charged,
+   * and `usage` is not part of the ledger. */
+  waived?: true;
 };
 export type RuntimePairedMeterResult = {
   first: UsageRecord;
@@ -70,6 +74,7 @@ export type RuntimePairedMeterResult = {
   absorbedFirst: string;
   absorbedSecond: string;
   absorbedAmount: string;
+  waived?: true;
 };
 type RuntimePair = {
   id: string;
@@ -90,8 +95,60 @@ type RuntimePair = {
   readings?: readonly [MeterReading, MeterReading];
   result?: RuntimePairedMeterResult;
   rejection?: { evidenceId: string; recordedAt: string; reservation: Reservation };
-  waiver?: { evidenceId: string; recordedAt: string; reservation: Reservation };
+  waiver?: {
+    evidenceId: string;
+    recordedAt: string;
+    reservation: Reservation;
+    /** The measurement never arrived in time. A late one is taken without a charge. */
+    overdue?: true;
+  };
 };
+
+const PAIR_RESERVATION = "meter_pair_";
+
+/** What a late reading would have added. The customer pays nothing for it. */
+function waivedUsage(
+  request: RuntimeGrantRequest,
+  meter: string,
+  quantity: string,
+  reading: Pick<MeterReading, "periodEnd" | "recordedAt">,
+  reservation: Reservation,
+): UsageRecord {
+  return {
+    id: `usg_waived_${request.id}`,
+    allowanceId: request.allowanceId,
+    resourceUid: request.resourceUid,
+    operationId: null,
+    offering: request.offering,
+    kind: "metered",
+    componentId: request.componentId,
+    meter,
+    quantity,
+    periodStart: request.periodStart,
+    periodEnd: reading.periodEnd,
+    asset: reservation.currency ?? "USD",
+    amount: "0",
+    recordedAt: reading.recordedAt,
+  };
+}
+/** The owner of a reservation that was given up must still be able to finish. */
+function* waivedReading(
+  grant: RuntimeGrant,
+  reading: Pick<MeterReading, "periodEnd" | "recordedAt">,
+  quantity: string,
+): Transaction<RuntimeMeterResult | null> {
+  const { request } = grant;
+  const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", request.id);
+  if (hold?.status !== "released" || !hold.waiverEvidenceId) return null;
+  const reservation = yield* get<Reservation>("billing-reservation", billingId(request.id));
+  if (reservation?.status !== "released") throw new Error("Incomplete metered waiver");
+  return {
+    usage: waivedUsage(request, grant.meter, quantity, reading, reservation),
+    reservation,
+    absorbedAmount: "0",
+    waived: true,
+  };
+}
 
 function moneyParts(value: bigint) {
   if (value <= 0n) invalidSpec();
@@ -1055,7 +1112,7 @@ export class RuntimeMeterAllocator {
     if (!identifier(id)) invalid();
     const pair = yield* get<RuntimePair>(PAIR, id);
     if (!pair) notFound();
-    if (pair.status === "rejected" || pair.status === "waived")
+    if (pair.status === "rejected" || (pair.status === "waived" && !pair.waiver?.overdue))
       throw new Problem(409, "idempotency-conflict");
     if (pair.status === "settled") {
       if (
@@ -1094,6 +1151,33 @@ export class RuntimeMeterAllocator {
       firstReading.recordedAt !== secondReading.recordedAt
     )
       invalidSpec();
+    if (pair.waiver) {
+      const { reservation } = pair.waiver;
+      const a = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.first.id);
+      const b = yield* get<StoredMeteredHold>("settlement_meter_hold", pair.second.id);
+      if (!a?.heldRate || !b?.heldRate) throw new Error("Incomplete paired waiver allocation");
+      return {
+        first: waivedUsage(
+          pair.first,
+          a.heldRate.meter,
+          firstReading.quantity,
+          firstReading,
+          reservation,
+        ),
+        second: waivedUsage(
+          pair.second,
+          b.heldRate.meter,
+          secondReading.quantity,
+          secondReading,
+          reservation,
+        ),
+        reservation,
+        absorbedFirst: "0",
+        absorbedSecond: "0",
+        absorbedAmount: "0",
+        waived: true,
+      };
+    }
     const measured =
       ceilCharge(
         firstReading.quantity,
@@ -1189,11 +1273,64 @@ export class RuntimeMeterAllocator {
     return yield* this.releaseTerminalPairTransaction(pairId, evidenceId, recordedAt, "waiver");
   }
 
+  /** When the window of a runtime reservation ends. Null if it is not held, or
+   * belongs to no meter of this allocator. */
+  *openWindowEnd(reservation: Reservation): Transaction<string | null> {
+    if (reservation.status !== "reserved" || reservation.service !== "runtime") return null;
+    const { id } = reservation;
+    const pair = id.startsWith(PAIR_RESERVATION)
+      ? yield* get<RuntimePair>(PAIR, id.slice(PAIR_RESERVATION.length))
+      : null;
+    if (pair?.reservationId === id) return pair.first.periodEnd;
+    const grant = id.startsWith("meter_")
+      ? yield* get<RuntimeGrant>(ALLOCATION, id.slice("meter_".length))
+      : null;
+    return grant?.request.periodEnd ?? null;
+  }
+
+  /** Give up a measurement that never arrived, so that it cannot hold the
+   * customer's money or keep the month open for ever. The customer pays nothing
+   * for it. The caller decides how long to wait after the window. A reading that
+   * still arrives is accepted without a charge. */
+  *waiveOverdueTransaction(reservationId: string, recordedAt: string): Transaction<Reservation> {
+    if (!identifier(reservationId)) invalid();
+    const timestamp = parseTimestamp(recordedAt);
+    if (!timestamp) invalid();
+    const reservation = yield* get<Reservation>("billing-reservation", reservationId);
+    if (!reservation) notFound();
+    const pairId = reservationId.startsWith(PAIR_RESERVATION)
+      ? reservationId.slice(PAIR_RESERVATION.length)
+      : null;
+    const pair = pairId ? yield* get<RuntimePair>(PAIR, pairId) : null;
+    if (pairId && pair?.reservationId === reservationId) {
+      if (pair.waiver?.overdue) return reservation;
+      // The reservation itself is the evidence: it is given up at most once.
+      return yield* this.releaseTerminalPairTransaction(
+        pairId,
+        reservationId,
+        timestamp.canonical,
+        "waiver",
+        true,
+      );
+    }
+    const id = reservationId.slice("meter_".length);
+    const grant = yield* get<RuntimeGrant>(ALLOCATION, id);
+    if (!grant || billingId(id) !== reservationId) notFound();
+    const hold = yield* get<StoredMeteredHold>("settlement_meter_hold", id);
+    if (hold?.status === "released" && hold.waiverEvidenceId === reservationId)
+      return yield* releaseReservation(reservationId);
+    yield* verifiedAllocation(grant);
+    if (timestamp.canonical < grant.request.periodEnd) invalidSpec();
+    yield* this.settlement.waiveMeteredHold(id, reservationId, timestamp.canonical);
+    return yield* releaseReservation(reservationId);
+  }
+
   private *releaseTerminalPairTransaction(
     pairId: string,
     evidenceId: string,
     recordedAt: string,
     disposition: "rejection" | "waiver",
+    overdue = false,
   ): Transaction<Reservation> {
     if (!identifier(pairId) || !identifier(evidenceId)) invalid();
     const timestamp = parseTimestamp(recordedAt);
@@ -1395,7 +1532,14 @@ export class RuntimeMeterAllocator {
       ...pair,
       status: disposition === "waiver" ? "waived" : "rejected",
       ...(disposition === "waiver"
-        ? { waiver: { evidenceId, recordedAt, reservation: released } }
+        ? {
+            waiver: {
+              evidenceId,
+              recordedAt,
+              reservation: released,
+              ...(overdue ? { overdue: true as const } : {}),
+            },
+          }
         : { rejection: { evidenceId, recordedAt, reservation: released } }),
     } satisfies RuntimePair);
     return released;
@@ -1438,6 +1582,8 @@ export class RuntimeMeterAllocator {
       trustedReading.periodEnd > grant.request.periodEnd
     )
       invalidSpec();
+    const late = yield* waivedReading(grant, trustedReading, trustedReading.quantity);
+    if (late) return late;
     const wasHeld = yield* ensureHeldRate(id, grant);
     const usage = yield* this.settlement.recordMeteredAgainstHold(id, trustedReading, now);
     if (!usage) throw new Error("Metered attribution invariant");
@@ -1490,6 +1636,12 @@ export class RuntimeMeterAllocator {
       trustedReading.periodEnd > grant.request.periodEnd
     )
       invalidSpec();
+    const late = yield* waivedReading(
+      grant,
+      trustedReading,
+      ((storageIntegral(trustedReading.byteMilliseconds) + 999n) / 1000n).toString(),
+    );
+    if (late) return late;
     const { hold, period, range: previousRange } = yield* verifiedAllocation(grant);
     const expectedRange =
       hold.status === "settled" && hold.reading
