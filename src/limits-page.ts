@@ -398,12 +398,12 @@ const SECTIONS: readonly Section[] = [
             en: [
               "Calls that one request makes to databases, storage and other sites",
               `At most ${n(request.subrequests)}`,
-              `Each further call fails. Your code can handle the error. The exact value is ${code("observed.capabilities.subrequestLimit")}.`,
+              `Each further call fails, one to your own data with ${code("too_many_calls")}. Nothing of that call is done, and your code can handle the error. The exact value is ${code("observed.capabilities.subrequestLimit")}.`,
             ],
             ja: [
               "1回のリクエストから行う、データベース、保存先、ほかのサイトへの呼び出し",
               `最大${n(request.subrequests)}回`,
-              `それを超えた呼び出しが失敗します。エラーはコードの中で処理できます。正確な値は${code("observed.capabilities.subrequestLimit")}で確認できます。`,
+              `それを超えた呼び出しは行われず、失敗します。自分の保存先への呼び出しなら、エラーは${code("too_many_calls")}です。エラーはコードの中で処理できます。正確な値は${code("observed.capabilities.subrequestLimit")}で確認できます。`,
             ],
           },
           {
@@ -432,26 +432,50 @@ const SECTIONS: readonly Section[] = [
           },
           {
             en: [
-              "Requests to an app with code",
-              `${n(request.codePerHour)} an hour`,
+              "Requests to one app",
+              `${n(request.perHour)} an hour`,
               "Visitors get status 503 until the next full hour. Your monthly limit is normally reached first.",
             ],
             ja: [
-              "コードのあるアプリへのリクエスト",
-              `1時間に${n(request.codePerHour)}回`,
+              "1つのアプリへのリクエスト",
+              `1時間に${n(request.perHour)}回`,
               "次の正時まで、アクセスした人にはステータス503が返ります。通常は、先に月間上限に達します。",
             ],
           },
           {
             en: [
-              "Requests to an app that has only static files",
-              `${n(request.staticPerHour)} an hour`,
-              "Visitors get status 503 until the next full hour.",
+              "Free answers of an app that has only static files, such as a missing page",
+              `${n(request.freeStaticPerHour)} an hour`,
+              "Visitors can get status 503 until the next full hour.",
             ],
             ja: [
-              "静的ファイルだけのアプリへのリクエスト",
-              `1時間に${n(request.staticPerHour)}回`,
-              "次の正時まで、アクセスした人にはステータス503が返ります。",
+              "静的ファイルだけのアプリが返す無料の応答(ページがないときなど)",
+              `1時間に${n(request.freeStaticPerHour)}回`,
+              "次の正時まで、アクセスした人にステータス503が返ることがあります。",
+            ],
+          },
+          {
+            en: [
+              "A WebSocket that your Worker holds itself",
+              "The CPU time and the calls of one request, for as long as it is open",
+              "The connection ends. An Actor can hold connections for longer, because each message gets its own CPU time.",
+            ],
+            ja: [
+              "Workerが自分で持つWebSocketの接続",
+              "つながっている間の合計で、1回のリクエストと同じCPU時間と呼び出しの回数",
+              "接続が切れます。長くつなぐときはActorで受けてください。メッセージごとにCPU時間を使えます。",
+            ],
+          },
+          {
+            en: [
+              "Connections and streams during an update of the app",
+              "WebSockets of an Actor end at once, and a stream within 35 minutes",
+              "Let your app connect again when that happens.",
+            ],
+            ja: [
+              "アプリを更新するときの、接続とストリーム",
+              "ActorのWebSocketはその場で、ストリームは35分以内に切れます",
+              "切れたらつなぎ直すように、アプリを作ってください。",
             ],
           },
           {
@@ -1159,23 +1183,6 @@ const SECTIONS: readonly Section[] = [
         {
           en: `Not offered yet. ${FORMS}The kinds of resources that you can create now</a>`,
           ja: `まだ提供していません。${FORMS}現在作成できるリソースの種類</a>`,
-        },
-      ],
-      [
-        { en: "WebSocket connections", ja: "WebSocketの接続" },
-        {
-          en: "An app cannot accept them yet, and neither can an Actor.",
-          ja: "まだ受け付けられません。Actorも同じです。",
-        },
-      ],
-      [
-        {
-          en: `Calls from one app to another (${code("services")}, ${code("actorClients")})`,
-          ja: `ほかのアプリの呼び出し(${code("services")}、${code("actorClients")})`,
-        },
-        {
-          en: `Not possible yet. The install fails with ${code("target_unavailable")}. Call the public address of the other app instead.`,
-          ja: `まだできません。インストールが${code("target_unavailable")}で失敗します。代わりに、相手のアプリの公開アドレスを呼び出してください。`,
         },
       ],
       [
