@@ -276,12 +276,24 @@ const SECTIONS: readonly Section[] = [
             en: [
               "Kinds of code files",
               [".js", ".mjs", ".wasm", ".json"].map(code).join(" "),
-              `Every other file needs a ${code("moduleType")} in the list of files: ${moduleTypes.slice(0, -1).join(", ")} or ${moduleTypes.at(-1)}. Without it the install fails with ${code("invalid_bundle")}.`,
+              `Every other file needs a ${code("moduleType")} in the list of files: ${moduleTypes.slice(0, -1).join(", ")} or ${moduleTypes.at(-1)}. Without it the install fails with ${code("invalid_bundle")}. Import a JSON file without ${code('with { type: "json" }')}.`,
             ],
             ja: [
               "コードに含めるファイルの種類",
               [".js", ".mjs", ".wasm", ".json"].map(code).join(" "),
-              `そのほかのファイルは、ファイルの一覧で${code("moduleType")}を指定してください。使える値は${moduleTypes.join("、")}です。指定がないと${code("invalid_bundle")}で失敗します。`,
+              `そのほかのファイルは、ファイルの一覧で${code("moduleType")}を指定してください。使える値は${moduleTypes.join("、")}です。指定がないと${code("invalid_bundle")}で失敗します。JSONは${code('with { type: "json" }')}を付けずに読み込んでください。`,
+            ],
+          },
+          {
+            en: [
+              "A name that code files cannot have",
+              code("metadata"),
+              `The upload uses this name for its own settings, in any letter case. A file ${code("metadata.json")} or ${code("lib/metadata")} is fine. The install fails with ${code("invalid_bundle")}. Rename the file.`,
+            ],
+            ja: [
+              "コードのファイルに使えない名前",
+              code("metadata"),
+              `大文字と小文字に関係なく、アップロードの設定がこの名前を使います。${code("metadata.json")}や${code("lib/metadata")}は使えます。${code("invalid_bundle")}で失敗するので、ファイルの名前を変えてください。`,
             ],
           },
           {
