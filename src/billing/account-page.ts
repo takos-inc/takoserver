@@ -985,7 +985,7 @@ function unpaidNotice(status: Status): string {
   if (!status.collection) return `${text}新しい有料処理は停止しています。`;
   return `${text}${status.active.runtime ? "稼働中のアプリはまだ動きますが、未払いが増えると停止します。" : ""}新しい契約や変更は、支払いが済むとできます。`;
 }
-function collectionCard(summary: ThresholdSummary, payable: boolean): string {
+function collectionCard(summary: ThresholdSummary, payable: boolean, ended: boolean): string {
   const labels = {
     unstarted: "未契約",
     current: "利用中",
@@ -1021,7 +1021,7 @@ function collectionCard(summary: ThresholdSummary, payable: boolean): string {
   const closing = period
     ? `<p class="notice">前の請求期間を精算中です。下の支払い状況は ${utcTime(period.start)} から ${utcTime(period.end)} までの分です。</p>`
     : "";
-  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2>${closing}<p class="small muted">${labels[summary.state]}。上に表示した契約条件に基づく精算状況です。</p>${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
+  return `<section class="card" aria-labelledby="collection-title"><h2 id="collection-title">支払い状況</h2>${closing}<p class="small muted">${ended && summary.state === "current" ? "契約は終了しています。まだ精算していない利用額があれば、請求期間の終わりに精算します。" : `${labels[summary.state]}。上に表示した契約条件に基づく精算状況です。`}</p>${warning ? `<p class="notice${summary.state === "pending" ? "" : " error"}" role="status">${warning}</p>` : ""}<div class="row"><span>支払い済みの基本料</span><span>${money(summary.basePaidMicros, "USD")}</span></div><div class="row"><span>支払い済みの従量料金</span><span>${usdText(summary.collectedUsage)}</span></div><div class="row"><span>未精算の従量料金</span><span>${usdText(summary.uncollectedUsage)}</span></div><div class="row"><span>決済中の金額</span><span>${usdText(summary.pendingAmount)}</span></div>${recent ? `<h3>最近の支払い</h3>${recent}` : '<p class="muted">支払い履歴はまだありません。</p>'}</section>`;
 }
 function walletHistoryCard(usage: AccountUsage): string {
   const history = usage.walletHistory;
@@ -1854,7 +1854,7 @@ function render(
       : undefined;
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${limit}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection, web && !!view.payment) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${limit}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection, web && !!view.payment, !view.status.active.management && !view.status.active.runtime) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
     200,
     undefined,
     refreshUrl,
