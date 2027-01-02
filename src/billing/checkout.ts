@@ -521,10 +521,11 @@ function* thresholdPaymentReview(
   } else if (
     requestedMethod === null ||
     requestedMethod === consent.paymentMethodId ||
-    (!active.management && !active.runtime) ||
     head.outstanding !== null ||
     head.enrollment !== null ||
-    head.currentStart === null ||
+    // After the agreement ended and its last bill is settled, no period is open.
+    // The next agreement keeps the card of this one, so it can still change.
+    (head.currentStart === null && (active.management || active.runtime)) ||
     head.due
   ) {
     return null;

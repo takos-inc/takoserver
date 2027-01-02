@@ -58,6 +58,7 @@ export {
   type AccountPageOptions,
   type AccountPageSession,
   type LimitRaise,
+  type PaymentChange,
 } from "./billing/account-page.ts";
 export {
   confirmFunding,

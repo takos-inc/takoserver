@@ -205,6 +205,8 @@ application grant.
    billing and write authority, active subscriptions, the purchase revision,
    payment eligibility and the original attempt in the organization store.
    Registering a new card by itself cannot change an existing agreement.
+   After both services ended the next agreement keeps that card too, so the same
+   review also changes it then, once no bill is open.
    Replacing the card on an active agreement without a pending payment
    invalidates older quotes and never submits a charge.
 5. A verified payment is committed before service activation or renewal.
