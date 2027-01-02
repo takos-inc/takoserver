@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import type { Observation, Resource } from "../../core/model.ts";
 import { customerText, type DomainPort, EdgeV2PortError, type PortContext } from "../ports.ts";
 import { canonicalCustomDomainHostname } from "../network.ts";
@@ -24,8 +26,11 @@ export interface SelfHostDomainOptions {
     organization: string,
     targetUid: string,
   ) => Promise<CaddyDomainTargetInfo | null> | CaddyDomainTargetInfo | null;
-  /** Optional live DNS check used during `?refresh=true` observation. */
+  /** Whether the hostname reaches this Host. Used during `?refresh=true` observation. */
   readonly verifyDns?: (hostname: string, cnameTarget: string) => Promise<boolean> | boolean;
+  /** The TXT values of one name, or none. Without it no hostname is ever verified:
+   * every organization shares the routing target, so routing proves no owner. */
+  readonly resolveTxt?: (name: string) => Promise<readonly string[]> | readonly string[];
   /** Optional live TLS certificate check (e.g. Caddy ACME state) used during `?refresh=true`. */
   readonly verifyTls?: (hostname: string) => Promise<boolean> | boolean;
 }
@@ -95,9 +100,27 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
   const records = new Map<string, DomainRecord>();
   const key = (org: string, uid: string) => `${org}\0${uid}`;
 
-  const dnsRecordsFor = (hostname: string): DnsInstruction[] => [
+  const ownershipRecord = (organization: string, hostname: string): DnsInstruction => ({
+    type: "TXT",
+    name: `_takoserver.${hostname}`,
+    // Not a secret. Publishing it says which organization the name's owner chose.
+    value: `takoserver-domain=${bytesToHex(
+      sha256(new TextEncoder().encode(JSON.stringify([organization, hostname]))),
+    )}`,
+    purpose: "ownership",
+  });
+  const dnsRecordsFor = (organization: string, hostname: string): DnsInstruction[] => [
     { type: "CNAME", name: hostname, value: cnameTarget, purpose: "routing" },
+    ownershipRecord(organization, hostname),
   ];
+  const isDnsVerified = async (organization: string, hostname: string): Promise<boolean> => {
+    if (!options.verifyDns || !options.resolveTxt) return false;
+    const proof = ownershipRecord(organization, hostname);
+    return (
+      (await options.resolveTxt(proof.name)).includes(proof.value) &&
+      (await options.verifyDns(hostname, cnameTarget))
+    );
+  };
 
   const tlsStatusFor = (dnsVerified: boolean, tlsReady: boolean) =>
     !dnsVerified ? "pending_dns" : tlsReady ? "active" : "issuing";
@@ -165,6 +188,13 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
           "none",
         );
       }
+      if (ownershipRecord(ctx.job.organization, hostname).name.length > 253) {
+        throw new EdgeV2PortError(
+          "domain_not_allowed",
+          customerText`The hostname is too long for its ownership record`,
+          "none",
+        );
+      }
       const targetUid = (ctx.job.spec.target as { resourceUid: string }).resourceUid;
       const tlsMinVersion = (ctx.job.spec.tlsMinVersion as "1.2" | "1.3" | undefined) ?? "1.2";
 
@@ -193,9 +223,7 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
         );
       }
       const existing = records.get(k);
-      const dnsVerified = options.verifyDns
-        ? await options.verifyDns(hostname, cnameTarget)
-        : false;
+      const dnsVerified = await isDnsVerified(ctx.job.organization, hostname);
       const tlsReady = existing?.tlsReady
         ? true
         : dnsVerified && options.verifyTls
@@ -231,7 +259,7 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
         output: {
           hostname,
           url: `https://${hostname}`,
-          dnsRecords: dnsRecordsFor(hostname),
+          dnsRecords: dnsRecordsFor(ctx.job.organization, hostname),
         },
         observedAt: new Date(ctx.now()).toISOString(),
       };
@@ -250,9 +278,7 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
           observedAt: new Date(now()).toISOString(),
         };
       }
-      const dnsVerified = options.verifyDns
-        ? await options.verifyDns(record.hostname, cnameTarget)
-        : record.dnsVerified;
+      const dnsVerified = await isDnsVerified(organization, record.hostname);
       const tlsReady =
         dnsVerified && options.verifyTls
           ? await options.verifyTls(record.hostname)
@@ -274,7 +300,7 @@ export function createSelfHostDomainPort(options: SelfHostDomainOptions): SelfHo
         output: {
           hostname: record.hostname,
           url: `https://${record.hostname}`,
-          dnsRecords: dnsRecordsFor(record.hostname),
+          dnsRecords: dnsRecordsFor(organization, record.hostname),
         },
         observedAt: new Date(now()).toISOString(),
       };

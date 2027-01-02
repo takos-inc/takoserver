@@ -47,6 +47,7 @@ import {
   createSelfHostQueuePort,
   createSelfHostSqlitePort,
   createSelfHostWorkerPort,
+  type DnsInstruction,
   createSystemDockerRunner,
   isHostSensitiveCliEnvKey,
   splitSqlStatements,
@@ -1323,6 +1324,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
   test("CustomDomain prompts idle with DNS instructions, verifies live TLS on observe, and preserves TLS on target swap", async () => {
     let dnsOk = false;
     let tlsOk = false;
+    const txt = new Map<string, string[]>();
     const domain = createSelfHostDomainPort({
       cnameTarget: "edge.selfhost.net",
       resolveTarget: (_org, uid) =>
@@ -1330,6 +1332,7 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
           ? { upstreamUrl: "http://127.0.0.1:8080", public: false }
           : { upstreamUrl: `https://${uid}.workers.selfhost.net`, public: true },
       verifyDns: () => dnsOk,
+      resolveTxt: (name) => txt.get(name) ?? [],
       verifyTls: () => tlsOk,
     });
 
@@ -1370,7 +1373,14 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     expect(init.observed.tlsStatus).toBe("pending_dns");
     expect(init.output.dnsRecords).toEqual([
       { type: "CNAME", name: "app.example.net", value: "edge.selfhost.net", purpose: "routing" },
+      {
+        type: "TXT",
+        name: "_takoserver.app.example.net",
+        value: expect.stringMatching(/^takoserver-domain=[0-9a-f]{64}$/),
+        purpose: "ownership",
+      },
     ]);
+    const proof = (init.output.dnsRecords as DnsInstruction[])[1]!;
     expect(domain.generateCaddyConfig().apps.http.servers.edge.routes).toEqual([]);
     expect(domain.generateCaddyConfig().apps.tls.automation.policies).toEqual([]);
     await expect(
@@ -1431,6 +1441,58 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
 
     dnsOk = true;
     tlsOk = true;
+    // Every organization has the same routing record, so it proves no owner.
+    const stranger = createSelfHostDomainPort({
+      cnameTarget: "edge.selfhost.net",
+      resolveTarget: () => ({ upstreamUrl: "http://127.0.0.1:8080", public: true }),
+      verifyDns: () => true,
+      resolveTxt: (name) => txt.get(name) ?? [],
+      verifyTls: () => true,
+    });
+    const claim = (organization: string, hostname = "app.example.net") =>
+      stranger.provision({
+        job: makeJob({
+          organization,
+          form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+          resourceUid: `res_${organization}`,
+          spec: { hostname, target: { resourceUid: "res_w1" } },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      });
+    for (const published of [[], ["takoserver-domain="], [`${proof.value}0`], [proof.value]]) {
+      txt.set(proof.name, published);
+      const taken = await claim("org-stranger");
+      expect(taken.observed).toMatchObject({ ready: false, dnsVerified: false });
+      expect(
+        (await stranger.observe("org-stranger", { uid: "res_org-stranger" } as Resource)).observed,
+      ).toMatchObject({ ready: false, dnsVerified: false });
+      expect(stranger.generateCaddyConfig().apps.http.servers.edge.routes).toEqual([]);
+      expect(stranger.generateCaddyConfig().apps.tls.automation.policies).toEqual([]);
+    }
+    await expect(claim("org-long", `${"a".repeat(60)}.`.repeat(4) + "net")).rejects.toMatchObject({
+      code: "domain_not_allowed",
+    });
+    const routedOnly = createSelfHostDomainPort({
+      cnameTarget: "edge.selfhost.net",
+      resolveTarget: () => ({ upstreamUrl: "http://127.0.0.1:8080", public: true }),
+      verifyDns: () => true,
+      verifyTls: () => true,
+    });
+    const unproven = await routedOnly.provision({
+      job: makeJob({
+        form: EDGE_V2_CUSTOM_DOMAIN_FORM,
+        resourceUid: "res_unproven",
+        spec: { hostname: "app.example.net", target: { resourceUid: "res_w1" } },
+      }),
+      inputs: {},
+      artifacts: createArtifactFetcher(),
+      now: Date.now,
+    });
+    expect(unproven.observed).toMatchObject({ ready: false, dnsVerified: false });
+
+    txt.set(proof.name, ["v=spf1 -all", proof.value]);
     const live = await domain.observe("org-selfhost", { uid: "res_dom1" } as Resource);
     expect(live.observed.ready).toBe(true);
     expect(live.observed.tlsStatus).toBe("active");
