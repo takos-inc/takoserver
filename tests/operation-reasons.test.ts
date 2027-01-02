@@ -327,6 +327,7 @@ describe("the target of Edge Forms", () => {
     };
     const fetchWith = (file: () => Response) =>
       createArtifactFetcher({
+        pauses: [1],
         checkHost: async () => undefined,
         fetch: (async (url: string) =>
           url === ref.url ? new Response(manifest) : file()) as unknown as typeof fetch,

@@ -10,7 +10,6 @@ import type {
   Uncertain,
 } from "../core/model.ts";
 import { get, put, type Store } from "../storage/transaction.ts";
-import type { IncomingMessage } from "node:http";
 import {
   EDGE_V2_ACTOR_NAMESPACE_FORM,
   EDGE_V2_CONTAINER_FORM,
@@ -30,12 +29,23 @@ import {
   validManifestRelativePath,
   validPublicDnsName,
 } from "./network.ts";
-import { pinnedArtifactRequestOptions } from "./artifact-pinning.ts";
+import { fetchPinnedArtifact } from "./artifact-pinning.ts";
+import { createRoom, type Hold, runSteps } from "./parallel.ts";
+import { repeated, until } from "./repeat.ts";
 
 export const MAX_MANIFEST_BYTES = 1_048_576; // 1 MiB
 export const MAX_MANIFEST_FILES = 2_048;
 export const MAX_ARTIFACT_FILE_BYTES = 16_777_216; // 16 MiB
 export const MAX_ARTIFACT_TOTAL_BYTES = 134_217_728; // 128 MiB
+/** Files of one manifest at the same time. An invocation of a Worker has six
+ * connections that wait for an answer. */
+const FILES_AT_ONCE = 6;
+/** Beyond one file of each manifest. A Worker has 128 MB for everything. */
+const MAX_OTHER_FILES_BYTES = 8_388_608; // 8 MiB
+/** A host that sends nothing for this long is gone. */
+const STALL_MS = 30_000;
+/** A host that wants to be left alone for longer is not asked again. */
+const MAX_RETRY_AFTER_MS = 60_000;
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
@@ -71,17 +81,25 @@ export class EdgeV2PortError extends Error {
   readonly customer: CustomerText | null;
   /** What a log may show instead of the message. */
   readonly logText?: string;
+  /** Null: the same step would fail again. A number: it may succeed by itself,
+   * but not sooner than after so many milliseconds. */
+  readonly repeatAfterMs: number | null;
   constructor(
     public readonly code: TargetFailureCode,
     message: string | CustomerText,
     public readonly effect: Uncertain = "none",
-    options: { readonly cause?: unknown; readonly customer?: CustomerText } = {},
+    options: {
+      readonly cause?: unknown;
+      readonly customer?: CustomerText;
+      readonly repeatAfterMs?: number | null;
+    } = {},
   ) {
     super(
       typeof message === "string" ? message : message.text,
       "cause" in options ? { cause: options.cause } : undefined,
     );
     this.name = "EdgeV2PortError";
+    this.repeatAfterMs = options.repeatAfterMs ?? null;
     this.customer = options.customer ?? (typeof message === "string" ? null : message);
     if (typeof message !== "string") this.logText = message.logText;
   }
@@ -165,30 +183,37 @@ export function resolveWorkerCode(manifest: ResolvedArtifactManifest): {
 
 export interface ArtifactFetcher {
   /** With `take`, each verified file is handed over as soon as it is complete
-   * and its bytes are not kept: in the result they are empty. One file at a
-   * time is then in memory, not up to MAX_ARTIFACT_TOTAL_BYTES. */
+   * and its bytes are not kept: in the result they are empty. Several files are
+   * handed over at the same time and in any order, but each only once. The
+   * result has the order of the manifest. `signal` ends when another file has
+   * failed, and then the result waits only for the end of `take`. */
   fetchManifest(
     ref: ArtifactManifestRef,
-    take?: (file: ResolvedArtifactFile) => Promise<void>,
+    take?: (file: ResolvedArtifactFile, signal: AbortSignal) => Promise<void>,
   ): Promise<ResolvedArtifactManifest>;
 }
 
 export interface ArtifactFetcherOptions {
   /** Explicit transport (including Workers fetch); caller owns its connection/DNS binding. */
   readonly fetch?: typeof fetch;
-  /** Additional host verifier; the Node default also resolves and pins a public IP. */
-  readonly checkHost?: (hostname: string) => Promise<void>;
+  /** Additional host verifier; the Node default also resolves and pins a public IP.
+   * It runs before every request. Its error refuses the host, unless it is an
+   * `EdgeV2PortError` with `repeatAfterMs` or a resolver that gave no answer. */
+  readonly checkHost?: (hostname: string, signal?: AbortSignal) => Promise<void>;
   /** Optional DNS lookup override used by the default SSRF host verifier. */
   readonly lookup?: (
     hostname: string,
     opts: { all: true; verbatim: true },
   ) => Promise<Array<{ address: string }>>;
+  /** For one manifest with all its files. Without it only a silent host ends. */
+  readonly timeoutMs?: number;
+  /** For tests. */
+  readonly stallMs?: number;
+  readonly pauses?: readonly number[];
 }
 
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
+  const digest = await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>);
   const view = new Uint8Array(digest);
   let out = "";
   for (let i = 0; i < view.length; i += 1) {
@@ -197,56 +222,10 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return out;
 }
 
-async function readBoundedBytes(
-  response: Response,
-  maxBytes: number,
-  name: CustomerText,
-): Promise<Uint8Array> {
-  const tooLarge = () =>
-    new EdgeV2PortError(
-      "artifact_integrity_failed",
-      customerText`The size of ${name} is over the ${maxBytes} bytes allowed for it`,
-    );
-  const declared = response.headers.get("content-length");
-  if (declared !== null) {
-    if (!/^(?:0|[1-9][0-9]*)$/.test(declared.trim())) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new EdgeV2PortError(
-        "artifact_integrity_failed",
-        customerText`The host sent ${name} with an invalid Content-Length header`,
-      );
-    }
-    if (Number(declared) > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
-      throw tooLarge();
-    }
-  }
-  if (!response.body) return new Uint8Array();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw tooLarge();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
-}
+/** The name server gave no answer. Any other code is one, or is not known. */
+const PASSING_LOOKUPS: ReadonlySet<unknown> = new Set(["EAI_AGAIN", "ESERVFAIL", "ETIMEOUT"]);
+const lookupMayPass = (error: unknown) =>
+  PASSING_LOOKUPS.has((error as { code?: unknown } | null)?.code);
 
 async function defaultCheckPublicHost(
   hostname: string,
@@ -288,7 +267,10 @@ async function defaultCheckPublicHost(
       "artifact_fetch_failed",
       customerText`The name of the artifact host could not be resolved`,
       "none",
-      { cause: error },
+      {
+        cause: error,
+        repeatAfterMs: lookupMayPass(error) ? 0 : null,
+      },
     );
   }
   if (records.length === 0) {
@@ -308,145 +290,318 @@ async function defaultCheckPublicHost(
   return records.map((record) => record.address);
 }
 
-async function fetchPinnedArtifact(url: URL, addresses: readonly string[]): Promise<Response> {
-  const requestOptions = pinnedArtifactRequestOptions(url, addresses);
-  // Node modules are loaded only by the self-host default transport. Browser Worker
-  // bundles keep their explicit fetch transport and do not load these modules.
-  const httpsModuleName = "node:https";
-  const streamModuleName = "node:stream";
-  const https = (await import(/* @vite-ignore */ httpsModuleName)) as typeof import("node:https");
-  const { Readable } = (await import(
-    /* @vite-ignore */ streamModuleName
-  )) as typeof import("node:stream");
-  return new Promise<Response>((resolve, reject) => {
-    const request = https.request(requestOptions, (incoming: IncomingMessage) => {
-      const status = incoming.statusCode ?? 502;
-      if (status !== 200) {
-        incoming.destroy();
-        resolve(new Response(null, { status: status >= 200 && status <= 599 ? status : 502 }));
-        return;
-      }
-      const headers = new Headers();
-      for (const name of ["content-length", "content-encoding"] as const) {
-        const value = incoming.headers[name];
-        if (typeof value === "string") headers.set(name, value);
-      }
-      resolve(
-        new Response(Readable.toWeb(incoming) as unknown as ReadableStream<Uint8Array>, {
-          status,
-          headers,
-        }),
-      );
-    });
-    request.setTimeout(30_000, () => request.destroy(new Error("Artifact fetch timed out")));
-    request.once("error", reject);
-    request.end();
-  });
+/** The time that a host asks for, or null if that is too long. */
+function retryAfterMs(response: Response): number | null {
+  const value = response.headers.get("retry-after")?.trim() ?? "";
+  const ms = /^[0-9]+$/.test(value) ? Number(value) * 1_000 : Date.parse(value) - Date.now();
+  // A header that says nothing, or names a time in the past.
+  if (!(ms > 0)) return 0;
+  return ms <= MAX_RETRY_AFTER_MS ? ms : null;
 }
 
-async function fetchExactArtifactBytes(
-  url: string,
-  expectedSha256: string,
-  maxBytes: number,
+interface ArtifactDownload {
+  readonly url: string;
+  readonly sha256: string;
+  readonly name: CustomerText;
+  /** It can become smaller while other files arrive. */
+  readonly maxBytes: () => number;
+  /** The size of the whole body, or Infinity if it is over the limit. */
+  readonly measured?: (bytes: number) => void;
+  readonly hold: Hold;
+  readonly signal: AbortSignal;
+}
+
+const tooLarge = (name: CustomerText, maxBytes: number) =>
+  new EdgeV2PortError(
+    "artifact_integrity_failed",
+    customerText`The size of ${name} is over the ${maxBytes} bytes allowed for it`,
+  );
+
+/** One try. It has ended for the host as well when this returns. */
+async function tryArtifact(
+  { url, sha256, name, maxBytes, measured, hold, signal }: ArtifactDownload,
   options: ArtifactFetcherOptions,
-  name: CustomerText,
 ): Promise<Uint8Array> {
-  if (!validArtifactUrl(url)) {
-    throw new EdgeV2PortError(
-      "artifact_fetch_failed",
-      customerText`The URL of ${name} is not an allowed public HTTPS URL`,
+  const refused = (text: CustomerText) => new EdgeV2PortError("artifact_integrity_failed", text);
+  const failed = (text: CustomerText, repeatAfterMs: number | null, cause?: unknown) =>
+    new EdgeV2PortError("artifact_fetch_failed", text, "none", {
+      repeatAfterMs,
+      ...(cause === undefined ? {} : { cause }),
+    });
+  const limited = (bytes: number) => {
+    if (bytes <= maxBytes()) return;
+    measured?.(Infinity);
+    throw tooLarge(name, maxBytes());
+  };
+
+  const stop = new AbortController();
+  const end = () => stop.abort(signal.reason);
+  if (signal.aborted) end();
+  else signal.addEventListener("abort", end, { once: true });
+  /** An answer of the host, which must not take long. An error of the port
+   * says itself whether it can pass. */
+  const answer = async <T>(
+    work: () => Promise<T>,
+    mayPass: (error: unknown) => boolean,
+  ): Promise<T> => {
+    const timer = setTimeout(
+      () => stop.abort(failed(customerText`The host stopped sending ${name}`, 0)),
+      options.stallMs ?? STALL_MS,
     );
-  }
-  // The transport answers for the host of the customer. Nothing has changed yet.
-  const failed = (error: unknown) =>
-    error instanceof EdgeV2PortError
-      ? error
-      : new EdgeV2PortError(
-          "artifact_fetch_failed",
-          customerText`Fetching ${name} failed`,
-          "none",
-          { cause: error },
-        );
+    try {
+      return await until(work(), stop.signal);
+    } catch (error) {
+      throw error instanceof EdgeV2PortError || stop.signal.aborted
+        ? error
+        : failed(customerText`Fetching ${name} failed`, mayPass(error) ? 0 : null, error);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  /** What a transport throws by itself. */
+  const brokenConnection = () => true;
+
   const parsed = new URL(url);
-  let response: Response;
+  let body: { cancel(): Promise<void> } | null = null;
   try {
-    if (options.fetch) {
+    const checkHost = async (hostname: string) => {
+      await options.checkHost?.(hostname, stop.signal);
       // A caller-supplied fetch owns its connection and DNS policy. Keep the
       // existing verifier contract for explicit Worker or synthetic transports.
-      await (options.checkHost ?? ((host) => defaultCheckPublicHost(host, options.lookup)))(
-        parsed.hostname,
+      return options.fetch && options.checkHost
+        ? []
+        : defaultCheckPublicHost(hostname, options.lookup);
+    };
+    const addresses = await answer(() => checkHost(parsed.hostname), lookupMayPass);
+    const response = await answer(async () => {
+      const late = await (options.fetch
+        ? options.fetch(url, {
+            method: "GET",
+            redirect: "manual",
+            headers: { "Accept-Encoding": "identity" },
+            signal: stop.signal,
+          })
+        : fetchPinnedArtifact(parsed, addresses, stop.signal));
+      if (stop.signal.aborted) void late.body?.cancel().catch(() => undefined);
+      return late;
+    }, brokenConnection);
+    body = response.body;
+
+    const { status } = response;
+    if (
+      response.redirected ||
+      response.type === "opaqueredirect" ||
+      (status >= 300 && status < 400)
+    )
+      throw failed(
+        customerText`The host answered ${name} with a redirect, which is not followed`,
+        null,
       );
-      response = await options.fetch(url, {
-        method: "GET",
-        redirect: "manual",
-        headers: { "Accept-Encoding": "identity" },
-      });
-    } else {
-      if (options.checkHost) await options.checkHost(parsed.hostname);
-      const addresses = await defaultCheckPublicHost(parsed.hostname, options.lookup);
-      response = await fetchPinnedArtifact(parsed, addresses);
+    if (status !== 200)
+      throw failed(
+        customerText`The host answered ${name} with HTTP ${status}`,
+        status === 408 || status === 425 || status === 429 || status >= 500
+          ? retryAfterMs(response)
+          : null,
+      );
+    const encoding = response.headers.get("content-encoding");
+    if (encoding !== null && encoding.trim().toLowerCase() !== "identity")
+      throw refused(
+        customerText`The host sent ${name} with a Content-Encoding, which is not allowed`,
+      );
+    const length = response.headers.get("content-length")?.trim();
+    if (length !== undefined && !/^(?:0|[1-9][0-9]*)$/.test(length))
+      throw refused(customerText`The host sent ${name} with an invalid Content-Length header`);
+    const declared = length === undefined ? null : Number(length);
+    limited(declared ?? 0);
+    // Later the host waits for us, which is no silence.
+    await hold.reserve(declared ?? 0, stop.signal);
+
+    const reader = response.body?.getReader();
+    body = reader ?? null;
+    let bytes = new Uint8Array(declared ?? 0);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    while (reader) {
+      const { done, value } = await answer(() => reader.read(), brokenConnection);
+      if (done) break;
+      limited(size + value.byteLength);
+      if (declared === null) {
+        // Once as they came and once joined.
+        await hold.reserve(2 * (size + value.byteLength), stop.signal);
+        chunks.push(value);
+      } else {
+        if (size + value.byteLength > declared)
+          throw refused(customerText`The host sent more of ${name} than its Content-Length`);
+        bytes.set(value, size);
+      }
+      size += value.byteLength;
     }
-  } catch (err) {
-    throw failed(err);
+    // Most transports report this themselves, as an error of the body.
+    if (declared !== null && size < declared)
+      throw failed(customerText`The host ended ${name} before its Content-Length`, 0);
+    if (declared === null) {
+      bytes = new Uint8Array(size);
+      let at = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, at);
+        at += chunk.byteLength;
+      }
+    }
+    measured?.(size);
+    // A body without a length that was cut off at the end of its connection
+    // looks like this as well. Nothing tells it from a wrong one.
+    if ((await sha256Hex(bytes)) !== sha256)
+      throw refused(customerText`The content of ${name} does not match its SHA-256 digest`);
+    return bytes;
+  } catch (error) {
+    stop.abort(error);
+    void body?.cancel().catch(() => undefined);
+    hold.free();
+    throw signal.aborted ? signal.reason : error;
+  } finally {
+    signal.removeEventListener("abort", end);
   }
+}
+
+/** The verified bytes, which stay in `hold`. An error that can pass is tried
+ * again, each time with a new check of the host. */
+async function fetchArtifact(
+  download: ArtifactDownload,
+  options: ArtifactFetcherOptions,
+): Promise<Uint8Array> {
+  if (!validArtifactUrl(download.url)) {
+    throw new EdgeV2PortError(
+      "artifact_fetch_failed",
+      customerText`The URL of ${download.name} is not an allowed public HTTPS URL`,
+    );
+  }
+  return repeated(
+    () => tryArtifact(download, options),
+    (error) => (error instanceof EdgeV2PortError ? error.repeatAfterMs : null),
+    download.signal,
+    options.pauses,
+  );
+}
+
+type ManifestEntry = Omit<ResolvedArtifactFile, "bytes"> & { readonly url: string };
+
+/** One entry of a manifest, or why it is invalid. */
+function manifestEntry(
+  entry: unknown,
+  index: number,
+  seenPaths: ReadonlySet<string>,
+): ManifestEntry | EdgeV2PortError {
+  const invalid = (field: CustomerText, code: TargetFailureCode = "artifact_integrity_failed") =>
+    new EdgeV2PortError(
+      code,
+      customerText`File ${index + 1} of the artifact manifest has ${field}`,
+    );
+  if (!entry || typeof entry !== "object" || Array.isArray(entry))
+    return invalid(customerText`an invalid entry`);
+  const { path, url, sha256, moduleType, mediaType, contentType, transactional } = entry as Record<
+    string,
+    unknown
+  >;
   if (
-    response.redirected ||
-    response.type === "opaqueredirect" ||
-    (response.status >= 300 && response.status < 400)
-  ) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new EdgeV2PortError(
-      "artifact_fetch_failed",
-      customerText`The host answered ${name} with a redirect, which is not followed`,
-    );
-  }
-  if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new EdgeV2PortError(
-      "artifact_fetch_failed",
-      customerText`The host answered ${name} with HTTP ${response.status}`,
-    );
-  }
-  const encoding = response.headers.get("content-encoding");
-  if (encoding !== null && encoding.trim().toLowerCase() !== "identity") {
-    await response.body?.cancel().catch(() => undefined);
-    throw new EdgeV2PortError(
-      "artifact_integrity_failed",
-      customerText`The host sent ${name} with a Content-Encoding, which is not allowed`,
-    );
-  }
-  const bytes = await readBoundedBytes(response, maxBytes, name).catch((error) => {
-    throw failed(error);
-  });
-  const actual = await sha256Hex(bytes);
-  if (actual !== expectedSha256) {
-    throw new EdgeV2PortError(
-      "artifact_integrity_failed",
-      customerText`The content of ${name} does not match its SHA-256 digest`,
-    );
-  }
-  return bytes;
+    typeof path !== "string" ||
+    !validManifestRelativePath(path) ||
+    seenPaths.has(path) ||
+    typeof url !== "string" ||
+    typeof sha256 !== "string" ||
+    !DIGEST_RE.test(sha256)
+  )
+    return invalid(customerText`an invalid or repeated path, URL or SHA-256 digest`);
+  if (moduleType !== undefined && typeof moduleType !== "string")
+    return invalid(customerText`an invalid moduleType`, "invalid_bundle");
+  if (mediaType !== undefined && typeof mediaType !== "string")
+    return invalid(customerText`an invalid mediaType`);
+  if (contentType !== undefined && typeof contentType !== "string")
+    return invalid(customerText`an invalid contentType`);
+  if (transactional !== undefined && typeof transactional !== "boolean")
+    return invalid(customerText`an invalid transactional flag`);
+  return {
+    path,
+    url,
+    sha256,
+    ...(moduleType !== undefined ? { moduleType } : {}),
+    ...(mediaType !== undefined ? { mediaType } : {}),
+    ...(contentType !== undefined ? { contentType } : {}),
+    ...(transactional !== undefined ? { transactional } : {}),
+  };
+}
+
+/** Sizes that arrive in any order, and limits that count them in the order of
+ * the manifest. */
+function createSizes() {
+  const sizes: (number | undefined)[] = [];
+  /** Every file before this one has a size within the limits. */
+  let next = 0;
+  let rest = MAX_ARTIFACT_TOTAL_BYTES;
+  const allowed = (index: number) => {
+    let bytes = rest;
+    for (let at = next; at < index; at += 1) bytes -= sizes[at] ?? 0;
+    return Math.min(MAX_ARTIFACT_FILE_BYTES, bytes);
+  };
+  const over = () => (sizes[next] ?? 0) > allowed(next);
+  return {
+    /** What a file may have beside the files before it, as far as known. */
+    allowed,
+    set(index: number, size: number) {
+      sizes[index] = size;
+      while (sizes[next] !== undefined && !over()) {
+        rest -= sizes[next]!;
+        next += 1;
+      }
+    },
+    /** The first file over a limit, once the sizes of all before it are known. */
+    over: () => (over() ? next : null),
+  };
 }
 
 export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): ArtifactFetcher {
   return {
     async fetchManifest(ref, take) {
-      const manifestBytes = await fetchExactArtifactBytes(
-        ref.url,
-        ref.sha256,
-        MAX_MANIFEST_BYTES,
-        options,
-        customerText`the artifact manifest`,
-      );
+      const started = Date.now();
+      /** All steps together have one deadline. */
+      const deadline = (name: (index: number) => CustomerText) => {
+        const { timeoutMs } = options;
+        if (timeoutMs === undefined) return undefined;
+        return {
+          ms: Math.max(0, started + timeoutMs - Date.now()),
+          error: (index: number) =>
+            new EdgeV2PortError(
+              "artifact_fetch_failed",
+              customerText`The artifact was not complete after ${timeoutMs / 1_000} seconds. It waited for ${name(index)}`,
+            ),
+        };
+      };
+      const openHold = createRoom(MAX_OTHER_FILES_BYTES);
+
       let parsed: unknown;
-      try {
-        parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
-      } catch {
-        throw new EdgeV2PortError(
-          "artifact_integrity_failed",
-          customerText`The artifact manifest is not valid UTF-8 JSON`,
-        );
-      }
+      const manifestName = customerText`the artifact manifest`;
+      await runSteps(
+        1,
+        1,
+        async (_index, signal) => {
+          const hold = openHold();
+          const manifestBytes = await fetchArtifact(
+            { ...ref, name: manifestName, maxBytes: () => MAX_MANIFEST_BYTES, hold, signal },
+            options,
+          );
+          hold.free();
+          try {
+            parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes));
+          } catch {
+            throw new EdgeV2PortError(
+              "artifact_integrity_failed",
+              customerText`The artifact manifest is not valid UTF-8 JSON`,
+            );
+          }
+        },
+        deadline(() => manifestName),
+      );
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new EdgeV2PortError(
           "artifact_integrity_failed",
@@ -476,79 +631,65 @@ export function createArtifactFetcher(options: ArtifactFetcherOptions = {}): Art
         );
       }
 
+      // Nothing after an invalid entry matters. Its error belongs to its place,
+      // so an earlier file that fails comes first.
       const seenPaths = new Set<string>();
-      const files: ResolvedArtifactFile[] = [];
-      let totalBytes = 0;
+      const entries: (ManifestEntry | EdgeV2PortError)[] = [];
+      for (const [index, raw] of rawFiles.entries()) {
+        const entry = manifestEntry(raw, index, seenPaths);
+        entries.push(entry);
+        if (entry instanceof EdgeV2PortError) break;
+        seenPaths.add(entry.path);
+      }
+      const nameOf = (index: number) => {
+        const entry = entries[index];
+        return entry && "path" in entry
+          ? customerText`artifact file ${entry.path}`
+          : customerText`the artifact files`;
+      };
 
-      for (const [index, entry] of rawFiles.entries()) {
-        const invalid = (field: CustomerText) =>
-          customerText`File ${index + 1} of the artifact manifest has ${field}`;
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-          throw new EdgeV2PortError(
-            "artifact_integrity_failed",
-            invalid(customerText`an invalid entry`),
-          );
-        }
-        const record = entry as Record<string, unknown>;
-        const path = record.path;
-        const url = record.url;
-        const sha256 = record.sha256;
-        if (
-          typeof path !== "string" ||
-          !validManifestRelativePath(path) ||
-          seenPaths.has(path) ||
-          typeof url !== "string" ||
-          typeof sha256 !== "string" ||
-          !DIGEST_RE.test(sha256)
-        ) {
-          throw new EdgeV2PortError(
-            "artifact_integrity_failed",
-            invalid(customerText`an invalid or repeated path, URL or SHA-256 digest`),
-          );
-        }
-        if (record.moduleType !== undefined && typeof record.moduleType !== "string") {
-          throw new EdgeV2PortError("invalid_bundle", invalid(customerText`an invalid moduleType`));
-        }
-        if (record.mediaType !== undefined && typeof record.mediaType !== "string") {
-          throw new EdgeV2PortError(
-            "artifact_integrity_failed",
-            invalid(customerText`an invalid mediaType`),
-          );
-        }
-        if (record.contentType !== undefined && typeof record.contentType !== "string") {
-          throw new EdgeV2PortError(
-            "artifact_integrity_failed",
-            invalid(customerText`an invalid contentType`),
-          );
-        }
-        if (record.transactional !== undefined && typeof record.transactional !== "boolean") {
-          throw new EdgeV2PortError(
-            "artifact_integrity_failed",
-            invalid(customerText`an invalid transactional flag`),
-          );
-        }
-        seenPaths.add(path);
-        const remaining = MAX_ARTIFACT_TOTAL_BYTES - totalBytes;
-        const fileLimit = Math.min(MAX_ARTIFACT_FILE_BYTES, remaining);
-        const bytes = await fetchExactArtifactBytes(
-          url,
-          sha256,
-          fileLimit,
-          options,
-          customerText`artifact file ${path}`,
+      const files: ResolvedArtifactFile[] = [];
+      const sizes = createSizes();
+      try {
+        await runSteps(
+          entries.length,
+          FILES_AT_ONCE,
+          async (index, signal, fail) => {
+            const entry = entries[index]!;
+            if (entry instanceof EdgeV2PortError) throw entry;
+            const { url, ...file } = entry;
+            const hold = openHold();
+            const measured = (size: number) => {
+              sizes.set(index, size);
+              const over = sizes.over();
+              if (over !== null) fail(over, tooLarge(nameOf(over), sizes.allowed(over)));
+            };
+            const bytes = await fetchArtifact(
+              {
+                url,
+                sha256: file.sha256,
+                name: nameOf(index),
+                maxBytes: () => sizes.allowed(index),
+                measured,
+                hold,
+                signal,
+              },
+              options,
+            );
+            try {
+              signal.throwIfAborted();
+              await take?.({ ...file, bytes }, signal);
+            } finally {
+              hold.free();
+            }
+            files[index] = { ...file, bytes: take ? new Uint8Array() : bytes };
+          },
+          deadline(nameOf),
         );
-        totalBytes += bytes.byteLength;
-        const file: ResolvedArtifactFile = {
-          path,
-          sha256,
-          bytes,
-          ...(record.moduleType !== undefined ? { moduleType: record.moduleType } : {}),
-          ...(record.mediaType !== undefined ? { mediaType: record.mediaType } : {}),
-          ...(record.contentType !== undefined ? { contentType: record.contentType } : {}),
-          ...(record.transactional !== undefined ? { transactional: record.transactional } : {}),
-        };
-        await take?.(file);
-        files.push(take ? { ...file, bytes: new Uint8Array() } : file);
+      } catch (error) {
+        // One file after another would have found its size first.
+        const over = sizes.over();
+        throw over === null ? error : tooLarge(nameOf(over), sizes.allowed(over));
       }
 
       if (entrypoint !== undefined && !seenPaths.has(entrypoint)) {
