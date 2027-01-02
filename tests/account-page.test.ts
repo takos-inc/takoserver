@@ -856,6 +856,21 @@ describe("server-rendered account page", () => {
     expect(restartPage).toContain("再契約しても、以前のアプリは自動では再開しません");
     expect(restartPage).toContain("再開するアプリを選んでください");
     expect(restartPage).toContain("Takosumi の管理");
+    // Without a period of the Host the page promises none.
+    expect(restartPage).not.toContain("日間残します");
+  });
+
+  test("after the end of a runtime agreement the page still states how long its data stays", async () => {
+    const f = await fixture(false, false, 45);
+    expect((await approve(f, (await quote(f)).url)).response.status).toBe(303);
+    f.setNow("2026-12-12T10:00:01.000Z");
+    await f.checkout.cancel(principal, "acme", {
+      service: "runtime",
+      operationId: "runtime-stop-for-kept-data-test",
+    });
+    expect(await (await f.get()).text()).toContain(
+      "前の稼働契約で保存したデータは、その終了から少なくとも45日間残します。その後は削除し、元に戻せません。",
+    );
   });
 
   test("the end of a runtime agreement states when its data is deleted", async () => {
