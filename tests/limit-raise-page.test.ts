@@ -230,8 +230,15 @@ test("a customer who returns in a later month signs up with the old limit and ra
   ] as [("management" | "runtime")[], number][]) {
     const f = await site(services, maximumMicros);
     f.later(1000);
+    const running = "利用中。上に表示した契約条件に基づく精算状況です。";
+    const over =
+      "契約は終了しています。まだ精算していない利用額があれば、請求期間の終わりに精算します。";
+    expect(await f.get()).toContain(running);
     for (const service of services)
       await f.checkout.cancel(who, org, { operationId: `stop-${service}`, service });
+    const ended = await f.get();
+    expect(ended).toContain(over);
+    expect(ended).not.toContain(running);
     f.clock.at = "2026-03-14T00:00:00.000Z";
     await f.advance();
     await f.advance();
