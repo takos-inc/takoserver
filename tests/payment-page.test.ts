@@ -218,6 +218,32 @@ test("a failed bill is paid with a new card, which the agreement then keeps", as
   expect(await f.get()).toContain("利用可能 · Card 2");
 });
 
+test("apps that are used while the customer reads the page do not stop the payment", async () => {
+  const f = await site();
+  await f.buy();
+  const settle = async () => f.hold(await f.resource(), "1");
+  const [first, second, third] = [await settle(), await settle(), await settle()];
+  // A new card for later payments, with nothing to pay now.
+  f.session.newest = card2;
+  const change = await f.get();
+  await first();
+  expect(await (await f.press("このカードを今後の支払いに使う", change)).text()).toContain(
+    "今後の支払いに Card 2 を使います。",
+  );
+  expect(await f.card()).toBe("card_2");
+
+  await f.refuse();
+  const failed = await f.get();
+  await second();
+  f.processor.outcome = "paid";
+  const pressed = await f.press("Card 2 で $10.00 をもう一度支払う", failed);
+  expect(pressed.status).toBe(303);
+  await third();
+  await f.advance();
+  expect(f.payments).toEqual(["2", "10", "10"]);
+  expect(await f.state()).toBe("current");
+});
+
 test("a second refusal is a new bill, and the approval of the first does not count for it", async () => {
   const f = await site();
   await f.buy();

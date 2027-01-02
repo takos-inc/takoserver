@@ -183,8 +183,8 @@ export function rig() {
     return uid;
   }
   let uses = 0;
-  /** Hold and settle one 10 second interval that starts now. */
-  async function spend(resourceUid: string, quantity: string, settled = quantity) {
+  /** Hold one 10 second interval that starts now. The answer settles it later. */
+  async function hold(resourceUid: string, quantity: string, settled = quantity) {
     const id = `use_${++uses}`;
     const periodStart = clock.at;
     const periodEnd = new Date(Date.parse(periodStart) + 10_000).toISOString();
@@ -199,22 +199,26 @@ export function rig() {
       periodEnd,
       reservedAt: periodStart,
     });
-    clock.at = periodEnd;
-    await allocator.record(
-      org,
-      id,
-      {
-        measurementId: `reading_${id}`,
-        resourceUid,
-        componentId: "atoms",
-        quantity: settled,
-        periodStart,
-        periodEnd,
-        recordedAt: periodEnd,
-      },
-      periodEnd,
-    );
+    return async () => {
+      if (clock.at < periodEnd) clock.at = periodEnd;
+      const recordedAt = clock.at;
+      await allocator.record(
+        org,
+        id,
+        {
+          measurementId: `reading_${id}`,
+          resourceUid,
+          componentId: "atoms",
+          quantity: settled,
+          periodStart,
+          periodEnd,
+          recordedAt,
+        },
+        recordedAt,
+      );
+    };
   }
+  const spend = async (...use: Parameters<typeof hold>) => (await hold(...use))();
   async function raise(maximumMicros: number, person = who) {
     const review = await checkout.reviewThresholdCap(person, org, maximumMicros);
     if (!review) return null;
@@ -239,6 +243,7 @@ export function rig() {
     allowance,
     buy,
     resource,
+    hold,
     spend,
     raise,
     limit: async () => (await checkout.current(who, org)).consent?.maximumMicros,
