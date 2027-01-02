@@ -39,6 +39,10 @@ export type LimitRaise = {
   /** Apply that review once. False when it is used, replaced, expired or stale. */
   apply: (request: Request, id: string, maximumMicros: number) => Promise<boolean>;
 };
+export type RateDescription = (
+  offer: Pick<RuntimeRate, "id" | "revision" | "form">,
+  component: { id: string; meter: string; unitQuantity: string },
+) => { label: string; unit: string; minimum?: string } | undefined;
 export type AccountPageOptions = {
   pageUrl: string;
   apiBaseUrl: string;
@@ -48,6 +52,10 @@ export type AccountPageOptions = {
    * ambiguous destinations retain their original references. Never changes
    * the ledger, groups rows, or authorizes a payment. */
   usageLabel?: (ref: string) => string | undefined;
+  /** Optional. The billable unit an Offering revision sells, when it differs
+   * from the unit of the meter, and a minimum charge per call. Undefined keeps
+   * the description of the meter. Never changes the price or the contract. */
+  rateDescription?: RateDescription;
   /** Optional. Without it the page does not mention a change of the limit. */
   limitRaise?: LimitRaise;
   // The host authenticates the incoming browser request and decides audience.
@@ -139,6 +147,7 @@ type ThresholdSummary = {
 };
 type View = {
   usageLabel?: AccountPageOptions["usageLabel"];
+  rateDescription?: RateDescription;
   postUrl: string;
   sandbox: boolean;
   status: Status;
@@ -1158,17 +1167,24 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
 }
 // Presentation only. Preserve the original order for approval, and never
 // combine different Forms, components, quantities, prices or precision.
-function matchingRates(offers: readonly RuntimeRate[]) {
+function matchingRates(offers: readonly RuntimeRate[], describe?: RateDescription) {
   const groups = new Map<string, { offer: RuntimeRate; members: RuntimeRate[] }>();
   for (const offer of offers) {
-    const key = JSON.stringify([offer.form, offer.billingPrecision, offer.components]);
+    const described = offer.components.map((component) =>
+      component.kind === "action" ? null : describe?.(offer, component),
+    );
+    const key = JSON.stringify([offer.form, offer.billingPrecision, offer.components, described]);
     const group = groups.get(key);
     if (group) group.members.push(offer);
     else groups.set(key, { offer, members: [offer] });
   }
   return groups.values();
 }
-function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string {
+function orderPrices(
+  terms: CheckoutTerms,
+  services: readonly Service[],
+  describe?: RateDescription,
+): string {
   const currency = terms.currency;
   const row = (label: string, value: string) =>
     `<div class="row"><span>${label}</span><span>${value}</span></div>`;
@@ -1227,7 +1243,7 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
         '<p class="small muted">この注文には従量課金の対象となる稼働項目がありません。</p>',
       );
     let metered = false;
-    for (const { offer, members } of matchingRates(runtime)) {
+    for (const { offer, members } of matchingRates(runtime, describe)) {
       const formName = edgeFormName(offer.form);
       const title =
         members.length === 1
@@ -1258,11 +1274,18 @@ function orderPrices(terms: CheckoutTerms, services: readonly Service[]): string
             );
         } else {
           metered = true;
-          const known = formName && edgeMeterName(offer.form, component.meter);
+          const name = formName && edgeMeterName(offer.form, component.meter);
+          const known =
+            describe?.(offer, component) ??
+            (name && {
+              label: name.label,
+              unit: edgeQuantity(component.unitQuantity, component.meter, name.unit),
+              minimum: undefined,
+            });
           parts.push(
             row(
               known
-                ? `${esc(known.label)} · ${esc(edgeQuantity(component.unitQuantity, component.meter, known.unit))}ごと`
+                ? `${esc(known.label)} · ${esc(known.unit)}ごと${known.minimum ? `<br><span class="small muted">${esc(known.minimum)}</span>` : ""}`
                 : `${id} · ${esc(component.unitQuantity)}単位ごと<br><span class="small muted">計測項目 ${esc(component.meter)}</span>`,
               decimalPrice(component.unitPrice, currency),
             ),
@@ -1362,7 +1385,7 @@ function orderCard(
     cardMinimum === undefined
       ? ""
       : `<div class="row"><span>カード決済の最低額</span><span>${money(cardMinimum, "USD")}</span></div><p class="small muted">月次締めでは組織の利用額を合算し、1セント未満を切り捨てて翌月へ持ち越しません。両方を解約しても締め日までは再開分を合算します。締め日に契約がなく、残額が ${money(cardMinimum, "USD")} 未満なら運営が負担します。継続する場合は、残額を翌月の基本料とまとめて請求します。月間上限は端数を引く前の金額で判定します。</p>`;
-  const prices = `<details class="price-details" open><summary>全ての単価と適用先</summary>${orderPrices(order.terms, order.services)}</details>`;
+  const prices = `<details class="price-details" open><summary>全ての単価と適用先</summary>${orderPrices(order.terms, order.services, view.rateDescription)}</details>`;
   const allowance = terms.runtimeAllowance;
   const runtimeCap =
     order.services.includes("runtime") && allowance
@@ -1626,7 +1649,7 @@ function accountOverviewCard(
     : "";
   const rateDetails =
     canSignup && status.rateCard && status.availableServices?.length
-      ? `<details class="price-details"><summary>全ての単価と適用先を確認</summary><p class="small muted">料金バージョン ${esc(status.rateCard.priceVersion)} · 税込み</p>${orderPrices(status.rateCard, status.availableServices)}</details>`
+      ? `<details class="price-details"><summary>全ての単価と適用先を確認</summary><p class="small muted">料金バージョン ${esc(status.rateCard.priceVersion)} · 税込み</p>${orderPrices(status.rateCard, status.availableServices, view.rateDescription)}</details>`
       : "";
   const methodRow = webSession
     ? `<div class="row"><span>支払い方法</span><span>${methodValue}</span></div>`
@@ -1901,6 +1924,7 @@ export function createAccountPage(
       postUrl: page.href,
       sandbox: options.paymentSandbox === true,
       usageLabel: options.usageLabel,
+      rateDescription: options.rateDescription,
       status,
       usage,
       order,

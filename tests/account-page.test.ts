@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { type AccountPageSession, createAccountPage } from "../src/billing/account-page.ts";
+import {
+  type AccountPageOptions,
+  type AccountPageSession,
+  createAccountPage,
+} from "../src/billing/account-page.ts";
 import {
   type CheckoutCatalog,
   type CheckoutTerms,
@@ -96,8 +100,10 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
     | "edge"
     | "edge-units"
     | "edge-unaligned"
+    | "edge-revisions"
     | "custom-unit"
     | null = null;
+  let rateDescription: AccountPageOptions["rateDescription"];
   let decorateUsage = false;
   const api = createAccountApi({
     baseUrl: apiBaseUrl,
@@ -116,6 +122,7 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
     pageUrl,
     apiBaseUrl,
     authenticate: async () => session,
+    rateDescription: (offer, component) => rateDescription?.(offer, component),
     apiFetch: async (apiRequest) => {
       const headers = new Headers(apiRequest.headers);
       if (session?.audience === "web") headers.set("Cookie", "session=trusted");
@@ -229,6 +236,22 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
               components: [metered("read", STORAGE_READS_METER)],
             },
           ].sort((a, b) => a.id.localeCompare(b.id));
+        } else if (decorateOrder === "edge-revisions" && "rates" in value.order.terms) {
+          value.order.terms.rates.runtime = ["r1", "r2", "r3"].map((revision) => ({
+            id: `kv-${revision}`,
+            revision,
+            form: EDGE_V2_KV_NAMESPACE_FORM,
+            billingPrecision: 6 as const,
+            components: [
+              {
+                id: "read",
+                kind: "metered" as const,
+                meter: STORAGE_READS_METER,
+                unitQuantity: "1000000",
+                unitPrice: "0.10000000",
+              },
+            ],
+          }));
         } else if (decorateOrder === "custom-unit" && "rates" in value.order.terms) {
           value.order.terms.rates.runtime = [
             {
@@ -393,6 +416,9 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
       runnerUnitMicros = 12_345;
     },
     seen,
+    setRateDescription: (value: AccountPageOptions["rateDescription"]) => {
+      rateDescription = value;
+    },
     setDecorateOrder: (
       value:
         | "allowance"
@@ -403,6 +429,7 @@ async function fixture(runnerOnly = false, paymentSandbox = false) {
         | "edge"
         | "edge-units"
         | "edge-unaligned"
+        | "edge-revisions"
         | "custom-unit"
         | null,
     ) => {
@@ -914,6 +941,30 @@ describe("server-rendered account page", () => {
     const unaligned = await (await f.get(quoted.url)).text();
     expect(unaligned).toContain("2,592,000,000,000,001バイト秒ごと");
     expect(unaligned).not.toContain("1 GB・30日ごと");
+  });
+
+  test("a Host can state the unit and minimum its Offering revision sells", async () => {
+    const f = await fixture();
+    const quoted = await quote(f);
+    f.setDecorateOrder("edge-revisions");
+    f.setRateDescription(({ revision }, { unitQuantity }) =>
+      revision === "r1"
+        ? undefined
+        : {
+            label: "KV <読取>",
+            unit: `${unitQuantity}単位（各64 KiB）`,
+            minimum: `最低60行 & ${revision}`,
+          },
+    );
+    const screen = await (await f.get(quoted.url)).text();
+    // The same price for a different unit is not the same tariff.
+    expect(screen).not.toContain("件に共通の単価");
+    expect(screen).toContain("KV データの読取 · 100万単位（各4 KiB）ごと</span>");
+    for (const revision of ["r2", "r3"])
+      expect(screen).toContain(
+        `KV &lt;読取&gt; · 1000000単位（各64 KiB）ごと<br><span class="small muted">最低60行 &amp; ${revision}</span>`,
+      );
+    expect(screen).toContain("契約単位 1000000");
   });
 
   test("an unknown Host Form retains the generic unit and raw meter URL", async () => {
