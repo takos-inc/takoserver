@@ -130,12 +130,12 @@ const PAGES = {
       title: "The payment did not go through",
       lede: "We could not collect or confirm a payment of your account.",
       happened: [
-        "Your bank or card company declined the card, or the payment still needs your confirmation.",
+        "Your bank or card company did not approve the payment. This also happens when it wants you to confirm a payment yourself, because Takoserver collects payments while you are away.",
         `A new agreement does not start until the payment is complete. Apps that already run go on for now. They stop when unpaid usage reaches $${account.unpaidUsd}, or when the billing period ends and the payment is still open.`,
       ],
       action: [
-        `Open your ${ACCOUNT}. It shows the open payment and what is missing.`,
-        "Confirm the payment, or register another card and pay again. Your card company can tell you why it declined a card.",
+        `Open your ${ACCOUNT}. The part <span lang="ja">「お支払い」</span> (payment) shows the open payment and its amount.`,
+        'Press <span lang="ja">「もう一度支払う」</span> (pay again) to use the same card. Or open <span lang="ja">「別のカードを登録する」</span> (register another card), return to your account and pay with the new card there. Your card company can tell you why it declined a card.',
         "Then apply your change again.",
       ],
       data: [GRACE],
@@ -144,12 +144,12 @@ const PAGES = {
       title: "支払いができませんでした",
       lede: "アカウントの支払いを受け取れなかったか、確認できませんでした。",
       happened: [
-        "カードが断られたか、支払いに本人の確認が必要な状態です。",
+        "カード会社が支払いを承認しませんでした。支払いに本人の確認を求められた場合も、Takoserverは利用者のいない時に自動で支払いを受け取るため、承認されません。",
         `支払いが済むまで、新しい契約は始まりません。すでに動いているアプリは、しばらくそのまま動きます。まだ支払われていない利用額が${account.unpaidUsd}ドルに達するか、支払いが済まないまま請求期間が終わると止まります。`,
       ],
       action: [
-        `${ACCOUNT_JA}を開くと、終わっていない支払いと、必要な操作が表示されます。`,
-        "支払いを確認するか、別のカードを登録して支払ってください。カードが断られた理由は、カード会社に問い合わせると分かります。",
+        `${ACCOUNT_JA}を開くと、「お支払い」の欄に、終わっていない支払いと金額が表示されます。`,
+        "同じカードで支払う場合は「もう一度支払う」を押してください。別のカードを使う場合は「別のカードを登録する」を開いて登録し、アカウントの画面に戻って新しいカードで支払ってください。カードが断られた理由は、カード会社に問い合わせると分かります。",
         "そのあと、もう一度変更を適用してください。",
       ],
       data: [GRACE_JA],

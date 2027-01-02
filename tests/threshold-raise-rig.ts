@@ -43,7 +43,8 @@ export function rig() {
   const store = memoryStore();
   const auth: Authorize = function* (principal) {
     yield* get("test", "auth");
-    return { write: principal.actor !== "reader", billing: principal.actor !== "reader" };
+    const { actor } = principal;
+    return { write: !["reader", "viewer"].includes(actor), billing: actor !== "reader" };
   };
   const ledger = new BillingLedger(store, auth);
   const settlement = new Settlement({
@@ -71,6 +72,8 @@ export function rig() {
   });
   const clock = { at: firstMonth };
   const ready = { backing: true, replenishment: true, rail: true };
+  /** What the card processor answers, and the cards that it no longer has. */
+  const processor = { outcome: "paid" as CollectionReceipt["outcome"], removed: new Set<string>() };
   const payments: string[] = [];
   const cards: string[] = [];
   const checkout = new SubscriptionCheckout(store, auth, {
@@ -95,7 +98,7 @@ export function rig() {
     collection: { maximumUncollectedMicros: 2_000_000_000 },
     paymentMethodUsable: function* (_principal, _organization, card) {
       yield* get("test", "method");
-      return card === "card_1" || card === "card_2";
+      return ["card_1", "card_2"].includes(card) && !processor.removed.has(card);
     },
     runtime: {
       domain: settlement,
@@ -120,7 +123,7 @@ export function rig() {
       if (!ready.rail) throw new Error("Unknown outcome");
       payments.push(request.amount);
       cards.push(request.paymentMethodId);
-      const receipt = { ...request, eventId: crypto.randomUUID(), outcome: "paid" as const };
+      const receipt = { ...request, eventId: crypto.randomUUID(), outcome: processor.outcome };
       receipts.set(request.externalKey, receipt);
       return receipt;
     },
@@ -225,6 +228,8 @@ export function rig() {
     checkout,
     clock,
     ready,
+    processor,
+    receipts,
     payments,
     cards,
     rail,

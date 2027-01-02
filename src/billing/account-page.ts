@@ -1,6 +1,11 @@
 import { canonical, identifier, object } from "../core/json.ts";
 import { validCardStatement } from "./card-settlement.ts";
-import type { CheckoutContext, CheckoutOrder, CheckoutStatus } from "./checkout.ts";
+import type {
+  CheckoutContext,
+  CheckoutOrder,
+  CheckoutStatus,
+  ThresholdPaymentReview,
+} from "./checkout.ts";
 import { constantEqual } from "./http.ts";
 import type { Service, UsageBreakdown } from "./ledger.ts";
 import { edgeFormName, edgeMeterName, edgeQuantity } from "./rate-labels.ts";
@@ -39,6 +44,21 @@ export type LimitRaise = {
   /** Apply that review once. False when it is used, replaced, expired or stale. */
   apply: (request: Request, id: string, maximumMicros: number) => Promise<boolean>;
 };
+/** The operator's private review of a failed payment, or of a newly registered
+ * card. This page only shows it and sends it back. The Host that issues and
+ * applies the review owns every rule of what may be charged. */
+export type PaymentChange = {
+  /** What this person may approve now with this card, or null while there is
+   * nothing. A null card means the card of the agreement. */
+  review: (
+    request: Request,
+    paymentMethodId: string | null,
+  ) => Promise<ThresholdPaymentReview | null>;
+  /** Apply that exact review. Rejects when anything in it has changed. */
+  apply: (request: Request, review: ThresholdPaymentReview) => Promise<void>;
+  /** The registered cards of this person, with their display text. */
+  cards: (request: Request) => Promise<readonly { id: string; label: string }[]>;
+};
 export type RateDescription = (
   offer: Pick<RuntimeRate, "id" | "revision" | "form">,
   component: { id: string; meter: string; unitQuantity: string },
@@ -58,6 +78,8 @@ export type AccountPageOptions = {
   rateDescription?: RateDescription;
   /** Optional. Without it the page does not mention a change of the limit. */
   limitRaise?: LimitRaise;
+  /** Optional. Without it the page links to the payment method page only. */
+  paymentChange?: PaymentChange;
   /** Optional. Days that the Host keeps the data of apps after their agreement
    * ends, before it deletes the data. Without it the page promises no time. */
   dataKeptDays?: number;
@@ -148,6 +170,14 @@ type ThresholdSummary = {
   pendingAmount: string;
   recent: CollectionItem[];
 };
+type PaymentOffer = {
+  /** A digest of everything that the review says. */
+  id: string;
+  review: ThresholdPaymentReview;
+  /** The card of this offer, and the one that the agreement uses now. */
+  card: string;
+  priorCard: string;
+};
 type View = {
   usageLabel?: AccountPageOptions["usageLabel"];
   rateDescription?: RateDescription;
@@ -160,6 +190,11 @@ type View = {
   canManage: boolean;
   /** Absent when the operator or this agreement has no such change. */
   limitRaise?: { minimumMicros: number; maximumMicros: number } | null;
+  /** Absent when the operator or this agreement has no payment on this page. */
+  payment?: {
+    offers: PaymentOffer[];
+    unanswered?: true;
+  };
   paymentMethodAvailable: boolean;
   statementPage: {
     statement: ThresholdStatement;
@@ -172,6 +207,12 @@ const executionName = "Takoserver での実行";
 const serviceNames: Record<Service, string> = {
   management: "Takosumi の管理",
   runtime: "Takoserver の稼働",
+};
+const collectionKinds = {
+  activation: "利用開始",
+  threshold: "従量料金の自動精算",
+  renewal: "月次更新",
+  final: "終了時の精算",
 };
 const keyPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{15,127}$/;
 function esc(value: string): string {
@@ -935,7 +976,7 @@ function usageCard(view: View, summaryInOverview = false): string {
   }
   return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${shown(usage.projectedMicros, usage.projectedSubmicros)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${shown(usage.usageMicros, usage.usageSubmicros)} ・予約中 ${shown(usage.reservedMicros, usage.reservedSubmicros)}${currency === "USD" && !threshold ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${utcTime(usage.asOf)}</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">${view.usageLabel ? "利用先ごとの内訳" : "アプリ別の内訳"}</h2>${apps || '<p class="muted">この期間の利用先ごとの明細はありません。</p>'}</section></div>`;
 }
-function collectionCard(summary: ThresholdSummary): string {
+function collectionCard(summary: ThresholdSummary, payable: boolean): string {
   const labels = {
     unstarted: "未契約",
     current: "利用中",
@@ -943,12 +984,6 @@ function collectionCard(summary: ThresholdSummary): string {
     failed: "支払い失敗",
     "action-required": "追加確認が必要",
     due: "精算待ち",
-  };
-  const kinds = {
-    activation: "利用開始",
-    threshold: "従量料金の自動精算",
-    renewal: "月次更新",
-    final: "終了時の精算",
   };
   const states = {
     pending: "決済中",
@@ -960,17 +995,19 @@ function collectionCard(summary: ThresholdSummary): string {
   const recent = summary.recent
     .map(
       (item) =>
-        `<div class="row"><span>${kinds[item.kind]} · ${states[item.status]}<br><small class="muted">${utcTime(item.createdAt, true)}${item.settledAt ? ` · ${item.status === "paid" ? "支払い" : "結果確定"} ${utcTime(item.settledAt, true)}` : ""}</small></span><span>${usdText(item.amount)}<br><small class="muted">従量 ${usdText(item.usageAmount)} · 基本料 ${money(item.baseMicros, "USD")}</small></span></div>`,
+        `<div class="row"><span>${collectionKinds[item.kind]} · ${states[item.status]}<br><small class="muted">${utcTime(item.createdAt, true)}${item.settledAt ? ` · ${item.status === "paid" ? "支払い" : "結果確定"} ${utcTime(item.settledAt, true)}` : ""}</small></span><span>${usdText(item.amount)}<br><small class="muted">従量 ${usdText(item.usageAmount)} · 基本料 ${money(item.baseMicros, "USD")}</small></span></div>`,
     )
     .join("");
   const warning =
-    summary.state === "failed"
-      ? "支払いに失敗しました。支払い方法を確認してください。支払いが終わらないと、稼働中のアプリも停止することがあります。"
-      : summary.state === "action-required"
-        ? "支払いに追加確認が必要です。確認が終わらないと、稼働中のアプリも停止することがあります。"
-        : summary.state === "pending"
-          ? "決済を処理中です。完了まで同じ料金を再度支払わないでください。"
-          : "";
+    payable && (summary.state === "failed" || summary.state === "action-required")
+      ? "支払いが済んでいません。上の「お支払い」を確認してください。支払いが終わらないと、稼働中のアプリも停止することがあります。"
+      : summary.state === "failed"
+        ? "支払いに失敗しました。支払い方法を確認してください。支払いが終わらないと、稼働中のアプリも停止することがあります。"
+        : summary.state === "action-required"
+          ? "支払いに追加確認が必要です。確認が終わらないと、稼働中のアプリも停止することがあります。"
+          : summary.state === "pending"
+            ? "決済を処理中です。完了まで同じ料金を再度支払わないでください。"
+            : "";
   const period = summary.closingPeriod;
   const closing = period
     ? `<p class="notice">前の請求期間を精算中です。下の支払い状況は ${utcTime(period.start)} から ${utcTime(period.end)} までの分です。</p>`
@@ -1055,6 +1092,57 @@ function walletCard(view: View, session: AccountPageSession): string {
       ? session.fundingPath
       : undefined;
   return `<section class="card" aria-labelledby="wallet-title"><h2 id="wallet-title">組織の共通ウォレット</h2><p class="small muted">管理と稼働の基本料・利用分を同じ入金済み残高から支払います。基本料は有効な契約がある月に組織あたり一度だけ発生します。サービスを利用しない月でも、契約中の基本料は発生します。</p><div class="row"><span>残高</span><span>${money(wallet.balanceMicros, "JPY")}</span></div><div class="row"><span>確保中</span><span>${money(wallet.reservedMicros, "JPY")}</span></div><div class="row"><span>利用可能</span><span>${money(wallet.availableMicros, "JPY")}</span></div>${remainingBudget(view)}<div class="row"><span>月額基本料</span><span>${wallet.monthlyBaseMicros === null ? "未契約" : `${money(wallet.monthlyBaseMicros, "JPY")} / 月`}</span></div>${wallet.deficitMicros ? `<div class="row"><span>入金取消による不足額</span><span>${money(wallet.deficitMicros, "JPY")}</span></div>` : ""}<p class="small muted">利用可能額は残高から確保中の金額を引いた額です。停止中は 0 円です。今期の利用には月間上限も適用します。資金は換金・送金できず、有料サービスの支払いに使います。${wallet.fundedThrough ? `入金済み期間は ${utcTime(wallet.fundedThrough)} までです。` : "有効な入金期間はありません。"}</p>${wallet.deficitMicros > 0 ? '<div class="notice error" role="alert">入金の取消により、精算済みの利用分に不足額があります。</div>' : ""}${wallet.suspended ? '<div class="notice error" role="alert">ウォレットは停止中です。残高の確認と運営側の照合が終わるまで、新しい有料処理を停止します。契約の終了はできます。</div>' : ""}${expired ? '<div class="notice error" role="alert">入金済み期間が終了しています。更新が確認できるまで新しい有料処理は停止しています。</div>' : ""}${fundingLink ? `<p><a href="${esc(fundingLink)}">支払い方法の登録または入金を確認</a></p>` : ""}</section>`;
+}
+/** What the Host offers now: pay a failed bill, or use a new card from now on. */
+function paymentCard(
+  view: View,
+  session: Extract<AccountPageSession, { audience: "web" }>,
+): string {
+  const { payment, status } = view;
+  if (!payment) return "";
+  const card = (title: string, body: string) =>
+    `<section id="payment-action" class="card" aria-labelledby="payment-title"><h2 id="payment-title">${title}</h2>${body}</section>`;
+  const form = (offer: PaymentOffer, action: string, label: string, secondary = false) =>
+    `<form method="post" action="${esc(view.postUrl)}">${formFields(action, session.csrfToken, `<input type="hidden" name="review" value="${esc(offer.id)}"><button${secondary ? ' class="secondary"' : ""} type="submit">${label}</button>`)}</form>`;
+  // The processor refused, and its own record of no charge is still awaited.
+  if (status.collection?.state === "action-required")
+    return card(
+      "お支払い",
+      `<p>カード会社がこの支払いを承認していません。引き落とされていないことを決済会社に確認しています。確認が終わると、この画面でもう一度支払えます。</p><p><a href="${esc(view.postUrl)}">支払い状況を更新</a></p>`,
+    );
+  const failed = status.collection?.state === "failed" && status.collection.recent[0];
+  if (failed) {
+    const refused = payment.offers[0]?.priorCard;
+    const register = session.paymentMethodPath
+      ? `<p><a href="${esc(session.paymentMethodPath)}">別のカードを登録する</a></p><p class="small muted">登録だけでは引き落としません。登録してこの画面に戻ると、そのカードで支払えます。カードが断られた理由は、カード会社に問い合わせると分かります。</p>`
+      : "";
+    // The new card comes first. The agreement keeps the card that pays.
+    const pay = payment.offers.toReversed().map((offer) => {
+      const { charge, paymentMethodId, priorPaymentMethodId } = offer.review;
+      if (!charge) return "";
+      const text = `${esc(offer.card)} で ${usdText(charge.amount)} を`;
+      return paymentMethodId === priorPaymentMethodId
+        ? form(offer, "pay", `${text}もう一度支払う`, payment.offers.length > 1)
+        : `${form(offer, "pay", `${text}支払う`)}<p class="small muted">このカードを今後の支払いにも使います。</p>`;
+    });
+    // An ended agreement owes the use of the past month, not another month.
+    const less = payment.offers.some(({ review }) => review.charge?.kind !== failed.kind)
+      ? '<p class="small">契約を終了しているため、次の月の基本料を除いた額だけを支払います。</p>'
+      : "";
+    const none = payment.unanswered
+      ? "<p>今は支払いの手続きを確認できません。時間をおいて、この画面をもう一度開いてください。</p>"
+      : "<p>登録済みのカードでは、今は支払えません。別のカードを登録するか、時間をおいてこの画面をもう一度開いてください。</p>";
+    return card(
+      "お支払い",
+      `<p>次の支払いができませんでした。カードからは引き落とされていません。</p><div class="row"><span>${collectionKinds[failed.kind]}<br><small class="muted">${refused ? `${esc(refused)} · ` : ""}${failed.settledAt ? utcTime(failed.settledAt, true) : ""}</small></span><span>${usdText(failed.amount)}</span></div>${less}${pay.join("") || none}${register}`,
+    );
+  }
+  const offer = payment.offers[0];
+  if (!offer || offer.review.charge) return "";
+  return card(
+    "新しいカードが登録されています",
+    `<div class="row"><span>今の支払いに使うカード</span><span>${esc(offer.priorCard)}</span></div><div class="row"><span>新しいカード</span><span>${esc(offer.card)}</span></div>${form(offer, "use-card", "このカードを今後の支払いに使う")}<p class="small muted">この操作では引き落としません。次の支払いから新しいカードを使います。</p>`,
+  );
 }
 function paymentLink(
   view: View,
@@ -1329,6 +1417,8 @@ function orderNotice(
   if (state === "approved") return "この注文は承認済みです。";
   if (String(state) === "collecting")
     return "基本料の決済を処理中です。支払いの成功を確認してから利用を開始します。";
+  if (String(state) === "payment-failed" && view.payment)
+    return "基本料の支払いができませんでした。上の「お支払い」で支払うと、利用を開始します。この注文はまだ有効化されていません。";
   if (String(state) === "payment-failed")
     return "基本料の支払いを確認できませんでした。支払い方法を確認してください。この注文はまだ有効化されていません。";
   if (
@@ -1574,9 +1664,17 @@ function accountOverviewCard(
       ? "Webで確認"
       : view.paymentMethodAvailable && session.paymentMethod
         ? `利用可能 · ${esc(session.paymentMethod.label)}`
-        : status.consent || view.order
-          ? "確認が必要"
-          : "未登録";
+        : view.payment?.offers.some(
+              ({ review }) => review.paymentMethodId !== review.priorPaymentMethodId,
+            )
+          ? '<a href="#payment-action">新しいカードは、まだ使っていません</a>'
+          : view.payment &&
+              session.paymentMethod &&
+              (status.collection?.state === "pending" || status.collection?.state === "due")
+            ? "支払いの確認が終わると変更できます"
+            : status.consent || view.order
+              ? "確認が必要"
+              : "未登録";
   const collectionState = status.collection?.state;
   const needsPaymentAction = collectionState === "failed" || collectionState === "action-required";
   const canOpenPaymentSettings =
@@ -1628,7 +1726,7 @@ function accountOverviewCard(
       ? '<a class="fund" href="#order-title">見積もりと上限を確認する</a>'
       : pending === "collecting"
         ? `<p class="small muted">基本料の支払いを確認しています。成功するまで有料サービスは開始しません。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
-        : pending === "payment-failed"
+        : pending === "payment-failed" && !view.payment
           ? paymentPath
             ? `<a class="fund" href="${esc(paymentPath)}">支払い方法を確認する</a>`
             : '<p class="small muted">支払い方法を確認し、アカウント管理者に連絡してください。</p>'
@@ -1640,7 +1738,7 @@ function accountOverviewCard(
               ? '<a class="fund" href="#usage-title">利用状況を確認する</a>'
               : status.collection?.state === "failed" ||
                   status.collection?.state === "action-required"
-                ? paymentPath
+                ? paymentPath || view.payment
                   ? '<a class="fund" href="#payment-action">支払いを確認する</a>'
                   : '<p class="small muted">支払い状況を確認し、アカウント管理者に連絡してください。</p>'
                 : status.collection?.state === "pending" || status.collection?.state === "due"
@@ -1680,6 +1778,16 @@ function render(
   problem?: string,
   refreshCount?: number,
 ): Response {
+  const processing =
+    view.status.collection?.state !== "failed" &&
+    view.status.collection?.state !== "action-required" &&
+    view.order?.state !== "payment-failed" &&
+    !view.status.wallet?.suspended &&
+    (view.order?.state === "collecting" || view.status.collection?.state === "pending");
+  const latest = view.status.collection?.recent[0];
+  // The page after a payment says how it ended.
+  if (view.payment && refreshCount && !processing && latest?.status === "paid")
+    notice = `${usdText(latest.amount)} の支払いが済みました（${collectionKinds[latest.kind]}）。`;
   const banner = problem
     ? `<div class="notice error" role="alert">${esc(problem)}</div>`
     : notice
@@ -1709,12 +1817,6 @@ function render(
     ? '<p class="notice" role="status">テスト環境です。決済はシミュレーションで、実際の請求は発生しません。</p>'
     : "";
   const heading = `${sandbox}<p class="eyebrow">組織の請求と利用</p><h1>${esc(session.organizationLabel)}</h1>`;
-  const processing =
-    view.status.collection?.state !== "failed" &&
-    view.status.collection?.state !== "action-required" &&
-    view.order?.state !== "payment-failed" &&
-    !view.status.wallet?.suspended &&
-    (view.order?.state === "collecting" || view.status.collection?.state === "pending");
   const blocked = view.usage.blocked
     ? processing
       ? '<div class="notice" role="status">決済結果を確認中です。確認が終わるまで新しい申込みは受け付けません。</div>'
@@ -1730,7 +1832,8 @@ function render(
     view.status.collection?.state === "failed" ||
     view.status.collection?.state === "action-required";
   const paymentMethodLink =
-    web && (!thresholdSubscriber || needsPaymentAction) ? paymentLink(view, session) : "";
+    (web && paymentCard(view, session)) ||
+    (web && (!thresholdSubscriber || needsPaymentAction) ? paymentLink(view, session) : "");
   const refreshUrl =
     refreshCount !== undefined && refreshCount < 6 && processing
       ? (() => {
@@ -1742,11 +1845,43 @@ function render(
       : undefined;
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${limit}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${limit}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection, web && !!view.payment) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
     200,
     undefined,
     refreshUrl,
   );
+}
+
+async function paymentOffers(
+  change: PaymentChange,
+  browser: Request,
+  methods: (string | null)[],
+): Promise<NonNullable<View["payment"]>> {
+  if (!methods.length) return { offers: [] };
+  try {
+    const answers = await Promise.all(methods.map((id) => change.review(browser, id)));
+    const reviews = answers.filter((review) => review !== null);
+    if (!reviews.length) return { offers: [] };
+    const cards = await change.cards(browser);
+    const label = (id: string) =>
+      cards.find((card) => card.id === id)?.label ?? "現在使えないカード";
+    const offers = await Promise.all(
+      reviews.map(async (review) => {
+        const bytes = new TextEncoder().encode(`account-payment-v1.${canonical(review)}`);
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        return {
+          id: Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join(""),
+          review,
+          card: label(review.paymentMethodId),
+          priorCard: label(review.priorPaymentMethodId),
+        };
+      }),
+    );
+    return { offers };
+  } catch {
+    // A Host that does not answer offers nothing, and the page says so.
+    return { offers: [], unanswered: true };
+  }
 }
 
 /** Server-rendered, JavaScript-free account page backed only by public account API calls. */
@@ -1915,6 +2050,26 @@ export function createAccountPage(
       statementPage = decoded;
     }
     const consent = status.consent;
+    const paymentMethodAvailable =
+      session.audience === "web" &&
+      !!session.paymentMethod &&
+      !!purchase &&
+      !purchase.paymentMethodUnavailable &&
+      (consent
+        ? purchase.paymentMethodId === session.paymentMethod.id
+        : purchase.paymentMethodId === null);
+    const payment =
+      options.paymentChange &&
+      session.audience === "web" &&
+      purchase &&
+      !statementRequest &&
+      consent?.collectionMode === "threshold-v1"
+        ? await paymentOffers(options.paymentChange, browser, [
+            ...(status.collection?.state === "failed" ? [null] : []),
+            // A registered card that the agreement does not use.
+            ...(session.paymentMethod && !paymentMethodAvailable ? [session.paymentMethod.id] : []),
+          ])
+        : undefined;
     // A Host without this change, or one that does not answer, offers none.
     const limitRaise =
       options.limitRaise &&
@@ -1932,6 +2087,7 @@ export function createAccountPage(
         : undefined;
     return {
       ...(limitRaise === undefined ? {} : { limitRaise }),
+      ...(payment === undefined ? {} : { payment }),
       // GET accepts a review cursor or order ID, while POST must never inherit either.
       postUrl: page.href,
       sandbox: options.paymentSandbox === true,
@@ -1943,15 +2099,76 @@ export function createAccountPage(
       order,
       statementPage,
       canManage: purchase !== null,
-      paymentMethodAvailable:
-        session.audience === "web" &&
-        !!session.paymentMethod &&
-        !!purchase &&
-        !purchase.paymentMethodUnavailable &&
-        (status.consent
-          ? purchase.paymentMethodId === session.paymentMethod.id
-          : purchase.paymentMethodId === null),
+      paymentMethodAvailable,
     };
+  }
+  async function changePayment(
+    request: Request,
+    session: Extract<AccountPageSession, { audience: "web" }>,
+    fields: URLSearchParams,
+  ): Promise<Response> {
+    const approved = one(fields, "review");
+    if ([...fields.keys()].length !== 3 || !approved || !/^[0-9a-f]{64}$/.test(approved))
+      return error("フォームを確認してください。", 400);
+    const change = options.paymentChange;
+    if (!change) return error("この操作は使用できません。", 400);
+    const paying = one(fields, "action") === "pay";
+    // The form names what the person saw. Only the same offer, made again now, is applied.
+    const offered = (view: View) =>
+      view.payment?.offers.find(
+        ({ id, review }) => constantEqual(id, approved) && paying === (review.charge !== null),
+      );
+    let view = await load(request, session, null, null);
+    if (!view.canManage) return error("この操作の権限を確認できません。", 403);
+    const started = () => {
+      const target = new URL(page.toString());
+      target.searchParams.set("refresh", "1");
+      return redirect(target);
+    };
+    const changed = (label = "") =>
+      render(
+        view,
+        session,
+        `今後の支払いに ${label} を使います。この変更による引き落としはありません。`,
+      );
+    const offer = offered(view);
+    if (!offer) {
+      // Sent twice, or the state has changed. Nothing is approved here.
+      if (paying && view.status.collection?.state !== "failed") return started();
+      if (!paying && view.paymentMethodAvailable) return changed(session.paymentMethod?.label);
+      const reason = view.payment?.unanswered
+        ? "今は支払いの手続きを確認できません。"
+        : "前の画面から状態が変わりました。";
+      return render(
+        view,
+        session,
+        undefined,
+        `${reason}この操作では${paying ? "支払って" : "カードを変更して"}いません。今の状態を確認してください。`,
+      );
+    }
+    const applied = await change.apply(request, offer.review).then(
+      () => true,
+      () => false,
+    );
+    if (applied && paying) return started();
+    try {
+      view = await load(request, session, null, null);
+    } catch {
+      return error("操作の結果を確認できません。アカウントの画面を開き直してください。", 503);
+    }
+    if (applied) return changed(offer.card);
+    // The answer was lost, or the state changed at the last moment. Only what
+    // is stored now can tell, and the same approval never counts twice.
+    if (!offered(view) && !view.payment?.unanswered) {
+      if (paying && view.status.collection?.state !== "failed") return started();
+      if (!paying && view.paymentMethodAvailable) return changed(offer.card);
+    }
+    return render(
+      view,
+      session,
+      undefined,
+      `${paying ? "支払いを始められた" : "カードを変更できた"}か、まだ確認できません。少し待ってから、この画面を開き直してください。${paying ? "同じボタンをもう一度押しても、二重には支払いません。" : ""}`,
+    );
   }
   async function raiseLimit(
     request: Request,
@@ -2112,9 +2329,13 @@ export function createAccountPage(
       confirm = one(fields, "confirm");
     if (csrf === null || !constantEqual(csrf, session.csrfToken) || !action)
       return error("確認画面を開き直してください。", 403);
-    if (action === "raise-limit" || action === "confirm-limit") {
+    if (["raise-limit", "confirm-limit", "pay", "use-card"].includes(action)) {
       try {
-        return await raiseLimit(request, session, fields);
+        return await (action.endsWith("-limit") ? raiseLimit : changePayment)(
+          request,
+          session,
+          fields,
+        );
       } catch {
         return error("現在の利用状況を確認できません。", 503);
       }
