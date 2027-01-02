@@ -845,13 +845,14 @@ export function privacyHtml(options: StaticDocumentOptions = {}): string {
 <li>Provision, run, meter, and bill Takoform v1 Edge Forms 2.0.0 and manage account balances and Allowances.</li>
 <li>Prevent abuse, unauthorized access, and denial-of-service traffic, and respond to legal or takedown obligations.</li>
 <li>Diagnose service errors, maintain uptime, and fulfill account support requests.</li>
+<li>Send you service notices about your account: a payment that failed, a monthly limit that is nearly or fully used, the end of your agreement, and the date on which kept data is deleted. We send them to the email address of your Stripe payment details.</li>
 </ul>
 </section>
 
 <section class="doc-section" id="subprocessors">
 <h2>4. Infrastructure Subprocessors</h2>
 <ul>
-<li><strong>Cloudflare, Inc.:</strong> Edge compute, Workers runtime, D1 state database, R2 object storage, DNS, TLS, and DDoS / rate-limiting infrastructure.</li>
+<li><strong>Cloudflare, Inc.:</strong> Edge compute, Workers runtime, D1 state database, R2 object storage, DNS, TLS, DDoS / rate-limiting infrastructure, and delivery of service notices by email.</li>
 <li><strong>Fly.io, Inc.:</strong> Runtime compute infrastructure for <code>Container</code> Edge Form 2.0.0 workloads.</li>
 <li><strong>Stripe, Inc.:</strong> Payment checkout, invoicing, and billing portal processing. Takos Inc. does not store raw payment card numbers.</li>
 </ul>
