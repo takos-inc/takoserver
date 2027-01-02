@@ -190,6 +190,8 @@ type View = {
   canManage: boolean;
   /** Absent when the operator or this agreement has no such change. */
   limitRaise?: { minimumMicros: number; maximumMicros: number } | null;
+  /** Nothing is active now. The limit can be raised here once something is. */
+  limitRaiseLater?: true;
   /** Absent when the operator or this agreement has no payment on this page. */
   payment?: {
     offers: PaymentOffer[];
@@ -1207,7 +1209,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
   if (!available.length) {
     if (baseOnly && view.status.availableServices?.includes("runtime") !== false)
-      return baseOnlyNotice(threshold);
+      return baseOnlyNotice(threshold, !!view.limitRaise);
     return '<p class="notice">現在、新たに申し込めるサービスはありません。明細の確認や契約の終了は引き続き行えます。</p>';
   }
   if (!session.paymentMethod || !view.paymentMethodAvailable) {
@@ -1244,7 +1246,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     ? currency === "JPY"
       ? `月額基本料 ${money(consent.monthlyBaseMicros ?? 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
       : threshold
-        ? `上の料金概要に表示した基本料と従量精算の条件を引き継ぎます。月間上限、支払い方法、請求期間もそのままです。${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
+        ? `上の料金概要に表示した基本料と従量精算の条件を引き継ぎます。月間上限、支払い方法、請求期間もそのままです。${view.limitRaiseLater ? "月間上限は、契約したあとにこの画面で上げられます。" : ""}${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
         : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
     : currency === "JPY"
       ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
@@ -1254,7 +1256,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
     <input id="maximum" name="maximum" type="text" inputmode="${currency === "JPY" ? "numeric" : "decimal"}" autocomplete="off" ${limit}>
-    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice(threshold) : ""}
+    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice(threshold, view.limitRaiseLater || !!view.limitRaise) : ""}
     <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
     <button type="submit">選択したサービスの見積もりへ</button>`;
   return `<section id="signup-title" class="card" aria-labelledby="quote-title">
@@ -1411,9 +1413,9 @@ function orderPrices(
   }
   return parts.join("");
 }
-const baseOnlyNotice = (automatic: boolean) =>
+const baseOnlyNotice = (automatic: boolean, raisable = false) =>
   automatic
-    ? '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。再契約しても上限は変わりません。</p>'
+    ? `<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。${raisable ? "契約したあとに、この画面で上限を上げると追加できます。" : "再契約しても上限は変わりません。"}</p>`
     : '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。入金や再契約で上限は変わりません。</p>';
 
 function orderNotice(
@@ -1524,7 +1526,7 @@ function orderCard(
       : "";
   const meteredLimit =
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
-      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice(threshold) : ""}`
+      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice(threshold, view.limitRaiseLater || !!view.limitRaise) : ""}`
       : "";
   const orderTime =
     state === "approved" && order.approvedAt
@@ -2092,8 +2094,15 @@ export function createAccountPage(
             })
             .catch(() => null)
         : undefined;
+    const limitRaiseLater =
+      options.limitRaise &&
+      purchase &&
+      (!consent || consent.collectionMode === "threshold-v1") &&
+      !status.active.management &&
+      !status.active.runtime;
     return {
       ...(limitRaise === undefined ? {} : { limitRaise }),
+      ...(limitRaiseLater ? { limitRaiseLater } : {}),
       ...(payment === undefined ? {} : { payment }),
       // GET accepts a review cursor or order ID, while POST must never inherit either.
       postUrl: page.href,
