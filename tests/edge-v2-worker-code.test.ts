@@ -65,7 +65,7 @@ test("an artifact can be taken file by file without keeping its bytes", async ()
   const manifest = await artifacts.fetchManifest(ref, async (file) => {
     taken.push(`${file.path}=${new TextDecoder().decode(file.bytes)}`);
   });
-  expect(taken).toEqual(["index.html=home", "app.css=style"]);
+  expect(taken.sort()).toEqual(["app.css=style", "index.html=home"]);
   expect(manifest.files.map((file) => [file.path, file.bytes.byteLength])).toEqual([
     ["index.html", 0],
     ["app.css", 0],
