@@ -35,12 +35,13 @@ const usageLimit: Page = {
     lede: "Your account has reached the amount it may use.",
     happened: [
       "Takoserver stops new paid work when the monthly limit of your account is reached, or when usage that is not yet paid reaches the amount allowed for it.",
-      "Apps that need paid work can answer with an error until the limit allows it again.",
+      "Money that running work has set aside counts too, until its real use is known. That takes up to about an hour for most work.",
+      "Apps that need paid work can answer with an error until the limit allows it again. If one large database call went far past the limit, all your databases can wait until 0:00 UTC.",
     ],
     action: [
       `Open your ${ACCOUNT} and check this month's usage, the limit and any open payment.`,
       "Complete an open payment, or raise the monthly limit if the account page offers it.",
-      "Otherwise wait for the next billing period. The monthly limit starts again then.",
+      "Otherwise wait until running work frees the money it holds, or for the next billing period. The monthly limit starts again then.",
     ],
     data: [GRACE],
   },
@@ -49,12 +50,13 @@ const usageLimit: Page = {
     lede: "アカウントで利用できる上限に達しています。",
     happened: [
       "アカウントの月間上限に達するか、まだ支払われていない利用額が許容額に達すると、Takoserverは新しい有料の処理を止めます。",
-      "上限に余裕ができるまで、有料の処理が必要なアプリはエラーを返すことがあります。",
+      "動いている処理が予約している額も、実際の利用額が決まるまで数えます。多くの処理では、1時間ほどで決まります。",
+      "上限に余裕ができるまで、有料の処理が必要なアプリはエラーを返すことがあります。データベースの大きな操作1回で上限を大きく超えた場合は、すべてのデータベースが翌日の0時(UTC)まで止まることがあります。",
     ],
     action: [
       `${ACCOUNT_JA}で、今月の利用額、上限、未完了の支払いを確認してください。`,
       "未完了の支払いがあれば済ませてください。アカウントの画面で変更できる場合は、月間上限を上げられます。",
-      "変更しない場合は、次の請求期間までお待ちください。月間上限は請求期間ごとに数え直します。",
+      "変更しない場合は、動いている処理の予約が戻るか、次の請求期間になるまでお待ちください。月間上限は請求期間ごとに数え直します。",
     ],
     data: [GRACE_JA],
   },

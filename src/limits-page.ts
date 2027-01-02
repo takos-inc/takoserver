@@ -140,24 +140,24 @@ const SECTIONS: readonly Section[] = [
             en: [
               "Monthly limit",
               `$${n(account.monthlyUsd.least)} to $${n(account.monthlyUsd.most)}, plus the monthly base fee`,
-              `You choose the amount. When it is used up, new paid work stops. Your apps stop, and databases and storage refuse calls. This ends with the next billing period, or when you raise the limit, if the account page offers that. ${usageLimit.en}`,
+              `You choose the amount. Work that is running sets some money aside for a short time, mostly up to an hour, and that counts too until the real use is known. When the limit is used up, new paid work stops. Your apps stop, and databases and storage refuse calls. This ends with the next billing period, or when you raise the limit, if the account page offers that. ${usageLimit.en}`,
             ],
             ja: [
               "月間上限",
               `${n(account.monthlyUsd.least)}〜${n(account.monthlyUsd.most)}ドルに、月額の基本料を加えた額`,
-              `金額は自分で決めます。使い切ると新しい有料の処理が止まります。アプリは止まり、データベースや保存先の操作も断られます。次の請求期間になると元に戻ります。アカウントの画面で変更できる場合は、上限を上げても元に戻ります。${usageLimit.ja}`,
+              `金額は自分で決めます。動いている処理は、実際の利用額が決まるまで、多くは1時間以内の間、少し多めに予約します。予約した額も上限に数えます。使い切ると新しい有料の処理が止まります。アプリは止まり、データベースや保存先の操作も断られます。次の請求期間になると元に戻ります。アカウントの画面で変更できる場合は、上限を上げても元に戻ります。${usageLimit.ja}`,
             ],
           },
           {
             en: [
               "Usage that is not paid yet",
               `$${n(account.unpaidUsd)}`,
-              `The same work stops. This can happen when your card is declined or a payment waits for your confirmation. It ends when the payment is complete. ${usageLimit.en}`,
+              `Money that running work has set aside counts here too. The same work stops. This can happen when your card is declined or a payment waits for your confirmation. It ends when the payment is complete. ${usageLimit.en}`,
             ],
             ja: [
               "まだ支払われていない利用額",
               `${n(account.unpaidUsd)}ドル`,
-              `月間上限と同じように止まります。カードが断られたときや、支払いが本人の確認を待っているときに起こります。支払いが済むと元に戻ります。${usageLimit.ja}`,
+              `動いている処理の予約も数えます。月間上限と同じように止まります。カードが断られたときや、支払いが本人の確認を待っているときに起こります。支払いが済むと元に戻ります。${usageLimit.ja}`,
             ],
           },
           {
