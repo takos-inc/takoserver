@@ -32,6 +32,7 @@ import {
   replaceThresholdPaymentMethod,
   resetAbandonedActivation,
   activeOrderId,
+  amendedMaximum,
   amendThresholdCap,
   renewActiveWallet,
   purchaseRevision,
@@ -87,7 +88,9 @@ import {
   type Replenishment,
   renewalStatus,
   matchesRuntimeCeiling,
+  raiseRuntime,
   replenishRuntime,
+  runtimeRaise,
   initialCycle,
 } from "./runtime-renewal.ts";
 import {
@@ -625,11 +628,9 @@ function* thresholdCapReview(
     !consent ||
     !isThreshold(consent) ||
     !anchor ||
-    active.runtime ||
     maximumMicros === consent.maximumMicros ||
     maximumMicros < consent.monthlyBaseMicros ||
     (yield* hasWallet()) ||
-    (yield* get<Grant>(BINDING, "current")) ||
     (yield* blocked()) ||
     !(yield* thresholdCapClockCurrent(now)) ||
     !(yield* options.paymentMethodUsable(principal, organization, consent.paymentMethodId))
@@ -654,9 +655,21 @@ function* thresholdCapReview(
     periodUsage(row) + periodHeld(row) + atoms(consent.monthlyBaseMicros) > atoms(maximumMicros)
   )
     return null;
-  const managementOrderId = active.management ? yield* activeOrderId("management") : null;
-  if (active.management && !managementOrderId) return null;
-  if (active.management) yield* recurringOrder(organization, consent, active, now, options.runtime);
+  const activeOrders = {
+    management: active.management ? yield* activeOrderId("management") : null,
+    runtime: active.runtime ? yield* activeOrderId("runtime") : null,
+  };
+  if (SERVICES.some((service) => active[service] && !activeOrders[service])) return null;
+  const order = yield* recurringOrder(organization, consent, active, now, options.runtime);
+  // While apps run, only a raise is possible: it widens their approved
+  // Allowance too. A lower limit could not take back what it already approved.
+  if (active.runtime) {
+    if (
+      !order ||
+      !(yield* runtimeRaise(options.runtime, order, consent, maximumMicros, period.start))
+    )
+      return null;
+  } else if (yield* get<Grant>(BINDING, "current")) return null;
   return {
     reviewId,
     organization,
@@ -669,7 +682,7 @@ function* thresholdCapReview(
     revision,
     consent,
     anchor,
-    activeOrders: { management: managementOrderId, runtime: null },
+    activeOrders,
     amendment: yield* thresholdCapAmendment(),
     head,
   };
@@ -771,6 +784,7 @@ function* recurringOrder(
     if (!id) conflict();
     const order = yield* get<CheckoutOrder>(ORDER, id);
     if (!order?.services.includes(service)) conflict();
+    const original = amendedMaximum(amendment, service, id);
     if (
       order.id !== id ||
       order.organization !== organization ||
@@ -782,9 +796,9 @@ function* recurringOrder(
         ? canonical({
             ...order.consent,
             paymentMethodId: consent.paymentMethodId,
-            ...(service === "management" &&
-            amendment?.orderId === id &&
-            amendment.originalMaximumMicros === order.consent.maximumMicros &&
+            ...(amendment &&
+            original !== null &&
+            original === order.consent.maximumMicros &&
             amendment.maximumMicros === consent.maximumMicros &&
             wholeCents(amendment.previousMaximumMicros) &&
             identifier(amendment.acceptedBy) &&
@@ -1252,8 +1266,9 @@ export class SubscriptionCheckout {
   }
 
   /** Private Account flow for a revised USD monthly ceiling. No charge or
-   * service change occurs during review or apply. Active runtime grants are
-   * excluded because their immutable approved ceiling cannot be rewritten. */
+   * service change occurs during review or apply. While the runtime is active
+   * only a raise is offered; it widens the running Allowance by the same amount
+   * and leaves the approved orders as they were. */
   async inspectThresholdCap(
     principal: Principal,
     organization: string,
@@ -1380,24 +1395,32 @@ export class SubscriptionCheckout {
       const revision = current.revision + 1;
       const historyKey = String(revision).padStart(16, "0");
       if ((yield* get(CAP_HISTORY, historyKey)) !== null) conflict();
-      const managementOrderId = current.activeOrders.management;
-      const managementOrder = managementOrderId
-        ? yield* get<CheckoutOrder>(ORDER, managementOrderId)
-        : null;
-      if (
-        managementOrderId !== null &&
-        (!managementOrder ||
-          managementOrder.organization !== organization ||
-          managementOrder.status !== "approved")
-      )
-        conflict();
+      const approved = function* (service: Service) {
+        const id = current.activeOrders[service];
+        if (id === null) return null;
+        const order = yield* get<CheckoutOrder>(ORDER, id);
+        if (!order || order.organization !== organization || order.status !== "approved")
+          conflict();
+        return order;
+      };
+      const management = yield* approved("management");
+      const runtime = yield* approved("runtime");
+      if (runtime)
+        yield* raiseRuntime(
+          options.runtime,
+          runtime,
+          current.consent,
+          current.maximumMicros,
+          current.period.start,
+          now,
+        );
+      const limitOf = (order: CheckoutOrder | null) =>
+        order && { id: order.id, originalMaximumMicros: order.consent.maximumMicros };
       yield* amendThresholdCap(
         now,
         current.revision,
         current.maximumMicros,
-        managementOrder
-          ? { id: managementOrder.id, originalMaximumMicros: managementOrder.consent.maximumMicros }
-          : null,
+        { management: limitOf(management), runtime: limitOf(runtime) },
         current.actor,
       );
       // Retain one receipt per accepted change. The latest pointer alone
@@ -1410,7 +1433,8 @@ export class SubscriptionCheckout {
         issuedAt: pending.issuedAt,
         acceptedAt: now,
         period: current.period,
-        orderId: managementOrderId,
+        orderId: management?.id ?? null,
+        ...(runtime ? { runtimeOrderId: runtime.id } : {}),
         priceVersion: current.consent.priceVersion,
         currency: current.consent.currency,
         previousMaximumMicros: current.previousMaximumMicros,

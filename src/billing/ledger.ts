@@ -69,13 +69,16 @@ type Account = {
   intervals: Record<Service, Interval[]>;
   latestReservation: Record<Service, string | null>;
   // One current, explicitly approved cap amendment. Original orders and
-  // collection attempts remain immutable; this only links an active
-  // management order to the account's revised ceiling.
+  // collection attempts remain immutable; this only links the active orders
+  // to the account's revised ceiling.
   capAmendment?: ThresholdCapAmendment;
 };
 export type ThresholdCapAmendment = {
+  /** The active management order, or null, and the limit that order approved. */
   orderId: string | null;
   originalMaximumMicros: number;
+  /** The active runtime order. Absent when none was active, and in older rows. */
+  runtimeOrder?: { orderId: string; originalMaximumMicros: number };
   previousMaximumMicros: number;
   maximumMicros: number;
   acceptedBy: string;
@@ -533,6 +536,16 @@ export function* thresholdCapAmendment(): Transaction<ThresholdCapAmendment | nu
   return (yield* get<Account>(ACCOUNT, "current"))?.capAmendment ?? null;
 }
 
+/** The limit that an active order approved, when the amendment names it. */
+export function amendedMaximum(
+  amendment: ThresholdCapAmendment | null | undefined,
+  service: Service,
+  orderId: string,
+): number | null {
+  const named = service === "management" ? amendment : amendment?.runtimeOrder;
+  return named?.orderId === orderId ? named.originalMaximumMicros : null;
+}
+
 export function* thresholdCapClockCurrent(at: string): Transaction<boolean> {
   instant(at);
   const a = yield* get<Account>(ACCOUNT, "current");
@@ -571,7 +584,7 @@ export function* amendThresholdCap(
   at: string,
   expectedRevision: number,
   maximumMicros: number,
-  managementOrder: { id: string; originalMaximumMicros: number } | null,
+  orders: Record<Service, { id: string; originalMaximumMicros: number } | null>,
   acceptedBy: string,
 ): Transaction<void> {
   instant(at);
@@ -587,26 +600,27 @@ export function* amendThresholdCap(
     !identifier(acceptedBy) ||
     acceptedBy === "anonymous" ||
     !(yield* thresholdCapClockCurrent(at)) ||
-    activeAt(a.intervals.runtime, at) ||
+    // The running Allowance can only grow.
+    (orders.runtime !== null && maximumMicros < a.consent.maximumMicros) ||
     (yield* blocked())
   )
     conflict();
-  const activeManagement = activeAt(a.intervals.management, at);
-  const lastManagement = a.intervals.management.at(-1);
-  if (
-    activeManagement !== (managementOrder !== null) ||
-    (activeManagement &&
-      (!managementOrder ||
-        !lastManagement ||
-        lastManagement.stop !== null ||
-        lastManagement.orderId !== managementOrder.id ||
-        !identifier(managementOrder.id) ||
-        (a.capAmendment?.orderId === managementOrder.id
-          ? a.capAmendment.originalMaximumMicros !== managementOrder.originalMaximumMicros ||
-            a.capAmendment.maximumMicros !== a.consent.maximumMicros
-          : managementOrder.originalMaximumMicros !== a.consent.maximumMicros)))
-  )
-    conflict();
+  for (const service of ["management", "runtime"] as const) {
+    const order = orders[service];
+    if (activeAt(a.intervals[service], at) !== (order !== null)) conflict();
+    if (!order) continue;
+    const last = a.intervals[service].at(-1);
+    const original = amendedMaximum(a.capAmendment, service, order.id);
+    if (
+      !last ||
+      last.stop !== null ||
+      last.orderId !== order.id ||
+      !identifier(order.id) ||
+      order.originalMaximumMicros !== (original ?? a.consent.maximumMicros) ||
+      (original !== null && a.capAmendment?.maximumMicros !== a.consent.maximumMicros)
+    )
+      conflict();
+  }
   const bounds = periodBounds(a.anchor, at);
   if (!(yield* thresholdCapPriorPeriodSettled(a.anchor, bounds.start))) conflict();
   const h = yield* requiredHead();
@@ -622,8 +636,16 @@ export function* amendThresholdCap(
   a.consent = { ...a.consent, maximumMicros };
   a.revision = next;
   a.capAmendment = {
-    orderId: managementOrder?.id ?? null,
-    originalMaximumMicros: managementOrder?.originalMaximumMicros ?? previousMaximumMicros,
+    orderId: orders.management?.id ?? null,
+    originalMaximumMicros: orders.management?.originalMaximumMicros ?? previousMaximumMicros,
+    ...(orders.runtime
+      ? {
+          runtimeOrder: {
+            orderId: orders.runtime.id,
+            originalMaximumMicros: orders.runtime.originalMaximumMicros,
+          },
+        }
+      : {}),
     previousMaximumMicros,
     maximumMicros,
     acceptedBy,

@@ -6,6 +6,7 @@ import { get, put, type Transaction } from "../storage/transaction.ts";
 import type { CheckoutOptions, CheckoutOrder } from "./checkout.ts";
 import type { CheckoutTerms } from "./rates.ts";
 import { atoms } from "./fraction.ts";
+import type { Consent } from "./ledger.ts";
 
 export const BINDING = "billing-runtime-grant";
 export const MONTHLY_USAGE = "monthly-usage-v1" as const;
@@ -28,7 +29,13 @@ type Monthly = {
   replenishedAmount: string;
   retryAfter?: number;
 };
-export type Grant = { orderId: string; allowanceId: string; monthly?: Monthly };
+export type Grant = {
+  orderId: string;
+  allowanceId: string;
+  monthly?: Monthly;
+  /** Sum of the signed raises of the monthly limit since this order. Absent before the first. */
+  raisedAmount?: string;
+};
 function conflict(): never {
   throw new Problem(409, "billing-conflict");
 }
@@ -38,6 +45,9 @@ function money(text: string) {
   const n = amount(text);
   if (n > MAX_CAP) conflict();
   return n;
+}
+function monthlyLimit(grant: Grant, terms: Terms) {
+  return money(terms.maximumAmount) + money(grant.raisedAmount ?? "0");
 }
 function checked(state: Monthly) {
   if (
@@ -111,7 +121,7 @@ export function matchesRuntimeCeiling(grant: Grant, terms: Terms, a: Allowance) 
   )
     return false;
   const { earlier, current, restored } = checked(grant.monthly);
-  const max = money(terms.maximumAmount) + restored;
+  const max = monthlyLimit(grant, terms) + restored;
   return (
     max <= MAX_CAP &&
     a.maxAmount === decimal(max) &&
@@ -162,12 +172,12 @@ function* evaluateEligibility(
   order: CheckoutOrder,
   periodStart: string,
   a: Allowance,
-  terms: Terms,
   add: bigint,
+  most: bigint,
 ): Transaction<"unavailable" | "below-minimum" | { request: Replenishment; next: bigint }> {
   if (
     !runtime?.replenishmentConfirmed ||
-    runtime.method !== terms.method ||
+    runtime.method !== a.method ||
     (a.status !== "active" && a.status !== "exhausted") ||
     a.nextAction !== null ||
     (yield* get("settlement_funding_active", a.id))
@@ -190,7 +200,7 @@ function* evaluateEligibility(
     next > MAX_CAP ||
     add > amount(method.maxAmount) ||
     money(a.availableAmount) + add > amount(method.maxAmount) ||
-    add > money(terms.maximumAmount)
+    add > most
   )
     return "unavailable";
   return {
@@ -203,6 +213,28 @@ function* evaluateEligibility(
       maximumAmount: decimal(next),
     },
   };
+}
+
+function* confirmed(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  request: Replenishment,
+  paymentMethodId = order.consent.paymentMethodId,
+): Transaction<boolean> {
+  return (
+    !!runtime?.replenishmentConfirmed &&
+    (yield* runtime.backingConfirmed(
+      order.organization,
+      structuredClone(order),
+      paymentMethodId,
+    )) === true &&
+    (yield* runtime.replenishmentConfirmed(
+      order.organization,
+      structuredClone(order),
+      Object.freeze({ ...request }),
+      paymentMethodId,
+    )) === true
+  );
 }
 
 // Read-only pre-check before charging a new USD renewal period. Blocks a
@@ -227,27 +259,11 @@ export function* canRenewRuntime(
     order,
     periodStart,
     target.a,
-    target.terms,
     target.add,
+    monthlyLimit(target.grant, target.terms),
   );
   if (typeof eligible === "string") return false;
-  const paymentMethodId = effectivePaymentMethodId ?? order.consent.paymentMethodId;
-  if (
-    !runtime?.replenishmentConfirmed ||
-    (yield* runtime.backingConfirmed(
-      order.organization,
-      structuredClone(order),
-      paymentMethodId,
-    )) !== true ||
-    (yield* runtime.replenishmentConfirmed(
-      order.organization,
-      structuredClone(order),
-      Object.freeze({ ...eligible.request }),
-      paymentMethodId,
-    )) !== true
-  )
-    return false;
-  return true;
+  return yield* confirmed(runtime, order, eligible.request, effectivePaymentMethodId);
 }
 
 // Read-only check for deferred or late-arriving runtime replenishment in a
@@ -264,8 +280,8 @@ export function* pendingRuntimeReplenishment(
     order,
     periodStart,
     target.a,
-    target.terms,
     target.add,
+    monthlyLimit(target.grant, target.terms),
   );
   if (eligible === "below-minimum") return null;
   return target.state.retryAfter !== undefined ? { retryAfter: target.state.retryAfter } : {};
@@ -312,26 +328,13 @@ export function* replenishRuntime(
   // An unresolved old hold can consume the entire ceiling. It is neither
   // settled spend nor a reason to debit another unusable runtime-only month.
   if (add === 0n) return blockedAtRenewal ? yield* defer() : yield* completeNoOp();
-  const eligible = yield* evaluateEligibility(runtime, order, periodStart, a, terms, add);
+  const limit = monthlyLimit(grant, terms);
+  const eligible = yield* evaluateEligibility(runtime, order, periodStart, a, add, limit);
   if (eligible === "unavailable") return yield* defer();
   if (eligible === "below-minimum")
     return blockedAtRenewal ? yield* defer() : yield* completeNoOp();
   const { request, next } = eligible;
-  const paymentMethodId = options?.paymentMethodId ?? order.consent.paymentMethodId;
-  if (
-    !runtime?.replenishmentConfirmed ||
-    (yield* runtime.backingConfirmed(
-      order.organization,
-      structuredClone(order),
-      paymentMethodId,
-    )) !== true ||
-    (yield* runtime.replenishmentConfirmed(
-      order.organization,
-      structuredClone(order),
-      Object.freeze({ ...request }),
-      paymentMethodId,
-    )) !== true
-  )
+  if (!runtime || !(yield* confirmed(runtime, order, request, options?.paymentMethodId)))
     return yield* defer();
   const updated = yield* runtime.domain.fund(
     true,
@@ -353,4 +356,72 @@ export function* replenishRuntime(
     conflict();
   yield* put(BINDING, "current", grant);
   return true;
+}
+
+/** What a higher monthly limit adds to the running grant, or null when the
+ * grant, the payment method or the operator does not permit it. The bounds are
+ * those of a purchase: one amount and the whole new limit of the method. */
+export function* runtimeRaise(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  consent: Consent,
+  maximumMicros: number,
+  periodStart: string,
+): Transaction<{ grant: Grant; limit: bigint; request: Replenishment } | null> {
+  const terms = order.terms.runtimeAllowance;
+  const base = consent.monthlyBaseMicros;
+  const bound = yield* get<Grant>(BINDING, "current");
+  const held = bound && (yield* get<Allowance>("allowance", bound.allowanceId));
+  if (!terms || base === undefined || !held || !matchesRuntimeCeiling(bound, terms, held))
+    return null;
+  const target = yield* loadTarget(order, periodStart);
+  if (!target) return null;
+  const { grant, a } = target;
+  const previous = monthlyLimit(grant, terms);
+  const limit = atoms(maximumMicros - base);
+  if (previous !== atoms(consent.maximumMicros - base) || limit <= previous) return null;
+  const method = runtime?.domain.methods.find((m) => m.method === a.method && m.asset === a.asset);
+  if (!method || limit > amount(method.maxAmount)) return null;
+  const add = limit - previous;
+  const eligible = yield* evaluateEligibility(runtime, order, periodStart, a, add, add);
+  if (
+    typeof eligible === "string" ||
+    !(yield* confirmed(runtime, order, eligible.request, consent.paymentMethodId))
+  )
+    return null;
+  return { grant, limit, request: eligible.request };
+}
+
+/** Widen the Allowance by exactly the signed raise of the monthly limit. The
+ * caller changes the consent in the same Store transaction. */
+export function* raiseRuntime(
+  runtime: CheckoutOptions["runtime"],
+  order: CheckoutOrder,
+  consent: Consent,
+  maximumMicros: number,
+  periodStart: string,
+  now: string,
+): Transaction<void> {
+  const raise = yield* runtimeRaise(runtime, order, consent, maximumMicros, periodStart);
+  const terms = order.terms.runtimeAllowance;
+  if (!raise || !runtime || !terms) conflict();
+  const { grant, limit, request } = raise;
+  const updated = yield* runtime.domain.fund(
+    true,
+    `raise.${request.allowanceId}.${money(request.maximumAmount).toString()}`,
+    canonical({ orderId: order.id, ...request }),
+    request.allowanceId,
+    { addAmount: request.addAmount },
+    now,
+    true,
+  );
+  grant.raisedAmount = decimal(limit - money(terms.maximumAmount));
+  if (
+    updated.status !== "active" ||
+    updated.stoppedAt !== null ||
+    updated.maxAmount !== request.maximumAmount ||
+    !matchesRuntimeCeiling(grant, terms, updated)
+  )
+    conflict();
+  yield* put(BINDING, "current", grant);
 }
