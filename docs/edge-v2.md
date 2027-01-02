@@ -22,7 +22,7 @@ Takoserver implements all 11 Takoform Edge Forms 2.0.0 and all 9 Edge Meters 2.0
 
 ## Why an operation failed
 
-**For the operator.** The Host writes one line of JSON to `console.error` for each attempt that failed or had no result. The line has `event: "operation_attempt_failed"`, the operation ID, resource UID, Form, action, `step` (`execute`, `reconcile`, `fence`, `recover` or `settle`), `status`, `effect`, `code` and `error`. `error` has the class, code and status of the error, its message (300 characters at most), the first frame of its stack and up to three causes. A lookup that finds no result yet writes nothing.
+**For the operator.** The Host writes one line of JSON to `console.error` for each attempt that failed or had no result. The line has `event: "operation_attempt_failed"`, the operation ID, resource UID, Form, action, `step` (`execute`, `reconcile`, `fence`, `recover` or `settle`), `status`, `effect`, `code` and `error`. `error` has the class, code and status of the error, its message (300 characters at most), the first frame of its stack and up to three causes. A lookup that finds no result yet writes nothing. An operation that the Host executes again writes `event: "operation_attempt_repeated"` with the same identifiers and the number of the repeat.
 
 The line never holds the spec. Private input values and URLs in a message are replaced. The message of a `SyntaxError` is withheld, because a parser quotes its input. An error can set `logText` to name the text that a log may show instead of its message. A target must do so for an error that repeats what a backend or a customer sent.
 
@@ -37,6 +37,8 @@ throw new EdgeV2PortError("target_unavailable", "Worker list failed", "none", { 
 The strings inserted in a `customerText` are left out of the log. Never insert a secret or the answer of a backend. When the log needs other words than the customer, keep the message for the operator and add the option `customer: customerText`...``.
 
 **The effect.** A port reports `none` only for an error that it can prove happened before any change. An ordinary error from a port leaves the operation pending, and the Host looks it up again until `operationTimeoutSeconds`. A lost attempt then ends with the effect `unknown`.
+
+**Executing again.** The Host executes an operation once. A target can offer `Target.mayRepeat` if its records can prove that every attempt has ended, that the resource was not changed, and that nothing an attempt sent can still change it. If it answers true, the Host sets the operation back to `reconciling: false` and `effect: "none"`, and the next delivery executes it with the same private inputs. This happens twice at most, and `operationTimeoutSeconds` still counts from the acceptance. The operation stays `pending`, so the Resource accepts no other change meanwhile. `createEdgeV2Target` has no `mayRepeat`.
 
 ## Failed first Create with an existing physical object
 

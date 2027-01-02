@@ -104,6 +104,21 @@ export function logAttempt(
   );
 }
 
+/** One line for an operation that runs again, because its attempt was lost before
+ * it changed anything. */
+export function logRepeat(job: Job, repeat: number): void {
+  console.error(
+    JSON.stringify({
+      event: "operation_attempt_repeated",
+      operationId: job.operationId,
+      resourceUid: job.resourceUid,
+      form: job.form,
+      action: job.action,
+      repeat,
+    }),
+  );
+}
+
 /** Text from a target that is safe to show, or null for the fixed sentence. */
 export function customerMessage(
   message: unknown,

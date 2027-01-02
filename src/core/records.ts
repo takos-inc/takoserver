@@ -31,6 +31,9 @@ export type Pending = {
   };
   leaseUntil?: number;
   attemptToken?: string;
+  /** How often a lookup proved that the attempts so far had changed nothing, and
+   * gave the intent back to be executed again. */
+  repeats?: number;
 };
 export function* resource(uid: string): Transaction<RecordState> {
   return (yield* get<RecordState>("resource", uid)) ?? notFound();

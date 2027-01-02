@@ -215,6 +215,11 @@ export type Evidence =
 export interface Target {
   execute: (job: Job, inputs: Record<string, string>) => Promise<Evidence>;
   reconcile: (job: Job) => Promise<Evidence>;
+  // Asked before `reconcile`. True is a proof: every attempt of this operation has
+  // ended without a result, the resource was not changed, and nothing that an attempt
+  // sent can still change it. The Host then executes the operation again, twice at
+  // most. Without this method the Host executes an operation once.
+  mayRepeat?: (job: Job) => Promise<boolean>;
   // Private adapter only: verify an already-created object and durably record
   // one receipt for this new operation. It must never create or replace it.
   recoverFailedCreate?: (

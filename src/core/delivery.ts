@@ -11,6 +11,8 @@ import { count, operation, type Pending, refs, resource, saveResource } from "./
 import { parseTimestamp } from "./time.ts";
 
 export const DEFAULT_DISPATCH_LEASE_MS = 30_000;
+/** An attempt that ends its own object would otherwise do so until the timeout. */
+export const MAX_REPEATS = 2;
 const OUTBOX_LEASE = "outbox-lease";
 type LeaseIndex = { id: string; attemptToken: string };
 function leaseIndexKey(leaseUntil: number, id: string): string {
@@ -28,7 +30,24 @@ type Claim = {
   reconcile: boolean;
   accepted: number;
   attemptToken: string;
+  leaseUntil: number;
+  repeats: number;
 };
+/** Only the holder of the latest token has the intent. */
+function* lease(
+  id: string,
+  pending: Pending,
+  attemptToken: string,
+  leaseUntil: number,
+): Transaction<void> {
+  if (pending.leaseUntil !== undefined)
+    yield* remove(OUTBOX_LEASE, leaseIndexKey(pending.leaseUntil, id));
+  yield* put("outbox", id, { ...pending, claimed: true, leaseUntil, attemptToken });
+  yield* put(OUTBOX_LEASE, leaseIndexKey(leaseUntil, id), {
+    id,
+    attemptToken,
+  } satisfies LeaseIndex);
+}
 export function* claim(
   organization: string,
   id: string,
@@ -62,13 +81,7 @@ export function* claim(
   };
   const attemptToken = crypto.randomUUID();
   const leaseUntil = parsedNow.ms + leaseMs;
-  if (pending.leaseUntil !== undefined)
-    yield* remove(OUTBOX_LEASE, leaseIndexKey(pending.leaseUntil, id));
-  yield* put("outbox", id, { ...pending, claimed: true, leaseUntil, attemptToken });
-  yield* put(OUTBOX_LEASE, leaseIndexKey(leaseUntil, id), {
-    id,
-    attemptToken,
-  } satisfies LeaseIndex);
+  yield* lease(id, pending, attemptToken, leaseUntil);
   if (!pending.claimed) {
     // Persist uncertainty before crossing the transaction boundary. A crash here can only trigger a lookup.
     yield* put("operation", id, {
@@ -89,15 +102,57 @@ export function* claim(
     reconcile: pending.claimed,
     accepted: Date.parse(op.createdAt),
     attemptToken,
+    leaseUntil,
+    repeats: pending.repeats ?? 0,
   };
 }
-export function* releaseLease(id: string, attemptToken: string): Transaction<void> {
+/** Whether the intent was given back since this attempt claimed it. Then it belongs
+ * to another attempt, whose result this one cannot know. */
+export function* isSuperseded(
+  id: string,
+  { repeats }: Pick<Claim, "repeats">,
+): Transaction<boolean> {
   const pending = yield* get<Pending>("outbox", id);
-  if (!pending || pending.attemptToken !== attemptToken) return;
+  return pending !== null && (pending.repeats ?? 0) !== repeats;
+}
+/** Take the intent back before an execution that starts after its lease ran out,
+ * so that no lookup that began meanwhile can give it to another attempt. */
+export function* renewLease(
+  id: string,
+  { attemptToken, repeats }: Pick<Claim, "attemptToken" | "repeats">,
+  leaseUntil: number,
+): Transaction<boolean> {
+  const pending = yield* get<Pending>("outbox", id);
+  if (!pending || (pending.repeats ?? 0) !== repeats) return false;
+  yield* lease(id, pending, attemptToken, leaseUntil);
+  return true;
+}
+/** False: another attempt has the intent. */
+export function* releaseLease(
+  id: string,
+  attemptToken: string,
+  changes: Partial<Pending> = {},
+): Transaction<boolean> {
+  const pending = yield* get<Pending>("outbox", id);
+  if (!pending || pending.attemptToken !== attemptToken) return false;
   if (pending.leaseUntil !== undefined)
     yield* remove(OUTBOX_LEASE, leaseIndexKey(pending.leaseUntil, id));
   const { leaseUntil: _leaseUntil, attemptToken: _attemptToken, ...rest } = pending;
-  yield* put("outbox", id, rest);
+  yield* put("outbox", id, { ...rest, ...changes });
+  return true;
+}
+/** Give the intent back after a lookup proved that nothing was changed. The next
+ * delivery executes it like a new one, within the time of the same operation. */
+export function* repeat(
+  id: string,
+  { attemptToken, repeats }: Pick<Claim, "attemptToken" | "repeats">,
+  now: string,
+): Transaction<boolean> {
+  if (!(yield* releaseLease(id, attemptToken, { claimed: false, repeats: repeats + 1 })))
+    return false;
+  const op = yield* operation(id);
+  yield* put("operation", id, { ...op, reconciling: false, effect: "none", updatedAt: now });
+  return true;
 }
 export function* releaseExpiredLeases(now: string, limit: number): Transaction<number> {
   const parsedNow = parseTimestamp(now);
