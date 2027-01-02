@@ -532,20 +532,32 @@ for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
       await checkout.cancel(buyer, org, { service: "management", operationId: "stop_m" });
       await checkout.advanceCollection(org, rail);
       expect(payments).toEqual(["2", "0.01000053"]);
-      const confirm = () =>
-        store.transact(org, () =>
+      const run = <T>(work: Parameters<typeof store.transact<T>>[1]) => store.transact(org, work);
+      const ended = () => run(() => settlement.allowance(true, grant.allowanceId));
+      await expect(
+        run(() =>
           settlement.confirmClose(grant.allowanceId, clock.at, true, true, "0.00000053", "0", null),
-        );
-      await expect(confirm()).rejects.toMatchObject({ code: "allowance-state-conflict" });
-      expect(await store.transact(org, () => settlement.finishClosing(next))).toBe(0);
+        ),
+      ).rejects.toMatchObject({ code: "allowance-state-conflict" });
+      // It closes on its complete usage, weeks before the month is billed.
+      const closes = new Date((await run(() => settlement.nextClose())) ?? 0).toISOString();
+      expect(closes < next).toBe(true);
+      expect(await run(() => settlement.finishClosing(closes))).toBe(1);
+      const final = { settledAt: closes, finalAmount: "0.00000053" };
+      expect(await ended()).toMatchObject({
+        status: "closed",
+        billedAmount: "0",
+        settlement: { ...final, billedAmount: "0", receiptUrl: null },
+      });
       clock.at = next;
       await checkout.advanceCollection(org, rail);
       expect((await ledger.invoice(buyer, org, first)).totalMicros).toBe(2010000);
       expect((await ledger.invoice(buyer, org, first)).totalSubmicros).toBe(53);
-      expect(await store.transact(org, () => settlement.finishClosing(clock.at))).toBe(1);
-      expect(
-        await store.transact(org, () => settlement.allowance(true, grant.allowanceId)),
-      ).toMatchObject({ status: "closed", settlement: { finalAmount: "0.00000053" } });
+      expect(await ended()).toMatchObject({
+        status: "closed",
+        billedAmount: "0.00000053",
+        settlement: { ...final, billedAmount: "0.00000053" },
+      });
       expect(payments).toEqual(["2", "0.01000053"]);
       expect(replenishments).toEqual([]);
       return;
