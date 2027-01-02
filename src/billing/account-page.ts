@@ -976,6 +976,13 @@ function usageCard(view: View, summaryInOverview = false): string {
   }
   return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${shown(usage.projectedMicros, usage.projectedSubmicros)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${shown(usage.usageMicros, usage.usageSubmicros)} ・予約中 ${shown(usage.reservedMicros, usage.reservedSubmicros)}${currency === "USD" && !threshold ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${utcTime(usage.asOf)}</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">${view.usageLabel ? "利用先ごとの内訳" : "アプリ別の内訳"}</h2>${apps || '<p class="muted">この期間の利用先ごとの明細はありません。</p>'}</section></div>`;
 }
+/** A wallet without money stops at once. A card charge that failed does not:
+ * running apps go on until the unpaid use reaches its limit. */
+function unpaidNotice(status: Status): string {
+  const text = "支払いの確認が必要です。";
+  if (!status.collection) return `${text}新しい有料処理は停止しています。`;
+  return `${text}${status.active.runtime ? "稼働中のアプリはまだ動きますが、未払いが増えると停止します。" : ""}新しい契約や変更は、支払いが済むとできます。`;
+}
 function collectionCard(summary: ThresholdSummary, payable: boolean): string {
   const labels = {
     unstarted: "未契約",
@@ -1744,7 +1751,7 @@ function accountOverviewCard(
                 : status.collection?.state === "pending" || status.collection?.state === "due"
                   ? `<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい申込みは受け付けません。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
                   : status.wallet?.suspended || view.usage.blocked
-                    ? '<p class="notice error">支払いの確認が必要です。新しい有料処理は停止しています。</p>'
+                    ? `<p class="notice error">${unpaidNotice(view.status)}</p>`
                     : signup && (status.quoteUnavailable || status.availableServices?.length === 0)
                       ? '<p class="notice">現在、新たに申し込めるサービスはありません。利用状況や明細の確認、契約の終了は引き続き行えます。</p>'
                       : canSignup && (!webSession.paymentMethod || !view.paymentMethodAvailable)
@@ -1820,7 +1827,7 @@ function render(
   const blocked = view.usage.blocked
     ? processing
       ? '<div class="notice" role="status">決済結果を確認中です。確認が終わるまで新しい申込みは受け付けません。</div>'
-      : '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
+      : `<div class="notice error" role="alert">${unpaidNotice(view.status)}</div>`
     : "";
   const overview = accountOverviewCard(view, session, web, signup);
   const limit = session.audience === "web" ? limitRaiseCard(view, session.csrfToken) : "";
