@@ -450,8 +450,11 @@ export function createSelfHostContainerPort(
       chmodSync(opDir, 0o700);
 
       try {
-        let dockerConfigEnv: Readonly<Record<string, string>> | undefined;
-        // Authenticate to registry using an isolated per-operation DOCKER_CONFIG — never touch ~/.docker!
+        // Every pull uses a Docker configuration of its own, which starts empty. Without one, the
+        // CLI takes the operator's login, and a customer could run the operator's private images.
+        const dockerConfig = { DOCKER_CONFIG: join(opDir, "docker-config") };
+        mkdirSync(dockerConfig.DOCKER_CONFIG, { mode: 0o700 });
+        chmodSync(dockerConfig.DOCKER_CONFIG, 0o700);
         if (registryAuthSecret) {
           const parsedAuth = parseRegistryAuthSecret(ctx.inputs[registryAuthSecret] ?? "");
           if (!parsedAuth) {
@@ -460,15 +463,11 @@ export function createSelfHostContainerPort(
               customerText`The registry credential is not valid JSON of the expected form`,
             );
           }
-          const dockerCfgDir = join(opDir, "docker-config");
-          mkdirSync(dockerCfgDir, { mode: 0o700 });
-          chmodSync(dockerCfgDir, 0o700);
-          dockerConfigEnv = { DOCKER_CONFIG: dockerCfgDir };
           const username = parsedAuth.kind === "basic" ? parsedAuth.username : "oauth2";
           const secret = parsedAuth.kind === "basic" ? parsedAuth.password : parsedAuth.bearer;
           const login = await docker.run(
             ["login", registry, "--username", username, "--password-stdin"],
-            { stdin: secret, env: dockerConfigEnv },
+            { stdin: secret, env: dockerConfig },
           );
           if (login.exitCode !== 0) {
             throw new EdgeV2PortError(
@@ -478,10 +477,7 @@ export function createSelfHostContainerPort(
           }
         }
 
-        const pull = await docker.run(
-          ["pull", image],
-          dockerConfigEnv ? { env: dockerConfigEnv } : undefined,
-        );
+        const pull = await docker.run(["pull", image], { env: dockerConfig });
         if (pull.exitCode !== 0) {
           throw new EdgeV2PortError(
             "image_pull_failed",
@@ -492,6 +488,7 @@ export function createSelfHostContainerPort(
         const runArgs = [
           "run",
           "-d",
+          "--pull=never",
           "--name",
           candidateName,
           "--init",
