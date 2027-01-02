@@ -186,7 +186,9 @@ export type ThresholdPaymentReview = Readonly<{
   anchor: string;
   period: Readonly<{ start: string; end: string }>;
   activeOrders: Readonly<Record<Service, string | null>>;
-  binding: Readonly<Grant> | null;
+  /** Without the usage of the month. It grows while the customer reads the
+   * review, and would make every approval of a running agreement stale. */
+  binding: Readonly<Omit<Grant, "monthly">> | null;
   head: Readonly<CollectionHead>;
   failedAttempt: Readonly<Attempt> | null;
 }>;
@@ -478,6 +480,10 @@ function* authorize(
   if (!rights.billing || (write && !rights.write)) throw new Problem(403, "forbidden");
 }
 
+function withoutUsage({ monthly: _monthly, ...grant }: Grant): Omit<Grant, "monthly"> {
+  return grant;
+}
+
 function* thresholdPaymentReview(
   grant: Authorize,
   options: CheckoutOptions,
@@ -599,7 +605,7 @@ function* thresholdPaymentReview(
     anchor,
     period: periodBounds(anchor, now),
     activeOrders,
-    binding,
+    binding: binding && withoutUsage(binding),
     head,
     failedAttempt: failed,
   };
