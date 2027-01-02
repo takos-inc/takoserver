@@ -190,6 +190,8 @@ type View = {
   canManage: boolean;
   /** Absent when the operator or this agreement has no such change. */
   limitRaise?: { minimumMicros: number; maximumMicros: number } | null;
+  /** Nothing is active now. The limit can be raised here once something is. */
+  limitRaiseLater?: true;
   /** Absent when the operator or this agreement has no payment on this page. */
   payment?: {
     offers: PaymentOffer[];
@@ -976,6 +978,13 @@ function usageCard(view: View, summaryInOverview = false): string {
   }
   return `<section class="card hero" aria-labelledby="usage-title"><p class="eyebrow">今期の合計</p><h2 id="usage-title">請求見込み</h2><div class="amount">${shown(usage.projectedMicros, usage.projectedSubmicros)}</div><p class="muted">基本料 ${baseCharge} ・従量利用 ${shown(usage.usageMicros, usage.usageSubmicros)} ・予約中 ${shown(usage.reservedMicros, usage.reservedSubmicros)}${currency === "USD" && !threshold ? ` ・最低月額との差額 ${money(usage.minimumAdjustmentMicros, currency)}` : ""}</p>${limit}<p class="small muted">集計時点 ${utcTime(usage.asOf)}</p></section><div class="grid"><section class="card" aria-labelledby="product-title"><h2 id="product-title">製品別の内訳</h2>${products}</section><section class="card" aria-labelledby="app-title"><h2 id="app-title">${view.usageLabel ? "利用先ごとの内訳" : "アプリ別の内訳"}</h2>${apps || '<p class="muted">この期間の利用先ごとの明細はありません。</p>'}</section></div>`;
 }
+/** A wallet without money stops at once. A card charge that failed does not:
+ * running apps go on until the unpaid use reaches its limit. */
+function unpaidNotice(status: Status): string {
+  const text = "支払いの確認が必要です。";
+  if (!status.collection) return `${text}新しい有料処理は停止しています。`;
+  return `${text}${status.active.runtime ? "稼働中のアプリはまだ動きますが、未払いが増えると停止します。" : ""}新しい契約や変更は、支払いが済むとできます。`;
+}
 function collectionCard(summary: ThresholdSummary, payable: boolean): string {
   const labels = {
     unstarted: "未契約",
@@ -1200,7 +1209,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     return '<p class="notice">現在の料金表では新しい申込みを受け付けていません。残高や明細の確認、契約の終了は引き続き行えます。</p>';
   if (!available.length) {
     if (baseOnly && view.status.availableServices?.includes("runtime") !== false)
-      return baseOnlyNotice(threshold);
+      return baseOnlyNotice(threshold, !!view.limitRaise);
     return '<p class="notice">現在、新たに申し込めるサービスはありません。明細の確認や契約の終了は引き続き行えます。</p>';
   }
   if (!session.paymentMethod || !view.paymentMethodAvailable) {
@@ -1237,7 +1246,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     ? currency === "JPY"
       ? `月額基本料 ${money(consent.monthlyBaseMicros ?? 0, "JPY")}、月間上限、支払い方法、請求期間を引き継ぎます。基本料は同じ組織で月に一度だけです。`
       : threshold
-        ? `上の料金概要に表示した基本料と従量精算の条件を引き継ぎます。月間上限、支払い方法、請求期間もそのままです。${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
+        ? `上の料金概要に表示した基本料と従量精算の条件を引き継ぎます。月間上限、支払い方法、請求期間もそのままです。${view.limitRaiseLater ? "月間上限は、契約したあとにこの画面で上げられます。" : ""}${consent.cardMinimumMicros === undefined ? "" : `カード最低額 ${money(consent.cardMinimumMicros, "USD")} と端数処理も引き継ぎます。`}`
         : `最低月額 ${money(consent.minimumMicros, "USD")}、月間上限、支払い方法、請求期間を引き継ぎます。`
     : currency === "JPY"
       ? `月額基本料 ${money(view.status.wallet?.monthlyBaseMicros ?? 0, "JPY")}。有料契約が一つ以上あれば組織あたり月に一度だけ請求し、管理と稼働で二重にはなりません。上限には基本料を含めます。従量利用や稼働契約の追加には、基本料より大きい上限が必要です。`
@@ -1247,7 +1256,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
   const details = `<input type="hidden" name="requestId" value="${randomKey()}">${choices}
     <label for="maximum">${currency === "JPY" ? "月間の総額上限 (円)" : "月間の総額上限 (USD)"}</label>
     <input id="maximum" name="maximum" type="text" inputmode="${currency === "JPY" ? "numeric" : "decimal"}" autocomplete="off" ${limit}>
-    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice(threshold) : ""}
+    <p class="small muted">${hint}</p>${cardTerms}${baseOnly ? baseOnlyNotice(threshold, view.limitRaiseLater || !!view.limitRaise) : ""}
     <p class="small">支払い方法　<strong>${esc(session.paymentMethod.label)}</strong></p>
     <button type="submit">選択したサービスの見積もりへ</button>`;
   return `<section id="signup-title" class="card" aria-labelledby="quote-title">
@@ -1404,9 +1413,9 @@ function orderPrices(
   }
   return parts.join("");
 }
-const baseOnlyNotice = (automatic: boolean) =>
+const baseOnlyNotice = (automatic: boolean, raisable = false) =>
   automatic
-    ? '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。再契約しても上限は変わりません。</p>'
+    ? `<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。${raisable ? "契約したあとに、この画面で上限を上げると追加できます。" : "再契約しても上限は変わりません。"}</p>`
     : '<p class="notice">月間上限が基本料と同額のため、従量利用や稼働契約の追加はできません。入金や再契約で上限は変わりません。</p>';
 
 function orderNotice(
@@ -1517,7 +1526,7 @@ function orderCard(
       : "";
   const meteredLimit =
     (terms.currency === "JPY" || threshold) && "monthlyBaseMicros" in terms
-      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice(threshold) : ""}`
+      ? `<div class="row"><span>従量料金の月間上限</span><span>${money(order.consent.maximumMicros - terms.monthlyBaseMicros, terms.currency)}</span></div>${order.consent.maximumMicros === terms.monthlyBaseMicros ? baseOnlyNotice(threshold, view.limitRaiseLater || !!view.limitRaise) : ""}`
       : "";
   const orderTime =
     state === "approved" && order.approvedAt
@@ -1744,7 +1753,7 @@ function accountOverviewCard(
                 : status.collection?.state === "pending" || status.collection?.state === "due"
                   ? `<p class="small muted">支払いを確認中です。決済結果が確定するまで新しい申込みは受け付けません。<a href="${esc(refreshPath)}">支払い状況を更新</a></p>`
                   : status.wallet?.suspended || view.usage.blocked
-                    ? '<p class="notice error">支払いの確認が必要です。新しい有料処理は停止しています。</p>'
+                    ? `<p class="notice error">${unpaidNotice(view.status)}</p>`
                     : signup && (status.quoteUnavailable || status.availableServices?.length === 0)
                       ? '<p class="notice">現在、新たに申し込めるサービスはありません。利用状況や明細の確認、契約の終了は引き続き行えます。</p>'
                       : canSignup && (!webSession.paymentMethod || !view.paymentMethodAvailable)
@@ -1820,7 +1829,7 @@ function render(
   const blocked = view.usage.blocked
     ? processing
       ? '<div class="notice" role="status">決済結果を確認中です。確認が終わるまで新しい申込みは受け付けません。</div>'
-      : '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
+      : `<div class="notice error" role="alert">${unpaidNotice(view.status)}</div>`
     : "";
   const overview = accountOverviewCard(view, session, web, signup);
   const limit = session.audience === "web" ? limitRaiseCard(view, session.csrfToken) : "";
@@ -2085,8 +2094,15 @@ export function createAccountPage(
             })
             .catch(() => null)
         : undefined;
+    const limitRaiseLater =
+      options.limitRaise &&
+      purchase &&
+      (!consent || consent.collectionMode === "threshold-v1") &&
+      !status.active.management &&
+      !status.active.runtime;
     return {
       ...(limitRaise === undefined ? {} : { limitRaise }),
+      ...(limitRaiseLater ? { limitRaiseLater } : {}),
       ...(payment === undefined ? {} : { payment }),
       // GET accepts a review cursor or order ID, while POST must never inherit either.
       postUrl: page.href,

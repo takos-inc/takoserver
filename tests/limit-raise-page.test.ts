@@ -6,9 +6,12 @@ const baseUrl = "https://account.example/v1";
 const pageUrl = "https://account.example/account";
 const csrfToken = "test-csrf-0123456789-0123456789-012345";
 
-async function site(services: ("management" | "runtime")[] = ["management", "runtime"]) {
+async function site(
+  services: ("management" | "runtime")[] = ["management", "runtime"],
+  maximumMicros = 3_000_000,
+) {
   const f = rig();
-  await f.buy(services, 3_000_000);
+  await f.buy(services, maximumMicros);
   const person = { ...who, actor: "owner" };
   const faults = { range: false, lostReply: false };
   const api = createAccountApi({
@@ -216,4 +219,39 @@ test("the page says what holds a change back, and hides it where there is none",
   g.later(1000);
   await g.checkout.cancel(who, org, { operationId: "stop", service: "runtime" });
   expect(await g.get()).not.toContain("月間上限を上げる");
+});
+
+test("a customer who returns in a later month signs up with the old limit and raises it", async () => {
+  const later = "月間上限は、契約したあとにこの画面で上げられます。";
+  const baseOnly = "契約したあとに、この画面で上限を上げると追加できます。";
+  for (const [services, maximumMicros] of [
+    [["management", "runtime"], 3_000_000],
+    [["management"], 2_000_000],
+  ] as [("management" | "runtime")[], number][]) {
+    const f = await site(services, maximumMicros);
+    f.later(1000);
+    for (const service of services)
+      await f.checkout.cancel(who, org, { operationId: `stop-${service}`, service });
+    f.clock.at = "2026-03-14T00:00:00.000Z";
+    await f.advance();
+    await f.advance();
+    f.later(1000);
+    const returned = await f.get();
+    expect(returned).toContain(later);
+    expect(returned.includes(baseOnly)).toBe(maximumMicros === 2_000_000);
+    expect(returned).not.toContain("再契約しても上限は変わりません");
+    expect(returned).not.toContain('id="limit-title"');
+    expect(await f.get(f.without)).not.toContain(later);
+
+    await f.buy(services, maximumMicros);
+    f.later(1000);
+    expect(await f.get()).toContain('<h2 id="limit-title">月間上限を上げる</h2>');
+    const { fields } = await f.confirmation("20.00");
+    expect((await f.post(fields)).status).toBe(200);
+    expect(await f.limit()).toBe(20_000_000);
+    if (!services.includes("runtime")) await f.buy(["runtime"], 20_000_000);
+    expect((await f.checkout.current(who, org)).active.runtime).toBe(true);
+    // The month is paid once.
+    expect(f.payments).toEqual(["2", "2"]);
+  }
 });

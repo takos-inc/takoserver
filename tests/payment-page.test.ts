@@ -166,6 +166,10 @@ test("a failed bill is paid once with the same card", async () => {
   const page = await f.get();
   expect(section(page)).toContain("従量料金の自動精算");
   expect(section(page)).toContain("Card 1 · 2026-01-14 00:00:10 UTC");
+  // The page must not say that apps stopped. They go on while the bill is open.
+  expect(page).toContain("稼働中のアプリはまだ動きますが、未払いが増えると停止します。");
+  expect(page).not.toContain("停止しています");
+  await f.spend(await f.resource(), "1");
   expect(section(page)).toContain('<a href="/account/payment-method">別のカードを登録する</a>');
   expect(f.labels(page)).toEqual([same]);
   expect(page).toContain("上の「お支払い」を確認してください。");
