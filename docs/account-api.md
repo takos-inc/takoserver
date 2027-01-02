@@ -201,7 +201,7 @@ For a runtime purchase, configure `runtime` with a canonical HTTPS Host origin, 
 
 The operator's synchronous `backingConfirmed` reads trusted approval evidence for this organization, payment method, order and amount. Recheck it for approval and delegation. Network calls belong outside these transactions. Activation, opening the allowance and recording the receipt commit together. Failure rolls all three back. An exact retry returns the original order and the current services. The authorized service reads the active binding after approval and the consuming Host checks each use. Never copy an ID from a browser field. A plan without this adapter grants no allowance.
 
-Cancelling management preserves the runtime grant. Cancelling runtime removes the current binding and starts closing the associated allowance. The operator must finish metering and settle outstanding amounts separately. The Host then closes the allowance by itself, once nothing is held or unbilled and `usageDelayLimitSeconds` have passed since it stopped. Replaying a prior approval cannot restore the binding. Period close preserves cumulative charges and the lifetime ceiling. An
+Cancelling management preserves the runtime grant. Cancelling runtime removes the current binding and starts closing the associated allowance. The operator must finish metering and settle outstanding amounts separately. The Host then closes the allowance by itself, once nothing is held and `usageDelayLimitSeconds` have passed since it stopped. Replaying a prior approval cannot restore the binding. Period close preserves cumulative charges and the lifetime ceiling. An
 increase needs explicit authorization. An unrecognized ceiling cannot be
 used for automatic service or Direct Login.
 

@@ -2004,20 +2004,22 @@ export class Settlement {
     if (!Number.isSafeInteger(deadline)) throw new Error("Invalid allowance expiry deadline");
     return deadline;
   }
-  /** When nothing is held or left to bill, an ended Allowance closes once the
-   * published delay for late usage is over. Null while money is still open: the
-   * transaction that settles it decides the next deadline. */
+  /** When nothing is held, an ended Allowance closes once the published delay
+   * for late usage is over. Null while a hold is open: the transaction that
+   * settles it decides the next deadline. The card pays at the end of the billing
+   * month, which may be weeks later, and then completes the settlement. */
   private closesAt(a: Allowance | null): number | null {
     if (
       a?.status !== "closing" ||
       !a.stoppedAt ||
       amount(a.heldAmount) !== 0n ||
-      amount(a.billedAmount) !== amount(a.chargedAmount)
+      (this.config.collectionMode !== "threshold-v1" &&
+        amount(a.billedAmount) !== amount(a.chargedAmount))
     )
       return null;
     return timestamp(a.stoppedAt) + this.config.usageDelayLimitSeconds * 1000;
   }
-  /** Issue the final settlement of every ended Allowance whose money is settled. */
+  /** Issue the final settlement of every ended Allowance whose usage is complete. */
   *finishClosing(now: string, limit = Infinity): Transaction<number> {
     now = normalizeTimestamp(now);
     let count = 0;
@@ -2064,12 +2066,10 @@ export class Settlement {
     const a = fromRow(yield* get<Allowance>("allowance", id));
     if (a.status !== "closing" || !drained || !confirmed || amount(a.heldAmount) !== 0n)
       problem(409, "allowance-state-conflict");
-    // The threshold collector owns the standing statement for this lane.
-    // Closing early would either drop or double-apply an attributed charge.
+    // The threshold collector alone says what is billed, also after this.
     if (
       this.config.collectionMode === "threshold-v1" &&
-      (amount(a.billedAmount) !== amount(a.chargedAmount) ||
-        amount(billedAmount) !== amount(a.billedAmount))
+      amount(billedAmount) !== amount(a.billedAmount)
     )
       problem(409, "allowance-state-conflict");
     if (amount(billedAmount) > amount(a.chargedAmount)) invalidSpec();
