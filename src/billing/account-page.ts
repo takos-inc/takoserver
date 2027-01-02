@@ -23,6 +23,22 @@ export type AccountPageSession =
       paymentMethodPath?: string;
     }
   | { audience: "mobile-read"; organizationLabel: string };
+/** The operator's private review of a higher monthly limit. This page only
+ * shows it. The Host that issues and applies the review owns every rule. */
+export type LimitRaise = {
+  /** The limits this person may choose now, or null while no raise is possible. */
+  range: (
+    request: Request,
+    current: { maximumMicros: number; monthlyBaseMicros: number; runtime: boolean },
+  ) => Promise<{ minimumMicros: number; maximumMicros: number } | null>;
+  /** Issue the one current review of this limit. */
+  review: (
+    request: Request,
+    maximumMicros: number,
+  ) => Promise<{ id: string; previousMaximumMicros: number } | null>;
+  /** Apply that review once. False when it is used, replaced, expired or stale. */
+  apply: (request: Request, id: string, maximumMicros: number) => Promise<boolean>;
+};
 export type AccountPageOptions = {
   pageUrl: string;
   apiBaseUrl: string;
@@ -32,6 +48,8 @@ export type AccountPageOptions = {
    * ambiguous destinations retain their original references. Never changes
    * the ledger, groups rows, or authorizes a payment. */
   usageLabel?: (ref: string) => string | undefined;
+  /** Optional. Without it the page does not mention a change of the limit. */
+  limitRaise?: LimitRaise;
   // The host authenticates the incoming browser request and decides audience.
   authenticate: (request: Request) => Promise<AccountPageSession | null>;
   // Local composition with createAccountApi. The host forwards verified auth
@@ -127,6 +145,8 @@ type View = {
   usage: AccountUsage;
   order: CheckoutStatus | null;
   canManage: boolean;
+  /** Absent when the operator or this agreement has no such change. */
+  limitRaise?: { minimumMicros: number; maximumMicros: number } | null;
   paymentMethodAvailable: boolean;
   statementPage: {
     statement: ThresholdStatement;
@@ -1418,6 +1438,39 @@ function cancelCards(
     .join("");
 }
 
+function limitRaiseCard(view: View, csrf: string): string {
+  const range = view.limitRaise;
+  const current = view.status.consent?.maximumMicros;
+  if (range === undefined || current === undefined) return "";
+  const state = view.status.collection?.state;
+  const body =
+    range && range.minimumMicros <= range.maximumMicros
+      ? `<p id="limit-help">今の月間上限は ${money(current, "USD")} です。${money(range.minimumMicros, "USD")} から ${money(range.maximumMicros, "USD")} まで、セント単位で入力できます。アプリは動かしたまま変更できます。</p><form method="post">${formFields("raise-limit", csrf, '<label for="limit">新しい月間上限（USD）</label><input id="limit" name="maximum" type="text" inputmode="decimal" autocomplete="off" required aria-describedby="limit-help">')}<button type="submit">確認へ進む</button></form>`
+      : `<p>${
+          range
+            ? `今の月間上限 ${money(current, "USD")} は、設定できる最大の額です。`
+            : state === "failed" || state === "action-required"
+              ? "支払いが済むと変更できます。"
+              : state === "pending" || state === "due"
+                ? "支払いの確認が終わると変更できます。"
+                : "今は変更できません。時間をおいて、この画面をもう一度開いてください。"
+        }</p>`;
+  return `<section class="card" aria-labelledby="limit-title"><h2 id="limit-title">月間上限を上げる</h2>${body}</section>`;
+}
+function limitReviewPage(
+  pageUrl: string,
+  csrf: string,
+  review: { id: string; previousMaximumMicros: number },
+  maximumMicros: number,
+): Response {
+  const next = money(maximumMicros, "USD");
+  const fields = `<input type="hidden" name="maximumMicros" value="${maximumMicros}"><input type="hidden" name="review" value="${esc(review.id)}">`;
+  return html(
+    "月間上限の確認",
+    `<section class="card" aria-labelledby="limit-title"><h1 id="limit-title">月間上限を上げる</h1><div class="row"><span>今の月間上限</span><span>${money(review.previousMaximumMicros, "USD")}</span></div><div class="row"><span>新しい月間上限</span><span>${next}</span></div><p>基本料と利用料の合計の上限です。今期から毎月使います。上限を変えるだけでは請求されません。</p><p>上限で止まっていたアプリは、自動でまた動きます。「${serviceNames.runtime}」を契約している間は、上限を下げられません。</p><form method="post">${formFields("confirm-limit", csrf, fields)}<button type="submit">月間上限を ${next} に上げる</button></form><p class="small muted">この確認は5分間使えます。<a href="${esc(pageUrl)}">変更しないで戻る</a></p></section>`,
+  );
+}
+
 function accountOverviewCard(
   view: View,
   session: AccountPageSession,
@@ -1519,7 +1572,7 @@ function accountOverviewCard(
           const capSummary =
             cap === undefined
               ? ""
-              : `<div class="row"><span>月間総額上限</span><span>${money(cap, "USD")}</span></div><div class="row"><span>上限までの残り</span><span>${wholeCents(Math.max(0, cap - view.usage.projectedMicros - (view.usage.projectedSubmicros ? 1 : 0)))}</span></div>`;
+              : `<div class="row"><span>月間総額上限</span><span>${money(cap, "USD")}${view.limitRaise && view.limitRaise.minimumMicros <= view.limitRaise.maximumMicros ? '<br><a class="small" href="#limit-title">上限を上げる</a>' : ""}</span></div><div class="row"><span>上限までの残り</span><span>${wholeCents(Math.max(0, cap - view.usage.projectedMicros - (view.usage.projectedSubmicros ? 1 : 0)))}</span></div>`;
           const paymentState = status.collection
             ? stateLabel[status.collection.state]
             : "利用状況を確認中";
@@ -1633,6 +1686,7 @@ function render(
       : '<div class="notice error" role="alert">支払いの確認が必要です。新しい有料処理は停止しています。</div>'
     : "";
   const overview = accountOverviewCard(view, session, web, signup);
+  const limit = session.audience === "web" ? limitRaiseCard(view, session.csrfToken) : "";
   const thresholdSubscriber =
     !view.order &&
     view.usage.collectionMode === "threshold-v1" &&
@@ -1653,7 +1707,7 @@ function render(
       : undefined;
   return html(
     "アカウント",
-    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
+    `${heading}${banner}${blocked}${overview}${paymentMethodLink}${limit}${order}${signup ? purchase : ""}${walletCard(view, session)}${usageCard(view, thresholdSubscriber)}${view.status.collection ? collectionCard(view.status.collection) : ""}${signup ? "" : purchase}${walletHistoryCard(view.usage)}${thresholdStatementCard(view)}`,
     200,
     undefined,
     refreshUrl,
@@ -1825,7 +1879,24 @@ export function createAccountPage(
         throw new TypeError("Invalid statement data");
       statementPage = decoded;
     }
+    const consent = status.consent;
+    // A Host without this change, or one that does not answer, offers none.
+    const limitRaise =
+      options.limitRaise &&
+      purchase &&
+      !statementRequest &&
+      consent?.collectionMode === "threshold-v1" &&
+      (status.active.management || status.active.runtime)
+        ? await options.limitRaise
+            .range(browser, {
+              maximumMicros: consent.maximumMicros,
+              monthlyBaseMicros: consent.monthlyBaseMicros,
+              runtime: status.active.runtime,
+            })
+            .catch(() => null)
+        : undefined;
     return {
+      ...(limitRaise === undefined ? {} : { limitRaise }),
       // GET accepts a review cursor or order ID, while POST must never inherit either.
       postUrl: page.href,
       sandbox: options.paymentSandbox === true,
@@ -1844,6 +1915,70 @@ export function createAccountPage(
           ? purchase.paymentMethodId === session.paymentMethod.id
           : purchase.paymentMethodId === null),
     };
+  }
+  async function raiseLimit(
+    request: Request,
+    session: Extract<AccountPageSession, { audience: "web" }>,
+    fields: URLSearchParams,
+  ): Promise<Response> {
+    const confirming = one(fields, "action") === "confirm-limit";
+    const names = confirming ? ["maximumMicros", "review"] : ["maximum"];
+    if (
+      [...fields.keys()].length !== names.length + 2 ||
+      names.some((name) => one(fields, name) === null)
+    )
+      return error("フォームを確認してください。", 400);
+    const raise = options.limitRaise;
+    if (!raise) return error("この操作は使用できません。", 400);
+    if (!confirming) {
+      const view = await load(request, session, null, null);
+      const range = view.limitRaise;
+      if (!range || range.minimumMicros > range.maximumMicros)
+        return render(view, session, undefined, "今は月間上限を変更できません。");
+      const amount = amountMicros(one(fields, "maximum")?.trim() ?? "", "USD");
+      if (
+        amount === null ||
+        amount % 10_000 !== 0 ||
+        amount < range.minimumMicros ||
+        amount > range.maximumMicros
+      )
+        return render(
+          view,
+          session,
+          undefined,
+          `新しい月間上限は ${money(range.minimumMicros, "USD")} から ${money(range.maximumMicros, "USD")} まで、セント単位で入力してください。`,
+        );
+      const review = await raise.review(request, amount);
+      if (!review)
+        return render(
+          await load(request, session, null, null),
+          session,
+          undefined,
+          "状態が変わったため、月間上限を変更できません。利用状況を確認してください。",
+        );
+      return limitReviewPage(page.href, session.csrfToken, review, amount);
+    }
+    const maximum = Number(one(fields, "maximumMicros"));
+    const id = one(fields, "review");
+    if (!positiveCent(maximum) || !safeId(id)) return error("確認画面を開き直してください。", 400);
+    // The answer can be lost after a successful change, and a reload sends the
+    // form again. Only the limit that is stored now tells what happened.
+    const applied = await raise.apply(request, id, maximum).catch(() => null);
+    const view = await load(request, session, null, null);
+    if (applied || view.status.consent?.maximumMicros === maximum)
+      return render(
+        view,
+        session,
+        `月間上限を ${money(maximum, "USD")} に上げました。上限で止まっていたアプリは、自動でまた動きます。`,
+      );
+    return render(
+      view,
+      session,
+      undefined,
+      applied === false
+        ? `変更していません。今の月間上限は ${money(view.status.consent?.maximumMicros ?? 0, "USD")} です。確認の期限が切れたか、状態が変わりました。もう一度入力してください。`
+        : "月間上限を変更できたか、まだ確認できません。少し待ってから、この画面で月間上限を確認してください。",
+    );
   }
   return async (request) => {
     const url = new URL(request.url);
@@ -1940,6 +2075,13 @@ export function createAccountPage(
       confirm = one(fields, "confirm");
     if (csrf === null || !constantEqual(csrf, session.csrfToken) || !action)
       return error("確認画面を開き直してください。", 403);
+    if (action === "raise-limit" || action === "confirm-limit") {
+      try {
+        return await raiseLimit(request, session, fields);
+      } catch {
+        return error("現在の利用状況を確認できません。", 503);
+      }
+    }
     let body: unknown,
       path = "",
       key: string | undefined,
