@@ -24,7 +24,7 @@ import { Settlement } from "../src/settlement/domain.ts";
 import { confirmFunding } from "../src/settlement/funding.ts";
 import type { Binding } from "../src/settlement/interval.ts";
 import type { Allowance, Offering, PaymentMethod } from "../src/settlement/model.ts";
-import { get, put, type Store } from "../src/storage/transaction.ts";
+import { get, put, scan, type Store } from "../src/storage/transaction.ts";
 import { memoryStore } from "./memory.ts";
 import { probeApi } from "./probe-api.ts";
 import { probeForms, probeTarget } from "./probe-fixtures.ts";
@@ -1089,6 +1089,24 @@ describe("Host.maintain expiry, switchBinding firstConfirmedAt, and outbox deliv
     const after = await store.transact("primary", () => get<Allowance>("allowance", opened.id));
     expect(after?.status).toBe("closing");
     expect(after?.stoppedAt).toBe(opened.windowExpiresAt);
+
+    // Nothing was used, so the final settlement waits only for the usage delay.
+    const closesAt = expectedExpiry + 60_000;
+    expect(await app.host.nextMaintenance("primary")).toBe(closesAt);
+    await app.host.maintain("primary");
+    expect(
+      (await store.transact("primary", () => get<Allowance>("allowance", opened.id)))?.status,
+    ).toBe("closing");
+    setNow(closesAt);
+    await app.host.maintain("primary");
+    const closed = (await (
+      await app.fetch(new Request(`${baseUrl}/allowances/${opened.id}`, { headers: writer }))
+    ).json()) as Allowance;
+    expect(closed).toMatchObject({
+      status: "closed",
+      heldAmount: "0",
+      settlement: { closeReason: "expired", finalAmount: "0", billedAmount: "0" },
+    });
     expect(await app.host.nextMaintenance("primary")).toBeNull();
 
     // Verify settlement_expiry index tracks extension (moving old key -> new key), bounded batching, and close removal
@@ -1184,7 +1202,13 @@ describe("Host.maintain expiry, switchBinding firstConfirmedAt, and outbox deliv
     expect(firstBatch.more).toBe(true);
     const secondBatch = await app.host.maintain("primary", 1);
     expect(secondBatch.expired).toBe(1);
-    expect(await app.host.nextMaintenance("primary")).toBeNull();
+    const ending = (
+      await store.transact("primary", () => scan<Allowance>("allowance", "", null, 256))
+    ).filter(({ value }) => value.status === "closing");
+    expect(ending).toHaveLength(2);
+    expect(await app.host.nextMaintenance("primary")).toBe(
+      Math.min(...ending.map(({ value }) => Date.parse(value.stoppedAt!))) + 60_000,
+    );
     expect(
       (await store.transact("primary", () => get<Allowance>("allowance", ext1.id)))?.status,
     ).toBe("closing");

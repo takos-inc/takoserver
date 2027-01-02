@@ -472,10 +472,11 @@ export class Host {
   async maintain(organization: string, limit = 64) {
     const { store, profile, domainReservations: reservations } = this.options;
     const now = new Date(this.time()).toISOString();
-    const { released, expired, pruned, releasedLeases, domainRecovery, dueReleases } =
+    const { released, expired, closed, pruned, releasedLeases, domainRecovery, dueReleases } =
       await store.transact(organization, function* () {
         const released = profile ? yield* profile.releaseExpiredHolds(now, limit, settleAction) : 0;
         const expired = profile ? yield* profile.expire(now, limit) : 0;
+        const closed = profile ? yield* profile.finishClosing(now, limit) : 0;
         const pruned = yield* prune(now, limit);
         const releasedLeases = yield* releaseExpiredLeases(now, limit);
         const domainRecovery = reservations
@@ -484,7 +485,7 @@ export class Host {
         const dueReleases = reservations
           ? yield* dueDomainReleases(Date.parse(now), Math.min(limit, 256))
           : { rows: [], more: false };
-        return { released, expired, pruned, releasedLeases, domainRecovery, dueReleases };
+        return { released, expired, closed, pruned, releasedLeases, domainRecovery, dueReleases };
       });
     let domainRecoveryPending = false;
     if (reservations)
@@ -513,6 +514,7 @@ export class Host {
       more:
         released === limit ||
         expired === limit ||
+        closed === limit ||
         pruned === limit ||
         releasedLeases === limit ||
         domainRecovery.more ||
@@ -526,10 +528,11 @@ export class Host {
     return this.options.store.transact(organization, function* () {
       const ordinary = yield* nextDeadline();
       const expiry = profile ? yield* profile.nextExpiry() : null;
+      const close = profile ? yield* profile.nextClose() : null;
       const lease = yield* nextOutboxLeaseDeadline();
       const domain = domainsEnabled ? yield* nextDomainAdmissionDeadline() : null;
       const release = domainsEnabled ? yield* nextDomainReleaseDeadline() : null;
-      const deadlines = [ordinary, expiry, lease, domain, release].filter(
+      const deadlines = [ordinary, expiry, close, lease, domain, release].filter(
         (v): v is number => v !== null,
       );
       return deadlines.length ? Math.min(...deadlines) : null;

@@ -1980,3 +1980,153 @@ test("a cumulative quantity may cross 18 digits while every metered reading stay
   }
   expect((await f.balance()).chargedAmount).toBe("0.000002");
 });
+
+const waive = (f: Awaited<ReturnType<typeof fixture>>, reservationId: string, at: string) =>
+  f.store.transact("org", () => f.allocator.waiveOverdueTransaction(reservationId, at));
+const windowEnd = (f: Awaited<ReturnType<typeof fixture>>, reservationId: string) =>
+  f.store.transact("org", function* () {
+    const reservation = yield* get<Reservation>("billing-reservation", reservationId);
+    if (!reservation) throw new Error("Missing reservation");
+    return yield* f.allocator.openWindowEnd(reservation);
+  });
+const late = "2026-01-31T13:32:00.000Z";
+
+test("a reservation without a measurement is given up, and a late reading costs nothing", async () => {
+  const f = await fixture("0.000003", 3);
+  await f.allocator.reserve(principal, "org", request("grant_1", { maxQuantity: "3" }));
+  await expect(
+    f.ledger.close(principal, "org", anchor, "2026-03-01T00:00:00.000Z"),
+  ).rejects.toMatchObject({ code: "billing-conflict" });
+  expect(await windowEnd(f, "meter_grant_1")).toBe(end);
+  await expect(waive(f, "meter_grant_1", "2026-01-31T12:31:59.999Z")).rejects.toMatchObject({
+    code: "invalid-spec",
+  });
+  expect((await f.balance()).heldAmount).toBe("0.000003");
+
+  const released = await waive(f, "meter_grant_1", late);
+  expect(released.status).toBe("released");
+  expect(await waive(f, "meter_grant_1", "2026-01-31T14:00:00.000Z")).toEqual(released);
+  expect(await windowEnd(f, "meter_grant_1")).toBeNull();
+  expect(await f.balance()).toMatchObject({
+    heldAmount: "0",
+    chargedAmount: "0",
+    availableAmount: "0.000003",
+  });
+  expect((await f.ledger.view(principal, "org", start)).period?.reservedMicros).toBe(0);
+
+  const evidence = reading("measurement_1", "2", { recordedAt: late });
+  for (let replay = 0; replay < 2; replay++)
+    expect(await f.allocator.record("org", "grant_1", evidence, late)).toMatchObject({
+      waived: true,
+      absorbedAmount: "0",
+      usage: { allowanceId: "alw_1", meter, quantity: "2", amount: "0", periodEnd: end },
+      reservation: { status: "released" },
+    });
+  await expect(
+    f.allocator.record("org", "grant_1", { ...evidence, resourceUid: "res_2" }, late),
+  ).rejects.toMatchObject({ code: "invalid-spec" });
+  expect((await f.balance()).chargedAmount).toBe("0");
+  expect(await f.store.transact("org", () => scan("usage", "alw_1:", null, 256))).toEqual([]);
+
+  // Its time stays covered: nobody can charge it again.
+  await expect(f.allocator.reserve(principal, "org", request("again"))).rejects.toMatchObject({
+    code: "idempotency-conflict",
+  });
+  const invoice = await f.ledger.close(principal, "org", anchor, "2026-03-01T00:00:00.000Z");
+  expect(invoice.lines).toEqual([]);
+});
+
+test("a pair without its measurements is given up, and late readings cost nothing", async () => {
+  const f = await fixture("0.003", 3000, authorize, pairedOffering);
+  const [a, b] = pairedGrants();
+  await f.store.transact("org", () =>
+    f.allocator.reservePairedTransaction(principal, "org", "lost_pair", a, b),
+  );
+  const id = "meter_pair_lost_pair";
+  expect(await windowEnd(f, id)).toBe(end);
+  await expect(waive(f, id, "2026-01-31T12:31:59.999Z")).rejects.toMatchObject({
+    code: "invalid-spec",
+  });
+  const released = await waive(f, id, late);
+  expect(released.status).toBe("released");
+  expect(await waive(f, id, "2026-01-31T14:00:00.000Z")).toEqual(released);
+  expect(await windowEnd(f, id)).toBeNull();
+  const [ra, rb] = pairedReadings("7", "9").map((r) => ({ ...r, recordedAt: late }));
+  const record = (first = ra!) =>
+    f.store.transact("org", () =>
+      f.allocator.recordPairedTransaction("lost_pair", first, rb!, late),
+    );
+  for (let replay = 0; replay < 2; replay++)
+    expect(await record()).toMatchObject({
+      waived: true,
+      absorbedAmount: "0",
+      first: { meter, quantity: "7", amount: "0" },
+      second: { meter: "https://example.test/write/1.0.0", quantity: "9", amount: "0" },
+      reservation: { status: "released" },
+    });
+  await expect(record({ ...ra!, componentId: "writes" })).rejects.toMatchObject({
+    code: "invalid-spec",
+  });
+  expect(await f.balance()).toMatchObject({ heldAmount: "0", chargedAmount: "0" });
+  expect(await f.store.transact("org", () => scan("usage", "alw_1:", null, 256))).toEqual([]);
+});
+
+test("a stored-bytes window is given up without disturbing the next one", async () => {
+  const f = await fixture("0.00001", 10, authorize, storageOffering);
+  const second = "2026-01-31T12:33:00.000Z";
+  await f.allocator.reserve(principal, "org", storageRequest("storage_1", start, end));
+  await waive(f, "meter_storage_1", end);
+  const record = (id: string, from: string, to: string, byteMilliseconds: string) =>
+    f.store.transact("org", () =>
+      f.allocator.recordStorageTransaction(id, storageReading(id, from, to, byteMilliseconds), to),
+    );
+  expect(await record("storage_1", start, end, "59001")).toMatchObject({
+    waived: true,
+    absorbedAmount: "0",
+    usage: { meter: STORAGE_BYTE_SECONDS_METER, quantity: "60", amount: "0" },
+  });
+  await f.allocator.reserve(principal, "org", storageRequest("storage_2", end, second));
+  const next = await record("storage_2", end, second, "60000");
+  expect(next.waived).toBeUndefined();
+  expect(next.usage).toMatchObject({ quantity: "60", amount: "0.000001" });
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+});
+
+test("only an open reservation of a meter can be given up", async () => {
+  const f = await fixture("0.00001", 2_000_000);
+  await f.allocator.reserve(principal, "org", request());
+  await f.allocator.record("org", "grant_1", reading(), "2026-01-31T12:32:01.000Z");
+  expect(await windowEnd(f, "meter_grant_1")).toBeNull();
+  await expect(waive(f, "meter_grant_1", late)).rejects.toMatchObject({
+    code: "allowance-state-conflict",
+  });
+  expect((await f.balance()).chargedAmount).toBe("0.000001");
+  await f.ledger.start(principal, "org", "start_2", "management", start);
+  await f.ledger.reserve(principal, "org", {
+    id: "meter_runner",
+    service: "management",
+    meter: "hosted-runner",
+    at: start,
+    priceVersion: "mock_1",
+    appId: "app_1",
+    amountMicros: 1,
+  });
+  expect(await windowEnd(f, "meter_runner")).toBeNull();
+  await expect(waive(f, "meter_runner", late)).rejects.toMatchObject({ code: "not-found" });
+  await expect(waive(f, "meter_unknown", late)).rejects.toMatchObject({ code: "not-found" });
+});
+
+test("an agreement that used nothing closes before its month does", async () => {
+  const f = await fixture("0.000002", 2);
+  await f.allocator.reserve(principal, "org", request());
+  await f.allocator.record("org", "grant_1", reading("measurement_1", "0"), late);
+  const stopped = "2026-01-31T13:00:00.000Z";
+  await f.store.transact("org", () =>
+    f.settlement.close(true, "close_key_1234567", "digest-close", "alw_1", stopped),
+  );
+  expect(await f.store.transact("org", () => f.settlement.finishClosing(late))).toBe(1);
+  expect((await f.balance()).status).toBe("closed");
+  expect(
+    (await f.ledger.close(principal, "org", anchor, "2026-03-01T00:00:00.000Z")).totalMicros,
+  ).toBe(1);
+});

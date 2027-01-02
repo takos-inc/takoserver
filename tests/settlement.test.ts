@@ -349,6 +349,70 @@ describe("Settlement exact accounting", () => {
       ),
     ).rejects.toMatchObject({ status: 409 });
   });
+  test("an ended Allowance closes by itself once its money is settled and the usage delay is over", async () => {
+    const { settlement, store } = await opened();
+    await confirmResource(store);
+    const run = <T>(work: Parameters<typeof store.transact<T>>[1]) => store.transact("org", work);
+    const read = () => run(() => settlement.allowance(true, "alw_1"));
+    const binding = await run(() =>
+      settlement.preflight(
+        "org",
+        form,
+        { offering: { id: "paid", revision: "r1" }, allowanceId: "alw_1" },
+        null,
+        "create",
+        false,
+        now,
+      ),
+    );
+    await run(() =>
+      settlement.acceptBinding(
+        "res_1",
+        binding.settlement,
+        now,
+        binding.holdAmount,
+        "op_1",
+        "create",
+      ),
+    );
+    expect(await run(() => settlement.nextClose())).toBeNull();
+    const close = (key = "key_for_close_0001", at = "2026-12-12T00:00:10.000Z") =>
+      run(() => settlement.close(true, key, "digest-close", "alw_1", at));
+    expect((await close()).status).toBe("closing");
+
+    // An open hold, then an unbilled charge: both still need more than time.
+    const later = "2026-12-12T01:00:00.000Z";
+    expect(await run(() => settlement.nextClose())).toBeNull();
+    expect(await run(() => settlement.finishClosing(later))).toBe(0);
+    await run(() => put("operation", "op_1", { action: "create" }));
+    await run(() => settlement.complete("op_1", "res_1", true, "2026-12-12T00:00:20.000Z"));
+    expect(await read()).toMatchObject({ heldAmount: "0", chargedAmount: "0.2" });
+    expect(await run(() => settlement.nextClose())).toBeNull();
+    expect(await run(() => settlement.finishClosing(later))).toBe(0);
+
+    const billed = { ...(await read()), billedAmount: "0.2" };
+    await run(() => put("allowance", "alw_1", billed));
+    const at = "2026-12-12T00:01:10.000Z";
+    expect(await run(() => settlement.nextClose())).toBe(Date.parse(at));
+    expect(await run(() => settlement.finishClosing("2026-12-12T00:01:09.999Z"))).toBe(0);
+    expect(await run(() => settlement.finishClosing(at))).toBe(1);
+    expect(await read()).toMatchObject({
+      status: "closed",
+      settlement: {
+        settledAt: at,
+        closeReason: "client_requested",
+        finalAmount: "0.2",
+        billedAmount: "0.2",
+        taxAmount: "0",
+        refundedAmount: "0",
+      },
+    });
+    expect(await run(() => settlement.nextClose())).toBeNull();
+    expect(await run(() => settlement.finishClosing(later))).toBe(0);
+    expect(await run(() => get("settlement_close", "alw_1"))).toBeNull();
+    expect((await close()).status).toBe("closed");
+    await expect(close("key_for_close_0002", later)).rejects.toMatchObject({ status: 409 });
+  });
   test("overdue hold releases and cannot be captured by a late success", async () => {
     const { settlement, store } = await opened();
     const binding = await store.transact("org", () =>

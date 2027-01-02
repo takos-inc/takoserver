@@ -537,11 +537,15 @@ for (const mode of ["renew", "end-after-both", "recover-activation"] as const)
           settlement.confirmClose(grant.allowanceId, clock.at, true, true, "0.00000053", "0", null),
         );
       await expect(confirm()).rejects.toMatchObject({ code: "allowance-state-conflict" });
+      expect(await store.transact(org, () => settlement.finishClosing(next))).toBe(0);
       clock.at = next;
       await checkout.advanceCollection(org, rail);
       expect((await ledger.invoice(buyer, org, first)).totalMicros).toBe(2010000);
       expect((await ledger.invoice(buyer, org, first)).totalSubmicros).toBe(53);
-      expect((await confirm()).status).toBe("closed");
+      expect(await store.transact(org, () => settlement.finishClosing(clock.at))).toBe(1);
+      expect(
+        await store.transact(org, () => settlement.allowance(true, grant.allowanceId)),
+      ).toMatchObject({ status: "closed", settlement: { finalAmount: "0.00000053" } });
       expect(payments).toEqual(["2", "0.01000053"]);
       expect(replenishments).toEqual([]);
       return;
