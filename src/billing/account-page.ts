@@ -1263,7 +1263,7 @@ function quoteForm(view: View, session: Extract<AccountPageSession, { audience: 
     <p class="eyebrow">${restarting ? "サービスの再開" : "サービスを追加"}</p>
     <h2 id="quote-title">選んだサービスだけを見積もる</h2>
     <p class="muted">${restarting ? "現在の単価を確認し、承認すると契約が再開します。これまでの利用分には当時の単価が適用されます。" : `見積もりだけでは料金は発生しません。次の画面で単価、${currency === "JPY" || newThreshold ? "基本料" : "最低額"}、上限を確認します。`}</p>
-    ${runtimeRestart ? '<p class="small muted">再契約しても、以前のアプリは自動では再開しません。契約のあと、Takosumi の「料金と利用量」で再開するアプリを選んでください。ほかのツールで配備したアプリは、そのツールで新しい稼働契約の利用枠を指定します。</p>' : ""}
+    ${runtimeRestart ? `<p class="small muted">再契約しても、以前のアプリは自動では再開しません。契約のあと、Takosumi の「料金と利用量」で再開するアプリを選んでください。ほかのツールで配備したアプリは、そのツールで新しい稼働契約の利用枠を指定します。${view.dataKeptDays ? `前の稼働契約で保存したデータは、その終了から少なくとも${view.dataKeptDays}日間残します。その後は削除し、元に戻せません。` : ""}</p>` : ""}
     <form method="post" action="${esc(view.postUrl)}">${formFields("quote", session.csrfToken, details)}</form></section>`;
 }
 // Presentation only. Preserve the original order for approval, and never
