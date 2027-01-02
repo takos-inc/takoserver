@@ -851,8 +851,8 @@ describe("server-rendered account page", () => {
       operationId: "runtime-stop-for-restart-test",
     });
     const restartPage = await (await f.get()).text();
-    expect(restartPage).toContain("再契約しても以前のアプリは自動で再公開されません");
-    expect(restartPage).toContain("新しい稼働契約の利用枠で配備を更新してください");
+    expect(restartPage).toContain("再契約しても、以前のアプリは自動では再開しません");
+    expect(restartPage).toContain("再開するアプリを選んでください");
     expect(restartPage).toContain("Takosumi の管理");
   });
 
