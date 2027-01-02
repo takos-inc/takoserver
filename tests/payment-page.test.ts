@@ -102,6 +102,7 @@ async function site(services: ("management" | "runtime")[] = ["management", "run
     press,
     without: pageFor(false),
     buy: () => f.buy(services, 50_000_000),
+    buyAgain: (card: string) => f.buy(services, 50_000_000, card),
     /** Usage reaches ten dollars, and the card is refused. */
     async refuse() {
       await f.spend(await f.resource(), "1000000000");
@@ -295,6 +296,36 @@ test("an ended agreement pays its last bill, and never another month", async () 
   expect(f.payments).toEqual(["2", "5", "3"]);
   expect(f.cards.at(-1)).toBe("card_2");
   expect(await f.get("?refresh=1")).toContain("$3.00 の支払いが済みました（終了時の精算）。");
+});
+
+test("a customer whose agreement ended returns with another card", async () => {
+  for (const settled of [false, true]) {
+    const f = await site(["management"]);
+    await f.buy();
+    f.clock.at = "2026-01-20T00:00:00.000Z";
+    await f.checkout.cancel(who, org, { operationId: "stop", service: "management" });
+    f.clock.at = "2026-01-21T00:00:00.000Z";
+    if (settled) {
+      f.clock.at = "2026-02-14T00:00:00.000Z";
+      await f.advance();
+      await f.advance();
+    }
+    f.processor.removed.add("card_1");
+    f.session.newest = card2;
+    const ended = await f.get();
+    expect(ended).toContain("前の支払い方法を現在利用できません。");
+    expect(f.labels(ended)).toEqual(["このカードを今後の支払いに使う"]);
+    const answer = await (await f.press("このカードを今後の支払いに使う", ended)).text();
+    expect(answer).toContain("今後の支払いに Card 2 を使います。");
+    expect(answer).not.toContain("前の支払い方法を現在利用できません。");
+    expect(answer).toContain('name="service" value="management"');
+    expect(f.payments).toEqual(["2"]);
+    await f.buyAgain("card_2");
+    expect((await f.checkout.current(who, org)).active.management).toBe(true);
+    // The month that is already paid is not paid twice.
+    expect(f.payments).toEqual(settled ? ["2", "2"] : ["2"]);
+    expect(f.cards.at(-1)).toBe(settled ? "card_2" : "card_1");
+  }
 });
 
 test("a card that is gone is not offered, and its old form pays nothing", async () => {
