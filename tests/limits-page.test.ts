@@ -156,8 +156,8 @@ test("both pages state every limit in its section", () => {
       request.chargedCpuSeconds,
       request.subrequests,
       request.memoryMb,
-      request.staticPerHour,
-      request.codePerHour,
+      request.perHour,
+      request.freeStaticPerHour,
     ].map(n),
     databases: [
       ...[

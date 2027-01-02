@@ -77,10 +77,10 @@ export const CLOUD_LIMITS = {
     subrequests: 10_000,
     /** docs/native-storage-usage.md. The supplier enforces it. */
     memoryMb: 128,
-    /** src/synced-site-usage.ts SITE_REQUEST_BUDGET. Only an app with code asks
-     * for more, up to MAX_WINDOW_REQUESTS. A window ends with the hour. */
-    staticPerHour: 1_000_000,
-    codePerHour: 100_000_000,
+    /** src/synced-site-usage.ts MAX_WINDOW_REQUESTS. A window ends with the hour. */
+    perHour: 100_000_000,
+    /** src/dynamic-site-funding.ts MAX_FREE_STATIC_ANSWERS. */
+    freeStaticPerHour: 1_000_000,
   },
   database: {
     /** src/edge-v2/hosted/d1-capacity.ts. The supplier enforces it. */
