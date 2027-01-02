@@ -68,7 +68,10 @@ export type HostOptions = {
   accounting?: RuntimeAccounting;
   profile?: Settlement;
   store: Store;
-  /** A router-backed global store; domain claims must be shared by every organization. */
+  /** A router-backed global store; domain claims must be shared by every organization.
+   * A store keeps a hostname for the first organization until it deletes the resource,
+   * proven or not. A Host for strangers needs a `DomainReservationAuthority` that
+   * gives the hostname to the organization that can prove it. */
   domainReservations?: DomainReservations;
   keys: HostKeys;
   forms: readonly Form[];

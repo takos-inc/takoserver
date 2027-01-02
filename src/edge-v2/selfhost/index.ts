@@ -186,6 +186,8 @@ export interface SelfHostEdgeV2Options {
   readonly containerHealthProbe?: ContainerHealthProbe;
   readonly containerProbeFetch?: typeof fetch;
   readonly verifyDns?: (hostname: string, cnameTarget: string) => Promise<boolean> | boolean;
+  /** Needed with `verifyDns`: the TXT record shows which organization owns a hostname. */
+  readonly resolveTxt?: (name: string) => Promise<readonly string[]> | readonly string[];
   readonly verifyTls?: (hostname: string) => Promise<boolean> | boolean;
   readonly hasQueueHandler?: (
     organization: string,
@@ -299,6 +301,7 @@ export function createSelfHostEdgeV2(options: SelfHostEdgeV2Options): SelfHostEd
     baseDomain: options.baseDomain,
     now,
     verifyDns: options.verifyDns,
+    resolveTxt: options.resolveTxt,
     verifyTls: options.verifyTls,
     resolveTarget(org, uid) {
       const w = worker.inspect(org, uid);
