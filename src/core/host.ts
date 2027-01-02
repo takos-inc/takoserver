@@ -3,7 +3,7 @@ import { settleAction } from "../billing/runtime.ts";
 import type { Settlement } from "../settlement/domain.ts";
 import { put, type Store, scan, type Transaction } from "../storage/transaction.ts";
 import { accept, validateMutation } from "./accept.ts";
-import { customerMessage, logAttempt, withCause } from "./attempt.ts";
+import { customerMessage, logAttempt, logRepeat, withCause } from "./attempt.ts";
 import {
   acceptFailedCreateRecovery,
   checkFailedCreateRecoveryFunding,
@@ -15,9 +15,13 @@ import { type ResourceLimit, validCapacity } from "./capacity.ts";
 import {
   claim,
   DEFAULT_DISPATCH_LEASE_MS,
+  isSuperseded,
+  MAX_REPEATS,
   nextOutboxLeaseDeadline,
   releaseExpiredLeases,
   releaseLease,
+  renewLease,
+  repeat,
   settle,
   updateObservation,
 } from "./delivery.ts";
@@ -154,6 +158,8 @@ function recoveryReceiptMatches(
 export class Host {
   private readonly forms: Map<string, Form>;
   private readonly time: () => number;
+  /** The operations that a target executes right now for this Host. */
+  private readonly executing = new Set<string>();
   constructor(private readonly options: HostOptions) {
     this.time = options.clock ?? Date.now;
     if (options.accounting && !options.profile)
@@ -609,14 +615,23 @@ export class Host {
         } else if (timeout !== undefined && this.time() >= intent.accepted + timeout * 1000) {
           step = "fence";
           evidence = target.fence ? await target.fence(job) : await target.reconcile(job);
-          // No attempt was ever claimed, so nothing can have changed.
+          // No attempt was claimed since nothing was known to have changed.
           if (!reconcile && evidence.status === "failed" && evidence.effect !== "none")
             evidence = { ...evidence, effect: "none" };
         } else if (reconcile) {
           step = "reconcile";
-          evidence = await target.reconcile(job);
+          if (
+            !this.executing.has(id) &&
+            intent.repeats < MAX_REPEATS &&
+            (await target.mayRepeat?.(job)) === true
+          ) {
+            const now = new Date(this.time()).toISOString();
+            if (await store.transact(organization, () => repeat(id, intent, now)))
+              logRepeat(job, intent.repeats + 1);
+            evidence = { status: "unknown" };
+          } else evidence = await target.reconcile(job);
         } else {
-          // This attempt alone may execute. A failed local open precedes all
+          // This attempt alone may execute now. A failed local open precedes all
           // target I/O. A thrown execute is still uncertain and must reconcile.
           let unopened: unknown;
           try {
@@ -648,8 +663,21 @@ export class Host {
           ) {
             evidence = CREDENTIAL_REVOKED;
           } else if (inputs) {
+            // A lookup may have called this attempt lost once its lease was over.
+            if (
+              this.time() >= intent.leaseUntil &&
+              !(await store.transact(organization, () =>
+                renewLease(id, intent, this.time() + leaseMs),
+              ))
+            )
+              return;
             sent = true;
-            evidence = await target.execute(job, inputs);
+            this.executing.add(id);
+            try {
+              evidence = await target.execute(job, inputs);
+            } finally {
+              this.executing.delete(id);
+            }
           } else
             evidence = withCause(
               intent.privateSource === "retained"
@@ -701,6 +729,8 @@ export class Host {
       const result = await store.transact(organization, function* () {
         const before = yield* operation(job.operationId);
         if (before.status !== "pending") return { settled: before, release: false };
+        // "Nothing was changed" holds for this attempt, but not for one after it.
+        if (yield* isSuperseded(id, intent)) return { settled: before, release: false };
         if (intent.failedCreateRecovery && evidence.status === "succeeded") {
           const state = yield* resource(job.resourceUid);
           const grants = yield* authorize(intent.failedCreateRecovery.principal);
