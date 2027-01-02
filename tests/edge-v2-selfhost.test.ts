@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1623,6 +1631,51 @@ describe("SelfHost Worker, CustomDomain, ActorNamespace, and Container", () => {
     } finally {
       actorPort.close();
     }
+  });
+
+  test("a Container without a registry credential is not pulled with the operator's login", async () => {
+    const calls: Array<{ args: readonly string[]; config?: string; files?: string[] }> = [];
+    const container = createSelfHostContainerPort({
+      docker: {
+        async run(args, options) {
+          const config = options?.env?.DOCKER_CONFIG;
+          calls.push({
+            args: [...args],
+            ...(config ? { config, files: readdirSync(config) } : {}),
+          });
+          // As a registry answers for a private image without a login.
+          return args[0] === "pull"
+            ? { stdout: "", stderr: "unauthorized", exitCode: 1 }
+            : { stdout: "", stderr: "", exitCode: 0 };
+        },
+      },
+      registries: ["ghcr.io"],
+    });
+    await expect(
+      container.deploy({
+        job: makeJob({
+          form: EDGE_V2_CONTAINER_FORM,
+          resourceUid: "res_private",
+          generation: 1,
+          spec: {
+            image: `ghcr.io/operator/private:v1@sha256:${"c".repeat(64)}`,
+            exposure: "private",
+            port: 8080,
+            cpu: 0.5,
+            memoryMb: 256,
+            healthCheck: { path: "/health", timeoutSeconds: 5, startupTimeoutSeconds: 5 },
+            egress: "none",
+          },
+        }),
+        inputs: {},
+        artifacts: createArtifactFetcher(),
+        now: Date.now,
+      }),
+    ).rejects.toMatchObject({ code: "image_pull_failed" });
+    expect(calls.map(({ args }) => args[0])).toEqual(["pull"]);
+    expect(calls[0]?.config).toBeTruthy();
+    expect(calls[0]?.files).toEqual([]);
+    expect(existsSync(calls[0]!.config!)).toBe(false);
   });
 
   test("Container isolates registryAuthSecret & secrets off argv, uses isolated DOCKER_CONFIG, polls health, rejects ephemeralInstance, and drains <= 30s", async () => {
