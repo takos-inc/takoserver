@@ -143,7 +143,9 @@ test("funded management cap amendment permits later runtime at the same cap with
   expect(runtime.terms.runtimeAllowance?.maximumAmount).toBe("10");
   expect((await f.checkout.approve(f.who, "org", agreement(runtime))).state).toBe("approved");
   expect(f.payments).toHaveLength(1);
-  expect(await f.checkout.reviewThresholdCap(f.who, "org", 15_000_000)).toBeNull();
+  // While the runtime is active the limit can go up, but not down.
+  expect(await f.checkout.inspectThresholdCap(f.who, "org", 15_000_000)).toBe(true);
+  expect(await f.checkout.reviewThresholdCap(f.who, "org", 11_000_000)).toBeNull();
 
   f.clock.at = next;
   await f.advance(f.rail);

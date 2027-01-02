@@ -49,23 +49,30 @@ refuses any limit below the latest total. A second review supersedes
 the first. Each review expires in five minutes and is consumed on success.
 The current limit and an append-only receipt commit in the same transaction.
 Each receipt records the organization-local account revision, review ID and
-digest, actor, times, period, original management order, price version,
+digest, actor, times, period, original orders, price version,
 currency, and both limits. It contains no session or card identifier. A
 repeated or occupied revision cannot replace an earlier receipt.
 
-Only an active management agreement without an active runtime grant, or a
-fully stopped agreement with a still funded period, can use this path. The
-new maximum must cover the current base, posted usage and held work. An
-outstanding or due collection, missing card, delinquency, unresolved previous
-period or backwards clock prevents amendment. It does not charge a card,
-replace a payment method, change a price or period anchor, or resume a
-service. Immutable orders, attempts and receipts retain their original
-amounts. An active runtime grant keeps its original approved ceiling and
-cannot be amended through this path. The buyer may cancel that runtime grant,
-review a new maximum while management remains active, and explicitly rejoin
-runtime through a new order at that maximum. A management-only buyer can also
-add runtime at the newly reviewed maximum in the same period without paying
-the shared base again. The public Account API has no cap-amendment route.
+A funded agreement can use this path, also after both services ended in the
+current period. The new maximum must cover the current base, posted usage and
+held work. An outstanding or due collection, missing card, delinquency,
+unresolved previous period or backwards clock prevents amendment. It does not
+charge a card, replace a payment method, or change a price or period anchor.
+Immutable orders, attempts and receipts retain their original amounts.
+
+While the runtime is active the maximum can only go up. The same transaction
+adds the same amount to the running Allowance and records it on the grant as
+`raisedAmount`. The approved ceiling of a grant is its order's amount, plus its
+raises, plus the restored use of earlier months; an external `/fund` still
+never widens it. The bounds are those of a purchase: the raise is at least the
+payment method's `minAmount`, the new runtime part is at most its `maxAmount`,
+and the operator confirms backing and replenishment again. An Allowance that
+was exhausted becomes active again. The next month opens with the new maximum.
+`capAmendment.runtimeOrder` names the active runtime order with the maximum it
+approved, next to the management order. Rows without these fields keep their
+meaning. To lower the maximum, the buyer ends the runtime, reviews the lower
+maximum and signs up again. The public Account API has no cap-amendment route;
+the [account page](account-page.md) can offer the operator's private one.
 
 ### Monthly card settlement
 
